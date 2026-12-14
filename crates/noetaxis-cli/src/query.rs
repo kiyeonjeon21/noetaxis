@@ -2,8 +2,14 @@
 //!
 //! The output is a header line followed by one line per row.
 //! Fields are separated by a tab.
+//! No field ever holds a tab or a line break, so every line has one field per
+//! column, whatever the data holds.
+//!
 //! The header holds the result column names verbatim, so `Customer ID` or a
 //! mixed-case alias appears exactly as the query names it.
+//! The only exception is a name holding a backslash or a control character:
+//! a backslash is shown as `\\`, a tab as `\t`, a newline as `\n`, a carriage
+//! return as `\r` and any other control character as `\u{hex}`, such as `\u{1b}`.
 //!
 //! A cell is rendered by the kind of value it holds, so values that look alike in
 //! a table stay distinct:
@@ -14,6 +20,11 @@
 //!   never reads as an integer.
 //! - Text is a SQL string literal in single quotes with embedded single quotes
 //!   doubled, so the empty string is `''` and the text `NULL` is `'NULL'`.
+//!   Control characters, such as a tab, a newline or a carriage return, are taken
+//!   out of the literal and written as a call to SQLite's `char()` joined with
+//!   `||`, so the cell is still a SQL expression that evaluates to the text:
+//!   `a`, a newline and `b` is `'a'||char(10)||'b'`, and a carriage return and a
+//!   newline alone are `char(13,10)`.
 //! - A blob is a SQL blob literal: `x'`, lowercase hex, then `'`.
 //!
 //! A column whose Arrow type is `Null` prints `NULL` in every row.
@@ -28,13 +39,35 @@ use noetaxis_core::{DataType, Error, RecordBatch, Result, Schema};
 pub const NULL: &str = "NULL";
 
 /// The header line: every column name verbatim, tab-separated, ending with a newline.
+///
+/// A backslash or a control character in a name is escaped; see the module
+/// documentation.
 pub fn header(schema: &Schema) -> String {
-    let names: Vec<&str> = schema
+    let names: Vec<String> = schema
         .fields()
         .iter()
-        .map(|field| field.name().as_str())
+        .map(|field| name(field.name()))
         .collect();
     format!("{}\n", names.join("\t"))
+}
+
+/// A column name with its backslashes and control characters escaped.
+fn name(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len());
+    for character in value.chars() {
+        match character {
+            '\\' => escaped.push_str("\\\\"),
+            '\t' => escaped.push_str("\\t"),
+            '\n' => escaped.push_str("\\n"),
+            '\r' => escaped.push_str("\\r"),
+            other if other.is_control() => {
+                // Writing to a String cannot fail.
+                let _ = write!(escaped, "\\u{{{:x}}}", u32::from(other));
+            }
+            other => escaped.push(other),
+        }
+    }
+    escaped
 }
 
 /// Every row of `batch`, one line each, every line ending with a newline.
@@ -111,7 +144,42 @@ fn downcast<'a, T: 'static>(name: &str, array: &'a dyn Array) -> Result<&'a T> {
 }
 
 /// A SQL string literal: single-quoted, with embedded single quotes doubled.
+///
+/// Runs of control characters are written as `char(...)` calls joined to the
+/// literal parts with `||`, so the cell holds no tab or line break.
 fn text(value: &str) -> String {
+    if !value.chars().any(char::is_control) {
+        return literal(value);
+    }
+    let mut parts: Vec<String> = Vec::new();
+    let mut plain = String::new();
+    let mut codes: Vec<String> = Vec::new();
+    for character in value.chars() {
+        if character.is_control() {
+            if !plain.is_empty() {
+                parts.push(literal(&plain));
+                plain.clear();
+            }
+            codes.push(u32::from(character).to_string());
+        } else {
+            if !codes.is_empty() {
+                parts.push(format!("char({})", codes.join(",")));
+                codes.clear();
+            }
+            plain.push(character);
+        }
+    }
+    if !plain.is_empty() {
+        parts.push(literal(&plain));
+    }
+    if !codes.is_empty() {
+        parts.push(format!("char({})", codes.join(",")));
+    }
+    parts.join("||")
+}
+
+/// `value` single-quoted, with embedded single quotes doubled.
+fn literal(value: &str) -> String {
     format!("'{}'", value.replace('\'', "''"))
 }
 
@@ -199,6 +267,50 @@ mod tests {
             ],
         );
         assert_eq!(rows(&batch).unwrap(), "NULL\t''\t0\n");
+    }
+
+    #[test]
+    fn text_with_control_characters_stays_on_one_line_and_one_field() {
+        let batch = batch(
+            vec![Field::new("t", DataType::Utf8, true)],
+            vec![Arc::new(StringArray::from(vec![
+                "a\nb",
+                "a\tb",
+                "it's\r\n",
+                "\n",
+                "\t\tx",
+                "back\\slash",
+                "esc\u{1b}[31m",
+            ]))],
+        );
+        let expected = concat!(
+            "'a'||char(10)||'b'\n",
+            "'a'||char(9)||'b'\n",
+            "'it''s'||char(13,10)\n",
+            "char(10)\n",
+            "char(9,9)||'x'\n",
+            "'back\\slash'\n",
+            "'esc'||char(27)||'[31m'\n",
+        );
+        let out = rows(&batch).unwrap();
+        assert_eq!(out, expected);
+        assert_eq!(out.lines().count(), batch.num_rows());
+        assert!(!out.contains('\t'));
+    }
+
+    #[test]
+    fn header_escapes_tabs_line_breaks_and_backslashes_in_names() {
+        let schema = Schema::new(vec![
+            Field::new("a\tb", DataType::Utf8, true),
+            Field::new("line\nbreak\r", DataType::Utf8, true),
+            Field::new("back\\slash", DataType::Utf8, true),
+            Field::new("esc\u{1b}", DataType::Utf8, true),
+            Field::new("Display Name", DataType::Utf8, true),
+        ]);
+        assert_eq!(
+            header(&schema),
+            "a\\tb\tline\\nbreak\\r\tback\\\\slash\tesc\\u{1b}\tDisplay Name\n"
+        );
     }
 
     #[test]

@@ -55,6 +55,11 @@ enum Command {
     /// NULL prints as a bare NULL, integers bare, reals with a fractional part
     /// (1.0), text as a single-quoted SQL string with embedded quotes doubled ('' is
     /// the empty string), and blobs as x'<lowercase hex>'.
+    /// Control characters in text, such as a tab or a newline, are written as
+    /// SQLite char() calls joined with ||, so 'a'||char(10)||'b' is a, a newline
+    /// and b, and no field ever holds a tab or a line break.
+    /// In the header, a backslash, tab, newline or carriage return in a column name
+    /// is shown as \\, \t, \n or \r, and any other control character as \u{hex}.
     /// Rows are printed as they are read, batch by batch.
     Query {
         /// Path of the SQLite database file.

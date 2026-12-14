@@ -194,7 +194,42 @@ fn query_of_a_mixed_class_column_fails_cleanly() {
     ));
 
     assert!(stderr.contains("`notes`"), "stderr: {stderr}");
-    assert!(stderr.contains("CAST"), "stderr: {stderr}");
+    assert!(stderr.contains("CAST(... AS TEXT)"), "stderr: {stderr}");
+}
+
+#[test]
+fn query_keeps_one_line_per_row_and_one_field_per_column_for_control_characters() {
+    let stdout = success(
+        "SELECT 'a' || char(10) || 'b' AS t, 'x' || char(9) || 'y' AS \"tab\tname\" \
+         UNION ALL SELECT 'c' || char(13, 10), 'plain'",
+    );
+
+    assert_eq!(
+        stdout,
+        concat!(
+            "t\ttab\\tname\n",
+            "'a'||char(10)||'b'\t'x'||char(9)||'y'\n",
+            "'c'||char(13,10)\t'plain'\n",
+        )
+    );
+    assert!(stdout.lines().all(|line| line.split('\t').count() == 2));
+
+    // A printed cell is a SQL expression that evaluates to the original text.
+    for (line, column, original) in [
+        (1, 0, "'a' || char(10) || 'b'"),
+        (1, 1, "'x' || char(9) || 'y'"),
+        (2, 0, "'c' || char(13, 10)"),
+    ] {
+        let cell = stdout
+            .lines()
+            .nth(line)
+            .unwrap()
+            .split('\t')
+            .nth(column)
+            .unwrap();
+        let round_trip = success(&format!("SELECT ({cell}) = ({original}) AS same"));
+        assert_eq!(round_trip, "same\n1\n", "{cell}");
+    }
 }
 
 #[test]
