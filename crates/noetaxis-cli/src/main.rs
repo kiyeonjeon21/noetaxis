@@ -12,34 +12,113 @@
     )
 )]
 
-use std::io::Write;
+mod render;
+
+use std::fmt;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use clap::{CommandFactory, Parser};
+use clap::{Parser, Subcommand};
+use noetaxis_core::sqlite::SqliteConnector;
+use noetaxis_core::{Connection, Connector, SourceConfig, SourceKind, SourceMetadata};
 
 /// Understand a dataset before querying it.
 #[derive(Debug, Parser)]
-#[command(name = "noetaxis", version)]
-struct Cli {}
+#[command(name = "noetaxis", version, arg_required_else_help = true)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// Print every table of a SQLite database with its columns and constraints.
+    ///
+    /// The database is opened read-only and is never modified.
+    Schema {
+        /// Path of the SQLite database file.
+        #[arg(value_name = "PATH")]
+        path: PathBuf,
+    },
+}
+
+/// Why a command failed.
+#[derive(Debug)]
+enum Failure {
+    /// The core reported an error, such as a missing or non-SQLite file.
+    Core(noetaxis_core::Error),
+    /// The output could not be written, such as a closed pipe.
+    Output(io::Error),
+}
+
+impl fmt::Display for Failure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Core(error) => write!(f, "{error}"),
+            Self::Output(error) => write!(f, "cannot write to stdout: {error}"),
+        }
+    }
+}
+
+impl From<noetaxis_core::Error> for Failure {
+    fn from(error: noetaxis_core::Error) -> Self {
+        Self::Core(error)
+    }
+}
+
+impl From<io::Error> for Failure {
+    fn from(error: io::Error) -> Self {
+        Self::Output(error)
+    }
+}
 
 fn main() -> ExitCode {
     // `parse` handles `--help` and `--version` itself and exits on invalid arguments.
-    let Cli {} = Cli::parse();
-
-    // No command was given, so show what the binary can do.
-    let help = Cli::command().render_help();
-    match writeln!(std::io::stdout(), "{help}") {
+    let cli = Cli::parse();
+    match run(cli.command) {
         Ok(()) => ExitCode::SUCCESS,
-        Err(error) => {
-            eprintln!("noetaxis: cannot write help: {error}");
+        Err(failure) => {
+            // Nothing is left to report to if stderr itself is gone.
+            let _ = writeln!(io::stderr().lock(), "error: {failure}");
             ExitCode::FAILURE
         }
     }
 }
 
+fn run(command: Command) -> Result<(), Failure> {
+    match command {
+        Command::Schema { path } => {
+            let config = sqlite_config(&path)?;
+            let metadata = discover::<SqliteConnector>(config)?;
+            let mut stdout = io::stdout().lock();
+            write!(stdout, "{}", render::render(&metadata))?;
+            stdout.flush()?;
+            Ok(())
+        }
+    }
+}
+
+/// The configuration of a SQLite file, named and located by the path as given.
+fn sqlite_config(path: &Path) -> noetaxis_core::Result<SourceConfig> {
+    let location = path.to_str().ok_or_else(|| {
+        noetaxis_core::Error::config(
+            "location",
+            format!("the path {} is not valid UTF-8", path.display()),
+        )
+    })?;
+    SourceConfig::new(location, SourceKind::Sqlite, location)
+}
+
+/// Discovers the metadata of a source through the connector interface alone.
+fn discover<C: Connector>(config: SourceConfig) -> noetaxis_core::Result<SourceMetadata> {
+    C::from_config(config)?.connect()?.discover()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clap::CommandFactory;
 
     #[test]
     fn command_definition_is_valid() {
@@ -47,9 +126,30 @@ mod tests {
     }
 
     #[test]
-    fn help_names_the_binary() {
+    fn help_names_the_binary_and_the_schema_command() {
         let help = Cli::command().render_help().to_string();
         assert!(help.contains("noetaxis"));
         assert!(help.contains("--version"));
+        assert!(help.contains("schema"));
+    }
+
+    #[test]
+    fn schema_takes_a_path() {
+        let cli = Cli::try_parse_from(["noetaxis", "schema", "data/Customer ID.db"]);
+        match cli.map(|cli| cli.command) {
+            Ok(Command::Schema { path }) => assert_eq!(path, Path::new("data/Customer ID.db")),
+            Err(error) => panic!("schema did not parse: {error}"),
+        }
+        assert!(Cli::try_parse_from(["noetaxis", "schema"]).is_err());
+    }
+
+    #[test]
+    fn sqlite_config_keeps_the_path_verbatim() {
+        let config = sqlite_config(Path::new("dir/My File.db"));
+        let config = config.map(|config| (config.location().to_string(), config.kind()));
+        assert_eq!(
+            config.ok(),
+            Some(("dir/My File.db".to_string(), SourceKind::Sqlite))
+        );
     }
 }
