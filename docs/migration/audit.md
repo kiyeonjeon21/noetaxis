@@ -204,12 +204,11 @@ Checked and found consistent: the runtime identifiers kept as `querypad` (`ROADM
    `src/adapters/cli/enrich.ts` does not apply `verdicts.json`.
    `src/adapters/cli/inspect.ts` rewrites `semantic-model.yaml` and `.json` without the glossary, so a re-inspect after `enrich --apply` drops the applied descriptions from those files, and `src/adapters/cli/export-okf.ts` (which reads `semantic-model.json`) then exports a model without them.
    When `term-embeddings.json` exists, `src/adapters/cli/ask.ts` resolves terms over the cached catalog instead of the glossary-applied model, so glossary synonyms added after `inspect --embed` are not searchable in `ask`.
-5. `AGENTS.md:22` lists formatters as part of the core.
-   `src/core/format/*.ts` and `src/core/charts/detect.ts` have no caller anywhere in `src/` (section 2.5).
-6. `AGENTS.md:84` says reports carry arm, repeat, verify, behavioral, maxSteps, tools and the system prompt.
+5. `AGENTS.md:84` says reports carry arm, repeat, verify, behavioral, maxSteps, tools and the system prompt.
    `src/evals/types.ts` `SuiteConfig` also carries `plan`, and carries no model or temperature, so the rule in `AGENTS.md:80` (identical model and temperature in both arms) cannot be checked from a report.
 
 Checked and found consistent: zero npm imports and no `fs`, `fetch` or Node built-ins in `src/core` (by `grep`; `src/core` does import `src/ai/schema-context.ts` at runtime and types from `src/ai/complete.ts`), `@duckdb/node-api` bound only in `src/engine/duckdb`, a single entry in `dependencies`, the MCP SDK bundled through `noExternal` in `tsup.config.ts`, `lib: ["ES2022"]` in `tsconfig.json`, dynamic import of `@huggingface/transformers`, and the grounded arm having no overrides (`src/evals/arms.ts`).
+Formatters are part of the core as `AGENTS.md:22` states (`src/core/format/*.ts`), though nothing calls them (section 10.3, item 11).
 
 ### 3.4 docs/history/querypad-roadmap.md
 
@@ -221,13 +220,12 @@ This file is a historical record kept unedited by design (`docs/history/querypad
    Same contradiction as README finding 3 (`src/adapters/cli/enrich.ts`, `src/adapters/dataset.ts`).
 3. `docs/history/querypad-roadmap.md:215-216` says credentials are redacted from every log line and artifact.
    Same contradiction as README finding 2.
-4. `docs/history/querypad-roadmap.md:82-85` lists formatters among the core modules.
-   They have no caller (`src/core/format/*.ts`).
-5. `docs/history/querypad-roadmap.md:446` places the spike repository at a local path under `~/dev/personal/projects/`.
+4. `docs/history/querypad-roadmap.md:446` places the spike repository at a local path under `~/dev/personal/projects/`.
    Not verified; `gh` shows the repository on GitHub (section 11).
 
 Its line-number references into the source (for example `relationships.ts:38`, `compile-metric.ts:99`) were accurate when written and have since drifted by a few lines; the named functions still exist.
 Checked and found consistent: the CI gate on `eval:engine:hard` (`docs/history/querypad-roadmap.md:260`), stdio as the only engine transport (`docs/history/querypad-roadmap.md:469` against `src/adapters/mcp/server.ts`), the roughly 35-line `mcp-attach` bridge (36 lines in `src/adapters/cli/mcp-attach.ts`), and the default of 8 agent steps (`docs/history/querypad-roadmap.md:167` against `src/core/agent/loop.ts`).
+Formatters are among the core modules as `docs/history/querypad-roadmap.md:82-85` states, though nothing calls them (section 10.3, item 11).
 
 ## 4. Reproduced baseline
 
