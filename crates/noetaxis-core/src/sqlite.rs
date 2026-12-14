@@ -1,10 +1,26 @@
 //! A read-only SQLite connector, built only with the `sqlite` feature.
 //!
-//! A database file is opened with exactly `SQLITE_OPEN_READ_ONLY | SQLITE_OPEN_URI
-//! | SQLITE_OPEN_NO_MUTEX`: read-only, with URI filenames allowed and without
-//! SQLite's own per-connection mutex.
-//! It is never opened read-write and never created, so discovery cannot modify the
-//! file or leave a journal beside it.
+//! # Read-only access
+//!
+//! Writes are refused in two layers.
+//!
+//! 1. A database file is opened with exactly `SQLITE_OPEN_READ_ONLY |
+//!    SQLITE_OPEN_URI | SQLITE_OPEN_NO_MUTEX` (`OPEN_FLAGS`): read-only, with URI
+//!    filenames allowed and without SQLite's own per-connection mutex.
+//!    It is never opened read-write and never created, so nothing run on the
+//!    connection can modify the file or leave a journal beside it.
+//! 2. [`Connection::execute`] checks the prepared statement before stepping it.
+//!    The SQL must hold exactly one statement, SQLite must report that statement
+//!    as read-only (`sqlite3_stmt_readonly`), and it must return at least one
+//!    result column.
+//!    The last condition refuses statements SQLite counts as read-only although
+//!    they change the connection or touch other files, such as `ATTACH`,
+//!    `DETACH`, `BEGIN` and pragmas that set a value: none of them returns
+//!    columns.
+//!    A refused statement is [`Error::ReadOnly`]; it never reaches SQLite's own
+//!    read-only failure.
+//!
+//! # Discovery
 //!
 //! Discovery reports the `main` schema and its user tables (`type = 'table'`,
 //! excluding SQLite's own `sqlite_` tables) sorted by name with byte-wise
@@ -16,7 +32,52 @@
 //! Constraints of a table come in the order primary key, unique constraints,
 //! foreign keys; unique constraints and foreign keys keep their declaration order.
 //!
-//! Only metadata discovery is implemented; see [`SqliteConnector::capabilities`].
+//! # Query results
+//!
+//! A query's rows are stepped on demand: each batch steps at most
+//! [`QueryOptions::max_batch_rows`] rows, and only the batch being built is held.
+//! `execute` steps the first batch before it returns, because SQLite declares no
+//! result types, so the schema is derived from that batch.
+//! Anything that fails while stepping the first batch, including a conversion
+//! failure or a cancellation, is returned by `execute`; a failure in a later batch
+//! is the last item of the stream.
+//! An empty result yields the schema and no batch.
+//!
+//! Field names are SQLite's result column names verbatim, so `"Customer ID"` and an
+//! alias such as `AS "Total Spent"` keep their case and spaces.
+//! Every field is nullable, and SQL NULL is an Arrow null.
+//! Each column's type is fixed by the storage class of its first non-NULL value in
+//! the first batch:
+//!
+//! | SQLite storage class | Arrow type |
+//! | --- | --- |
+//! | INTEGER | `Int64` |
+//! | REAL | `Float64` |
+//! | TEXT | `Utf8` |
+//! | BLOB | `Binary` |
+//! | no non-NULL value in the first batch (or no rows) | `Null` |
+//!
+//! SQLite lets one column hold values of different storage classes.
+//! Values are never widened or coerced: once fixed, a column accepts NULL and
+//! values of its own storage class only.
+//! A value of another class, a non-NULL value in a column fixed to `Null`, or TEXT
+//! that is not valid UTF-8 ends the result with [`Error::Conversion`], naming the
+//! column, the expected and the found class.
+//! Because the type comes from the first batch, the outcome for such a column
+//! depends on which values the first batch holds: a column that is NULL in the
+//! whole first batch is `Null`, and a later non-NULL value in it is an error.
+//! `CAST` in the query gives a mixed column one type.
+//!
+//! # Cancellation
+//!
+//! [`Connection::cancel_handle`] wraps SQLite's interrupt (`sqlite3_interrupt`).
+//! Cancelling makes the running step fail, and the query surfaces as
+//! [`Error::Cancelled`], from `execute` while the first batch is stepped or from
+//! the stream afterwards.
+//! A stream that is between batches is still running, so cancelling it makes its
+//! next batch fail.
+//! An interrupt that arrives while no statement runs has no effect, so it does not
+//! cancel the next query.
 
 use std::path::Path;
 
@@ -29,6 +90,10 @@ use crate::error::{Error, Result};
 use crate::ident::{SchemaId, SourceId};
 use crate::metadata::{ColumnMetadata, Constraint, SchemaMetadata, SourceMetadata, TableMetadata};
 use crate::stream::{QueryOptions, RecordBatchStream};
+
+mod stream;
+
+use stream::{SqliteStream, query_error};
 
 /// The flags every SQLite database is opened with.
 ///
@@ -45,12 +110,32 @@ const MAIN: &str = "main";
 
 /// What every SQLite connector and connection reports.
 ///
-/// Metadata discovery is supported.
-/// Query execution, result streaming and cancellation are not implemented yet.
+/// Metadata discovery, query execution, result streaming and cancellation are
+/// supported.
 /// Writes and multiple catalogs are unsupported by design: the connection is
 /// read-only, and attached databases are not exposed.
 fn sqlite_capabilities() -> Capabilities {
-    Capabilities::supporting(&[Capability::MetadataDiscovery])
+    Capabilities::supporting(&[
+        Capability::MetadataDiscovery,
+        Capability::QueryExecution,
+        Capability::ResultStreaming,
+        Capability::Cancellation,
+    ])
+}
+
+/// The statement-level read-only check, run on the prepared statement before it is
+/// stepped.
+///
+/// Only a statement SQLite reports as read-only and that returns at least one
+/// column may run; see the module documentation for why both conditions hold.
+fn ensure_read_only(statement: &rusqlite::Statement<'_>) -> Result<()> {
+    if statement.readonly() && statement.column_count() > 0 {
+        Ok(())
+    } else {
+        Err(Error::read_only(
+            "only a statement that reads data and returns rows can run",
+        ))
+    }
 }
 
 /// The SQLite connector: a validated configuration naming a database file.
@@ -171,24 +256,35 @@ impl Connection for SqliteConnection {
         })
     }
 
-    /// Not implemented yet: returns [`Error::Unsupported`] for query execution.
+    /// Runs one read-only statement and streams its rows.
+    ///
+    /// SQL holding more than one statement, or a statement that could write or
+    /// change the connection, is refused with [`Error::ReadOnly`] before anything
+    /// runs.
+    /// Other failures are [`Error::Query`], a cancelled query is
+    /// [`Error::Cancelled`], and a value its column's type cannot hold is
+    /// [`Error::Conversion`].
     fn execute(
         &mut self,
-        _sql: &str,
-        _options: &QueryOptions,
+        sql: &str,
+        options: &QueryOptions,
     ) -> Result<Box<dyn RecordBatchStream + '_>> {
-        Err(Error::unsupported(
-            Capability::QueryExecution,
-            SqliteConnector::NAME,
-        ))
+        let statement = self.db.prepare(sql).map_err(|error| match error {
+            // rusqlite prepares the first statement and refuses any that follows,
+            // so trailing SQL is never run.
+            rusqlite::Error::MultipleStatement => {
+                Error::read_only("only a single statement can run")
+            }
+            error => query_error(error),
+        })?;
+        ensure_read_only(&statement)?;
+        Ok(Box::new(SqliteStream::start(statement, options)?))
     }
 
-    /// Not implemented yet: returns [`Error::Unsupported`] for cancellation.
+    /// A handle around SQLite's interrupt for this connection.
     fn cancel_handle(&self) -> Result<CancelHandle> {
-        Err(Error::unsupported(
-            Capability::Cancellation,
-            SqliteConnector::NAME,
-        ))
+        let interrupt = self.db.get_interrupt_handle();
+        Ok(CancelHandle::new(move || interrupt.interrupt()))
     }
 }
 

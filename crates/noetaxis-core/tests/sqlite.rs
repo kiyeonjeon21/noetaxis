@@ -149,6 +149,7 @@ fn expected() -> SourceMetadata {
                 column(0, "sku", Some("TEXT"), NOT_NULL),
                 column(1, "name", Some("TEXT"), NOT_NULL),
                 column(2, "price", Some("DECIMAL(10,2)"), NOT_NULL),
+                column(3, "thumbnail", Some("BLOB"), NULL),
             ],
             vec![primary_key(&["sku"])],
         ),
@@ -213,21 +214,19 @@ fn identifiers_keep_their_exact_case() {
 }
 
 #[test]
-fn sqlite_capabilities_are_explicit_and_truthful() {
+fn sqlite_capabilities_report_what_the_connector_does() {
     let connector = connector(&fixture());
-    let connection = connector.connect().unwrap();
+    let mut connection = connector.connect().unwrap();
 
     for report in [connector.capabilities(), connection.capabilities()] {
-        assert_eq!(
-            report.get(Capability::MetadataDiscovery),
-            Support::Supported
-        );
-        assert_eq!(report.get(Capability::QueryExecution), Support::Unsupported);
-        assert_eq!(
-            report.get(Capability::ResultStreaming),
-            Support::Unsupported
-        );
-        assert_eq!(report.get(Capability::Cancellation), Support::Unsupported);
+        for supported in [
+            Capability::MetadataDiscovery,
+            Capability::QueryExecution,
+            Capability::ResultStreaming,
+            Capability::Cancellation,
+        ] {
+            assert_eq!(report.get(supported), Support::Supported, "{supported}");
+        }
         assert_eq!(report.get(Capability::Writes), Support::Unsupported);
         assert_eq!(
             report.get(Capability::MultipleCatalogs),
@@ -235,34 +234,16 @@ fn sqlite_capabilities_are_explicit_and_truthful() {
         );
         assert_eq!(report.iter().count(), Capability::ALL.len());
     }
-}
-
-#[test]
-fn unsupported_operation_returns_unsupported_error() {
-    let mut connection = connector(&fixture()).connect().unwrap();
-
-    let executed = connection.execute("SELECT 1", &QueryOptions::default());
-    assert!(matches!(
-        executed.err(),
-        Some(Error::Unsupported {
-            capability: Capability::QueryExecution,
-            ref connector,
-        }) if connector == "sqlite"
-    ));
 
     let cancel = connection.cancel_handle();
-    assert!(matches!(
-        cancel,
-        Err(Error::Unsupported {
-            capability: Capability::Cancellation,
-            ..
-        })
-    ));
-    assert!(
-        !connection
-            .capabilities()
-            .is_supported(Capability::Cancellation)
-    );
+    assert!(cancel.is_ok(), "{:?}", cancel.err());
+
+    let mut stream = connection
+        .execute("SELECT 1 AS one", &QueryOptions::default())
+        .unwrap();
+    assert_eq!(stream.schema().field(0).name(), "one");
+    assert_eq!(stream.next().unwrap().unwrap().num_rows(), 1);
+    assert!(stream.next().is_none());
 }
 
 #[test]
@@ -296,6 +277,38 @@ fn fixture_matches_its_sql_definition() {
     db.close().unwrap();
 
     assert_eq!(discover(&rebuilt), discover(&fixture()));
+
+    let tables: Vec<String> = discover(&fixture())
+        .tables()
+        .map(|table| table.id.name().to_string())
+        .collect();
+    let rebuilt_rows = table_rows(&rebuilt, &tables);
+    assert!(
+        rebuilt_rows.iter().all(|(_, rows)| !rows.is_empty()),
+        "every fixture table holds rows"
+    );
+    assert_eq!(rebuilt_rows, table_rows(&fixture(), &tables));
+}
+
+/// Every row of each table, opened read-only and in a deterministic order.
+fn table_rows(path: &Path, tables: &[String]) -> Vec<(String, Vec<Vec<rusqlite::types::Value>>)> {
+    let db =
+        rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap();
+    tables
+        .iter()
+        .map(|table| {
+            let mut statement = db.prepare(&format!("SELECT * FROM \"{table}\"")).unwrap();
+            let width = statement.column_count();
+            let mut rows: Vec<Vec<rusqlite::types::Value>> = statement
+                .query_map([], |row| (0..width).map(|index| row.get(index)).collect())
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap();
+            rows.sort_by(|left, right| format!("{left:?}").cmp(&format!("{right:?}")));
+            (table.clone(), rows)
+        })
+        .collect()
 }
 
 #[test]

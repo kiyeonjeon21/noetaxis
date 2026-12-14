@@ -52,6 +52,7 @@ table "main"."Products"
   1 "sku" TEXT NOT NULL
   2 "name" TEXT NOT NULL
   3 "price" DECIMAL(10,2) NOT NULL
+  4 "thumbnail" BLOB NULL
   PRIMARY KEY ("sku")
 
 table "main"."Shipments"

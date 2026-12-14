@@ -67,6 +67,28 @@ pub enum Error {
         #[source]
         source: Option<BoxError>,
     },
+
+    /// A running query was cancelled through its connection's
+    /// [`CancelHandle`](crate::CancelHandle).
+    #[error("query cancelled")]
+    Cancelled,
+
+    /// A statement was refused because it could write to the source or change the
+    /// connection, which every connector opens read-only.
+    #[error("read-only source: {message}")]
+    ReadOnly {
+        /// Why the statement was refused.
+        message: String,
+    },
+
+    /// A result value cannot be represented in the Arrow type of its column.
+    #[error("cannot convert column `{column}`: {message}")]
+    Conversion {
+        /// The result column, named exactly as the query names it.
+        column: String,
+        /// The expected and the found kind of value, and how to resolve the mismatch.
+        message: String,
+    },
 }
 
 impl Error {
@@ -74,6 +96,21 @@ impl Error {
     pub fn config(field: impl Into<String>, message: impl Into<String>) -> Self {
         Self::Config {
             field: field.into(),
+            message: message.into(),
+        }
+    }
+
+    /// A statement refused because it is not read-only.
+    pub fn read_only(message: impl Into<String>) -> Self {
+        Self::ReadOnly {
+            message: message.into(),
+        }
+    }
+
+    /// A value of result column `column` that its Arrow type cannot hold.
+    pub fn conversion(column: impl Into<String>, message: impl Into<String>) -> Self {
+        Self::Conversion {
+            column: column.into(),
             message: message.into(),
         }
     }
@@ -105,6 +142,20 @@ mod tests {
             unsupported.to_string(),
             "the sqlite connector does not support query execution"
         );
+
+        assert_eq!(Error::Cancelled.to_string(), "query cancelled");
+
+        let read_only = Error::read_only("only statements that return rows can run");
+        assert_eq!(
+            read_only.to_string(),
+            "read-only source: only statements that return rows can run"
+        );
+
+        let conversion = Error::conversion("Display Name", "expected TEXT, found INTEGER");
+        assert_eq!(
+            conversion.to_string(),
+            "cannot convert column `Display Name`: expected TEXT, found INTEGER"
+        );
     }
 
     #[test]
@@ -121,6 +172,16 @@ mod tests {
             Error::config("name", "empty"),
             Error::Config { .. }
         ));
+        assert!(matches!(Error::Cancelled, Error::Cancelled));
+        assert!(matches!(
+            Error::read_only("writes"),
+            Error::ReadOnly { ref message } if message == "writes"
+        ));
+        assert!(matches!(
+            Error::conversion("notes", "mixed"),
+            Error::Conversion { ref column, ref message } if column == "notes" && message == "mixed"
+        ));
+        assert!(!matches!(Error::read_only("writes"), Error::Query { .. }));
     }
 
     #[test]
@@ -160,5 +221,13 @@ mod tests {
     fn errors_cross_threads() {
         fn assert_send_sync<T: Send + Sync + 'static>() {}
         assert_send_sync::<Error>();
+
+        let errors = [
+            Error::Cancelled,
+            Error::read_only("writes"),
+            Error::conversion("notes", "mixed"),
+        ];
+        let crossed = std::thread::spawn(move || errors.len()).join().unwrap();
+        assert_eq!(crossed, 3);
     }
 }

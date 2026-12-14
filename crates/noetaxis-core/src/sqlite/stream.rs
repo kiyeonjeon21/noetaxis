@@ -1,0 +1,384 @@
+//! The lazily stepped record batch stream of a SQLite query and the conversion of
+//! SQLite values to Arrow arrays.
+//!
+//! The rules this code follows are documented on the [`sqlite`](super) module.
+
+use std::sync::Arc;
+
+use arrow_array::builder::{BinaryBuilder, Float64Builder, Int64Builder, StringBuilder};
+use arrow_array::{ArrayRef, NullArray, RecordBatch};
+use arrow_schema::{DataType, Field, Schema, SchemaRef};
+use rusqlite::types::ValueRef;
+use rusqlite::{ErrorCode, Row, Statement};
+
+use crate::error::{Error, Result};
+use crate::stream::{QueryOptions, RecordBatchStream};
+
+/// Maps a failure of SQLite to the core error: an interrupted statement is
+/// [`Error::Cancelled`], every other failure is [`Error::Query`].
+pub(super) fn query_error(error: rusqlite::Error) -> Error {
+    if error.sqlite_error_code() == Some(ErrorCode::OperationInterrupted) {
+        Error::Cancelled
+    } else {
+        Error::Query {
+            message: error.to_string(),
+            source: Some(Box::new(error)),
+        }
+    }
+}
+
+/// The storage class a column holds once its type is fixed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    /// The first batch held no non-NULL value, so only NULL is accepted.
+    Null,
+    Integer,
+    Real,
+    Text,
+    Blob,
+}
+
+impl Kind {
+    fn data_type(self) -> DataType {
+        match self {
+            Self::Null => DataType::Null,
+            Self::Integer => DataType::Int64,
+            Self::Real => DataType::Float64,
+            Self::Text => DataType::Utf8,
+            Self::Blob => DataType::Binary,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Null => "NULL",
+            Self::Integer => "INTEGER",
+            Self::Real => "REAL",
+            Self::Text => "TEXT",
+            Self::Blob => "BLOB",
+        }
+    }
+
+    /// The storage class of a non-NULL value.
+    fn of(value: ValueRef<'_>) -> Option<Self> {
+        match value {
+            ValueRef::Null => None,
+            ValueRef::Integer(_) => Some(Self::Integer),
+            ValueRef::Real(_) => Some(Self::Real),
+            ValueRef::Text(_) => Some(Self::Text),
+            ValueRef::Blob(_) => Some(Self::Blob),
+        }
+    }
+}
+
+/// Collects the values of one column of one batch.
+enum Builder {
+    /// First batch only: no non-NULL value yet, so the type is still open.
+    Open(usize),
+    /// Fixed to NULL: counts the rows.
+    Null(usize),
+    Integer(Int64Builder),
+    Real(Float64Builder),
+    Text(StringBuilder),
+    Blob(BinaryBuilder),
+}
+
+/// Why a value does not fit its column.
+enum Mismatch {
+    /// A non-NULL value of another storage class.
+    Class { expected: Kind, found: Kind },
+    /// TEXT whose bytes are not UTF-8.
+    NotUtf8,
+}
+
+impl Builder {
+    /// A builder for a column whose type the first batch fixed.
+    fn fixed(kind: Kind) -> Self {
+        match kind {
+            Kind::Null => Self::Null(0),
+            Kind::Integer => Self::Integer(Int64Builder::new()),
+            Kind::Real => Self::Real(Float64Builder::new()),
+            Kind::Text => Self::Text(StringBuilder::new()),
+            Kind::Blob => Self::Blob(BinaryBuilder::new()),
+        }
+    }
+
+    /// The builder an open column becomes at its first non-NULL value, holding
+    /// the NULLs seen before it.
+    fn opened(kind: Kind, nulls: usize) -> Self {
+        let mut builder = Self::fixed(kind);
+        builder.append_nulls(nulls);
+        builder
+    }
+
+    fn append_nulls(&mut self, count: usize) {
+        match self {
+            Self::Open(rows) | Self::Null(rows) => *rows += count,
+            Self::Integer(builder) => builder.append_nulls(count),
+            Self::Real(builder) => builder.append_nulls(count),
+            Self::Text(builder) => (0..count).for_each(|_| builder.append_null()),
+            Self::Blob(builder) => (0..count).for_each(|_| builder.append_null()),
+        }
+    }
+
+    fn kind(&self) -> Option<Kind> {
+        match self {
+            Self::Open(_) => None,
+            Self::Null(_) => Some(Kind::Null),
+            Self::Integer(_) => Some(Kind::Integer),
+            Self::Real(_) => Some(Kind::Real),
+            Self::Text(_) => Some(Kind::Text),
+            Self::Blob(_) => Some(Kind::Blob),
+        }
+    }
+
+    fn append(&mut self, value: ValueRef<'_>) -> std::result::Result<(), Mismatch> {
+        let Some(found) = Kind::of(value) else {
+            self.append_nulls(1);
+            return Ok(());
+        };
+        if let Self::Open(nulls) = *self {
+            *self = Self::opened(found, nulls);
+        }
+        match (self, value) {
+            (Self::Integer(builder), ValueRef::Integer(value)) => builder.append_value(value),
+            (Self::Real(builder), ValueRef::Real(value)) => builder.append_value(value),
+            (Self::Text(builder), ValueRef::Text(bytes)) => {
+                let text = std::str::from_utf8(bytes).map_err(|_| Mismatch::NotUtf8)?;
+                builder.append_value(text);
+            }
+            (Self::Blob(builder), ValueRef::Blob(bytes)) => builder.append_value(bytes),
+            (other, _) => {
+                return Err(Mismatch::Class {
+                    expected: other.kind().unwrap_or(Kind::Null),
+                    found,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// The column's kind and its array; an open column becomes NULL.
+    fn finish(self) -> (Kind, ArrayRef) {
+        match self {
+            Self::Open(rows) | Self::Null(rows) => (Kind::Null, Arc::new(NullArray::new(rows))),
+            Self::Integer(mut builder) => (Kind::Integer, Arc::new(builder.finish())),
+            Self::Real(mut builder) => (Kind::Real, Arc::new(builder.finish())),
+            Self::Text(mut builder) => (Kind::Text, Arc::new(builder.finish())),
+            Self::Blob(mut builder) => (Kind::Blob, Arc::new(builder.finish())),
+        }
+    }
+}
+
+/// The error for a value that does not fit its column, at 1-based result row `row`.
+fn conversion_error(column: &str, row: usize, mismatch: Mismatch) -> Error {
+    let message = match mismatch {
+        Mismatch::Class {
+            expected: Kind::Null,
+            found,
+        } => format!(
+            "expected only NULL values because the first batch held no other value, \
+             found {} at result row {row}; order the rows so a non-NULL value comes \
+             first or raise the batch size",
+            found.name(),
+        ),
+        Mismatch::Class { expected, found } => format!(
+            "expected {} values, found {} at result row {row}; \
+             CAST the column to one type in the query, for example CAST(... AS {})",
+            expected.name(),
+            found.name(),
+            expected.name(),
+        ),
+        Mismatch::NotUtf8 => format!(
+            "found TEXT that is not valid UTF-8 at result row {row}; \
+             CAST the column AS BLOB in the query to read its bytes"
+        ),
+    };
+    Error::conversion(column, message)
+}
+
+/// One batch stepped from the statement.
+struct Stepped {
+    builders: Vec<Builder>,
+    rows: usize,
+    /// Whether SQLite reported the end of the result.
+    done: bool,
+}
+
+/// Steps at most `limit` rows of `statement` into `builders`.
+///
+/// `rows_before` counts the rows of earlier batches, for error messages.
+fn step(
+    statement: &mut Statement<'_>,
+    names: &[String],
+    mut builders: Vec<Builder>,
+    limit: usize,
+    rows_before: usize,
+) -> Result<Stepped> {
+    let mut rows = statement.raw_query();
+    let mut count = 0;
+    while count < limit {
+        // `Rows::next` resets the statement itself when it reports the end or an
+        // error; returning early on a conversion error drops `rows`, which resets
+        // it too.
+        let Some(row) = rows.next().map_err(query_error)? else {
+            return Ok(Stepped {
+                builders,
+                rows: count,
+                done: true,
+            });
+        };
+        append_row(row, names, &mut builders, rows_before + count + 1)?;
+        count += 1;
+    }
+    // The batch is full but the result may go on.
+    // Dropping `Rows` would reset the statement, so the next batch would restart
+    // the query from its first row.
+    // Forgetting it keeps the statement positioned on the last row read; `Rows`
+    // holds only a reference to the statement, so nothing is leaked, and the
+    // statement is finalized when the stream that owns it is dropped.
+    std::mem::forget(rows);
+    Ok(Stepped {
+        builders,
+        rows: count,
+        done: false,
+    })
+}
+
+fn append_row(
+    row: &Row<'_>,
+    names: &[String],
+    builders: &mut [Builder],
+    number: usize,
+) -> Result<()> {
+    for (index, (builder, name)) in builders.iter_mut().zip(names).enumerate() {
+        let value = row.get_ref(index).map_err(query_error)?;
+        builder
+            .append(value)
+            .map_err(|mismatch| conversion_error(name, number, mismatch))?;
+    }
+    Ok(())
+}
+
+fn batch(schema: &SchemaRef, columns: Vec<ArrayRef>, rows: usize) -> Result<RecordBatch> {
+    let options = arrow_array::RecordBatchOptions::new().with_row_count(Some(rows));
+    RecordBatch::try_new_with_options(schema.clone(), columns, &options).map_err(|error| {
+        Error::Query {
+            message: format!("cannot build a record batch: {error}"),
+            source: Some(Box::new(error)),
+        }
+    })
+}
+
+/// The rows of one SQLite statement, stepped one batch at a time.
+///
+/// It owns the prepared statement, so dropping the stream finalizes the
+/// statement and stops the query.
+pub(super) struct SqliteStream<'conn> {
+    statement: Statement<'conn>,
+    schema: SchemaRef,
+    names: Vec<String>,
+    kinds: Vec<Kind>,
+    max_batch_rows: usize,
+    /// The first batch, stepped by [`SqliteStream::start`] and yielded first.
+    first: Option<RecordBatch>,
+    /// Rows stepped so far, for error messages.
+    rows_read: usize,
+    /// Set once SQLite reported the end of the result or any error occurred.
+    /// The statement is never stepped again after that: SQLite reset it, so
+    /// stepping would run the query again from the start.
+    finished: bool,
+}
+
+impl<'conn> SqliteStream<'conn> {
+    /// Steps the first batch of `statement` and fixes the schema from it.
+    pub(super) fn start(mut statement: Statement<'conn>, options: &QueryOptions) -> Result<Self> {
+        let names = (0..statement.column_count())
+            .map(|index| {
+                statement
+                    .column_name(index)
+                    .map(str::to_string)
+                    .map_err(query_error)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let max_batch_rows = options.max_batch_rows.get();
+
+        let open = names.iter().map(|_| Builder::Open(0)).collect();
+        let stepped = step(&mut statement, &names, open, max_batch_rows, 0)?;
+
+        let (kinds, columns): (Vec<Kind>, Vec<ArrayRef>) =
+            stepped.builders.into_iter().map(Builder::finish).unzip();
+        let fields: Vec<Field> = names
+            .iter()
+            .zip(&kinds)
+            .map(|(name, kind)| Field::new(name.as_str(), kind.data_type(), true))
+            .collect();
+        let schema: SchemaRef = Arc::new(Schema::new(fields));
+        let first = if stepped.rows == 0 {
+            None
+        } else {
+            Some(batch(&schema, columns, stepped.rows)?)
+        };
+
+        Ok(Self {
+            statement,
+            schema,
+            names,
+            kinds,
+            max_batch_rows,
+            first,
+            rows_read: stepped.rows,
+            finished: stepped.done,
+        })
+    }
+
+    fn next_batch(&mut self) -> Result<Option<RecordBatch>> {
+        let builders = self
+            .kinds
+            .iter()
+            .map(|&kind| Builder::fixed(kind))
+            .collect();
+        let stepped = step(
+            &mut self.statement,
+            &self.names,
+            builders,
+            self.max_batch_rows,
+            self.rows_read,
+        )?;
+        self.rows_read += stepped.rows;
+        self.finished = stepped.done;
+        if stepped.rows == 0 {
+            return Ok(None);
+        }
+        let columns = stepped
+            .builders
+            .into_iter()
+            .map(|builder| builder.finish().1)
+            .collect();
+        batch(&self.schema, columns, stepped.rows).map(Some)
+    }
+}
+
+impl Iterator for SqliteStream<'_> {
+    type Item = Result<RecordBatch>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if let Some(first) = self.first.take() {
+            return Some(Ok(first));
+        }
+        if self.finished {
+            return None;
+        }
+        let next = self.next_batch();
+        if next.is_err() {
+            self.finished = true;
+        }
+        next.transpose()
+    }
+}
+
+impl RecordBatchStream for SqliteStream<'_> {
+    fn schema(&self) -> SchemaRef {
+        self.schema.clone()
+    }
+}
