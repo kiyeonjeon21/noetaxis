@@ -99,3 +99,31 @@ Making ADBC the primary connector mechanism would be a larger change, mostly in 
 - [audit.md](../migration/audit.md) section 2.4: "Attach SQLite" is implemented and tested, "Attach Postgres" and "Attach MySQL" are partially tested.
 - [ROADMAP.md](../../ROADMAP.md) "Phase 1 - Rust foundation" and "Principles": one read-only SQLite connector, and DuckDB not as a gateway.
 - [master-prompt.md](../master-prompt.md) section 7 "Database Connectivity Architecture": ADBC-first where practical, capability reporting, optional Cargo features, and no blocking native libraries on async runtime threads.
+
+## Correction (2026-12-15)
+
+"Choice" says the connector will check `Statement::readonly()` before executing any statement.
+That check alone is not what the implementation does, because `sqlite3_stmt_readonly` reports some statements as read-only although they change the connection or reach another file: `ATTACH`, `DETACH`, `BEGIN` and pragmas that set a value.
+The connector in `crates/noetaxis-core/src/sqlite.rs` refuses writes in two layers instead:
+
+1. Every database is opened with exactly `SQLITE_OPEN_READ_ONLY | SQLITE_OPEN_URI | SQLITE_OPEN_NO_MUTEX`, never read-write and never with the create flag, as "Choice" states.
+2. `Connection::execute` checks the prepared statement before stepping it.
+   The SQL must hold exactly one statement: `rusqlite` prepares the first statement and reports trailing SQL as `MultipleStatement`, which the connector refuses, so a trailing statement never runs.
+   SQLite must report the statement as read-only (`Statement::readonly()`).
+   The statement must return at least one result column (`column_count() > 0`), which refuses `ATTACH`, `DETACH`, `BEGIN` and setter pragmas, since none of them returns columns.
+   `VACUUM`, `VACUUM INTO` and `PRAGMA journal_mode = WAL` are already not read-only to SQLite.
+
+A refused statement is the dedicated error `Error::ReadOnly`, whose message starts with "read-only source", and it never reaches SQLite's own read-only failure.
+The other query errors are dedicated variants too: an interrupted statement (SQLite's `OperationInterrupted`) is `Error::Cancelled`, a value its column's Arrow type cannot hold is `Error::Conversion`, naming the column, and every other SQLite failure, such as a syntax error, is `Error::Query`.
+Cancellation works as "Choice" states: `cancel_handle` wraps the connection's `InterruptHandle` in a `CancelHandle` that can be called from another thread.
+
+The row-to-`RecordBatch` conversion steps rows on demand, at most `QueryOptions::max_batch_rows` per batch, and holds only the batch being built.
+Because SQLite declares no result types, `execute` steps the first batch before it returns and fixes each column's Arrow type from the storage class of its first non-NULL value in that batch: INTEGER is `Int64`, REAL is `Float64`, TEXT is `Utf8`, BLOB is `Binary`, and a column with no non-NULL value in the first batch (or a result with no rows) is `Null`.
+Every field is nullable, SQL NULL is an Arrow null, and field names are SQLite's result column names verbatim.
+
+The mixed-storage-class rule: values are never widened or coerced.
+Once its type is fixed, a column accepts NULL and values of its own storage class only.
+A value of another class, a non-NULL value in a column fixed to `Null`, or TEXT that is not valid UTF-8 ends the result with `Error::Conversion`, whose message names the expected and the found class and suggests a `CAST`.
+Because the type comes from the first batch, the outcome for such a column depends on which values the first batch holds.
+
+The tests are in `crates/noetaxis-core/tests/sqlite_query.rs`: "write_statements_are_refused_as_read_only" and "statements_that_change_files_or_the_connection_are_refused" for the refusal, the three `cancel_` tests for cancellation, "literals_map_each_storage_class_to_its_arrow_type" and the fixture tests for the type rule, and "a_mixed_storage_class_column_is_a_conversion_error" for the mixed-class rule.

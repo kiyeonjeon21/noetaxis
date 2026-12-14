@@ -11,13 +11,26 @@ Noetaxis answers those questions first, keeps the answers as persistent, verifia
 ## Status
 
 Noetaxis is the successor of QueryPad (renamed 2026-12-15).
-What runs today is the **QueryPad TypeScript implementation**: the `querypad` CLI and MCP server documented below.
-The Rust core, the persistent execution host (`noetaxisd`) and the macOS, iOS and iPadOS clients are planned; see [ROADMAP.md](ROADMAP.md) for the phases and [docs/master-prompt.md](docs/master-prompt.md) for the full vision.
+The full-featured product today is the **QueryPad TypeScript implementation**: the `querypad` CLI and MCP server documented below.
+The persistent execution host (`noetaxisd`) and the macOS, iOS and iPadOS clients are planned; see [ROADMAP.md](ROADMAP.md) for the phases and [docs/master-prompt.md](docs/master-prompt.md) for the full vision.
+
+The Rust foundation (Phase 1) builds a first `noetaxis` binary with two commands:
+
+```bash
+cargo build
+target/debug/noetaxis schema <PATH>         # every table, column and constraint of a SQLite file
+target/debug/noetaxis query <PATH> <SQL>    # one read-only query, printed as tab-separated rows
+```
+
+Its limits are deliberate for now.
+It opens SQLite files only, always read-only, and refuses any statement that could write.
+It has no PostgreSQL, DuckDB or local-file connector, no intelligence layer (profiling, relationships, semantic model, `.datactx/`), no agent and no daemon.
+For everything else, the `querypad` TypeScript CLI remains the full-featured implementation.
 
 The TypeScript implementation is the reference implementation and migration oracle for the Rust core.
 Its command name, environment variables and `.datactx/` artifacts keep the `querypad` name until the Rust CLI replaces them.
 
-The rest of this README documents that CLI.
+The rest of this README documents the `querypad` CLI.
 
 QueryPad points an AI at a folder of CSV/Parquet/JSON files (or a live Postgres, MySQL or SQLite database), profiles them, discovers how they connect, builds a semantic model, and answers business questions with DuckDB - locally, with no server-side data processing and no account.
 

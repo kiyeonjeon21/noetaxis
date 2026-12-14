@@ -2,7 +2,9 @@
 
 This matrix sets each capability of the TypeScript implementation (QueryPad) next to its planned Rust counterpart (Noetaxis).
 The TypeScript column is taken from section 2 of the [Phase 0 audit](migration/audit.md), with each capability and classification copied verbatim.
-No Rust code exists yet, so the Rust column reads Planned in every row for this milestone.
+The Rust workspace under `crates/` holds the Phase 1 foundation only: core types, a native read-only SQLite connector and the `noetaxis` CLI with `schema` and `query`.
+Those rows, in the last table, are the only Rust cells that read Implemented and tested, and each names the tests that run it.
+No TypeScript capability has a Rust counterpart yet, so the Rust column of every audit row in sections 2.1 to 2.5 reads Planned.
 A Rust cell changes only when Rust code and a test that runs it exist, and it uses the same vocabulary as the audit.
 
 ## Legend
@@ -109,20 +111,30 @@ The audit's tables give the source files and the backing test behind each TypeSc
 | A/B arms | Implemented and tested | Planned | |
 | Eval reports | Partially tested | Planned | |
 
-## Planned architecture
+## Rust architecture
 
-The first four rows are the audit's own Planned rows.
+The first six rows split the audit's Planned row "Rust core, `noetaxis` CLI, `noetaxisd` host" into its parts, so their TypeScript cell keeps the audit's Planned.
+The next three rows are the audit's other Planned rows.
 The remaining rows have no audit entry, because they exist only in the Rust plan.
+Test files are under `crates/`; a test named with `::` is a unit test in that source file.
 
 | Capability | TypeScript (QueryPad) | Rust (Noetaxis) | Notes |
 |---|---|---|---|
-| Rust core, `noetaxis` CLI, `noetaxisd` host | Planned | Planned | ROADMAP Phases 1 to 4. |
+| Core types (identifiers, metadata, structured errors, configuration with credential redaction, connector traits) | Planned | Implemented and tested | ROADMAP Phase 1. Unit tests in `noetaxis-core/src/ident.rs`, `metadata.rs`, `error.rs`, `config.rs` and `connector.rs`. |
+| Capability reporting | Planned | Implemented and tested | Unit tests in `noetaxis-core/src/capability.rs`; `noetaxis-core/tests/sqlite.rs` "sqlite_capabilities_report_what_the_connector_does" checks the SQLite report on the connector and the connection. |
+| Bounded result streaming (Arrow `RecordBatch` stream, `max_batch_rows`) | Planned | Implemented and tested | Unit tests in `noetaxis-core/src/stream.rs`; `noetaxis-core/tests/sqlite_query.rs` "a_large_result_arrives_in_bounded_batches" and "an_endless_result_is_stepped_on_demand". |
+| `noetaxis` CLI: `schema` | Planned | Implemented and tested | `noetaxis-cli/tests/schema.rs`, SQLite files only. |
+| `noetaxis` CLI: `query` | Planned | Implemented and tested | `noetaxis-cli/tests/query.rs`, SQLite files only; one tab-separated output format. |
+| `noetaxisd` host | Planned | Planned | ROADMAP Phase 4. |
 | Interactive `verify` command for verdicts | Planned | Planned | Nothing writes `verdicts.json` today. |
 | Hosted (BYOK API) embeddings as an upgrade to the local model | Planned | Planned | |
 | Native macOS app | Planned | Planned | ROADMAP Phase 6. |
 | Execution router | Not applicable | Planned | ROADMAP Phase 2. |
 | Session protocol | Not applicable | Planned | ROADMAP Phase 4. |
-| Native read-only SQLite connector | Not applicable | Planned | ROADMAP Phase 1. |
+| Native read-only SQLite connector (`rusqlite` with `bundled`, behind the `sqlite` feature) | Not applicable | Implemented and tested | ROADMAP Phase 1. `noetaxis-core/tests/sqlite.rs` and `noetaxis-core/tests/sqlite_query.rs`, including "discovery_leaves_fixture_bytes_unchanged" and "missing_path_is_a_connection_error_and_is_not_created". |
+| SQLite schema discovery | Not applicable | Implemented and tested | `noetaxis-core/tests/sqlite.rs` "discovers_the_full_fixture_schema", "identifiers_keep_their_exact_case" and "foreign_keys_resolve_to_declared_names". |
+| Read-only query execution with write refusal | Not applicable | Implemented and tested | `noetaxis-core/tests/sqlite_query.rs` "write_statements_are_refused_as_read_only" and "statements_that_change_files_or_the_connection_are_refused" (`Error::ReadOnly`), plus the type-conversion tests in the same file. |
+| Query cancellation | Not applicable | Implemented and tested | `noetaxis-core/tests/sqlite_query.rs` "cancel_between_batches_ends_the_stream_as_cancelled", "cancel_interrupts_a_query_blocked_in_execute" and "cancel_before_any_query_does_not_affect_the_next_query" (`Error::Cancelled`). The CLI does not wire Ctrl-C to it. |
 | Native PostgreSQL connector | Not applicable | Planned | ROADMAP Phase 2. |
 | Native DuckDB connector | Not applicable | Planned | ROADMAP Phase 2. |
 | iOS and iPadOS clients | Not applicable | Planned | ROADMAP Phase 7. |

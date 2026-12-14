@@ -61,8 +61,8 @@ Security, verification and an early cross-device prototype are not deferred to t
 
 | Phase | Goal | Status |
 |---|---|---|
-| 0 | Repository reconnaissance: factual audit, reproduced baseline | In progress |
-| 1 | Rust foundation: workspace, core types, connector and Arrow interfaces, CLI, CI | Next |
+| 0 | Repository reconnaissance: factual audit, reproduced baseline | Delivered |
+| 1 | Rust foundation: workspace, core types, connector and Arrow interfaces, CLI, CI | Delivered locally; the Rust CI job has not run on GitHub yet |
 | 2 | Connectivity and execution: PostgreSQL, DuckDB and local files, execution routing | Planned |
 | 3 | Data intelligence migration: profiling, relationships, Data Context Graph, `.datactx` migration | Planned |
 | 4 | Persistent daemon and session protocol: workspaces, sessions, events, replay | Planned |
@@ -74,27 +74,46 @@ Security, verification and an early cross-device prototype are not deferred to t
 
 ### Phase 0 - Repository reconnaissance
 
-Deliverables:
+Status: delivered.
+Each deliverable is in the repository:
 
 - `docs/migration/audit.md`: every capability classified as implemented and tested, partially tested, experimental, planned or unsupported, each checked against source and an executable test rather than against documentation.
+  Delivered (sections 2 and 3).
 - A recorded baseline: the exit codes and summary numbers of `npm run check`, `npm run test:cli`, `npm run eval:engine` and `npm run eval:engine:hard`, with date and commit.
+  Delivered in `docs/migration/audit.md` section 4.
 - `docs/migration/datactx-format.md`: the `.datactx/` files, who writes each, and how the two curation layers are re-applied.
+  Delivered.
 - Dependency and license inventory, technical debt, migration risks.
+  Delivered in `docs/migration/audit.md`: the license inventory is section 9 and technical debt is section 10.
+  Migration risks have no list of their own; they are recorded as the DuckDB dependency points, the attach behavior and the engine coupling of each algorithm a port has to handle (sections 6 to 8).
 - `docs/architecture/technology-evaluation.md`: upstream Rust, Arrow, ADBC, DuckDB, MCP and terminal options, checked against their current upstream sources.
+  Delivered.
 - Architecture overview and the first architecture decision records under `docs/decisions/`.
+  Delivered: `docs/architecture/overview.md` and ADRs 0001 to 0006, indexed in `docs/decisions/README.md`.
 
 ### Phase 1 - Rust foundation
 
-Deliverables:
+Status: delivered on the local branch.
+Each deliverable exists and is covered by a test under `crates/`; [`docs/capability-matrix.md`](docs/capability-matrix.md) names the tests.
 
 - A minimal Cargo workspace beside the TypeScript implementation: `crates/noetaxis-core` and `crates/noetaxis-cli` only, no placeholder crates.
+  Delivered: the root `Cargo.toml` has exactly these two members.
 - Core types: source-qualified identifiers that preserve original case, metadata types, structured errors, configuration with credential redaction.
+  Delivered in `crates/noetaxis-core/src/` (`ident.rs`, `metadata.rs`, `error.rs`, `config.rs`).
 - A connector interface with explicit capability reporting, and a bounded Arrow `RecordBatch` stream result interface.
+  Delivered (`connector.rs`, `capability.rs`, `stream.rs`), including cancellation through a `CancelHandle`.
 - One real connector (SQLite, read-only) to prove the interface without mocks.
+  Delivered behind the off-by-default `sqlite` feature (`crates/noetaxis-core/src/sqlite.rs`): schema discovery, query execution as a lazily stepped Arrow batch stream, write refusal before a statement is stepped, and cancellation, tested on a committed fixture.
 - A `noetaxis` CLI that discovers a SQLite schema and runs read-only queries end to end, refusing writes.
+  Delivered as `noetaxis schema <PATH>` and `noetaxis query <PATH> <SQL>` (`crates/noetaxis-cli`).
 - CI: `cargo fmt --check`, `cargo clippy -D warnings`, `cargo test`, beside the existing Node job.
+  Delivered as the `rust` job in `.github/workflows/ci.yml`, which runs `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and `cargo test --workspace`, then lints and tests `noetaxis-core` with `--no-default-features`.
+  The job exists in the workflow but has not been observed running on GitHub, because nothing from this phase has been pushed yet.
 
 Acceptance: the TypeScript checks still pass unchanged, and the Rust checks pass without suppressed warnings.
+Both are checked locally with the commands in [`AGENTS.md`](AGENTS.md); the Node job is unchanged.
+
+Not in Phase 1: PostgreSQL, DuckDB and local-file connectors, the execution router, any intelligence algorithm in Rust, `noetaxisd`, the session protocol and MCP in Rust.
 
 ### Phase 2 and later
 

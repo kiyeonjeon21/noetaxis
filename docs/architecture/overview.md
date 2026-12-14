@@ -2,14 +2,15 @@
 
 ## Status
 
-No Rust code exists at the time of writing.
-Every Rust component, crate, binary and interface in this document is planned, and is described in the future tense.
-The only implementation today is the TypeScript one under `src/`, still named QueryPad.
+The Phase 1 Rust foundation exists under `crates/`: the two crates `noetaxis-core` and `noetaxis-cli`, the core types, the connector and Arrow stream interfaces, one read-only SQLite connector and the `noetaxis` CLI with `schema` and `query`.
+Where this document describes those, it uses the present tense.
+Every other Rust component, crate, binary and interface in it is planned, and is described in the future tense.
+The full-featured implementation is still the TypeScript one under `src/`, named QueryPad.
 It is the reference implementation and migration oracle for the Rust core, as [AGENTS.md](../../AGENTS.md) states.
 Its observable behavior, its artifact formats (including `.datactx/`), its eval inputs and its `querypad` runtime identifiers are frozen, so parity can be measured against it.
 What it does today is recorded in [docs/migration/audit.md](../migration/audit.md) and [docs/migration/datactx-format.md](../migration/datactx-format.md).
 
-At the time of writing, the phases table in [ROADMAP.md](../../ROADMAP.md) lists Phase 0 as In progress, Phase 1 as Next and every later phase as Planned.
+The phases table in [ROADMAP.md](../../ROADMAP.md) lists Phase 0 as delivered, Phase 1 as delivered locally (its Rust CI job has not run on GitHub yet) and every later phase as Planned.
 This document does not change any of those statuses.
 
 The architecture follows [docs/master-prompt.md](../master-prompt.md) sections 4 (architectural principles), 5 (high-level system architecture) and 23 (repository architecture).
@@ -77,11 +78,11 @@ Must not own: any concrete database driver, any LLM provider binding, any daemon
 Engine and model access will reach it through interfaces that a caller supplies.
 The TypeScript core already works this way: its discovery algorithms are pure or take an injected `QueryRunner`, and its agent loop takes an injected `complete` function ([docs/migration/audit.md](../migration/audit.md) section 8).
 
-Phase: core types plus the connector and Arrow interfaces are Phase 1; the data intelligence migration into the core is Phase 3.
+Phase: core types plus the connector and Arrow interfaces are Phase 1 and are delivered; the data intelligence migration into the core is Phase 3.
 Layers are not crates.
 In Phase 1 the libnoetaxis layer is the default-feature build of `crates/noetaxis-core`.
-The Phase 1 SQLite connector will live in the same crate as a separate module behind the off-by-default `sqlite` feature ([ADR 0002](../decisions/0002-initial-crate-boundaries.md)), so the layer rules hold at module level and a default-feature build links no database engine.
-The core is planned to depend on `arrow-array` and `arrow-schema` rather than the `arrow` facade, with the arrow major declared once in `[workspace.dependencies]` ([technology-evaluation.md](technology-evaluation.md), "Implications for Phase 1 and 2", items 2 and 3).
+The Phase 1 SQLite connector lives in the same crate as a separate module behind the off-by-default `sqlite` feature ([ADR 0002](../decisions/0002-initial-crate-boundaries.md)), so the layer rules hold at module level and a default-feature build links no database engine; the `rust` CI job builds and tests the core with `--no-default-features` to check that.
+The core depends on `arrow-array` and `arrow-schema` rather than the `arrow` facade, with the arrow major (60) declared once in `[workspace.dependencies]` ([technology-evaluation.md](technology-evaluation.md), "Implications for Phase 1 and 2", items 2 and 3), and re-exports them as `noetaxis_core::arrow` for the other crate.
 
 ### Execution router
 
@@ -105,7 +106,8 @@ Must not own: routing decisions, cross-source planning, workspace or session sta
 Connectors will not depend on each other.
 
 Phase: Phase 1 delivers one connector, SQLite, read-only.
-It is planned on `rusqlite` with `bundled`, opened read-only ([technology-evaluation.md](technology-evaluation.md), "Implications for Phase 1 and 2", item 1).
+It is built on `rusqlite` with `bundled` and opens every database read-only ([technology-evaluation.md](technology-evaluation.md), "Implications for Phase 1 and 2", item 1).
+It discovers the schema, runs one read-only statement per query as a lazily stepped Arrow `RecordBatch` stream bounded by `max_batch_rows`, refuses writes before a statement is stepped, cancels through SQLite's interrupt, and reports exactly those capabilities; the rules are in the module documentation of `crates/noetaxis-core/src/sqlite.rs` and in the correction at the end of [ADR 0004](../decisions/0004-connector-strategy-adbc-deferred.md).
 Phase 2 adds PostgreSQL, DuckDB and local files.
 ADBC is deferred, and the connector interface will be shaped so an ADBC-backed connector can implement it later ([ADR 0004](../decisions/0004-connector-strategy-adbc-deferred.md)).
 
@@ -148,7 +150,8 @@ Whether its planned dependencies build for iOS is not verified: the evaluation m
 
 The `noetaxis` CLI and the MCP server are surfaces, not layers.
 They consume libnoetaxis and the layers built on it, and no layer depends on them.
-The `noetaxis` CLI is a Phase 1 surface: it will discover a SQLite schema and run read-only queries end to end, refusing writes ([ROADMAP.md](../../ROADMAP.md), Phase 1 deliverables).
+The `noetaxis` CLI is a Phase 1 surface: `noetaxis schema` discovers a SQLite schema and `noetaxis query` runs a read-only query end to end, refusing writes ([ROADMAP.md](../../ROADMAP.md), Phase 1 deliverables).
+It reaches the connector only through the `Connector` and `Connection` traits.
 The MCP server is a Phase 5 surface.
 The initial vertical slice routes an agent's MCP queries through the daemon (master-prompt.md section 28); the exact shape of the Rust MCP server is decided in Phase 5.
 
@@ -180,12 +183,12 @@ Forbidden edges:
 
 ## Phase 1 crates
 
-The Phase 1 Cargo workspace will contain exactly two crates, beside the TypeScript implementation:
+The Phase 1 Cargo workspace contains exactly two crates, beside the TypeScript implementation:
 
 - `crates/noetaxis-core`
 - `crates/noetaxis-cli`
 
-There will be no placeholder crates.
+There are no placeholder crates.
 The long-term crate layout in master-prompt.md section 23 is a target, not a list to create up front; a crate is split out only when isolation, compilation, reuse, ownership or dependency management justifies it.
 The crate boundaries are recorded in [ADR 0002](../decisions/0002-initial-crate-boundaries.md).
 
