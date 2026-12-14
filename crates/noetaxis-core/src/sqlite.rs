@@ -15,8 +15,33 @@
 //!    result column.
 //!    The last condition refuses statements SQLite counts as read-only although
 //!    they change the connection or touch other files, such as `ATTACH`,
-//!    `DETACH`, `BEGIN` and pragmas that set a value: none of them returns
+//!    `DETACH`, `BEGIN` and most pragmas that set a value: none of them returns
 //!    columns.
+//!
+//!    Some pragmas that set a value also return it, such as
+//!    `PRAGMA locking_mode = EXCLUSIVE`, `PRAGMA soft_heap_limit = 1` or
+//!    `PRAGMA mmap_size = 0`, so they pass both conditions.
+//!    An authorizer on the connection (`sqlite3_set_authorizer`) therefore judges
+//!    every pragma while a statement is prepared:
+//!
+//!    - A pragma with a value (`PRAGMA name = value` or `PRAGMA name(value)`) is
+//!      allowed only if its argument names what it reads, as the table in
+//!      `PRAGMA table_info(Customers)` does (`READ_PRAGMAS_WITH_ARGUMENT`:
+//!      `foreign_key_check`, `foreign_key_list`, `index_info`, `index_list`,
+//!      `index_xinfo`, `integrity_check`, `quick_check`, `table_info`,
+//!      `table_list`, `table_xinfo`).
+//!    - Any other pragma is allowed only without a value, which reads its current
+//!      setting, such as `PRAGMA user_version` or `PRAGMA locking_mode`.
+//!    - The pragmas that act even without a value (`ACTING_PRAGMAS`:
+//!      `incremental_vacuum`, `optimize`, `shrink_memory`, `wal_checkpoint`) are
+//!      never allowed.
+//!
+//!    The authorizer also sees the pragma SQLite prepares behind a table-valued
+//!    pragma function such as `pragma_table_info('Customers')`, which is how
+//!    discovery reads the schema.
+//!    That inner pragma is prepared when the query first steps, which `execute`
+//!    does before it returns, so it is refused before it runs.
+//!
 //!    A refused statement is [`Error::ReadOnly`]; it never reaches SQLite's own
 //!    read-only failure.
 //!
@@ -67,6 +92,11 @@
 //! depends on which values the first batch holds: a column that is NULL in the
 //! whole first batch is `Null`, and a later non-NULL value in it is an error.
 //! `CAST` in the query gives a mixed column one type.
+//! The error suggests a `CAST` target that does not truncate: REAL for INTEGER
+//! and REAL (exact for integers up to 2^53 in magnitude), BLOB when either class
+//! is BLOB, and TEXT otherwise.
+//! For a column fixed to `Null` it suggests ordering the rows so a non-NULL value
+//! comes first, such as `ORDER BY "notes" IS NULL`.
 //!
 //! # Cancellation
 //!
@@ -81,6 +111,7 @@
 
 use std::path::Path;
 
+use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 use rusqlite::{OpenFlags, Params};
 
 use crate::capability::{Capabilities, Capability};
@@ -123,11 +154,59 @@ fn sqlite_capabilities() -> Capabilities {
     ])
 }
 
+/// Pragmas whose argument names what they read, such as the table of
+/// `PRAGMA table_info(Customers)`, so they may run with a value.
+///
+/// These are SQLite's pragmas that act as a query when given one argument
+/// (`PragFlg_Result1` in SQLite's pragma table), except `optimize`, which runs
+/// `ANALYZE`.
+const READ_PRAGMAS_WITH_ARGUMENT: [&str; 10] = [
+    "foreign_key_check",
+    "foreign_key_list",
+    "index_info",
+    "index_list",
+    "index_xinfo",
+    "integrity_check",
+    "quick_check",
+    "table_info",
+    "table_list",
+    "table_xinfo",
+];
+
+/// Pragmas that act even without a value, so they never run.
+const ACTING_PRAGMAS: [&str; 4] = [
+    "incremental_vacuum",
+    "optimize",
+    "shrink_memory",
+    "wal_checkpoint",
+];
+
+/// Whether pragma `name` may run with `value`; see the module documentation.
+///
+/// SQLite matches pragma names ASCII case-insensitively, and so does this.
+fn pragma_allowed(name: &str, value: Option<&str>) -> bool {
+    let listed = |list: &[&str]| list.iter().any(|pragma| pragma.eq_ignore_ascii_case(name));
+    !listed(&ACTING_PRAGMAS) && (value.is_none() || listed(&READ_PRAGMAS_WITH_ARGUMENT))
+}
+
+/// The authorizer installed on every connection: it judges pragmas only and
+/// allows every other action, which the open flags and [`ensure_read_only`] judge.
+fn authorize(context: AuthContext<'_>) -> Authorization {
+    match context.action {
+        AuthAction::Pragma {
+            pragma_name,
+            pragma_value,
+        } if !pragma_allowed(pragma_name, pragma_value) => Authorization::Deny,
+        _ => Authorization::Allow,
+    }
+}
+
 /// The statement-level read-only check, run on the prepared statement before it is
 /// stepped.
 ///
 /// Only a statement SQLite reports as read-only and that returns at least one
 /// column may run; see the module documentation for why both conditions hold.
+/// Pragmas are judged earlier, by [`authorize`] while the statement is prepared.
 fn ensure_read_only(statement: &rusqlite::Statement<'_>) -> Result<()> {
     if statement.readonly() && statement.column_count() > 0 {
         Ok(())
@@ -199,8 +278,9 @@ impl Connector for SqliteConnector {
             }
         };
 
-        let db = rusqlite::Connection::open_with_flags(location, OPEN_FLAGS)
+        let mut db = rusqlite::Connection::open_with_flags(location, OPEN_FLAGS)
             .map_err(connection_error)?;
+        db.authorizer(Some(authorize)).map_err(connection_error)?;
         db.query_row("SELECT count(*) FROM main.sqlite_schema", [], |row| {
             row.get::<_, i64>(0)
         })

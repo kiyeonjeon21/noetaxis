@@ -267,7 +267,7 @@ fn a_mixed_storage_class_column_is_a_conversion_error() {
                 message.contains("expected TEXT values, found INTEGER at result row 3"),
                 "{message}"
             );
-            assert!(message.contains("CAST"), "{message}");
+            assert!(message.contains("CAST(... AS TEXT)"), "{message}");
         }
         Err(other) => panic!("expected a conversion error, got {other:?}"),
         Ok(_) => panic!("expected a conversion error, got a stream"),
@@ -297,10 +297,45 @@ fn a_mixed_storage_class_column_is_a_conversion_error() {
                 message.contains("expected only NULL values") && message.contains("found TEXT"),
                 "{message}"
             );
+            assert!(message.contains("ORDER BY \"notes\" IS NULL"), "{message}");
+            assert!(!message.contains("batch size"), "{message}");
         }
         other => panic!("expected a conversion error, got {other:?}"),
     }
     assert!(stream.next().is_none());
+}
+
+/// The CAST target the conversion error of `sql` suggests.
+fn suggested_cast(sql: &str) -> String {
+    match connect(&fixture()).execute(sql, &QueryOptions::default()) {
+        Err(Error::Conversion { message, .. }) => {
+            let (_, target) = message
+                .split_once("CAST(... AS ")
+                .unwrap_or_else(|| panic!("no CAST suggested: {message}"));
+            target.trim_end_matches(')').to_string()
+        }
+        Err(other) => panic!("expected a conversion error for {sql}, got {other:?}"),
+        Ok(_) => panic!("expected a conversion error for {sql}, got a stream"),
+    }
+}
+
+#[test]
+fn the_suggested_cast_does_not_truncate() {
+    for (sql, target) in [
+        ("SELECT 1 AS a UNION ALL SELECT 2.5", "REAL"),
+        ("SELECT 2.5 AS a UNION ALL SELECT 1", "REAL"),
+        ("SELECT 1 AS a UNION ALL SELECT 'one'", "TEXT"),
+        ("SELECT 'one' AS a UNION ALL SELECT 2.5", "TEXT"),
+        ("SELECT 'one' AS a UNION ALL SELECT x'ff'", "BLOB"),
+        ("SELECT x'ff' AS a UNION ALL SELECT 1", "BLOB"),
+    ] {
+        assert_eq!(suggested_cast(sql), target, "{sql}");
+    }
+
+    // Following the suggestion keeps 2.5 rather than truncating it to 2.
+    let batch =
+        single_batch("SELECT CAST(a AS REAL) AS a FROM (SELECT 1 AS a UNION ALL SELECT 2.5)");
+    assert_eq!(reals(&batch, 0).values(), &[1.0, 2.5]);
 }
 
 #[test]
@@ -445,9 +480,27 @@ fn statements_that_change_files_or_the_connection_are_refused() {
         "DETACH DATABASE x".to_string(),
         "BEGIN IMMEDIATE".to_string(),
         "VACUUM".to_string(),
+        // Setter pragmas that echo the value they set, so they return a column.
+        "PRAGMA locking_mode=EXCLUSIVE".to_string(),
+        "PRAGMA main.LOCKING_MODE = 'exclusive'".to_string(),
+        "PRAGMA soft_heap_limit=1".to_string(),
+        "PRAGMA hard_heap_limit=1".to_string(),
+        "PRAGMA mmap_size=0".to_string(),
+        "PRAGMA busy_timeout=1".to_string(),
+        "PRAGMA journal_size_limit(0)".to_string(),
+        "PRAGMA max_page_count = 1".to_string(),
+        // Pragmas that act without a value, directly and behind a table-valued
+        // function.
+        "PRAGMA optimize".to_string(),
+        "SELECT * FROM pragma_optimize".to_string(),
+        "PRAGMA shrink_memory".to_string(),
+        "PRAGMA wal_checkpoint".to_string(),
+        "PRAGMA incremental_vacuum".to_string(),
     ] {
         match connection.execute(&sql, &QueryOptions::default()) {
-            Err(Error::ReadOnly { .. }) => {}
+            Err(error @ Error::ReadOnly { .. }) => {
+                assert!(error.to_string().contains("read-only"), "{error}");
+            }
             Err(other) => panic!("expected a read-only error for {sql}, got {other:?}"),
             Ok(_) => panic!("{sql} was not refused"),
         }
@@ -461,6 +514,19 @@ fn statements_that_change_files_or_the_connection_are_refused() {
     )
     .unwrap();
     assert_eq!(ints(&batches[0], 0).value(0), 4);
+    let mut setting = |pragma: &str| {
+        run(
+            &mut connection,
+            &format!("PRAGMA {pragma}"),
+            &QueryOptions::default(),
+        )
+        .unwrap()
+        .1
+        .remove(0)
+    };
+    assert_eq!(texts(&setting("locking_mode"), 0).value(0), "normal");
+    assert_eq!(ints(&setting("soft_heap_limit"), 0).value(0), 0);
+    assert_eq!(ints(&setting("hard_heap_limit"), 0).value(0), 0);
     drop(connection);
 
     assert!(!attached.exists(), "ATTACH created {}", attached.display());
@@ -469,6 +535,42 @@ fn statements_that_change_files_or_the_connection_are_refused() {
         "VACUUM INTO created {}",
         vacuumed.display()
     );
+    assert_fixture_untouched(&before);
+}
+
+#[test]
+fn pragmas_that_read_still_run() {
+    let before = fs::read(fixture()).unwrap();
+    let mut connection = connect(&fixture());
+
+    for (sql, rows) in [
+        ("PRAGMA table_info(Customers)", 6),
+        ("PRAGMA main.table_xinfo = 'Customers'", 6),
+        ("PRAGMA index_list(Customers)", 1),
+        ("PRAGMA foreign_key_list(Orders)", 1),
+        ("PRAGMA foreign_key_check(Orders)", 0),
+        ("PRAGMA integrity_check(5)", 1),
+        ("PRAGMA quick_check", 1),
+        ("PRAGMA user_version", 1),
+        ("PRAGMA locking_mode", 1),
+        ("PRAGMA soft_heap_limit", 1),
+        ("SELECT name FROM pragma_table_info('Customers')", 6),
+        ("SELECT * FROM pragma_index_list('Customers', 'main')", 1),
+    ] {
+        match run(&mut connection, sql, &QueryOptions::default()) {
+            Ok((_, batches)) => assert_eq!(
+                batches.iter().map(RecordBatch::num_rows).sum::<usize>(),
+                rows,
+                "{sql}"
+            ),
+            Err(error) => panic!("{sql} was refused: {error:?}"),
+        }
+    }
+
+    // Discovery reads the schema through the same pragmas.
+    assert!(!connection.discover().unwrap().schemas[0].tables.is_empty());
+    drop(connection);
+
     assert_fixture_untouched(&before);
 }
 

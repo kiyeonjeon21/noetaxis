@@ -110,8 +110,13 @@ The connector in `crates/noetaxis-core/src/sqlite.rs` refuses writes in two laye
 2. `Connection::execute` checks the prepared statement before stepping it.
    The SQL must hold exactly one statement: `rusqlite` prepares the first statement and reports trailing SQL as `MultipleStatement`, which the connector refuses, so a trailing statement never runs.
    SQLite must report the statement as read-only (`Statement::readonly()`).
-   The statement must return at least one result column (`column_count() > 0`), which refuses `ATTACH`, `DETACH`, `BEGIN` and setter pragmas, since none of them returns columns.
+   The statement must return at least one result column (`column_count() > 0`), which refuses `ATTACH`, `DETACH`, `BEGIN` and most setter pragmas, since none of them returns columns.
    `VACUUM`, `VACUUM INTO` and `PRAGMA journal_mode = WAL` are already not read-only to SQLite.
+   Some setter pragmas echo the value they set and so return a column, such as `PRAGMA locking_mode = EXCLUSIVE`, `PRAGMA soft_heap_limit = 1`, `PRAGMA hard_heap_limit = 1`, `PRAGMA mmap_size = 0` and `PRAGMA busy_timeout = 1`.
+   An authorizer installed on every connection (`sqlite3_set_authorizer`, the `hooks` feature of `rusqlite`) therefore judges each pragma while a statement is prepared.
+   A pragma with a value is allowed only if its argument names what it reads: `foreign_key_check`, `foreign_key_list`, `index_info`, `index_list`, `index_xinfo`, `integrity_check`, `quick_check`, `table_info`, `table_list` and `table_xinfo`, which are SQLite's pragmas that act as a query when given one argument, without `optimize`.
+   Any other pragma is allowed only without a value, which reads its current setting, and `incremental_vacuum`, `optimize`, `shrink_memory` and `wal_checkpoint`, which act even without a value, are never allowed.
+   The authorizer also sees the pragma SQLite prepares behind a table-valued function such as `pragma_optimize`, so that form is refused too, while the `pragma_table_info` style functions discovery reads still run.
 
 A refused statement is the dedicated error `Error::ReadOnly`, whose message starts with "read-only source", and it never reaches SQLite's own read-only failure.
 The other query errors are dedicated variants too: an interrupted statement (SQLite's `OperationInterrupted`) is `Error::Cancelled`, a value its column's Arrow type cannot hold is `Error::Conversion`, naming the column, and every other SQLite failure, such as a syntax error, is `Error::Query`.
@@ -124,6 +129,7 @@ Every field is nullable, SQL NULL is an Arrow null, and field names are SQLite's
 The mixed-storage-class rule: values are never widened or coerced.
 Once its type is fixed, a column accepts NULL and values of its own storage class only.
 A value of another class, a non-NULL value in a column fixed to `Null`, or TEXT that is not valid UTF-8 ends the result with `Error::Conversion`, whose message names the expected and the found class and suggests a `CAST`.
+The suggested `CAST` target does not truncate: REAL for INTEGER and REAL (exact for integers up to 2^53 in magnitude), BLOB when either class is BLOB, and TEXT otherwise; for a column fixed to `Null` the message suggests ordering the rows so a non-NULL value comes first.
 Because the type comes from the first batch, the outcome for such a column depends on which values the first batch holds.
 
-The tests are in `crates/noetaxis-core/tests/sqlite_query.rs`: "write_statements_are_refused_as_read_only" and "statements_that_change_files_or_the_connection_are_refused" for the refusal, the three `cancel_` tests for cancellation, "literals_map_each_storage_class_to_its_arrow_type" and the fixture tests for the type rule, and "a_mixed_storage_class_column_is_a_conversion_error" for the mixed-class rule.
+The tests are in `crates/noetaxis-core/tests/sqlite_query.rs`: "write_statements_are_refused_as_read_only", "statements_that_change_files_or_the_connection_are_refused" and "pragmas_that_read_still_run" for the refusal, the three `cancel_` tests for cancellation, "literals_map_each_storage_class_to_its_arrow_type" and the fixture tests for the type rule, and "a_mixed_storage_class_column_is_a_conversion_error" and "the_suggested_cast_does_not_truncate" for the mixed-class rule.

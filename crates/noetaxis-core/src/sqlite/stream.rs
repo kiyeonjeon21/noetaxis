@@ -15,15 +15,20 @@ use crate::error::{Error, Result};
 use crate::stream::{QueryOptions, RecordBatchStream};
 
 /// Maps a failure of SQLite to the core error: an interrupted statement is
-/// [`Error::Cancelled`], every other failure is [`Error::Query`].
+/// [`Error::Cancelled`], a pragma the connection's authorizer denied is
+/// [`Error::ReadOnly`], and every other failure is [`Error::Query`].
 pub(super) fn query_error(error: rusqlite::Error) -> Error {
-    if error.sqlite_error_code() == Some(ErrorCode::OperationInterrupted) {
-        Error::Cancelled
-    } else {
-        Error::Query {
+    match error.sqlite_error_code() {
+        Some(ErrorCode::OperationInterrupted) => Error::Cancelled,
+        // The authorizer denies nothing but pragmas that would change state.
+        Some(ErrorCode::AuthorizationForStatementDenied) => Error::read_only(
+            "a PRAGMA may only read, so it cannot set a value, and \
+             incremental_vacuum, optimize, shrink_memory and wal_checkpoint cannot run",
+        ),
+        _ => Error::Query {
             message: error.to_string(),
             source: Some(Box::new(error)),
-        }
+        },
     }
 }
 
@@ -167,6 +172,23 @@ impl Builder {
     }
 }
 
+/// The type a `CAST` can give a column holding both `a` and `b` without
+/// truncating a value: REAL for INTEGER and REAL (exact for integers up to 2^53
+/// in magnitude), BLOB when either is BLOB (its bytes need not be UTF-8), and TEXT
+/// otherwise.
+fn lossless_cast(a: Kind, b: Kind) -> Kind {
+    match (a, b) {
+        (Kind::Integer, Kind::Real) | (Kind::Real, Kind::Integer) => Kind::Real,
+        (Kind::Blob, _) | (_, Kind::Blob) => Kind::Blob,
+        _ => Kind::Text,
+    }
+}
+
+/// `name` as a SQL identifier: double-quoted, with embedded double quotes doubled.
+fn quoted(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
+
 /// The error for a value that does not fit its column, at 1-based result row `row`.
 fn conversion_error(column: &str, row: usize, mismatch: Mismatch) -> Error {
     let message = match mismatch {
@@ -176,15 +198,16 @@ fn conversion_error(column: &str, row: usize, mismatch: Mismatch) -> Error {
         } => format!(
             "expected only NULL values because the first batch held no other value, \
              found {} at result row {row}; order the rows so a non-NULL value comes \
-             first or raise the batch size",
+             first, for example ORDER BY {} IS NULL",
             found.name(),
+            quoted(column),
         ),
         Mismatch::Class { expected, found } => format!(
             "expected {} values, found {} at result row {row}; \
              CAST the column to one type in the query, for example CAST(... AS {})",
             expected.name(),
             found.name(),
-            expected.name(),
+            lossless_cast(expected, found).name(),
         ),
         Mismatch::NotUtf8 => format!(
             "found TEXT that is not valid UTF-8 at result row {row}; \
