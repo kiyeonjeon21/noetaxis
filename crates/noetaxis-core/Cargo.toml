@@ -9,10 +9,12 @@ publish.workspace = true
 
 [features]
 default = []
+sqlite = ["dep:rusqlite"]
 
 [dependencies]
 arrow-array.workspace = true
 arrow-schema.workspace = true
+rusqlite = { workspace = true, optional = true }
 serde.workspace = true
 thiserror.workspace = true
 

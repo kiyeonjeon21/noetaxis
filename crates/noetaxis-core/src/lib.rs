@@ -10,6 +10,8 @@
 //! - [`capability`]: the explicit [`Capabilities`] report of a connector.
 //! - [`stream`]: bounded Arrow [`RecordBatch`] streams, the result type of a query.
 //! - [`connector`]: the [`Connector`] and [`Connection`] traits that tie the above together.
+//! - `sqlite`: a read-only SQLite connector, compiled only with the off-by-default
+//!   `sqlite` feature so the default build links no database engine.
 //!
 //! Arrow types are re-exported here so connectors and surfaces use the same Arrow
 //! major as the core; see [`arrow`].
@@ -32,6 +34,8 @@ pub mod connector;
 pub mod error;
 pub mod ident;
 pub mod metadata;
+#[cfg(feature = "sqlite")]
+pub mod sqlite;
 pub mod stream;
 
 /// The Arrow crates the core is built on, re-exported so every crate in the
