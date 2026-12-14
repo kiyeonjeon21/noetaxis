@@ -103,14 +103,6 @@ impl Builder {
         }
     }
 
-    /// The builder an open column becomes at its first non-NULL value, holding
-    /// the NULLs seen before it.
-    fn opened(kind: Kind, nulls: usize) -> Self {
-        let mut builder = Self::fixed(kind);
-        builder.append_nulls(nulls);
-        builder
-    }
-
     fn append_nulls(&mut self, count: usize) {
         match self {
             Self::Open(rows) | Self::Null(rows) => *rows += count,
@@ -121,14 +113,14 @@ impl Builder {
         }
     }
 
-    fn kind(&self) -> Option<Kind> {
+    /// The column's kind; an open column is NULL.
+    fn kind(&self) -> Kind {
         match self {
-            Self::Open(_) => None,
-            Self::Null(_) => Some(Kind::Null),
-            Self::Integer(_) => Some(Kind::Integer),
-            Self::Real(_) => Some(Kind::Real),
-            Self::Text(_) => Some(Kind::Text),
-            Self::Blob(_) => Some(Kind::Blob),
+            Self::Open(_) | Self::Null(_) => Kind::Null,
+            Self::Integer(_) => Kind::Integer,
+            Self::Real(_) => Kind::Real,
+            Self::Text(_) => Kind::Text,
+            Self::Blob(_) => Kind::Blob,
         }
     }
 
@@ -137,8 +129,11 @@ impl Builder {
             self.append_nulls(1);
             return Ok(());
         };
+        // An open column takes the type of its first non-NULL value, keeping the
+        // NULLs seen before it.
         if let Self::Open(nulls) = *self {
-            *self = Self::opened(found, nulls);
+            *self = Self::fixed(found);
+            self.append_nulls(nulls);
         }
         match (self, value) {
             (Self::Integer(builder), ValueRef::Integer(value)) => builder.append_value(value),
@@ -150,7 +145,7 @@ impl Builder {
             (Self::Blob(builder), ValueRef::Blob(bytes)) => builder.append_value(bytes),
             (other, _) => {
                 return Err(Mismatch::Class {
-                    expected: other.kind().unwrap_or(Kind::Null),
+                    expected: other.kind(),
                     found,
                 });
             }
@@ -160,13 +155,15 @@ impl Builder {
 
     /// The column's kind and its array; an open column becomes NULL.
     fn finish(self) -> (Kind, ArrayRef) {
-        match self {
-            Self::Open(rows) | Self::Null(rows) => (Kind::Null, Arc::new(NullArray::new(rows))),
-            Self::Integer(mut builder) => (Kind::Integer, Arc::new(builder.finish())),
-            Self::Real(mut builder) => (Kind::Real, Arc::new(builder.finish())),
-            Self::Text(mut builder) => (Kind::Text, Arc::new(builder.finish())),
-            Self::Blob(mut builder) => (Kind::Blob, Arc::new(builder.finish())),
-        }
+        let kind = self.kind();
+        let array: ArrayRef = match self {
+            Self::Open(rows) | Self::Null(rows) => Arc::new(NullArray::new(rows)),
+            Self::Integer(mut builder) => Arc::new(builder.finish()),
+            Self::Real(mut builder) => Arc::new(builder.finish()),
+            Self::Text(mut builder) => Arc::new(builder.finish()),
+            Self::Blob(mut builder) => Arc::new(builder.finish()),
+        };
+        (kind, array)
     }
 }
 
