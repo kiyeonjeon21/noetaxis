@@ -1,0 +1,53 @@
+//! Engine-independent core of noetaxis.
+//!
+//! This crate defines what every data source has in common, without linking any
+//! database engine in its default build:
+//!
+//! - [`ident`]: source-qualified identifiers that keep the original spelling and case.
+//! - [`metadata`]: sources, schemas, tables, columns and constraints as declared.
+//! - [`error`]: the structured [`Error`] type every fallible function returns.
+//! - [`config`]: source configuration, with credentials held in a redacting [`Secret`].
+//! - [`capability`]: the explicit [`Capabilities`] report of a connector.
+//! - [`stream`]: bounded Arrow [`RecordBatch`] streams, the result type of a query.
+//! - [`connector`]: the [`Connector`] and [`Connection`] traits that tie the above together.
+//!
+//! Arrow types are re-exported here so connectors and surfaces use the same Arrow
+//! major as the core; see [`arrow`].
+
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::todo,
+        clippy::unimplemented,
+        clippy::unreachable
+    )
+)]
+
+pub mod capability;
+pub mod config;
+pub mod connector;
+pub mod error;
+pub mod ident;
+pub mod metadata;
+pub mod stream;
+
+/// The Arrow crates the core is built on, re-exported so every crate in the
+/// workspace uses the same Arrow major through one dependency.
+pub mod arrow {
+    pub use arrow_array as array;
+    pub use arrow_schema as schema;
+}
+
+pub use arrow_array::RecordBatch;
+pub use arrow_schema::{ArrowError, DataType, Field, Schema, SchemaRef};
+
+pub use capability::{Capabilities, Capability, Support};
+pub use config::{Secret, SourceConfig, SourceKind};
+pub use connector::{CancelHandle, Connection, Connector};
+pub use error::{Error, Result};
+pub use ident::{ColumnId, SchemaId, SourceId, TableId};
+pub use metadata::{ColumnMetadata, Constraint, SchemaMetadata, SourceMetadata, TableMetadata};
+pub use stream::{MemoryStream, QueryOptions, RecordBatchStream};
