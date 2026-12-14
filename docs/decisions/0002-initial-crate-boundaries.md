@@ -57,7 +57,8 @@ The `rusqlite` dependency will be optional and pulled in only by that feature.
 The workspace will declare one `rust-version`, and its rule is: the workspace `rust-version` equals the highest MSRV among the dependencies the workspace actually uses.
 The values recorded in [technology-evaluation.md](../architecture/technology-evaluation.md) are `arrow-array` 1.88 and `arrow-schema` 1.88 (section 1), `rusqlite` 1.89.0 (section 4), and a local toolchain of `rustc 1.94.1` (the document header).
 From those values alone the workspace `rust-version` would be 1.89.0, which the local toolchain satisfies.
-The MSRVs of `clap`, `thiserror`, `serde` and `tokio` are not verified: section 9 of the evaluation records their version and license only.
+Section 9 of the evaluation records `clap`, `thiserror`, `serde` and `tokio` with version and license only, so their MSRVs were not verified when this ADR was written.
+The published values of `clap`, `thiserror` and `serde` have since been read and none is above 1.89.0, while `tokio` is not used yet and stays not verified (see the correction below).
 Each of them will have its published `rust-version` read when it is first added, and the workspace value will be raised if it is higher.
 The rule is re-applied whenever a dependency is added or its version changes.
 A dependency whose MSRV is above the local toolchain, as `datafusion` 56.0.0 is with MSRV 1.95.0 (section 8), cannot be adopted without a toolchain upgrade first.
@@ -79,7 +80,7 @@ A single workspace `rust-version` makes the slowest-moving dependency set the fl
 
 ## Limitations
 
-The MSRVs of `clap`, `thiserror`, `serde` and `tokio` are not verified, so the final workspace `rust-version` is not known until those crates are added and their published values are read.
+The MSRV of `tokio` is not verified, because the workspace does not depend on it yet; adding it re-applies the rule above and may raise the workspace `rust-version`.
 That the default build of `noetaxis-core` links no database engine is a design intent that the Phase 1 CI has to check by building `noetaxis-core` alone with default features; a workspace-wide build will not show it, because the CLI turns the feature on.
 The split criteria are judgement calls, and none of them is measured yet.
 
@@ -101,3 +102,20 @@ Raising the workspace `rust-version` is a one-line change; lowering it requires 
 - [technology-evaluation.md](../architecture/technology-evaluation.md) section 4 "SQLite: rusqlite vs sqlx": `rusqlite` 0.44.0 has MSRV 1.89.0, `bundled` compiles SQLite from C source, and `libsqlite3-sys` declares `links = "sqlite3"`.
 - [technology-evaluation.md](../architecture/technology-evaluation.md) section 8 "Apache DataFusion": `datafusion` 56.0.0 has MSRV 1.95.0, above the local toolchain.
 - [technology-evaluation.md](../architecture/technology-evaluation.md) section 9 "Basics (version and license)": `clap`, `thiserror`, `serde` and `tokio` are recorded with version and license only, so their MSRVs are not verified.
+
+## Correction (2026-12-15)
+
+The MSRVs of `clap`, `thiserror` and `serde` were recorded above as not verified.
+They have now been read from the published `rust-version` of the versions resolved in the committed `Cargo.lock` (`cargo metadata`):
+
+- `clap` 4.6.10: 1.85.
+- `thiserror` 2.0.21: 1.77.
+- `serde` 1.0.230: 1.71, and the dev-dependency `serde_json` 1.0.157: 1.71.
+
+None of them is above 1.89.0, so none raises the workspace value.
+`tokio` stays not verified, because the workspace does not depend on it.
+
+The predicted workspace `rust-version` of 1.89.0 holds.
+Root `Cargo.toml` declares it as `rust-version = "1.89"` in `[workspace.package]`, which Cargo treats as equal to 1.89.0, and both crates inherit it.
+It is set by `rusqlite` 0.44.0 (1.89.0), the highest published MSRV in the resolved graph; the next highest are `libsqlite3-sys` 0.41.0 (1.88.0) and the Arrow 60.2.0 crates (1.88).
+The sentences in "Choice" and "Limitations" that called these MSRVs unverified were corrected to match.
