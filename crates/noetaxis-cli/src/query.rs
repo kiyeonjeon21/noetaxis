@@ -1,0 +1,224 @@
+//! Plain-text rendering of query results for `noetaxis query`.
+//!
+//! The output is a header line followed by one line per row.
+//! Fields are separated by a tab.
+//! The header holds the result column names verbatim, so `Customer ID` or a
+//! mixed-case alias appears exactly as the query names it.
+//!
+//! A cell is rendered by the kind of value it holds, so values that look alike in
+//! a table stay distinct:
+//!
+//! - SQL NULL is a bare `NULL`.
+//! - An integer is printed bare, such as `0` or `-7`.
+//! - A real is printed with Rust's `{:?}`, so `1.0` keeps its fractional part and
+//!   never reads as an integer.
+//! - Text is a SQL string literal in single quotes with embedded single quotes
+//!   doubled, so the empty string is `''` and the text `NULL` is `'NULL'`.
+//! - A blob is a SQL blob literal: `x'`, lowercase hex, then `'`.
+//!
+//! A column whose Arrow type is `Null` prints `NULL` in every row.
+//! A batch holding any other Arrow type is an error rather than a guess.
+
+use std::fmt::Write as _;
+
+use noetaxis_core::arrow::array::{Array, BinaryArray, Float64Array, Int64Array, StringArray};
+use noetaxis_core::{DataType, Error, RecordBatch, Result, Schema};
+
+/// The marker shown for SQL NULL.
+pub const NULL: &str = "NULL";
+
+/// The header line: every column name verbatim, tab-separated, ending with a newline.
+pub fn header(schema: &Schema) -> String {
+    let names: Vec<&str> = schema
+        .fields()
+        .iter()
+        .map(|field| field.name().as_str())
+        .collect();
+    format!("{}\n", names.join("\t"))
+}
+
+/// Every row of `batch`, one line each, every line ending with a newline.
+///
+/// Returns [`Error::Conversion`] when a column has an Arrow type this renderer
+/// does not print.
+pub fn rows(batch: &RecordBatch) -> Result<String> {
+    let schema = batch.schema();
+    let columns = schema
+        .fields()
+        .iter()
+        .zip(batch.columns())
+        .map(|(field, array)| Column::new(field.name(), array.as_ref()))
+        .collect::<Result<Vec<_>>>()?;
+
+    let mut out = String::new();
+    for row in 0..batch.num_rows() {
+        let cells: Vec<String> = columns.iter().map(|column| column.cell(row)).collect();
+        out.push_str(&cells.join("\t"));
+        out.push('\n');
+    }
+    Ok(out)
+}
+
+/// One result column, downcast once to its concrete Arrow array.
+enum Column<'a> {
+    Null,
+    Int64(&'a Int64Array),
+    Float64(&'a Float64Array),
+    Utf8(&'a StringArray),
+    Binary(&'a BinaryArray),
+}
+
+impl<'a> Column<'a> {
+    fn new(name: &str, array: &'a dyn Array) -> Result<Self> {
+        Ok(match array.data_type() {
+            DataType::Null => Self::Null,
+            DataType::Int64 => Self::Int64(downcast(name, array)?),
+            DataType::Float64 => Self::Float64(downcast(name, array)?),
+            DataType::Utf8 => Self::Utf8(downcast(name, array)?),
+            DataType::Binary => Self::Binary(downcast(name, array)?),
+            other => {
+                return Err(Error::conversion(
+                    name,
+                    format!("cannot print values of Arrow type {other}"),
+                ));
+            }
+        })
+    }
+
+    fn cell(&self, row: usize) -> String {
+        match self {
+            Self::Null => NULL.to_string(),
+            Self::Int64(array) if array.is_valid(row) => array.value(row).to_string(),
+            Self::Float64(array) if array.is_valid(row) => format!("{:?}", array.value(row)),
+            Self::Utf8(array) if array.is_valid(row) => text(array.value(row)),
+            Self::Binary(array) if array.is_valid(row) => blob(array.value(row)),
+            Self::Int64(_) | Self::Float64(_) | Self::Utf8(_) | Self::Binary(_) => NULL.to_string(),
+        }
+    }
+}
+
+/// The concrete array behind `array`, which must match its data type.
+fn downcast<'a, T: 'static>(name: &str, array: &'a dyn Array) -> Result<&'a T> {
+    array.as_any().downcast_ref::<T>().ok_or_else(|| {
+        Error::conversion(
+            name,
+            format!(
+                "the array does not match its Arrow type {}",
+                array.data_type()
+            ),
+        )
+    })
+}
+
+/// A SQL string literal: single-quoted, with embedded single quotes doubled.
+fn text(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "''"))
+}
+
+/// A SQL blob literal: `x'` followed by lowercase hex and `'`.
+fn blob(value: &[u8]) -> String {
+    let mut literal = String::with_capacity(value.len() * 2 + 3);
+    literal.push_str("x'");
+    for byte in value {
+        // Writing to a String cannot fail.
+        let _ = write!(literal, "{byte:02x}");
+    }
+    literal.push('\'');
+    literal
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use noetaxis_core::arrow::array::{ArrayRef, BooleanArray, NullArray};
+    use noetaxis_core::{Field, SchemaRef};
+    use std::sync::Arc;
+
+    fn batch(fields: Vec<Field>, columns: Vec<ArrayRef>) -> RecordBatch {
+        let schema: SchemaRef = Arc::new(Schema::new(fields));
+        RecordBatch::try_new(schema, columns).unwrap()
+    }
+
+    fn sample() -> RecordBatch {
+        batch(
+            vec![
+                Field::new("Customer ID", DataType::Int64, true),
+                Field::new("ratio", DataType::Float64, true),
+                Field::new("Display Name", DataType::Utf8, true),
+                Field::new("thumbnail", DataType::Binary, true),
+                Field::new("nothing", DataType::Null, true),
+            ],
+            vec![
+                Arc::new(Int64Array::from(vec![Some(0), Some(-7), None])),
+                Arc::new(Float64Array::from(vec![Some(1.0), None, Some(2.5)])),
+                Arc::new(StringArray::from(vec![
+                    Some(""),
+                    Some("NULL"),
+                    Some("it's"),
+                ])),
+                Arc::new(BinaryArray::from(vec![
+                    Some(&[0x89_u8, 0x50, 0x0a][..]),
+                    Some(&[][..]),
+                    None,
+                ])),
+                Arc::new(NullArray::new(3)),
+            ],
+        )
+    }
+
+    #[test]
+    fn header_keeps_column_names_verbatim() {
+        assert_eq!(
+            header(&sample().schema()),
+            "Customer ID\tratio\tDisplay Name\tthumbnail\tnothing\n"
+        );
+    }
+
+    #[test]
+    fn renders_every_value_kind() {
+        let expected = concat!(
+            "0\t1.0\t''\tx'89500a'\tNULL\n",
+            "-7\tNULL\t'NULL'\tx''\tNULL\n",
+            "NULL\t2.5\t'it''s'\tNULL\tNULL\n",
+        );
+        assert_eq!(rows(&sample()).unwrap(), expected);
+    }
+
+    #[test]
+    fn null_empty_text_and_zero_are_distinct() {
+        let batch = batch(
+            vec![
+                Field::new("N", DataType::Null, true),
+                Field::new("E", DataType::Utf8, true),
+                Field::new("Z", DataType::Int64, true),
+            ],
+            vec![
+                Arc::new(NullArray::new(1)),
+                Arc::new(StringArray::from(vec![""])),
+                Arc::new(Int64Array::from(vec![0])),
+            ],
+        );
+        assert_eq!(rows(&batch).unwrap(), "NULL\t''\t0\n");
+    }
+
+    #[test]
+    fn an_empty_batch_renders_no_line() {
+        let empty = sample().slice(0, 0);
+        assert_eq!(rows(&empty).unwrap(), "");
+    }
+
+    #[test]
+    fn an_unexpected_type_is_an_error() {
+        let batch = batch(
+            vec![Field::new("flag", DataType::Boolean, true)],
+            vec![Arc::new(BooleanArray::from(vec![true]))],
+        );
+        match rows(&batch) {
+            Err(Error::Conversion { column, message }) => {
+                assert_eq!(column, "flag");
+                assert!(message.contains("Boolean"), "message: {message}");
+            }
+            other => panic!("expected a conversion error, got {other:?}"),
+        }
+    }
+}

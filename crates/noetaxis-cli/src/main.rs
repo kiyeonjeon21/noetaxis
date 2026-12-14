@@ -12,6 +12,7 @@
     )
 )]
 
+mod query;
 mod render;
 
 use std::fmt;
@@ -21,7 +22,9 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use noetaxis_core::sqlite::SqliteConnector;
-use noetaxis_core::{Connection, Connector, SourceConfig, SourceKind, SourceMetadata};
+use noetaxis_core::{
+    Connection, Connector, QueryOptions, SourceConfig, SourceKind, SourceMetadata,
+};
 
 /// Understand a dataset before querying it.
 #[derive(Debug, Parser)]
@@ -40,6 +43,26 @@ enum Command {
         /// Path of the SQLite database file.
         #[arg(value_name = "PATH")]
         path: PathBuf,
+    },
+    /// Run one read-only SQL query on a SQLite database and print its rows.
+    ///
+    /// The database is opened read-only and is never modified.
+    /// Write statements, such as INSERT, UPDATE, DELETE or CREATE TABLE, are
+    /// refused with an error, and so is SQL holding more than one statement.
+    ///
+    /// The output is a header line with the column names verbatim, then one line
+    /// per row, with fields separated by a tab.
+    /// NULL prints as a bare NULL, integers bare, reals with a fractional part
+    /// (1.0), text as a single-quoted SQL string with embedded quotes doubled ('' is
+    /// the empty string), and blobs as x'<lowercase hex>'.
+    /// Rows are printed as they are read, batch by batch.
+    Query {
+        /// Path of the SQLite database file.
+        #[arg(value_name = "PATH")]
+        path: PathBuf,
+        /// The SQL query to run.
+        #[arg(value_name = "SQL")]
+        sql: String,
     },
 }
 
@@ -96,6 +119,10 @@ fn run(command: Command) -> Result<(), Failure> {
             stdout.flush()?;
             Ok(())
         }
+        Command::Query { path, sql } => {
+            let config = sqlite_config(&path)?;
+            print_query::<SqliteConnector>(config, &sql, &mut io::stdout().lock())
+        }
     }
 }
 
@@ -115,6 +142,26 @@ fn discover<C: Connector>(config: SourceConfig) -> noetaxis_core::Result<SourceM
     C::from_config(config)?.connect()?.discover()
 }
 
+/// Runs `sql` on a source through the connector interface alone and writes its
+/// result to `out`.
+///
+/// The header is written only once the query has started, so a refused or failing
+/// query writes nothing; then each batch is written as the stream yields it.
+fn print_query<C: Connector>(
+    config: SourceConfig,
+    sql: &str,
+    out: &mut impl Write,
+) -> Result<(), Failure> {
+    let mut connection = C::from_config(config)?.connect()?;
+    let stream = connection.execute(sql, &QueryOptions::default())?;
+    out.write_all(query::header(&stream.schema()).as_bytes())?;
+    for batch in stream {
+        out.write_all(query::rows(&batch?)?.as_bytes())?;
+    }
+    out.flush()?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -126,11 +173,12 @@ mod tests {
     }
 
     #[test]
-    fn help_names_the_binary_and_the_schema_command() {
+    fn help_names_the_binary_and_both_commands() {
         let help = Cli::command().render_help().to_string();
         assert!(help.contains("noetaxis"));
         assert!(help.contains("--version"));
         assert!(help.contains("schema"));
+        assert!(help.contains("query"));
     }
 
     #[test]
@@ -138,9 +186,30 @@ mod tests {
         let cli = Cli::try_parse_from(["noetaxis", "schema", "data/Customer ID.db"]);
         match cli.map(|cli| cli.command) {
             Ok(Command::Schema { path }) => assert_eq!(path, Path::new("data/Customer ID.db")),
+            Ok(other) => panic!("parsed as another command: {other:?}"),
             Err(error) => panic!("schema did not parse: {error}"),
         }
         assert!(Cli::try_parse_from(["noetaxis", "schema"]).is_err());
+    }
+
+    #[test]
+    fn query_takes_a_path_and_sql() {
+        let cli = Cli::try_parse_from([
+            "noetaxis",
+            "query",
+            "data/Customer ID.db",
+            "SELECT \"Customer ID\" FROM Customers",
+        ]);
+        match cli.map(|cli| cli.command) {
+            Ok(Command::Query { path, sql }) => {
+                assert_eq!(path, Path::new("data/Customer ID.db"));
+                assert_eq!(sql, "SELECT \"Customer ID\" FROM Customers");
+            }
+            Ok(other) => panic!("parsed as another command: {other:?}"),
+            Err(error) => panic!("query did not parse: {error}"),
+        }
+        assert!(Cli::try_parse_from(["noetaxis", "query", "data/shop.db"]).is_err());
+        assert!(Cli::try_parse_from(["noetaxis", "query"]).is_err());
     }
 
     #[test]
