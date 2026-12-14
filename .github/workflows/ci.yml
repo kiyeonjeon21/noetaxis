@@ -54,3 +54,34 @@ jobs:
       # glossary -> term-resolution chain that the agent A/B depends on.
       - name: Run engine evals (hard dataset)
         run: npm run eval:engine:hard
+
+  rust:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      # The workspace needs rust-version 1.89 and edition 2024; the current stable
+      # toolchain satisfies both, with rustfmt and clippy for the checks below.
+      - name: Setup Rust
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt,clippy
+          rustup default stable
+
+      - name: Format
+        run: cargo fmt --check
+
+      - name: Lint
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Test
+        run: cargo test --workspace
+
+      # The core must also build without the sqlite feature, linking no database engine.
+      - name: Lint core without the sqlite feature
+        run: cargo clippy -p noetaxis-core --no-default-features --all-targets -- -D warnings
+
+      - name: Test core without the sqlite feature
+        run: cargo test -p noetaxis-core --no-default-features
