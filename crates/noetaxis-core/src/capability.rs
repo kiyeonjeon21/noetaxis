@@ -47,15 +47,10 @@ impl Capability {
         }
     }
 
+    /// The position in [`Capability::ALL`], which lists the variants in
+    /// declaration order.
     fn index(self) -> usize {
-        match self {
-            Self::MetadataDiscovery => 0,
-            Self::QueryExecution => 1,
-            Self::ResultStreaming => 2,
-            Self::Cancellation => 3,
-            Self::Writes => 4,
-            Self::MultipleCatalogs => 5,
-        }
+        self as usize
     }
 }
 
