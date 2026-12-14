@@ -198,7 +198,7 @@ fn position(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<usize> {
     usize::try_from(value).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(index, value))
 }
 
-/// One column row of `pragma_table_info`.
+/// One column row of `pragma_table_xinfo`.
 struct ColumnRow {
     column: ColumnMetadata,
     /// The 1-based position in the primary key, or 0 when not part of it.
@@ -294,11 +294,17 @@ impl Reader<'_> {
     }
 
     /// Columns in declaration order, with the declared type text verbatim.
+    ///
+    /// `pragma_table_info` hides generated columns, so this reads
+    /// `pragma_table_xinfo`, whose `hidden` is 0 for an ordinary column, 2 for a
+    /// `VIRTUAL` and 3 for a `STORED` generated column, and 1 only for the hidden
+    /// columns of a virtual table, which are not declared columns.
+    /// Its `cid` counts every column, so it is the declared position.
     fn columns(&self, table: &str) -> Result<Vec<ColumnRow>> {
         self.rows(
             &format!("the columns of `{table}`"),
             "SELECT cid, name, type, \"notnull\", pk \
-             FROM pragma_table_info(?1, 'main') ORDER BY cid",
+             FROM pragma_table_xinfo(?1, 'main') WHERE hidden <> 1 ORDER BY cid",
             [table],
             |row| {
                 let declared_type: Option<String> = row.get(2)?;

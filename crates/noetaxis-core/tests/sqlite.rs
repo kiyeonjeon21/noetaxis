@@ -325,6 +325,37 @@ fn foreign_keys_resolve_to_declared_names() {
 }
 
 #[test]
+fn generated_columns_are_discovered_at_their_declared_position() {
+    let path = scratch("generated-columns.db");
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch(
+        "CREATE TABLE t (
+             a INTEGER NOT NULL,
+             b INTEGER GENERATED ALWAYS AS (a * 2) STORED,
+             c TEXT,
+             d TEXT AS (c || 'x') VIRTUAL NOT NULL,
+             e REAL
+         );",
+    )
+    .unwrap();
+    db.close().unwrap();
+
+    let metadata = discover(&path);
+    let schema = SchemaId::new(SourceId::new(SOURCE), "main");
+    let table = metadata.table(&schema.table("t")).unwrap();
+    assert_eq!(
+        table.columns,
+        [
+            column(0, "a", Some("INTEGER"), false),
+            column(1, "b", Some("INTEGER"), true),
+            column(2, "c", Some("TEXT"), true),
+            column(3, "d", Some("TEXT"), false),
+            column(4, "e", Some("REAL"), true),
+        ]
+    );
+}
+
+#[test]
 fn internal_tables_and_views_are_not_reported() {
     let path = scratch("internal-tables.db");
     let db = rusqlite::Connection::open(&path).unwrap();
