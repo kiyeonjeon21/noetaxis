@@ -78,8 +78,10 @@ Engine and model access will reach it through interfaces that a caller supplies.
 The TypeScript core already works this way: its discovery algorithms are pure or take an injected `QueryRunner`, and its agent loop takes an injected `complete` function ([docs/migration/audit.md](../migration/audit.md) section 8).
 
 Phase: core types plus the connector and Arrow interfaces are Phase 1; the data intelligence migration into the core is Phase 3.
-In Phase 1 the core is the crate `crates/noetaxis-core`.
-It is planned to depend on `arrow-array` and `arrow-schema` rather than the `arrow` facade, with the arrow major declared once in `[workspace.dependencies]` ([technology-evaluation.md](technology-evaluation.md), "Implications for Phase 1 and 2", items 2 and 3).
+Layers are not crates.
+In Phase 1 the libnoetaxis layer is the default-feature build of `crates/noetaxis-core`.
+The Phase 1 SQLite connector will live in the same crate as a separate module behind the off-by-default `sqlite` feature ([ADR 0002](../decisions/0002-initial-crate-boundaries.md)), so the layer rules hold at module level and a default-feature build links no database engine.
+The core is planned to depend on `arrow-array` and `arrow-schema` rather than the `arrow` facade, with the arrow major declared once in `[workspace.dependencies]` ([technology-evaluation.md](technology-evaluation.md), "Implications for Phase 1 and 2", items 2 and 3).
 
 ### Execution router
 
@@ -172,7 +174,7 @@ Forbidden edges:
 - Connectors must not depend on the execution router, the daemon, the protocol, a client, or another connector.
 - The execution router must not depend on the daemon, the protocol or a client.
 - The protocol must not depend on the daemon's internals or on any client.
-- Clients must not depend on libnoetaxis, the execution router, connectors or the daemon's internals; they reach the engine only through the protocol and the daemon.
+- Clients must not depend on libnoetaxis, except through the types the protocol re-exports, nor on the execution router, connectors or the daemon's internals; they reach the engine only through the protocol and the daemon.
 - No layer may depend on a surface: the CLI and the MCP server consume the core and are never depended on by it.
 - No Rust layer may call the TypeScript implementation at run time; it is measured against, not linked ([ROADMAP.md](../../ROADMAP.md), "Direction change").
 
@@ -189,12 +191,7 @@ The crate boundaries are recorded in [ADR 0002](../decisions/0002-initial-crate-
 
 ## Decisions
 
-- [ADR 0001: Rust core with the TypeScript implementation as oracle](../decisions/0001-rust-core-typescript-oracle.md)
-- [ADR 0002: Initial crate boundaries](../decisions/0002-initial-crate-boundaries.md)
-- [ADR 0003: Arrow data plane and version pin](../decisions/0003-arrow-data-plane-and-version-pin.md)
-- [ADR 0004: Connector strategy, ADBC deferred](../decisions/0004-connector-strategy-adbc-deferred.md)
-- [ADR 0005: SQLite in WAL mode for persistence](../decisions/0005-sqlite-wal-persistence.md)
-- [ADR 0006: Workspace, session and block identity](../decisions/0006-workspace-session-block-identity.md)
+The accepted decisions are indexed in [docs/decisions/README.md](../decisions/README.md).
 
 Future decisions, not made here:
 
