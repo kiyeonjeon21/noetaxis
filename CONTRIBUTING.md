@@ -1,21 +1,21 @@
-# Contributing to QueryPad
+# Contributing to Noetaxis
 
-Thanks for your interest in contributing to QueryPad!
+Thanks for your interest in contributing to Noetaxis!
 
 ## Development Setup
 
 ```bash
-git clone https://github.com/kiyeonjeon21/querypad.git
-cd querypad
+git clone https://github.com/kiyeonjeon21/noetaxis.git
+cd noetaxis
 npm install
 npm run querypad -- inspect ./fixtures/data
 ```
 
-QueryPad is a terminal-first, local-first CLI.
-The product direction is **Cursor for Data** - understanding datasets (discovering relationships, building semantic models) before generating SQL.
-See [ROADMAP.md](ROADMAP.md).
+Noetaxis is a local-first, agent-native data workspace; see [ROADMAP.md](ROADMAP.md) for the plan.
+Today the repository holds the QueryPad TypeScript implementation, which is the reference implementation for the Rust core to come.
+[AGENTS.md](AGENTS.md) has the engineering rules for working on it.
 
-## Project Structure
+## Project Structure (TypeScript implementation)
 
 ```
 src/
@@ -65,7 +65,7 @@ npm run build && npm link   # install a real `querypad` binary from dist/
 
 ## Reporting Issues
 
-- Use [GitHub Issues](https://github.com/kiyeonjeon21/querypad/issues)
+- Use [GitHub Issues](https://github.com/kiyeonjeon21/noetaxis/issues)
 - Include steps to reproduce, expected behavior, and actual behavior
 
 ## License

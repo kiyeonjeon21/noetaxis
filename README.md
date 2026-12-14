@@ -1,14 +1,25 @@
-# QueryPad
+# Noetaxis
 
-> **Cursor for Data - a local-first AI CLI that understands your datasets, not just runs SQL on them.**
+> **Understand your data. Continue anywhere.**
 
-QueryPad points an AI at a folder of CSV/Parquet/JSON files, profiles them,
-discovers how they connect, builds a semantic model, and answers business
-questions with DuckDB - locally, with no server-side data processing and no account.
+A Rust-powered, local-first, agent-native data workspace with persistent intelligence, native database connectivity, and seamless cross-device sessions.
 
-The execution layer is solved (DuckDB does it well).
-The unsolved problem is that **people don't understand their data**: which tables exist, what each field means, how datasets connect, which join is correct.
-QueryPad answers those questions first, then generates and runs the SQL.
+Executing queries is a solved problem.
+The unsolved problem is that **people and agents don't understand their data**: which tables exist, what each field means, how datasets connect, which join is correct.
+Noetaxis answers those questions first, keeps the answers as persistent, verifiable knowledge, and lets the analysis continue on whichever device you pick up next.
+
+## Status
+
+Noetaxis is the successor of QueryPad (renamed 2026-12-15).
+What runs today is the **QueryPad TypeScript implementation**: the `querypad` CLI and MCP server documented below.
+The Rust core, the persistent execution host (`noetaxisd`) and the macOS, iOS and iPadOS clients are planned; see [ROADMAP.md](ROADMAP.md) for the phases and [docs/master-prompt.md](docs/master-prompt.md) for the full vision.
+
+The TypeScript implementation is the reference implementation and migration oracle for the Rust core.
+Its command name, environment variables and `.datactx/` artifacts keep the `querypad` name until the Rust CLI replaces them.
+
+The rest of this README documents that CLI.
+
+QueryPad points an AI at a folder of CSV/Parquet/JSON files (or a live Postgres, MySQL or SQLite database), profiles them, discovers how they connect, builds a semantic model, and answers business questions with DuckDB - locally, with no server-side data processing and no account.
 
 ```text
              ┌──────────────────────────────┐
@@ -23,7 +34,7 @@ QueryPad answers those questions first, then generates and runs the SQL.
 ## Install
 
 ```bash
-git clone https://github.com/kiyeonjeon21/querypad && cd querypad
+git clone https://github.com/kiyeonjeon21/noetaxis && cd noetaxis
 npm install && npm run build && npm link
 ```
 
@@ -255,7 +266,8 @@ suite has produced:
 | mean tool steps | hard | **1.1** | 4.5 | ~75% fewer |
 
 (Hard-dataset row: `--repeat 5`, 12 cases, verify on, maxSteps 12, accuracy-only grading in
-both arms - the `eval:ab:hard` config, after the planning pass of ROADMAP step 7. A repeat-3
+both arms - the `eval:ab:hard` config, measured 2026-07-26 after the planning pass of
+[QueryPad roadmap](docs/history/querypad-roadmap.md) step 7. A repeat-3
 run of the same config measured +33.3 as well; before planning it was +30.6.)
 
 On the original 7-table dataset the grounding buys **nothing measurable on accuracy**: +2.8
@@ -272,7 +284,7 @@ grounding claims to decide.)
 
 This suite has also caught the product making the agent *worse*: grounding once lost a case by
 summing an invoice-grain measure at line grain, because measures carried no notion of grain.
-Fixing that (ROADMAP step 6.2) moved the delta from +22.2 to +30.6 - which is the whole point of
+Fixing that ([QueryPad roadmap](docs/history/querypad-roadmap.md) step 6.2) moved the delta from +22.2 to +30.6 - which is the whole point of
 keeping a scoreboard. Every number is printed with validity checks - turn-budget exhaustion and
 baseline controls - that must be read before the score.
 
@@ -348,9 +360,9 @@ A confidence score blends four signals - value overlap (dominant), name similari
 | **External databases** | `--db` attaches Postgres/MySQL/SQLite read-only as pushdown views | ✅ Built |
 | **MCP server** | `querypad mcp` exposes the read-only toolkit to Claude Code / Cursor | ✅ Built |
 
-See [ROADMAP.md](ROADMAP.md) for the full plan.
+See [ROADMAP.md](ROADMAP.md) for where Noetaxis goes from here.
 
-## Architecture
+## Architecture of the TypeScript implementation
 
 ```text
 src/core/      pure logic, zero npm deps (discovery · agent · sql · format · types)
@@ -376,9 +388,8 @@ npm run check                                 # version metadata + lint + typech
 
 ## Releases
 
-QueryPad is a local-first tool, not a hosted SaaS.
-Version numbers mark GitHub release milestones and public product updates.
-See [CHANGELOG.md](CHANGELOG.md) for release notes.
+Noetaxis is a local-first tool, not a hosted SaaS.
+The version numbers in [CHANGELOG.md](CHANGELOG.md) track releases of the QueryPad TypeScript implementation.
 The retired browser app remains readable at the `web-final` tag.
 
 ## Contributing

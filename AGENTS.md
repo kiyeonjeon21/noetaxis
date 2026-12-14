@@ -2,14 +2,22 @@
 
 ## Product direction
 
-QueryPad is **Cursor for Data** - a local-first, terminal-first AI CLI that
-understands datasets (discovers relationships, builds semantic models) before
-generating SQL.
-The web app was retired (tag `web-final`); the surfaces are the CLI and the MCP server.
-The planned flagship surface is a native macOS desktop app (Swift + libghostty) that runs Claude Code / Codex against the MCP server - the CLI and MCP stay first-class as its foundation, and the web only ever returns as an intro/landing page after the rename.
-See `ROADMAP.md` for the layered plan.
+This repository is **Noetaxis** (renamed from QueryPad on 2026-12-15): a Rust-powered, local-first, agent-native data workspace with persistent sessions that macOS, iOS and iPadOS clients reattach to.
+The vision is `docs/master-prompt.md`; the plan and its status are `ROADMAP.md`.
 
-## Layout: core / engine / adapters
+Today the only implementation is the TypeScript one under `src/`, still named QueryPad.
+It is the **reference implementation and migration oracle** for the Rust core:
+
+- Do not change its observable behavior, its artifact formats or its eval inputs to make Rust parity easier.
+  Parity is measured against it, so a moved oracle measures nothing.
+  Fix real defects in it as before, and say so.
+- Its runtime identifiers stay `querypad` until the Rust CLI replaces them: the `querypad` bin and npm package name, `QUERYPAD_AI_PROVIDER`, the MCP server name, the `# QueryPad semantic model` header and the `.datactx/` directory.
+- The Rust workspace goes beside it under `crates/`.
+  Document its layout here once it exists, not before.
+- `docs/history/querypad-roadmap.md` holds the measured history of the TypeScript implementation.
+  Its numbers are previously reported, not current: re-run them before citing them as current.
+
+## TypeScript layout: core / engine / adapters
 
 - `src/core/` - pure logic with **zero npm dependencies** (discovery, agent loop, sql utils, formatters, types).
   Keep it that way: no Node built-ins beyond types, no fetch, no fs.
@@ -85,4 +93,4 @@ core/engine are a type error, not a code-review catch.
 - Run `npm run check` after code/config changes (version metadata + lint + typecheck + build).
 - Run `npm run test:cli` when discovery/CLI logic changes (unit + spawn-based e2e).
 - Do not commit demo video artifacts or `.datactx/` inspection output.
-- `npm publish` is deferred until the product rename is settled; `private: true` stays.
+- `npm publish` stays deferred and `private: true` stays: the npm package is the legacy TypeScript CLI, and how Noetaxis is distributed is decided in `ROADMAP.md`.
