@@ -1,0 +1,13 @@
+# Architecture decision records
+
+Each record states one decision with its context, alternatives, choice, trade-offs, limitations, reversibility and evidence.
+Upstream facts in these records come from [technology-evaluation.md](../architecture/technology-evaluation.md), and facts about the TypeScript implementation from [audit.md](../migration/audit.md) and [datactx-format.md](../migration/datactx-format.md).
+
+| ADR | Title | Status |
+| --- | --- | --- |
+| [0001](0001-rust-core-typescript-oracle.md) | Rust core with the TypeScript implementation as oracle | Accepted (2026-12-15) |
+| [0002](0002-initial-crate-boundaries.md) | Initial crate boundaries | Accepted (2026-12-15) |
+| [0003](0003-arrow-data-plane-and-version-pin.md) | Arrow data plane and Arrow version pin | Accepted (2026-12-15) |
+| [0004](0004-connector-strategy-adbc-deferred.md) | Connector strategy, with ADBC deferred | Accepted (2026-12-15) |
+| [0005](0005-sqlite-wal-persistence.md) | SQLite in WAL mode for workspace metadata | Accepted (2026-12-15) |
+| [0006](0006-workspace-session-block-identity.md) | Workspace, session and block identity, and the durability boundary | Accepted (2026-12-15) |
