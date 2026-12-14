@@ -1,0 +1,128 @@
+# Capability matrix
+
+This matrix sets each capability of the TypeScript implementation (QueryPad) next to its planned Rust counterpart (Noetaxis).
+The TypeScript column is taken from section 2 of the [Phase 0 audit](migration/audit.md), with each capability and classification copied verbatim.
+No Rust code exists yet, so the Rust column reads Planned in every row for this milestone.
+A Rust cell changes only when Rust code and a test that runs it exist, and it uses the same vocabulary as the audit.
+
+## Legend
+
+- **Implemented and tested**: the code exists and a named test (or engine eval case) runs it and asserts its result.
+- **Partially tested**: the code exists, and a test covers part of it, but a named part (a file type, a backend, a transport, the real model call) has no test.
+- **Experimental**: the code exists and a shipped command can reach it, but no automated test runs it; its behavior is known only from manual or token-spending runs.
+- **Planned**: described in the documentation, absent from the code.
+- **Unsupported**: present in the source but unreachable from every command and surface, or explicitly refused by the code.
+- **Not applicable**: the capability belongs only to the planned Rust architecture and the audit has no row for it; it is not an audit status.
+
+The first five definitions are the audit's own.
+The audit's tables give the source files and the backing test behind each TypeScript status.
+
+## 2.1 Discovery, model and curation
+
+| Capability | TypeScript (QueryPad) | Rust (Noetaxis) | Notes |
+|---|---|---|---|
+| Folder loading (top-level scan, one in-memory table per supported file) | Partially tested | Planned | Only CSV is tested; the scan is not recursive. |
+| DuckDB connection and `QueryRunner` | Implemented and tested | Planned | The only TypeScript file that imports the DuckDB binding. |
+| Column profiling | Partially tested | Planned | No test asserts min, max, avg, null percent or top values. |
+| Relationship scoring signals | Implemented and tested | Planned | Pure functions. |
+| Relationship inference | Implemented and tested | Planned | Needs a `QueryRunner` for the value-overlap query. |
+| Relationship identity (`relationshipKey`) | Implemented and tested | Planned | The key format is what `verdicts.json` is keyed by. |
+| Semantic model derivation | Implemented and tested | Planned | Pure. |
+| Semantic model YAML rendering | Implemented and tested | Planned | |
+| Verdicts (`verdicts.json` curation) | Implemented and tested | Planned | No code writes `verdicts.json`. |
+| Glossary parsing and merge | Implemented and tested | Planned | Pure. |
+| Glossary re-application (`prepareDataset`) | Implemented and tested | Planned | The cached-artifact branch has no test of its own. |
+| Glossary document loaders | Implemented and tested | Planned | |
+| Term catalog | Implemented and tested | Planned | Pure. |
+| Term search, lexical | Implemented and tested | Planned | Pure. |
+| Term search, vector fusion (RRF) | Partially tested | Planned | Tested with hand-written vectors only. |
+| Metric compiler | Implemented and tested | Planned | One-hop many-to-one joins only. |
+| Explain (`buildExplanation`) | Implemented and tested | Planned | Pure. |
+| OKF export (`buildOkfBundle`) | Implemented and tested | Planned | Pure. |
+| SQL safety (`isReadOnlyQuery`, `stripSqlFences`) | Implemented and tested | Planned | A leading-keyword allowlist, not a sandbox. |
+| SQL utilities (`quoteIdent`, `classifyType`) | Partially tested | Planned | `classifyType` matches DuckDB type names. |
+| Shared types and helpers | Partially tested | Planned | |
+
+## 2.2 Agent
+
+| Capability | TypeScript (QueryPad) | Rust (Noetaxis) | Notes |
+|---|---|---|---|
+| Tool `list_tables` | Implemented and tested | Planned | |
+| Tool `describe_table` | Implemented and tested | Planned | |
+| Tool `sample_table` | Implemented and tested | Planned | |
+| Tool `resolve_terms` | Implemented and tested | Planned | The MCP server is always lexical. |
+| Tool `query_metric` | Implemented and tested | Planned | |
+| Tool `run_sql` | Implemented and tested | Planned | |
+| Tool subsetting (`only`) | Implemented and tested | Planned | Used by the `raw-sql` A/B arm. |
+| Agent loop (tool use, self-correction, step budget) | Implemented and tested | Planned | Tested with a scripted model. |
+| Planning pass | Implemented and tested | Planned | The effect on accuracy is model-dependent. |
+| Verification pass | Implemented and tested | Planned | The effect on accuracy is model-dependent. |
+| Grounding context (`buildAskContext`) | Implemented and tested | Planned | Pure. |
+
+## 2.3 CLI commands
+
+| Capability | TypeScript (QueryPad) | Rust (Noetaxis) | Notes |
+|---|---|---|---|
+| `help` and unknown-command handling | Implemented and tested | Planned | |
+| `inspect` (folder) | Implemented and tested | Planned | |
+| `inspect --embed` | Experimental | Planned | |
+| `ask` | Partially tested | Planned | No test calls a real provider. |
+| `enrich` | Partially tested | Planned | The LLM extraction has no test. |
+| `explain` | Implemented and tested | Planned | |
+| `export-okf` | Implemented and tested | Planned | |
+| `mcp` | Partially tested | Planned | The stdio transport and shutdown have no test. |
+| `mcp-attach` | Implemented and tested | Planned | |
+| `eval engine` | Implemented and tested | Planned | Deterministic, no key. |
+| `eval agent` | Partially tested | Planned | Scripted agent only. |
+| `eval agent --ab` | Partially tested | Planned | Scripted agent only. |
+| Eval dataset flags (`--dataset`, `--cases-file`, `--glossary`) | Implemented and tested | Planned | |
+| Terminal result rendering | Implemented and tested | Planned | |
+
+## 2.4 Sources and attach
+
+| Capability | TypeScript (QueryPad) | Rust (Noetaxis) | Notes |
+|---|---|---|---|
+| Source resolution (folder or `--db`) | Implemented and tested | Planned | |
+| Connection-string parsing and redaction | Implemented and tested | Planned | A failed attach prints the engine message unredacted. |
+| Attach SQLite | Implemented and tested | Planned | |
+| Attach Postgres | Partially tested | Planned | Only connection-string parsing is tested. |
+| Attach MySQL | Partially tested | Planned | Only connection-string parsing is tested. |
+| `--schema` filter and `maxTables` cap | Experimental | Planned | `maxTables` is not reachable from the CLI. |
+
+## 2.5 MCP, AI, embeddings, formatters, charts, evals
+
+| Capability | TypeScript (QueryPad) | Rust (Noetaxis) | Notes |
+|---|---|---|---|
+| MCP server (`createMcpServer`, `prepareTools`) | Implemented and tested | Planned | |
+| MCP-only tool `describe_dataset` | Implemented and tested | Planned | Defined in the server, not in the toolkit. |
+| Anthropic completion (streaming and tool use) | Experimental | Planned | |
+| OpenAI completion (single-shot) | Experimental | Planned | |
+| OpenAI agent (tool-use) mode | Unsupported | Planned | `ask` falls back to single-shot. |
+| Credential resolution from the environment | Experimental | Planned | |
+| Single-shot SQL prompt | Experimental | Planned | |
+| Embeddings (Transformers.js, `Xenova/all-MiniLM-L6-v2`, 384 dims) | Experimental | Planned | Optional dependency loaded by dynamic import. |
+| Result formatters (`exportCsv`, `exportJson`, `exportMarkdown`) | Unsupported | Planned | No caller in `src/`. |
+| Chart detection (`detectChartConfig`) | Unsupported | Planned | No caller in `src/`. |
+| Eval grading | Implemented and tested | Planned | |
+| Engine suite | Implemented and tested | Planned | |
+| Agent suite | Partially tested | Planned | Real-model runs not reproduced. |
+| A/B arms | Implemented and tested | Planned | |
+| Eval reports | Partially tested | Planned | |
+
+## Planned architecture
+
+The first four rows are the audit's own Planned rows.
+The remaining rows have no audit entry, because they exist only in the Rust plan.
+
+| Capability | TypeScript (QueryPad) | Rust (Noetaxis) | Notes |
+|---|---|---|---|
+| Rust core, `noetaxis` CLI, `noetaxisd` host | Planned | Planned | ROADMAP Phases 1 to 4. |
+| Interactive `verify` command for verdicts | Planned | Planned | Nothing writes `verdicts.json` today. |
+| Hosted (BYOK API) embeddings as an upgrade to the local model | Planned | Planned | |
+| Native macOS app | Planned | Planned | ROADMAP Phase 6. |
+| Execution router | Not applicable | Planned | ROADMAP Phase 2. |
+| Session protocol | Not applicable | Planned | ROADMAP Phase 4. |
+| Native read-only SQLite connector | Not applicable | Planned | ROADMAP Phase 1. |
+| Native PostgreSQL connector | Not applicable | Planned | ROADMAP Phase 2. |
+| Native DuckDB connector | Not applicable | Planned | ROADMAP Phase 2. |
+| iOS and iPadOS clients | Not applicable | Planned | ROADMAP Phase 7. |
