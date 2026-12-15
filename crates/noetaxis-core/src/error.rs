@@ -5,6 +5,8 @@
 //! No credential may ever be formatted into an error: callers pass a location or a
 //! source name as `target`, never a connection string or a [`Secret`](crate::Secret).
 
+use std::time::Duration;
+
 use crate::capability::Capability;
 
 /// A boxed underlying cause, kept as the [`source`](std::error::Error::source) of an [`Error`].
@@ -72,6 +74,29 @@ pub enum Error {
     /// [`CancelHandle`](crate::CancelHandle).
     #[error("query cancelled")]
     Cancelled,
+
+    /// A result was cut off because it has more rows than
+    /// [`QueryOptions::max_rows`](crate::QueryOptions::max_rows) allows.
+    ///
+    /// It is the final item of a stream that already yielded exactly `max_rows`
+    /// rows; see [`RowLimitStream`](crate::RowLimitStream).
+    #[error("row limit of {max_rows} reached: the result was cut off")]
+    RowLimit {
+        /// The row bound that was reached.
+        max_rows: usize,
+    },
+
+    /// A statement ran longer than
+    /// [`QueryOptions::statement_timeout`](crate::QueryOptions::statement_timeout)
+    /// allows and was stopped.
+    ///
+    /// It is distinct from [`Error::Cancelled`], which only a
+    /// [`CancelHandle`](crate::CancelHandle) causes.
+    #[error("statement timeout of {} ms exceeded", .timeout.as_millis())]
+    Timeout {
+        /// The statement timeout that was exceeded.
+        timeout: Duration,
+    },
 
     /// A statement was refused because it could write to the source or change the
     /// connection, which every connector opens read-only.
@@ -160,6 +185,21 @@ mod tests {
 
         assert_eq!(Error::Cancelled.to_string(), "query cancelled");
 
+        let row_limit = Error::RowLimit { max_rows: 3 };
+        assert_eq!(
+            row_limit.to_string(),
+            "row limit of 3 reached: the result was cut off"
+        );
+
+        let timeout = Error::Timeout {
+            timeout: Duration::from_millis(200),
+        };
+        assert_eq!(timeout.to_string(), "statement timeout of 200 ms exceeded");
+        let whole = Error::Timeout {
+            timeout: Duration::from_micros(1_500_900),
+        };
+        assert_eq!(whole.to_string(), "statement timeout of 1500 ms exceeded");
+
         let read_only = Error::read_only("only statements that return rows can run");
         assert_eq!(
             read_only.to_string(),
@@ -207,6 +247,25 @@ mod tests {
             Error::Routing { ref message } if message == "mixed"
         ));
         assert!(!matches!(Error::read_only("writes"), Error::Query { .. }));
+
+        let row_limit = Error::RowLimit { max_rows: 7 };
+        assert!(matches!(row_limit, Error::RowLimit { max_rows: 7 }));
+        assert!(!matches!(row_limit, Error::Cancelled));
+        assert!(!matches!(row_limit, Error::Query { .. }));
+        assert!(!matches!(row_limit, Error::Timeout { .. }));
+
+        let timeout = Error::Timeout {
+            timeout: Duration::from_secs(2),
+        };
+        assert!(matches!(
+            timeout,
+            Error::Timeout { timeout } if timeout == Duration::from_secs(2)
+        ));
+        assert!(!matches!(timeout, Error::Cancelled));
+        assert!(!matches!(timeout, Error::Query { .. }));
+        assert!(!matches!(timeout, Error::RowLimit { .. }));
+        assert!(timeout.source().is_none());
+        assert!(row_limit.source().is_none());
     }
 
     #[test]
@@ -251,8 +310,12 @@ mod tests {
             Error::Cancelled,
             Error::read_only("writes"),
             Error::conversion("notes", "mixed"),
+            Error::RowLimit { max_rows: 1 },
+            Error::Timeout {
+                timeout: Duration::from_millis(1),
+            },
         ];
         let crossed = std::thread::spawn(move || errors.len()).join().unwrap();
-        assert_eq!(crossed, 3);
+        assert_eq!(crossed, 5);
     }
 }

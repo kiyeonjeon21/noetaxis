@@ -8,7 +8,8 @@
 //! - [`error`]: the structured [`Error`] type every fallible function returns.
 //! - [`config`]: source configuration, with credentials held in a redacting [`Secret`].
 //! - [`capability`]: the explicit [`Capabilities`] report of a connector.
-//! - [`stream`]: bounded Arrow [`RecordBatch`] streams, the result type of a query.
+//! - [`stream`]: bounded Arrow [`RecordBatch`] streams, the result type of a query,
+//!   and the [`QueryOptions`] limits on batch size, result rows and statement time.
 //! - [`connector`]: the [`Connector`] and [`Connection`] traits that tie the above together.
 //! - [`route`](mod@route): the execution router that picks the [`Engine`] for a set of sources,
 //!   or refuses a target no single engine can run.
@@ -51,6 +52,10 @@ pub mod route;
 #[cfg(feature = "sqlite")]
 pub mod sqlite;
 pub mod stream;
+// Only its unit tests use the watchdog until the SQLite and DuckDB connectors arm
+// it; they drop the `test` condition, leaving `any(feature = "sqlite", feature = "duckdb")`.
+#[cfg(all(test, any(feature = "sqlite", feature = "duckdb")))]
+mod watchdog;
 
 /// The Arrow crates the core is built on, re-exported so every crate in the
 /// workspace uses the same Arrow major through one dependency.
@@ -69,4 +74,4 @@ pub use error::{Error, Result};
 pub use ident::{ColumnId, SchemaId, SourceId, TableId};
 pub use metadata::{ColumnMetadata, Constraint, SchemaMetadata, SourceMetadata, TableMetadata};
 pub use route::{Engine, RouteDecision, route};
-pub use stream::{MemoryStream, QueryOptions, RecordBatchStream};
+pub use stream::{MemoryStream, QueryOptions, RecordBatchStream, RowLimitStream};
