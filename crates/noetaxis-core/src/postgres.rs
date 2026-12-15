@@ -227,7 +227,7 @@
 //! | `json` | `Utf8`, the text as stored | `json` | none |
 //! | `jsonb` | `Utf8`, the server's normalized text | `jsonb` | none |
 //! | an enum type | `Utf8`, the label | the type's name, such as `order_status` | none |
-//! | a one-dimensional array of a type above, such as `integer[]` | `List` of a nullable field named `item` with the element's Arrow type and metadata; a NULL array is a null list, a NULL element a null item | none on the list field | more than one dimension, a lower bound other than 1, and any element its type refuses |
+//! | a one-dimensional array of a type above, such as `integer[]` | `List` of a nullable field named `item` with the element's Arrow type and metadata; a NULL array is a null list, a NULL element a null item | none on the list field, the element's on `item` | more than one dimension, a lower bound other than 1, and any element its type refuses |
 //!
 //! The timestamps after year 294247 are those whose microseconds since
 //! 1970-01-01 do not fit in 64 bits, though PostgreSQL holds them.

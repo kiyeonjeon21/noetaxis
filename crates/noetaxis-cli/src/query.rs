@@ -254,7 +254,7 @@ impl<'a> Column<'a> {
             Self::Int16(array) if array.is_valid(row) => array.value(row).to_string(),
             Self::Int32(array) if array.is_valid(row) => array.value(row).to_string(),
             Self::Int64(array) if array.is_valid(row) => array.value(row).to_string(),
-            Self::Float32(array) if array.is_valid(row) => real32(array.value(row)),
+            Self::Float32(array) if array.is_valid(row) => real(array.value(row)),
             Self::Float64(array) if array.is_valid(row) => real(array.value(row)),
             Self::Decimal128(array, scale) if array.is_valid(row) => {
                 decimal(array.value(row), *scale)
@@ -354,23 +354,14 @@ fn downcast<'a, T: 'static>(name: &str, array: &'a dyn Array) -> Result<&'a T> {
     })
 }
 
-/// A real as a SQL literal: `{:?}`, or `9.0e+999` and `-9.0e+999` for the infinities.
-fn real(value: f64) -> String {
-    if value == f64::INFINITY {
+/// A real of 32 or 64 bits as a SQL literal: `{:?}`, the shortest text that
+/// reads back as the same value of its width, or `9.0e+999` and `-9.0e+999` for
+/// the infinities.
+fn real(value: impl Into<f64> + Copy + std::fmt::Debug) -> String {
+    let wide: f64 = value.into();
+    if wide == f64::INFINITY {
         "9.0e+999".to_string()
-    } else if value == f64::NEG_INFINITY {
-        "-9.0e+999".to_string()
-    } else {
-        format!("{value:?}")
-    }
-}
-
-/// A 32-bit real, printed as [`real`] prints a 64-bit one: the shortest text
-/// that reads back as the same 32-bit value.
-fn real32(value: f32) -> String {
-    if value == f32::INFINITY {
-        "9.0e+999".to_string()
-    } else if value == f32::NEG_INFINITY {
+    } else if wide == f64::NEG_INFINITY {
         "-9.0e+999".to_string()
     } else {
         format!("{value:?}")

@@ -103,34 +103,12 @@ impl Scalar {
                 .with_precision_and_scale(precision, scale)
                 .map_err(|cause| format!("cannot build the Arrow array: {cause}"))?,
             ),
-            Self::NumericText => Arc::new(
-                values
-                    .iter()
-                    .map(|value| {
-                        value
-                            .map(|raw| decode::numeric(raw).map(|numeric| numeric.text()))
-                            .transpose()
-                    })
-                    .collect::<Decoded<StringArray>>()?,
-            ),
-            Self::Text => Arc::new(
-                values
-                    .iter()
-                    .map(|value| value.map(decode::text).transpose())
-                    .collect::<Decoded<StringArray>>()?,
-            ),
-            Self::Jsonb => Arc::new(
-                values
-                    .iter()
-                    .map(|value| value.map(decode::jsonb).transpose())
-                    .collect::<Decoded<StringArray>>()?,
-            ),
-            Self::Uuid => Arc::new(
-                values
-                    .iter()
-                    .map(|value| value.map(decode::uuid).transpose())
-                    .collect::<Decoded<StringArray>>()?,
-            ),
+            Self::NumericText => Arc::new(strings(values, |raw| {
+                decode::numeric(raw).map(|numeric| numeric.text())
+            })?),
+            Self::Text => Arc::new(strings(values, decode::text)?),
+            Self::Jsonb => Arc::new(strings(values, decode::jsonb)?),
+            Self::Uuid => Arc::new(strings(values, decode::uuid)?),
             Self::Bytes => Arc::new(values.iter().copied().collect::<BinaryArray>()),
             Self::Date => Arc::new(primitive::<Date32Type>(values, decode::date)?),
             Self::Time => Arc::new(primitive::<Time64MicrosecondType>(values, decode::time)?),
@@ -155,6 +133,17 @@ fn primitive<T: ArrowPrimitiveType>(
     values: &[Option<&[u8]>],
     decode: impl Fn(&[u8]) -> Decoded<T::Native>,
 ) -> Decoded<PrimitiveArray<T>> {
+    values
+        .iter()
+        .map(|value| value.map(&decode).transpose())
+        .collect()
+}
+
+/// A string Arrow array of `values`, each decoded with `decode`.
+fn strings<'a, S: AsRef<str>>(
+    values: &[Option<&'a [u8]>],
+    decode: impl Fn(&'a [u8]) -> Decoded<S>,
+) -> Decoded<StringArray> {
     values
         .iter()
         .map(|value| value.map(&decode).transpose())
