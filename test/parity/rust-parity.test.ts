@@ -165,7 +165,7 @@ function unquoteIdentifier(quoted: string): string {
 
 const IDENT = '"(?:[^"]|"")*"';
 const TABLE_LINE = new RegExp(`^table (${IDENT})\\.(${IDENT})$`);
-const COLUMN_LINE = new RegExp(`^  (\\d+) (${IDENT}) (.+) (NULL|NOT NULL)$`);
+const COLUMN_LINE = new RegExp(`^  (\\d+) (${IDENT}) (.+?) (NOT NULL|NULL)$`);
 
 /** Parse the one table block `noetaxis schema <file>` prints for a data file. */
 function parseRustSchema(output: string): Table {
