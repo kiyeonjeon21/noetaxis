@@ -295,26 +295,17 @@ fn capabilities_match_behavior_and_the_server_version_is_reported() {
             Capability::MetadataDiscovery,
             Capability::QueryExecution,
             Capability::ResultStreaming,
+            Capability::Cancellation,
         ])
     );
     let mut connection = connector.connect().unwrap();
     assert_eq!(connection.capabilities(), report);
 
+    // Cancellation: the connection hands out a handle; tests/postgres_cancel.rs
+    // shows what it does.
+    assert_eq!(report.get(Capability::Cancellation), Support::Supported);
     let cancel = connection.cancel_handle();
-    match report.get(Capability::Cancellation) {
-        Support::Supported => assert!(cancel.is_ok()),
-        Support::Unsupported => assert!(
-            matches!(
-                cancel,
-                Err(Error::Unsupported {
-                    capability: Capability::Cancellation,
-                    ref connector,
-                }) if connector == "postgres"
-            ),
-            "{:?}",
-            cancel.err()
-        ),
-    }
+    assert!(cancel.is_ok(), "{:?}", cancel.err());
 
     // Query execution and result streaming: rows arrive in bounded batches.
     assert_eq!(report.get(Capability::QueryExecution), Support::Supported);

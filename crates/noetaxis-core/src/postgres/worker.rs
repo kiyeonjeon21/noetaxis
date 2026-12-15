@@ -6,17 +6,24 @@
 //! it never enters the runtime, so a caller on an async runtime's thread neither
 //! panics nor drives this connection's I/O.
 
+use std::io;
 use std::net::{IpAddr, SocketAddr};
+use std::pin::Pin;
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
+use std::task::{Context, Poll, ready};
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 use arrow_array::RecordBatch;
 use arrow_schema::SchemaRef;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::net::TcpStream;
 use tokio::runtime::Runtime;
 use tokio::task::JoinHandle as TaskHandle;
 use tokio_postgres::config::Host;
 use tokio_postgres::error::SqlState;
-use tokio_postgres::{Client, Config, NoTls, Transaction};
+use tokio_postgres::tls::MakeTlsConnect;
+use tokio_postgres::{CancelToken, Client, Config, NoTls, Transaction};
 
 use super::discover;
 use super::stream::{self, PostgresStream};
@@ -32,6 +39,13 @@ const SESSION_QUERY: &str = "SELECT current_setting('server_version'), \
      current_setting('standard_conforming_strings'), \
      current_setting('TimeZone')";
 
+/// How long a cancel request may take, from connecting to the server until the
+/// server closed the connection, before it is given up.
+const CANCEL_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How many times a rollback a cancel request interrupted is retried.
+const ROLLBACK_ATTEMPTS: usize = 3;
+
 /// What the server reported about itself when the connection opened.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct ServerInfo {
@@ -39,6 +53,137 @@ pub(super) struct ServerInfo {
     pub(super) version: String,
     /// `server_version_num`, such as `180001`.
     pub(super) version_num: u32,
+}
+
+/// The means to cancel what a session is running: the driver's cancel token,
+/// which holds the server's process id and secret key of the session and no
+/// password, the address and host name the session connected to, and its TLS
+/// setup.
+#[derive(Clone)]
+pub(super) struct Canceller {
+    token: CancelToken,
+    tls: Tls,
+    address: SocketAddr,
+    host: String,
+}
+
+impl Canceller {
+    /// Sends a cancel request on a new connection to the session's server and
+    /// returns once the server closed that connection, or the request failed or
+    /// timed out.
+    ///
+    /// It runs on its own short-lived thread with its own runtime, so it neither
+    /// waits on the worker thread, which is busy with the query to cancel, nor
+    /// enters a runtime of the calling thread.
+    /// A failure is dropped: the server does not report whether a cancel request
+    /// had an effect, and the query it would have cancelled ends on its own.
+    pub(super) fn cancel(&self) {
+        let canceller = self.clone();
+        let sender = std::thread::Builder::new()
+            .name("noetaxis-postgres-cancel".into())
+            .spawn(move || canceller.send());
+        if let Ok(sender) = sender {
+            // A sender that panicked has nothing left to clean up.
+            drop(sender.join());
+        }
+    }
+
+    /// The body of a cancel request's thread.
+    fn send(self) {
+        let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .enable_time()
+            .build()
+        else {
+            return;
+        };
+        // The timer is created inside the runtime, which it needs.
+        drop(
+            runtime.block_on(async { tokio::time::timeout(CANCEL_TIMEOUT, self.request()).await }),
+        );
+    }
+
+    /// Connects to the session's address and sends the cancel request with the
+    /// session's TLS mode, as the driver's `cancel_query` does (tokio-postgres
+    /// 0.7.19, `src/cancel_query.rs`), but over a [`CancelSocket`].
+    async fn request(self) {
+        let Ok(stream) = TcpStream::connect(self.address).await else {
+            return;
+        };
+        let socket = CancelSocket {
+            stream,
+            write_closed: false,
+        };
+        let sent = match self.tls {
+            Tls::Disabled => self.token.cancel_query_raw(socket, NoTls).await,
+            Tls::Enabled(mut make) => {
+                // The rustls connector cannot fail here: it checks the host name
+                // when it connects.
+                let Ok(tls) =
+                    MakeTlsConnect::<CancelSocket>::make_tls_connect(&mut make, &self.host);
+                self.token.cancel_query_raw(socket, tls).await
+            }
+        };
+        drop(sent);
+    }
+}
+
+/// The TCP connection of a cancel request, whose shutdown closes the sending
+/// side and then reads until the server closes the connection.
+///
+/// The driver ends the request by shutting its sending side down without
+/// waiting for the server (tokio-postgres 0.7.19, `src/cancel_query_raw.rs`),
+/// and the server signals the session only after it read the request, so a
+/// cancel request sent while nothing runs could otherwise interrupt the next
+/// statement of the session; without this wait, the test
+/// `idle_cancels_do_not_reach_the_next_query` fails.
+/// libpq's `PQcancel` waits for the close for the same reason.
+struct CancelSocket {
+    stream: TcpStream,
+    write_closed: bool,
+}
+
+impl AsyncRead for CancelSocket {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().stream).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for CancelSocket {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.get_mut().stream).poll_write(cx, buf)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        if !this.write_closed {
+            // Reading on tells when the server closed the connection, also when
+            // closing the sending side failed because it already did.
+            drop(ready!(Pin::new(&mut this.stream).poll_shutdown(cx)));
+            this.write_closed = true;
+        }
+        let mut bytes = [0; 256];
+        loop {
+            let mut buf = ReadBuf::new(&mut bytes);
+            match ready!(Pin::new(&mut this.stream).poll_read(cx, &mut buf)) {
+                Ok(()) if !buf.filled().is_empty() => {}
+                // The end of the stream, or a reset: the server closed it.
+                Ok(()) | Err(_) => return Poll::Ready(Ok(())),
+            }
+        }
+    }
 }
 
 /// A request to the worker thread.
@@ -81,9 +226,14 @@ impl Worker {
     /// Starts the worker thread, connects with `config` and `tls`, and checks the
     /// session.
     ///
-    /// Returns once the session is ready, with what the server reported, or with
-    /// the [`Error::Connection`] on `target` that stopped it.
-    pub(super) fn start(config: Config, tls: Tls, target: &str) -> Result<(Self, ServerInfo)> {
+    /// Returns once the session is ready, with what the server reported and the
+    /// means to cancel the session's queries, or with the [`Error::Connection`]
+    /// on `target` that stopped it.
+    pub(super) fn start(
+        config: Config,
+        tls: Tls,
+        target: &str,
+    ) -> Result<(Self, ServerInfo, Canceller)> {
         let (ready_sender, ready) = mpsc::sync_channel(1);
         let (commands, command_receiver) = mpsc::channel();
         let thread_target = target.to_string();
@@ -109,7 +259,7 @@ impl Worker {
             thread: Some(thread),
         };
         match outcome {
-            Ok(Ok(info)) => Ok((worker, info)),
+            Ok(Ok((info, canceller))) => Ok((worker, info, canceller)),
             Ok(Err(error)) => Err(error),
             Err(_) => Err(Error::Connection {
                 target: target.to_string(),
@@ -215,9 +365,13 @@ fn connection_error(target: &str, cause: tokio_postgres::Error) -> Error {
 /// Maps a driver error while running a query to the core error.
 ///
 /// The server's refusal to write in a read-only transaction (SQLSTATE 25006) is
-/// [`Error::ReadOnly`] carrying the SQLSTATE and the server's message; anything
-/// else is [`Error::Query`].
+/// [`Error::ReadOnly`] carrying the SQLSTATE and the server's message, a
+/// statement a cancel request interrupted (SQLSTATE 57014, `query_canceled`) is
+/// [`Error::Cancelled`], and anything else is [`Error::Query`].
 pub(super) fn query_error(cause: tokio_postgres::Error) -> Error {
+    if is_cancelled(&cause) {
+        return Error::Cancelled;
+    }
     if let Some(db) = cause.as_db_error()
         && *db.code() == SqlState::READ_ONLY_SQL_TRANSACTION
     {
@@ -233,12 +387,18 @@ pub(super) fn query_error(cause: tokio_postgres::Error) -> Error {
     }
 }
 
+/// Whether `cause` is the server's report that a cancel request interrupted
+/// the statement.
+fn is_cancelled(cause: &tokio_postgres::Error) -> bool {
+    cause.code() == Some(&SqlState::QUERY_CANCELED)
+}
+
 /// The body of the worker thread.
 fn run(
     config: &Config,
     tls: Tls,
     target: &str,
-    ready: &SyncSender<Result<ServerInfo>>,
+    ready: &SyncSender<Result<(ServerInfo, Canceller)>>,
     commands: &Receiver<Command>,
 ) {
     let runtime = match tokio::runtime::Builder::new_current_thread()
@@ -256,7 +416,7 @@ fn run(
             return;
         }
     };
-    let (mut client, connection) = match runtime.block_on(open(config, &tls, target)) {
+    let (mut client, connection, canceller) = match runtime.block_on(open(config, &tls, target)) {
         Ok(opened) => opened,
         Err(error) => {
             drop(ready.send(Err(error)));
@@ -264,7 +424,9 @@ fn run(
         }
     };
 
-    let info = runtime.block_on(session_info(&client, target));
+    let info = runtime
+        .block_on(session_info(&client, target))
+        .map(|info| (info, canceller));
     let ready_to_serve = info.is_ok();
     if ready.send(info).is_ok() && ready_to_serve {
         while let Ok(command) = commands.recv() {
@@ -277,6 +439,12 @@ fn run(
                 Command::Discover { source, reply } => {
                     let metadata =
                         runtime.block_on(discover::discover(&mut client, &source, target));
+                    if metadata.is_err() {
+                        // A cancel request may have interrupted the rollback of
+                        // the discovery transaction; outside a transaction this
+                        // is only a warning.
+                        drop(roll_back(&runtime, &mut client));
+                    }
                     drop(reply.send(metadata));
                 }
             }
@@ -288,14 +456,19 @@ fn run(
     drop(runtime.block_on(connection));
 }
 
-/// Connects to each address the host resolves to in turn, and spawns the task
-/// that drives the first connection that opens.
+/// Connects to each address the host resolves to in turn, spawns the task that
+/// drives the first connection that opens, and returns its client and the means
+/// to cancel its queries.
 ///
 /// The driver would report only the last address's failure, so a refused
 /// certificate or password on one address could hide behind a refused TCP
 /// connection on another; when every address fails, the error names each
 /// address with its failure, and its source is the first failure.
-async fn open(config: &Config, tls: &Tls, target: &str) -> Result<(Client, TaskHandle<()>)> {
+async fn open(
+    config: &Config,
+    tls: &Tls,
+    target: &str,
+) -> Result<(Client, TaskHandle<()>, Canceller)> {
     let failure = |message: String, source: Option<BoxError>| Error::Connection {
         target: target.to_string(),
         message,
@@ -343,7 +516,15 @@ async fn open(config: &Config, tls: &Tls, target: &str) -> Result<(Client, TaskH
             }
         };
         match opened {
-            Ok(opened) => return Ok(opened),
+            Ok((client, connection)) => {
+                let canceller = Canceller {
+                    token: client.cancel_token(),
+                    tls: tls.clone(),
+                    address: SocketAddr::new(*address, port),
+                    host: host.to_string(),
+                };
+                return Ok((client, connection, canceller));
+            }
             Err(cause) => failures.push((SocketAddr::new(*address, port), cause)),
         }
     }
@@ -430,7 +611,10 @@ fn run_query(
         }
     };
     let outcome = send_rows(runtime, &transaction, sql, max_rows, events);
-    let rollback = runtime.block_on(transaction.rollback());
+    let rollback = match runtime.block_on(transaction.rollback()) {
+        Err(cause) if is_cancelled(&cause) => roll_back(runtime, client),
+        rollback => rollback,
+    };
     let last = match (outcome, rollback) {
         (Ok(()), Ok(())) => Event::Done,
         (Ok(()), Err(cause)) => Event::Failed(query_error(cause)),
@@ -439,6 +623,26 @@ fn run_query(
         (Err(None), _) => return,
     };
     drop(events.send(last));
+}
+
+/// Ends the transaction of the session with `ROLLBACK`, again as long as a
+/// cancel request interrupts it, up to [`ROLLBACK_ATTEMPTS`] times.
+///
+/// A cancel request that arrives as a query ends can land on the rollback that
+/// follows it, which leaves the transaction open in its failed state, where the
+/// server refuses every later statement until it is rolled back.
+/// Outside a transaction, `ROLLBACK` is only a warning.
+fn roll_back(
+    runtime: &Runtime,
+    client: &mut Client,
+) -> std::result::Result<(), tokio_postgres::Error> {
+    let mut attempt = 1;
+    loop {
+        match runtime.block_on(client.batch_execute("ROLLBACK")) {
+            Err(cause) if is_cancelled(&cause) && attempt < ROLLBACK_ATTEMPTS => attempt += 1,
+            outcome => return outcome,
+        }
+    }
 }
 
 /// Prepares, fetches and sends the rows of `sql` batch by batch.

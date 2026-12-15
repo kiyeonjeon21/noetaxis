@@ -326,12 +326,50 @@
 //! A thread that is gone is reported as [`Error::Query`] (or
 //! [`Error::Connection`] while connecting), never a panic.
 //!
+//! # Cancellation
+//!
+//! [`Connection::cancel_handle`] returns a [`CancelHandle`] that may be cloned
+//! and used from any thread, also while the connection is busy on another.
+//! [`CancelHandle::cancel`] sends PostgreSQL's cancel request: it opens a new
+//! connection to the address the session connected to, with the session's TLS
+//! mode and certificate checks (`sslmode=disable` sends it in plain text,
+//! `require` and `verify-full` over TLS), and sends the cancel token the server
+//! gave the session (its process id and secret key, never the password).
+//! It does so on a short-lived thread with its own runtime, never through the
+//! connection's worker thread, which is busy with the query to cancel, and
+//! returns only once the server closed that connection, as libpq's `PQcancel`
+//! waits, so the server has handled the request by then; a request that cannot
+//! connect or takes longer than 10 seconds is given up.
+//! Its outcome is not reported: the server never says whether a request had an
+//! effect.
+//!
+//! The statement the request interrupts fails with SQLSTATE 57014
+//! (`query_canceled`), which is [`Error::Cancelled`]: from
+//! [`Connection::execute`] while the first batch is fetched, or as the last item
+//! of the stream while a later batch is.
+//! The query's transaction is rolled back as after any other error, and the
+//! connection stays usable.
+//! [`Connection::discover`] interrupted the same way fails with
+//! [`Error::Metadata`] carrying SQLSTATE 57014.
+//!
+//! Cancellation races with the work it targets, as in PostgreSQL itself:
+//!
+//! - A request that arrives after the query finished has no effect on it.
+//! - A request sent while the session runs nothing is ignored by the server, and
+//!   because `cancel` waits for the server to close the request's connection, it
+//!   does not interrupt the session's next query (the test
+//!   `idle_cancels_do_not_reach_the_next_query` sends hundreds in a row; without
+//!   the wait, about one in fifty interrupted the next query).
+//! - A request that arrives as a query ends can interrupt the rollback that ends
+//!   its transaction, which would leave the transaction open in its failed state;
+//!   the worker then rolls back again, up to three more times, so the next query
+//!   starts afresh.
+//!   A query whose rows were all delivered still ends normally.
+//!
 //! # Capabilities
 //!
-//! Metadata discovery, query execution and result streaming are reported
-//! supported.
-//! Cancellation is not implemented yet: [`Connection::cancel_handle`] returns
-//! [`Error::Unsupported`].
+//! Metadata discovery, query execution, result streaming and cancellation are
+//! reported supported.
 //! Writes are unsupported by design, and a connection exposes one database, so
 //! multiple catalogs are unsupported.
 
@@ -354,7 +392,7 @@ mod url;
 mod worker;
 
 use url::{Settings, SslMode};
-use worker::Worker;
+use worker::{Canceller, Worker};
 
 /// The startup options of every session; see the module documentation.
 const SESSION_OPTIONS: &str =
@@ -371,6 +409,7 @@ fn postgres_capabilities() -> Capabilities {
         Capability::MetadataDiscovery,
         Capability::QueryExecution,
         Capability::ResultStreaming,
+        Capability::Cancellation,
     ])
 }
 
@@ -517,9 +556,10 @@ impl Connector for PostgresConnector {
             self.settings.ssl_root_cert.as_deref(),
             &target,
         )?;
-        let (worker, server) = Worker::start(self.driver_config(), tls, &target)?;
+        let (worker, server, canceller) = Worker::start(self.driver_config(), tls, &target)?;
         Ok(PostgresConnection {
             worker,
+            canceller,
             source: SourceId::new(self.config.name()),
             target,
             server_version: server.version,
@@ -531,6 +571,7 @@ impl Connector for PostgresConnector {
 /// An open, read-only session on a PostgreSQL server, driven by its own thread.
 pub struct PostgresConnection {
     worker: Worker,
+    canceller: Canceller,
     source: SourceId,
     target: String,
     server_version: String,
@@ -582,12 +623,16 @@ impl Connection for PostgresConnection {
         Ok(Box::new(stream))
     }
 
-    /// Cancellation is not implemented yet: always [`Error::Unsupported`].
+    /// A handle whose [`cancel`](CancelHandle::cancel) sends the server a cancel
+    /// request for the statement the session is running, on a new connection
+    /// with the session's TLS mode, and returns once the server closed that
+    /// connection.
+    ///
+    /// The interrupted query fails with [`Error::Cancelled`] and the connection
+    /// stays usable; see the module documentation for the races.
     fn cancel_handle(&self) -> Result<CancelHandle> {
-        Err(Error::unsupported(
-            Capability::Cancellation,
-            PostgresConnector::NAME,
-        ))
+        let canceller = self.canceller.clone();
+        Ok(CancelHandle::new(move || canceller.cancel()))
     }
 
     /// The server's `server_version`, such as `18.1`, read when the connection
