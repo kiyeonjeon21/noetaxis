@@ -68,8 +68,7 @@ impl<'conn> DuckDbStream<'conn> {
             }
             // The chunk's struct fields are the result columns; rebuilding the batch
             // on the stream's schema gives every batch exactly that schema.
-            let columns = RecordBatch::from(&chunk).columns().to_vec();
-            return RecordBatch::try_new(self.schema.clone(), columns)
+            return RecordBatch::try_new(self.schema.clone(), chunk.columns().to_vec())
                 .map(Some)
                 .map_err(|error| Error::Query {
                     message: format!("cannot build a record batch: {error}"),
