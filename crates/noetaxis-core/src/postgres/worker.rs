@@ -29,7 +29,8 @@ use crate::metadata::SourceMetadata;
 const SESSION_QUERY: &str = "SELECT current_setting('server_version'), \
      current_setting('server_version_num'), \
      current_setting('default_transaction_read_only'), \
-     current_setting('standard_conforming_strings')";
+     current_setting('standard_conforming_strings'), \
+     current_setting('TimeZone')";
 
 /// What the server reported about itself when the connection opened.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -119,7 +120,7 @@ impl Worker {
     }
 
     /// Runs `sql`, which passed the client-side check, and returns its stream once
-    /// the first batch was fetched.
+    /// the first batch was fetched and converted.
     ///
     /// Anything that fails up to and including the first batch is returned here.
     pub(super) fn query(&self, sql: &str, max_rows: usize) -> Result<PostgresStream> {
@@ -364,7 +365,7 @@ async fn open(config: &Config, tls: &Tls, target: &str) -> Result<(Client, TaskH
 }
 
 /// Reads the server version and checks that the session settings the
-/// read-only layers rely on are in effect.
+/// read-only layers and the result mapping rely on are in effect.
 async fn session_info(client: &Client, target: &str) -> Result<ServerInfo> {
     let failure = |message: String| Error::Connection {
         target: target.to_string(),
@@ -383,15 +384,26 @@ async fn session_info(client: &Client, target: &str) -> Result<ServerInfo> {
     let version_num = setting(1)?.parse::<u32>().map_err(|_| {
         failure("the server reported a server_version_num that is not a number".into())
     })?;
-    for (index, name) in [
-        (2, "default_transaction_read_only"),
-        (3, "standard_conforming_strings"),
+    for (index, name, expected, purpose) in [
+        (
+            2,
+            "default_transaction_read_only",
+            "on",
+            "the read-only checks",
+        ),
+        (
+            3,
+            "standard_conforming_strings",
+            "on",
+            "the read-only checks",
+        ),
+        (4, "TimeZone", "UTC", "the timestamp results"),
     ] {
-        if setting(index)? != "on" {
+        if setting(index)? != expected {
             return Err(failure(format!(
-                "the server did not apply {name}=on from the startup options, which the \
-                 read-only checks rely on; connect to the server directly rather than \
-                 through a proxy that drops startup options"
+                "the server did not apply {name}={expected} from the startup options, which \
+                 {purpose} rely on; connect to the server directly rather than through a \
+                 proxy that drops startup options"
             )));
         }
     }
@@ -452,19 +464,27 @@ fn send_rows(
     let mut rows = runtime
         .block_on(transaction.query_portal(&portal, limit))
         .map_err(failed)?;
+    // The first batch is converted before the start is reported, so a value of
+    // it that cannot be converted fails `execute` itself.
+    let mut batch = if rows.is_empty() {
+        None
+    } else {
+        Some(stream::batch(&schema, &columns, &rows).map_err(Some)?)
+    };
     events
         .send(Event::Started(schema.clone()))
         .map_err(|_| None)?;
-    while !rows.is_empty() {
-        let last = rows.len() < max_rows;
-        let batch = stream::batch(&schema, &columns, &rows).map_err(Some)?;
-        events.send(Event::Batch(batch)).map_err(|_| None)?;
-        if last {
+    while let Some(ready) = batch.take() {
+        events.send(Event::Batch(ready)).map_err(|_| None)?;
+        if rows.len() < max_rows {
             break;
         }
         rows = runtime
             .block_on(transaction.query_portal(&portal, limit))
             .map_err(failed)?;
+        if !rows.is_empty() {
+            batch = Some(stream::batch(&schema, &columns, &rows).map_err(Some)?);
+        }
     }
     Ok(())
 }

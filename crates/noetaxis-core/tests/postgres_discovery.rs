@@ -93,25 +93,65 @@ fn expected() -> SourceMetadata {
         schemas: vec![
             SchemaMetadata {
                 id: schema_id("analytics"),
-                tables: vec![table(
-                    "analytics",
-                    "events",
-                    vec![
-                        column(0, "id", "integer", false),
-                        column(1, "customer_id", "integer", true),
-                        column(2, "kind", "text", false),
-                        column(3, "payload", "text", true),
-                    ],
-                    vec![
-                        primary_key("events_pkey", &["id"]),
-                        foreign_key(
-                            "events_customer_id_fkey",
-                            &["customer_id"],
-                            ("shop", "customers"),
-                            &["id"],
-                        ),
-                    ],
-                )],
+                tables: vec![
+                    table(
+                        "analytics",
+                        "events",
+                        vec![
+                            column(0, "id", "integer", false),
+                            column(1, "customer_id", "integer", true),
+                            column(2, "kind", "text", false),
+                            column(3, "payload", "text", true),
+                        ],
+                        vec![
+                            primary_key("events_pkey", &["id"]),
+                            foreign_key(
+                                "events_customer_id_fkey",
+                                &["customer_id"],
+                                ("shop", "customers"),
+                                &["id"],
+                            ),
+                        ],
+                    ),
+                    table(
+                        "analytics",
+                        "type_samples",
+                        [
+                            ("id", "integer"),
+                            ("flag", "boolean"),
+                            ("small", "smallint"),
+                            ("medium", "integer"),
+                            ("large", "bigint"),
+                            ("ratio", "real"),
+                            ("measure", "double precision"),
+                            ("price", "numeric(10,2)"),
+                            ("amount", "numeric"),
+                            ("wide", "numeric(50,10)"),
+                            ("label", "text"),
+                            ("code", "character varying(8)"),
+                            ("fixed", "character(4)"),
+                            ("payload", "bytea"),
+                            ("day", "date"),
+                            ("clock", "time without time zone"),
+                            ("moment", "timestamp without time zone"),
+                            ("instant", "timestamp with time zone"),
+                            ("span", "interval"),
+                            ("token", "uuid"),
+                            ("doc", "json"),
+                            ("docb", "jsonb"),
+                            ("status", "shop.order_status"),
+                            ("counts", "integer[]"),
+                            ("tags", "text[]"),
+                        ]
+                        .into_iter()
+                        .enumerate()
+                        .map(|(ordinal, (name, declared_type))| {
+                            column(ordinal, name, declared_type, name != "id")
+                        })
+                        .collect(),
+                        vec![primary_key("type_samples_pkey", &["id"])],
+                    ),
+                ],
             },
             SchemaMetadata {
                 id: schema_id("public"),

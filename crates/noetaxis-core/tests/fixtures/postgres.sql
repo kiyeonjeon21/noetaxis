@@ -11,6 +11,7 @@ DROP SCHEMA IF EXISTS analytics CASCADE;
 
 -- A login role with only USAGE and SELECT grants.
 -- Its password holds URL-special characters: at sign, slash, colon, percent sign and space.
+-- Its default time zone is not UTC, so the tests show that the connector's session option wins.
 DO $role$
 BEGIN
   IF EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'noetaxis_reader') THEN
@@ -20,6 +21,7 @@ BEGIN
     CREATE ROLE noetaxis_reader LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE
       PASSWORD 'reader@noetaxis/pw:42% safe';
   END IF;
+  ALTER ROLE noetaxis_reader SET TimeZone = 'Asia/Seoul';
 END
 $role$;
 
@@ -134,6 +136,61 @@ SELECT
   (ARRAY['view', 'click', 'purchase'])[g % 3 + 1],
   CASE WHEN g % 7 = 0 THEN NULL ELSE 'event ' || g END
 FROM generate_series(1, 2500) AS g;
+
+-- An enum and a domain, for the type tests.
+CREATE TYPE shop.order_status AS ENUM ('pending', 'shipped', 'cancelled');
+CREATE DOMAIN shop.positive_price AS numeric(10,2) CHECK (VALUE > 0);
+
+-- One column per PostgreSQL type the connector maps, for the type tests.
+-- Row 1 holds ordinary values, row 2 only NULLs, row 3 edge values and NaN,
+-- rows 4 and 5 the infinities of the floating-point and numeric columns.
+CREATE TABLE analytics.type_samples (
+  id integer NOT NULL,
+  flag boolean,
+  small smallint,
+  medium integer,
+  large bigint,
+  ratio real,
+  measure double precision,
+  price numeric(10,2),
+  amount numeric,
+  wide numeric(50,10),
+  label text,
+  code varchar(8),
+  fixed char(4),
+  payload bytea,
+  day date,
+  clock time,
+  moment timestamp,
+  instant timestamptz,
+  span interval,
+  token uuid,
+  doc json,
+  docb jsonb,
+  status shop.order_status,
+  counts integer[],
+  tags text[],
+  CONSTRAINT type_samples_pkey PRIMARY KEY (id)
+);
+
+INSERT INTO analytics.type_samples VALUES
+  (1, true, -32768, 2147483647, -9223372036854775808, 1.5, -2.25, 49.90, 123.4500,
+   1234567890123456789012345678901234567890.0123456789,
+   'café', 'AB-12', 'xy', '\x00ff10', '2026-03-01', '13:45:30.123456',
+   '2026-03-01 09:30:00.123456', '2026-03-01 09:30:00.123456+09',
+   '1 year 2 mons 3 days 04:05:06.789', 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11',
+   '{"b": 1,  "a": [true, null]}', '{"b": 1,  "a": [true, null]}', 'shipped',
+   '{1,NULL,3}', '{"a",NULL,"c d"}'),
+  (2, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
+   NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL),
+  (3, false, 0, -1, 0, 'NaN', 'NaN', -0.05, 'NaN', -0.0000000001, '', '', '', '',
+   '1970-01-01', '00:00:00', '1970-01-01 00:00:00', '1999-12-31 23:59:59.999999+00',
+   '-1 days -00:00:00.000001', '00000000-0000-0000-0000-000000000000', 'null', '[]',
+   'pending', '{}', '{NULL}'),
+  (4, NULL, NULL, NULL, NULL, 'Infinity', 'Infinity', NULL, 'Infinity', NULL, NULL, NULL,
+   NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL),
+  (5, NULL, NULL, NULL, NULL, '-Infinity', '-Infinity', NULL, '-Infinity', NULL, NULL,
+   NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL);
 
 GRANT USAGE ON SCHEMA shop, analytics TO noetaxis_reader;
 GRANT SELECT ON ALL TABLES IN SCHEMA shop, analytics TO noetaxis_reader;

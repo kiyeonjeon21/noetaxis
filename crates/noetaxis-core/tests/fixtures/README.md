@@ -117,6 +117,7 @@ Tests never write this file, and they never write the fixture data: every query 
 | `shop.audit_log` | table | 2 | `message` text NOT NULL | none |
 | `shop.customer_orders` | view | 4 | `customer_id` integer NULL, `customer_name` text NULL, `order_id` bigint NULL, `status` text NULL | none |
 | `analytics.events` | table | 2500 | `id` integer NOT NULL, `customer_id` integer NULL, `kind` text NOT NULL, `payload` text NULL | `events_pkey` primary key (`id`), `events_customer_id_fkey` foreign key (`customer_id`) to `shop.customers` (`id`) |
+| `analytics.type_samples` | table | 5 | `id` integer NOT NULL, `flag` boolean NULL, `small` smallint NULL, `medium` integer NULL, `large` bigint NULL, `ratio` real NULL, `measure` double precision NULL, `price` numeric(10,2) NULL, `amount` numeric NULL, `wide` numeric(50,10) NULL, `label` text NULL, `code` character varying(8) NULL, `fixed` character(4) NULL, `payload` bytea NULL, `day` date NULL, `clock` time without time zone NULL, `moment` timestamp without time zone NULL, `instant` timestamp with time zone NULL, `span` interval NULL, `token` uuid NULL, `doc` json NULL, `docb` jsonb NULL, `status` shop.order_status NULL, `counts` integer[] NULL, `tags` text[] NULL | `type_samples_pkey` primary key (`id`) |
 
 The types are the canonical names PostgreSQL's `format_type` returns, which is how the server stores them.
 PostgreSQL 18 also records each `NOT NULL` as a constraint of type `n` in `pg_constraint`, named such as `customers_id_not_null`; the table lists only primary, foreign and unique constraints.
@@ -124,6 +125,13 @@ PostgreSQL 18 also records each `NOT NULL` as a constraint of type `n` in `pg_co
 The NULL values are the `city` of customer 2 (Bob), the `description` of product 2, the `note` of orders 1002 and 1003, the `customer_id` of every fifth event and the `payload` of every seventh event.
 `shop."OrderItems"` and its column `"unitPrice"` are quoted mixed-case identifiers, so discovery must return them with that exact case.
 `analytics.events` holds more rows than a small batch bound, for the batch size tests.
+`analytics.type_samples` has one column per PostgreSQL type the connector maps, for the type tests.
+Its row 1 holds ordinary values, including a text with a non-ASCII character, arrays with a NULL element and a numeric with more than 38 significant digits.
+Row 2 is NULL in every column but `id`.
+Row 3 holds edge values: NaN in `ratio`, `measure` and `amount`, empty texts, an empty `bytea`, the Unix epoch, an empty array and an array holding only NULL.
+Rows 4 and 5 hold `Infinity` and `-Infinity` in `ratio`, `measure` and `amount`, and NULL in every other column but `id`.
+Its column `status` has the enum type `shop.order_status`, with the labels `pending`, `shipped` and `cancelled`; an enum is a type, not a relation, so discovery does not list it.
+The domain `shop.positive_price` over `numeric(10,2)` is not used by any table; the type tests cast to it.
 
 Two objects exist for the server-side read-only tests and are not relations.
 `shop.ticket_numbers` is a sequence, so `nextval('shop.ticket_numbers')` writes.
@@ -133,5 +141,6 @@ In a read-only transaction both fail with SQLSTATE 25006.
 The script also creates or updates the login role `noetaxis_reader`, guarded in a `DO` block because roles belong to the whole server.
 Its password is `reader@noetaxis/pw:42% safe`, a test-only value that holds an at sign, a slash, a colon, a percent sign and a space, so a URL must percent-encode it as `reader%40noetaxis%2Fpw%3A42%25%20safe`.
 It has only `USAGE` on the schemas `shop` and `analytics` and `SELECT` on their tables and view.
+Its default `TimeZone` is `Asia/Seoul` (`ALTER ROLE ... SET`), so the time zone tests show that the connector's own session time zone, UTC, wins over a role default.
 
 To change the fixture, edit `postgres.sql` and the table above, and update the expected values in the PostgreSQL tests; the next test run reloads it because its content changed.

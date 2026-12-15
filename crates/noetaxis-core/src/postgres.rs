@@ -139,7 +139,8 @@
 //!    SQL without any statement is [`Error::Query`].
 //! 2. **The server-side layer.**
 //!    Every session starts with the options
-//!    `-c default_transaction_read_only=on -c standard_conforming_strings=on`,
+//!    `-c default_transaction_read_only=on -c standard_conforming_strings=on`
+//!    (and `-c TimeZone=UTC`, see [the session time zone](#the-session-time-zone)),
 //!    and [`Connector::connect`] fails with [`Error::Connection`] when the server
 //!    does not report both as `on` (a proxy that drops startup options would
 //!    otherwise leave the session writable).
@@ -186,29 +187,91 @@
 //! Rows are fetched through a portal of the prepared statement, at most
 //! [`QueryOptions::max_batch_rows`] rows per round trip, and each fetch becomes
 //! one record batch.
-//! [`Connection::execute`] returns once the first batch was fetched, so anything
-//! that fails up to then, including the server's read-only refusal, is returned
-//! by `execute`; a failure in a later batch is the last item of the stream.
+//! [`Connection::execute`] returns once the first batch was fetched and
+//! converted, so anything that fails up to then, including the server's
+//! read-only refusal and a value of the first batch without an exact Arrow
+//! value, is returned by `execute`; a failure in a later batch is the last item
+//! of the stream, and the connection stays usable after it.
 //! The worker fetches the next batch only after the stream handed out the
 //! previous one, so at most one batch waits besides the one being read.
 //! An empty result yields the schema and no batch.
 //!
 //! Field names are the server's result column names verbatim, and every field
 //! is nullable, with SQL NULL as an Arrow null.
-//! The type of each result column is fixed by the prepared statement before any
-//! row is fetched:
+//! The type of each result column is fixed by the prepared statement, from the
+//! column's PostgreSQL type and type modifier, before any row is fetched.
+//! Values arrive in PostgreSQL's binary format and are converted exactly or
+//! refused, never rounded, truncated or shifted.
+//! Where the Arrow type does not tell the PostgreSQL type, the field metadata
+//! holds it under the key `noetaxis.postgres.type`
+//! ([`POSTGRES_TYPE_METADATA_KEY`]).
 //!
-//! | PostgreSQL type | Arrow type |
-//! | --- | --- |
-//! | `boolean` | `Boolean` |
-//! | `smallint` (`int2`) | `Int16` |
-//! | `integer` (`int4`) | `Int32` |
-//! | `bigint` (`int8`) | `Int64` |
-//! | `text`, `character varying`, `character`, `name` | `Utf8` |
+//! | PostgreSQL type | Arrow type | Field metadata | Refused values |
+//! | --- | --- | --- | --- |
+//! | `boolean` | `Boolean` | none | none |
+//! | `smallint` (`int2`) | `Int16` | none | none |
+//! | `integer` (`int4`) | `Int32` | none | none |
+//! | `bigint` (`int8`) | `Int64` | none | none |
+//! | `real` (`float4`) | `Float32`; `NaN`, `Infinity` and `-Infinity` are the IEEE 754 values | none | none |
+//! | `double precision` (`float8`) | `Float64`; `NaN`, `Infinity` and `-Infinity` are the IEEE 754 values | none | none |
+//! | `numeric(p, s)` with 1 <= p <= 38 and 0 <= s <= p | `Decimal128(p, s)` | none | `NaN` |
+//! | `numeric` without a type modifier, or with p > 38, a negative scale or s > p | `Utf8`: the server's text, with exactly the value's display scale (`12.50`), or `NaN`, `Infinity`, `-Infinity` | `numeric` | none |
+//! | `text`, `character varying`, `character` (`bpchar`, padding kept), `name` | `Utf8` | none | none |
+//! | `bytea` | `Binary` | none | none |
+//! | `date` | `Date32`, days since 1970-01-01 | none | `infinity`, `-infinity` |
+//! | `time` (without time zone) | `Time64(Microsecond)` | none | `24:00:00` |
+//! | `timestamp` (without time zone) | `Timestamp(Microsecond, None)`: the wall clock | none | `infinity`, `-infinity`, values after 294247-01-10 04:00:54.775807 |
+//! | `timestamptz` (`timestamp with time zone`) | `Timestamp(Microsecond, Some("UTC"))`: the instant | none | `infinity`, `-infinity`, values after 294247-01-10 04:00:54.775807 UTC |
+//! | `interval` | `Interval(MonthDayNano)`: the months, the days, and the microseconds times 1000 | none | `infinity`, `-infinity`, a time part beyond about 2562047 hours either way, whose nanoseconds overflow 64 bits |
+//! | `uuid` | `Utf8`, lowercase and hyphenated | `uuid` | none |
+//! | `json` | `Utf8`, the text as stored | `json` | none |
+//! | `jsonb` | `Utf8`, the server's normalized text | `jsonb` | none |
+//! | an enum type | `Utf8`, the label | the type's name, such as `order_status` | none |
+//! | a one-dimensional array of a type above, such as `integer[]` | `List` of a nullable field named `item` with the element's Arrow type and metadata; a NULL array is a null list, a NULL element a null item | none on the list field | more than one dimension, a lower bound other than 1, and any element its type refuses |
+//!
+//! The timestamps after year 294247 are those whose microseconds since
+//! 1970-01-01 do not fit in 64 bits, though PostgreSQL holds them.
+//!
+//! A refused value is [`Error::Conversion`] whose `column` is the result
+//! column's name and whose message names the PostgreSQL type, the Arrow type,
+//! why the value has no exact Arrow value, and the cast that reads the column as
+//! text, `CAST(<column> AS text)`.
+//! The column name in the cast is written as is when it is a plain lowercase
+//! identifier and in double quotes otherwise, such as `CAST("unitPrice" AS text)`;
+//! the cast applies to the column's expression in the query, or around the
+//! query, such as `SELECT CAST(day AS text) FROM (<query>) AS q`.
+//!
+//! A column of a domain type is read as the domain's base type, with the type
+//! modifier of the domain's definition: a domain over `numeric(10,2)` is
+//! `Decimal128(10, 2)`.
+//! The domain's name is not reported.
 //!
 //! A result column of any other type is [`Error::Conversion`] naming the column
-//! and its PostgreSQL type, returned by `execute` before any row is fetched;
-//! casting it in the query, such as `CAST(price AS text)`, reads it.
+//! and its PostgreSQL type, returned by `execute` before any row is fetched,
+//! with the same advice to cast the column to text.
+//! This covers, among others, `timetz`, `money`, the geometric types, `inet`,
+//! `cidr` and the other network types, `xml`, bit strings, ranges and
+//! multiranges, composite types and records, `oid` and the other system types,
+//! and arrays of any of them, whose message names the array type and its element
+//! type, such as `` `_point` (an array of `point`) ``.
+//!
+//! ## The session time zone
+//!
+//! Every session starts with the option `-c TimeZone=UTC`, and
+//! [`Connector::connect`] fails with [`Error::Connection`] when the server does
+//! not then report `TimeZone` as `UTC`.
+//! A startup option takes precedence over a default of the role or the database
+//! (`ALTER ROLE ... SET TimeZone`, `ALTER DATABASE ... SET TimeZone`), so the
+//! session is in UTC whatever those defaults are.
+//! The zone changes no Arrow value: a `timestamptz` is the instant and a
+//! `timestamp` the wall clock, as the server sends them.
+//! It fixes what depends on the session zone on the server: the text of a
+//! `timestamptz` cast to text (such as the cast a refusal advises), and the
+//! instant of a `timestamp` or a text without an offset converted to
+//! `timestamptz` in the query.
+//! A query that changes the zone with `set_config('TimeZone', ..., true)`
+//! changes it for itself only; the rollback that ends its transaction restores
+//! UTC.
 //!
 //! # Discovery
 //!
@@ -282,6 +345,7 @@ use crate::ident::SourceId;
 use crate::metadata::SourceMetadata;
 use crate::stream::{QueryOptions, RecordBatchStream};
 
+mod decode;
 mod discover;
 mod readonly;
 mod stream;
@@ -294,7 +358,12 @@ use worker::Worker;
 
 /// The startup options of every session; see the module documentation.
 const SESSION_OPTIONS: &str =
-    "-c default_transaction_read_only=on -c standard_conforming_strings=on";
+    "-c default_transaction_read_only=on -c standard_conforming_strings=on -c TimeZone=UTC";
+
+/// The field metadata key naming the PostgreSQL type of a result column whose
+/// Arrow type does not tell it, such as `uuid` for a `Utf8` field; see the
+/// module documentation.
+pub const POSTGRES_TYPE_METADATA_KEY: &str = "noetaxis.postgres.type";
 
 /// What every PostgreSQL connector and connection reports.
 fn postgres_capabilities() -> Capabilities {
