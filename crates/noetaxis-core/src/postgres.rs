@@ -192,8 +192,41 @@
 //!
 //! # Discovery
 //!
-//! Metadata discovery is not implemented yet in this build:
-//! [`Connection::discover`] returns [`Error::Metadata`].
+//! [`Connection::discover`] reads `pg_catalog` of the connection's database on
+//! the worker thread, in its own read-only, repeatable-read transaction (so all
+//! of it comes from one snapshot), which is always rolled back.
+//!
+//! - **Schemas**: every schema but the system ones, including an empty schema
+//!   such as `public`.
+//!   `information_schema` and every schema whose name starts with `pg_` are left
+//!   out, which covers `pg_catalog`, `pg_toast` and the temporary schemas.
+//! - **Tables**: ordinary tables, partitioned tables (and their partitions),
+//!   views and materialized views; sequences, indexes, composite types and
+//!   foreign tables are not listed.
+//!   The catalog lists every relation, whether or not the connection's role may
+//!   read it.
+//! - **Columns**: in `attnum` order, leaving out system columns and dropped
+//!   columns, with a zero-based ordinal over the columns that remain.
+//!   The declared type is `format_type(atttypid, atttypmod)`, PostgreSQL's
+//!   canonical text for the type, not the text the table was created with:
+//!   `varchar(40)` reads `character varying(40)` and `int4` reads `integer`.
+//!   A column is nullable unless it is `NOT NULL` (`attnotnull`); a view's
+//!   columns are always nullable.
+//! - **Constraints**: from `pg_constraint`, primary keys, unique constraints and
+//!   foreign keys, each with its name and its columns in key order; a foreign
+//!   key names the referenced table with its schema, and its referenced columns
+//!   are paired by position with its columns.
+//!   Check, exclusion and not-null constraints, and unique indexes that are not
+//!   constraints, are not reported.
+//!
+//! Schemas are sorted by name, tables by name within their schema, and the
+//! constraints of a table come in the order primary key, unique constraints,
+//! foreign keys, each kind sorted by name; every name is compared byte by byte
+//! (`COLLATE "C"`), so the order does not depend on the database's collation.
+//! Identifiers are returned exactly as stored, so a table created as
+//! `"OrderItems"` is `OrderItems` and one created as `Orders` unquoted is
+//! `orders`.
+//! A failure is [`Error::Metadata`] naming `host:port/database`.
 //!
 //! # Threads and async callers
 //!
@@ -229,6 +262,7 @@ use crate::ident::SourceId;
 use crate::metadata::SourceMetadata;
 use crate::stream::{QueryOptions, RecordBatchStream};
 
+mod discover;
 mod readonly;
 mod stream;
 mod tls;
@@ -437,14 +471,10 @@ impl Connection for PostgresConnection {
         postgres_capabilities()
     }
 
-    /// Not implemented yet in this build; see the module documentation.
+    /// Reads the schemas, tables, views, columns and constraints of the
+    /// database; see the module documentation.
     fn discover(&self) -> Result<SourceMetadata> {
-        // Interim: catalog discovery replaces this refusal.
-        Err(Error::Metadata {
-            target: self.target.clone(),
-            message: "metadata discovery of the postgres connector is not implemented yet".into(),
-            source: None,
-        })
+        self.worker.discover(&self.source, &self.target)
     }
 
     /// Runs one read-only statement and streams its rows.

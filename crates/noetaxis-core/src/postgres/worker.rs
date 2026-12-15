@@ -18,9 +18,12 @@ use tokio_postgres::config::Host;
 use tokio_postgres::error::SqlState;
 use tokio_postgres::{Client, Config, NoTls, Transaction};
 
+use super::discover;
 use super::stream::{self, PostgresStream};
 use super::tls::Tls;
 use crate::error::{BoxError, Error, Result};
+use crate::ident::SourceId;
+use crate::metadata::SourceMetadata;
 
 /// The settings every session must report, checked once after connecting.
 const SESSION_QUERY: &str = "SELECT current_setting('server_version'), \
@@ -44,6 +47,11 @@ enum Command {
         sql: String,
         max_rows: usize,
         events: SyncSender<Event>,
+    },
+    /// Read the catalog as the metadata of `source` and send the outcome.
+    Discover {
+        source: SourceId,
+        reply: SyncSender<Result<SourceMetadata>>,
     },
 }
 
@@ -135,6 +143,26 @@ impl Worker {
             Err(_) => Err(stopped()),
         }
     }
+
+    /// Reads the catalog as the metadata of `source`; failures, including a
+    /// worker thread that is gone, are [`Error::Metadata`] naming `target`.
+    pub(super) fn discover(&self, source: &SourceId, target: &str) -> Result<SourceMetadata> {
+        let gone = || Error::Metadata {
+            target: target.to_string(),
+            message: "the connection thread has stopped; open a new connection".into(),
+            source: None,
+        };
+        let (reply, receiver) = mpsc::sync_channel(1);
+        self.commands
+            .as_ref()
+            .ok_or_else(gone)?
+            .send(Command::Discover {
+                source: source.clone(),
+                reply,
+            })
+            .map_err(|_| gone())?;
+        receiver.recv().map_err(|_| gone())?
+    }
 }
 
 impl Drop for Worker {
@@ -160,7 +188,7 @@ pub(super) fn stopped() -> Error {
 ///
 /// Neither the driver nor the server puts a password in an error, and this adds
 /// none.
-fn describe(cause: &tokio_postgres::Error) -> String {
+pub(super) fn describe(cause: &tokio_postgres::Error) -> String {
     if let Some(db) = cause.as_db_error() {
         return format!("{db} (SQLSTATE {})", db.code().code());
     }
@@ -245,6 +273,11 @@ fn run(
                     max_rows,
                     events,
                 } => run_query(&runtime, &mut client, &sql, max_rows, &events),
+                Command::Discover { source, reply } => {
+                    let metadata =
+                        runtime.block_on(discover::discover(&mut client, &source, target));
+                    drop(reply.send(metadata));
+                }
             }
         }
     }
