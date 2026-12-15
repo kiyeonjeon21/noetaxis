@@ -10,7 +10,7 @@ It is the reference implementation and migration oracle for the Rust core, as [A
 Its observable behavior, its artifact formats (including `.datactx/`), its eval inputs and its `querypad` runtime identifiers are frozen, so parity can be measured against it.
 What it does today is recorded in [docs/migration/audit.md](../migration/audit.md) and [docs/migration/datactx-format.md](../migration/datactx-format.md).
 
-The phases table in [ROADMAP.md](../../ROADMAP.md) lists Phase 0 as delivered, Phase 1 as delivered locally (its Rust CI job has not run on GitHub yet) and every later phase as Planned.
+The phases table in [ROADMAP.md](../../ROADMAP.md) lists Phase 0 as delivered, Phase 1 as delivered (its Rust CI job passes on GitHub) and every later phase as Planned.
 This document does not change any of those statuses.
 
 The architecture follows [docs/master-prompt.md](../master-prompt.md) sections 4 (architectural principles), 5 (high-level system architecture) and 23 (repository architecture).

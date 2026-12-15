@@ -62,7 +62,7 @@ Security, verification and an early cross-device prototype are not deferred to t
 | Phase | Goal | Status |
 |---|---|---|
 | 0 | Repository reconnaissance: factual audit, reproduced baseline | Delivered |
-| 1 | Rust foundation: workspace, core types, connector and Arrow interfaces, CLI, CI | Delivered locally; the Rust CI job has not run on GitHub yet |
+| 1 | Rust foundation: workspace, core types, connector and Arrow interfaces, CLI, CI | Delivered; the Rust CI job passes on GitHub (PR #30) |
 | 2 | Connectivity and execution: PostgreSQL, DuckDB and local files, execution routing | Planned |
 | 3 | Data intelligence migration: profiling, relationships, Data Context Graph, `.datactx` migration | Planned |
 | 4 | Persistent daemon and session protocol: workspaces, sessions, events, replay | Planned |
@@ -108,7 +108,7 @@ Each deliverable exists and is covered by a test under `crates/`; [`docs/capabil
   Delivered as `noetaxis schema <PATH>` and `noetaxis query <PATH> <SQL>` (`crates/noetaxis-cli`).
 - CI: `cargo fmt --check`, `cargo clippy -D warnings`, `cargo test`, beside the existing Node job.
   Delivered as the `rust` job in `.github/workflows/ci.yml`, which runs `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and `cargo test --workspace`, then lints and tests `noetaxis-core` with `--no-default-features`.
-  The job exists in the workflow but has not been observed running on GitHub, because nothing from this phase has been pushed yet.
+  The job first ran on GitHub on 2026-12-15, on pull request #30 at commit 2940b98, and passed.
 
 Acceptance: the TypeScript checks still pass unchanged, and the Rust checks pass without suppressed warnings.
 Both are checked locally with the commands in [`AGENTS.md`](AGENTS.md); the Node job is unchanged.
