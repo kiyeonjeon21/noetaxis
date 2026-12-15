@@ -192,10 +192,12 @@ jobs:
   # It needs no PostgreSQL service: the parity check reads local CSV files only.
   parity:
     runs-on: ubuntu-latest
-    # Building the CLI compiles DuckDB from C++ source once, with no cache; see "Build
-    # time" in docs/decisions/0007-embedded-duckdb.md. On the first run on pull request
-    # #31 the build step took 12 min 8 s and the whole job about 13 minutes, so the
-    # limit is set for the DuckDB build, with the same margin as the rust job.
+    # Building the CLI compiles DuckDB from C++ source once, with no cache, and
+    # aws-lc-sys from C, since the CLI also enables the postgres feature; see "Build
+    # time" in docs/decisions/0007-embedded-duckdb.md and
+    # docs/decisions/0009-postgresql-connector.md. On the first run on pull request #31
+    # the build step took 12 min 8 s and the whole job about 13 minutes, so the limit
+    # is set for the DuckDB build, with the same margin as the rust job.
     timeout-minutes: 30
 
     steps:
