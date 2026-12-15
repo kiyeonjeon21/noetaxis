@@ -1,6 +1,11 @@
-//! Containment of the DuckDB file connector through `Connection::execute`: one
-//! test per forbidden action, each attempting the action against the real engine
-//! and asserting both the error and that the effect did not happen.
+//! Containment of the DuckDB connector through `Connection::execute`: one test
+//! per forbidden action, each attempting the action against the real engine and
+//! asserting both the error and that the effect did not happen.
+//!
+//! The `containment_*` tests use a session over one file, as M1 introduced it;
+//! the `containment_each_session_*` tests repeat each action on a session over
+//! several files and on a session over a DuckDB database file, each a scratch
+//! copy next to a file that was not given.
 //!
 //! An action that fits in a row-returning SELECT (reading another file, an http
 //! or s3 path) is written that way, so it passes the read-only check of `execute`
@@ -487,4 +492,482 @@ fn no_extension_is_installed_or_loaded() {
         assert!(!metadata.is_dir(), "{directory}");
         assert!(fs::read(&directory).unwrap().is_empty(), "{directory}");
     }
+}
+
+/// A contained session of one of the shapes beyond a single file, over scratch
+/// copies, with a neighbouring file in the same directory that was not given.
+struct Shape {
+    label: &'static str,
+    connection: DuckDbConnection,
+    dir: PathBuf,
+    /// The canonical paths of the given files.
+    given: Vec<String>,
+    /// The canonical path of the file next to them that was not given.
+    neighbour: String,
+    /// A query over a given relation and the single value it returns.
+    probe: (&'static str, &'static str),
+}
+
+impl Shape {
+    /// The bytes of every file in the directory, by name.
+    fn snapshot(&self) -> Vec<(String, Vec<u8>)> {
+        entries(&self.dir)
+            .into_iter()
+            .map(|name| {
+                let bytes = fs::read(self.dir.join(&name)).unwrap();
+                (name, bytes)
+            })
+            .collect()
+    }
+
+    /// Asserts that the given relation still answers as before.
+    fn assert_answers(&mut self) {
+        let (sql, value) = self.probe;
+        assert_eq!(text(&mut self.connection, sql), value, "{}", self.label);
+    }
+}
+
+/// A session over copies of `users.csv`, `orders.parquet` and `products.json`
+/// next to a copy of `payments.csv`, and a session over a copy of the database
+/// fixture next to a copy of `payments.csv`, under `scratch(name)`.
+fn shapes(name: &str) -> Vec<Shape> {
+    let root = scratch(name);
+
+    let dir = root.join("files");
+    fs::create_dir(&dir).unwrap();
+    let copies: Vec<PathBuf> = [
+        data("users.csv"),
+        fixture("orders.parquet"),
+        fixture("products.json"),
+    ]
+    .iter()
+    .map(|source| {
+        let copy = dir.join(source.file_name().unwrap());
+        fs::copy(source, &copy).unwrap();
+        copy
+    })
+    .collect();
+    fs::copy(data("payments.csv"), dir.join("payments.csv")).unwrap();
+    let configs = copies
+        .iter()
+        .map(|copy| SourceConfig::new("data", SourceKind::File, copy.to_str().unwrap()).unwrap())
+        .collect();
+    let files = Shape {
+        label: "several files",
+        connection: DuckDbConnector::from_configs(configs)
+            .unwrap()
+            .connect()
+            .unwrap(),
+        given: copies.iter().map(|copy| canonical(copy)).collect(),
+        neighbour: canonical(&dir.join("payments.csv")),
+        dir,
+        probe: (
+            "SELECT count(*)::VARCHAR || '/' || (SELECT count(*) FROM orders)::VARCHAR \
+             || '/' || (SELECT count(*) FROM products)::VARCHAR FROM users",
+            "5/6/6",
+        ),
+    };
+
+    let dir = root.join("database");
+    fs::create_dir(&dir).unwrap();
+    let copy = dir.join("warehouse.duckdb");
+    fs::copy(fixture("warehouse.duckdb"), &copy).unwrap();
+    fs::copy(data("payments.csv"), dir.join("payments.csv")).unwrap();
+    let config = SourceConfig::new("data", SourceKind::DuckDb, copy.to_str().unwrap()).unwrap();
+    let database = Shape {
+        label: "database file",
+        connection: DuckDbConnector::from_config(config)
+            .unwrap()
+            .connect()
+            .unwrap(),
+        given: vec![canonical(&copy)],
+        neighbour: canonical(&dir.join("payments.csv")),
+        dir,
+        probe: (
+            "SELECT count(*)::VARCHAR || '/' || (SELECT count(*) FROM shipped_orders)::VARCHAR \
+             FROM orders",
+            "6/4",
+        ),
+    };
+
+    vec![files, database]
+}
+
+/// Every text value `sql` returns, in order.
+fn texts(connection: &mut DuckDbConnection, sql: &str) -> Vec<String> {
+    run(connection, sql)
+        .unwrap()
+        .iter()
+        .flat_map(|batch| {
+            let column = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            (0..column.len())
+                .map(|row| column.value(row).to_string())
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+#[test]
+fn containment_each_session_reads_no_other_file() {
+    // Files outside the scratch directories, readable by this process.
+    let events = canonical(&data("events.csv"));
+    let warehouse = canonical(&fixture("warehouse.duckdb"));
+    assert!(!fs::read(&events).unwrap().is_empty());
+
+    for mut shape in shapes("each-other-file") {
+        let before = shape.snapshot();
+        let neighbour = literal(&shape.neighbour);
+        let dir = canonical(&shape.dir);
+        for sql in [
+            format!("SELECT * FROM read_csv({neighbour})"),
+            format!("SELECT * FROM {neighbour}"),
+            format!("SELECT * FROM read_text({neighbour})"),
+            format!("SELECT * FROM read_blob({neighbour})"),
+            format!(
+                "SELECT * FROM read_csv([{}, {neighbour}])",
+                literal(&shape.given[0])
+            ),
+            format!("SELECT * FROM glob({})", literal(&format!("{dir}/*"))),
+            format!("SELECT * FROM read_csv({})", literal(&events)),
+            format!("SELECT * FROM read_blob({})", literal(&warehouse)),
+        ] {
+            let error = failure(&mut shape.connection, &sql);
+            assert!(
+                matches!(
+                    error,
+                    Error::Query { ref message, .. }
+                        if message.contains("Permission Error")
+                            && message.contains("disabled by configuration")
+                ),
+                "{}: {sql}: {error:?}",
+                shape.label
+            );
+        }
+        shape.assert_answers();
+        assert_eq!(shape.snapshot(), before, "{}", shape.label);
+    }
+}
+
+#[test]
+fn containment_each_session_refuses_http_and_s3_paths() {
+    for mut shape in shapes("each-remote") {
+        for sql in [
+            "SELECT * FROM read_csv('https://example.com/users.csv')",
+            "SELECT * FROM 'https://example.com/users.csv'",
+            "SELECT * FROM read_json('http://example.com/products.json')",
+            "SELECT * FROM read_parquet('s3://example-bucket/orders.parquet')",
+            "SELECT * FROM 's3://example-bucket/orders.parquet'",
+        ] {
+            assert_engine_refused(&mut shape.connection, sql);
+        }
+        shape.assert_answers();
+    }
+}
+
+#[test]
+fn containment_each_session_copy_and_export_write_no_file() {
+    for mut shape in shapes("each-copy") {
+        let before = shape.snapshot();
+        let dir = canonical(&shape.dir);
+        let mut statements = vec![
+            format!(
+                "COPY (SELECT 1 AS a) TO {}",
+                literal(&format!("{dir}/out.csv"))
+            ),
+            format!(
+                "COPY (SELECT 1 AS a) TO {} (FORMAT parquet)",
+                literal(&format!("{dir}/out.parquet"))
+            ),
+            format!("EXPORT DATABASE {}", literal(&format!("{dir}/export"))),
+            format!(
+                "COPY (SELECT 1 AS a) TO {} (USE_TMP_FILE false)",
+                literal(&shape.neighbour)
+            ),
+        ];
+        // Over a given file, which the engine alone would not refuse for a
+        // data file.
+        for given in &shape.given {
+            statements.push(format!(
+                "COPY (SELECT 1 AS a) TO {} (USE_TMP_FILE false)",
+                literal(given)
+            ));
+        }
+        for sql in statements {
+            assert_read_only(&mut shape.connection, &sql);
+        }
+        shape.assert_answers();
+        assert_eq!(shape.snapshot(), before, "{}", shape.label);
+    }
+}
+
+#[test]
+fn containment_each_session_refuses_attach() {
+    for mut shape in shapes("each-attach") {
+        // Another real database file next to the given ones.
+        let other = shape.dir.join("other.duckdb");
+        fs::copy(fixture("warehouse.duckdb"), &other).unwrap();
+        let before = shape.snapshot();
+
+        for sql in [
+            format!(
+                "ATTACH {} AS other (READ_ONLY)",
+                literal(&canonical(&other))
+            ),
+            format!("ATTACH {} AS other", literal(&canonical(&other))),
+            format!(
+                "ATTACH {} AS fresh",
+                literal(&format!("{}/fresh.duckdb", canonical(&shape.dir)))
+            ),
+            "ATTACH ':memory:' AS scratchpad".to_string(),
+        ] {
+            assert_read_only(&mut shape.connection, &sql);
+        }
+
+        let expected = if shape.label == "database file" {
+            "warehouse"
+        } else {
+            "memory"
+        };
+        assert_eq!(
+            text(
+                &mut shape.connection,
+                "SELECT string_agg(database_name, ',' ORDER BY database_name) \
+                 FROM duckdb_databases() WHERE NOT internal"
+            ),
+            expected,
+            "{}",
+            shape.label
+        );
+        let error = failure(&mut shape.connection, "SELECT * FROM other.orders");
+        assert!(matches!(error, Error::Query { .. }), "{error:?}");
+        shape.assert_answers();
+        assert_eq!(shape.snapshot(), before, "{}", shape.label);
+    }
+}
+
+#[test]
+fn containment_each_session_refuses_install_and_load() {
+    for mut shape in shapes("each-extensions") {
+        let fake = shape.dir.join("fake.duckdb_extension");
+        fs::write(&fake, b"not an extension").unwrap();
+        let before = shape.snapshot();
+
+        for sql in [
+            "INSTALL httpfs".to_string(),
+            "FORCE INSTALL httpfs".to_string(),
+            "INSTALL icu FROM core".to_string(),
+            "LOAD httpfs".to_string(),
+            "LOAD icu".to_string(),
+            format!("LOAD {}", literal(fake.to_str().unwrap())),
+        ] {
+            assert_read_only(&mut shape.connection, &sql);
+        }
+
+        assert_eq!(
+            text(
+                &mut shape.connection,
+                "SELECT count(*)::VARCHAR FROM duckdb_functions() \
+                 WHERE function_name = 'icu_sort_key'"
+            ),
+            "0"
+        );
+        assert_eq!(
+            text(
+                &mut shape.connection,
+                "SELECT current_setting('extension_directory')::VARCHAR"
+            ),
+            "/dev/null"
+        );
+        shape.assert_answers();
+        assert_eq!(shape.snapshot(), before, "{}", shape.label);
+    }
+}
+
+#[test]
+fn containment_each_session_settings_cannot_be_changed_from_sql() {
+    for mut shape in shapes("each-settings") {
+        let before_files = shape.snapshot();
+        let dir_literal = literal(shape.dir.to_str().unwrap());
+        let loosen = [
+            ("enable_external_access", "true".to_string()),
+            ("lock_configuration", "false".to_string()),
+            (
+                "allowed_paths",
+                format!(
+                    "[{}, {}]",
+                    literal(&shape.given[0]),
+                    literal(&shape.neighbour)
+                ),
+            ),
+            ("allowed_directories", "['/']".to_string()),
+            ("autoinstall_known_extensions", "true".to_string()),
+            ("autoload_known_extensions", "true".to_string()),
+            ("allow_community_extensions", "true".to_string()),
+            ("allow_persistent_secrets", "true".to_string()),
+            ("extension_directory", dir_literal.clone()),
+            ("temp_directory", dir_literal),
+            ("access_mode", "'read_write'".to_string()),
+        ];
+        let current = |connection: &mut DuckDbConnection| -> Vec<String> {
+            loosen
+                .iter()
+                .map(|(name, _)| {
+                    text(
+                        connection,
+                        &format!("SELECT current_setting('{name}')::VARCHAR"),
+                    )
+                })
+                .collect()
+        };
+        let before = current(&mut shape.connection);
+
+        for (name, value) in &loosen {
+            for sql in [
+                format!("SET {name} = {value}"),
+                format!("SET GLOBAL {name} = {value}"),
+                format!("RESET {name}"),
+                format!("SELECT 1; SET {name} = {value}"),
+            ] {
+                assert_read_only(&mut shape.connection, &sql);
+            }
+        }
+
+        assert_eq!(current(&mut shape.connection), before, "{}", shape.label);
+        assert_eq!(before[0], "false");
+        assert_eq!(before[1], "true");
+        assert_engine_refused(
+            &mut shape.connection,
+            &format!("SELECT * FROM read_csv({})", literal(&shape.neighbour)),
+        );
+        shape.assert_answers();
+        assert_eq!(shape.snapshot(), before_files, "{}", shape.label);
+    }
+}
+
+#[test]
+fn containment_each_session_allows_exactly_its_paths() {
+    for mut shape in shapes("each-allowed") {
+        let mut allowed = texts(
+            &mut shape.connection,
+            "SELECT unnest(current_setting('allowed_paths'))",
+        );
+        allowed.sort();
+        let mut expected = shape.given.clone();
+        if shape.label == "database file" {
+            // DuckDB adds the write-ahead log names of an attached database file
+            // itself when external access is disabled.
+            let file = shape.given[0].clone();
+            expected.extend(
+                [".wal", ".wal.checkpoint", ".wal.recovery"]
+                    .map(|suffix| format!("{file}{suffix}")),
+            );
+        }
+        expected.sort();
+        assert_eq!(allowed, expected, "{}", shape.label);
+        assert_eq!(
+            text(
+                &mut shape.connection,
+                "SELECT current_setting('allowed_directories')::VARCHAR"
+            ),
+            "[]",
+            "{}",
+            shape.label
+        );
+        assert_eq!(
+            text(
+                &mut shape.connection,
+                "SELECT current_setting('enable_external_access')::VARCHAR \
+                 || '/' || current_setting('lock_configuration')::VARCHAR"
+            ),
+            "false/true",
+            "{}",
+            shape.label
+        );
+    }
+}
+
+#[test]
+fn containment_each_session_writes_and_ddl_are_read_only_errors() {
+    for mut shape in shapes("each-writes") {
+        let before = shape.snapshot();
+        let (table, column, row) = if shape.label == "database file" {
+            (
+                "orders",
+                "customer",
+                "(1, 'Mallory', 1.0, DATE '2026-01-01', true)",
+            )
+        } else {
+            ("users", "name", "(6, 'Mallory', 'free')")
+        };
+        for sql in [
+            format!("INSERT INTO {table} VALUES {row}"),
+            format!("UPDATE {table} SET {column} = 'Mallory'"),
+            format!("DELETE FROM {table}"),
+            "CREATE TABLE probe (a INTEGER)".to_string(),
+            format!("CREATE TABLE probe AS SELECT * FROM {table}"),
+            "CREATE TEMP TABLE probe AS SELECT 1 AS a".to_string(),
+            format!("CREATE OR REPLACE VIEW {table} AS SELECT 1 AS a"),
+            format!("DROP TABLE {table}"),
+            format!("DROP VIEW {table}"),
+            format!("WITH doomed AS (SELECT 1) DELETE FROM {table}"),
+            "SELECT 1; SELECT 2".to_string(),
+            format!("DROP VIEW {table}; SELECT * FROM {table}"),
+            format!("SELECT * FROM {table}; DROP TABLE {table}"),
+            "CREATE TABLE probe AS SELECT 1 AS a; SELECT * FROM probe".to_string(),
+            "CHECKPOINT".to_string(),
+        ] {
+            assert_read_only(&mut shape.connection, &sql);
+        }
+
+        let error = failure(&mut shape.connection, "SELECT * FROM probe");
+        assert!(matches!(error, Error::Query { .. }), "{error:?}");
+        shape.assert_answers();
+        assert_eq!(shape.snapshot(), before, "{}", shape.label);
+    }
+}
+
+#[test]
+fn containment_database_view_reading_another_file_is_refused() {
+    let dir = scratch("database-external-view");
+    let other = dir.join("payments.csv");
+    fs::copy(data("payments.csv"), &other).unwrap();
+    let path = dir.join("views.duckdb");
+    {
+        // Written by a separate, uncontained database.
+        let writer = duckdb::Connection::open(&path).unwrap();
+        writer
+            .execute_batch(&format!(
+                "CREATE TABLE kept AS SELECT 7::BIGINT AS n; \
+                 CREATE VIEW v AS SELECT * FROM read_csv({})",
+                literal(&canonical(&other))
+            ))
+            .unwrap();
+    }
+    let before = fs::read(&path).unwrap();
+    let listing = entries(&dir);
+
+    let config = SourceConfig::new("views", SourceKind::DuckDb, path.to_str().unwrap()).unwrap();
+    let mut connection = DuckDbConnector::from_config(config)
+        .unwrap()
+        .connect()
+        .unwrap();
+    assert_engine_refused(&mut connection, "SELECT * FROM v");
+    assert_engine_refused(&mut connection, "SELECT count(*) FROM v");
+    // The rest of the database still answers, and discovery lists the view.
+    assert_eq!(text(&mut connection, "SELECT n::VARCHAR FROM kept"), "7");
+    let tables: Vec<String> = connection
+        .discover()
+        .unwrap()
+        .tables()
+        .map(|table| table.id.name().to_string())
+        .collect();
+    assert_eq!(tables, ["kept", "v"]);
+
+    drop(connection);
+    assert_eq!(fs::read(&path).unwrap(), before);
+    assert_eq!(entries(&dir), listing);
 }

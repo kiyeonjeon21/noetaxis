@@ -2,6 +2,9 @@
 //!
 //! The rules this code follows are documented on the [`duckdb`](super) module.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use ::duckdb::Statement;
 use arrow_array::{Array, RecordBatch};
 use arrow_schema::SchemaRef;
@@ -9,15 +12,29 @@ use arrow_schema::SchemaRef;
 use crate::error::{Error, Result};
 use crate::stream::{QueryOptions, RecordBatchStream};
 
-/// Maps a failure of DuckDB to the core error.
+/// Maps a failure of DuckDB to the core error, regardless of cancellation.
 ///
 /// Every engine failure is [`Error::Query`] with DuckDB's own message, including
 /// the permission errors the contained session raises; see the module
 /// documentation.
+/// [`running_error`] is the mapping for a query that can be cancelled.
 pub(super) fn query_error(error: ::duckdb::Error) -> Error {
     Error::Query {
         message: error.to_string(),
         source: Some(Box::new(error)),
+    }
+}
+
+/// Maps a failure of DuckDB while a query runs to the core error.
+///
+/// While a cancellation of the query is requested, any engine failure is
+/// [`Error::Cancelled`]: the interrupt is what made it fail.
+/// Otherwise it is [`query_error`].
+pub(super) fn running_error(cancel_requested: &AtomicBool, error: ::duckdb::Error) -> Error {
+    if cancel_requested.load(Ordering::SeqCst) {
+        Error::Cancelled
+    } else {
+        query_error(error)
     }
 }
 
@@ -32,6 +49,9 @@ pub(super) struct DuckDbStream<'conn> {
     max_batch_rows: usize,
     /// The chunk being sliced, and the offset of its first row not yet yielded.
     pending: Option<(RecordBatch, usize)>,
+    /// Set by the connection's cancel handle; once set, no chunk is fetched
+    /// any more and an engine failure is [`Error::Cancelled`].
+    cancel_requested: Arc<AtomicBool>,
     /// Set once DuckDB reported the end of the result or any error occurred, so
     /// the statement is never fetched from again.
     finished: bool,
@@ -42,16 +62,23 @@ impl<'conn> DuckDbStream<'conn> {
     ///
     /// No chunk is fetched yet: the first one is fetched by the first call to
     /// `next`.
-    pub(super) fn start(mut statement: Statement<'conn>, options: &QueryOptions) -> Result<Self> {
+    /// `cancel_requested` is the connection's cancellation flag, cleared by
+    /// `execute` before the query started.
+    pub(super) fn start(
+        mut statement: Statement<'conn>,
+        options: &QueryOptions,
+        cancel_requested: Arc<AtomicBool>,
+    ) -> Result<Self> {
         let schema = statement
             .stream_arrow([])
-            .map_err(query_error)?
+            .map_err(|error| running_error(&cancel_requested, error))?
             .get_schema();
         Ok(Self {
             statement,
             schema,
             max_batch_rows: options.max_batch_rows.get(),
             pending: None,
+            cancel_requested,
             finished: false,
         })
     }
@@ -60,7 +87,14 @@ impl<'conn> DuckDbStream<'conn> {
     /// `None` at the end of the result.
     fn fetch(&mut self) -> Result<Option<RecordBatch>> {
         loop {
-            let Some(chunk) = self.statement.step().map_err(query_error)? else {
+            if self.cancel_requested.load(Ordering::SeqCst) {
+                return Err(Error::Cancelled);
+            }
+            let Some(chunk) = self
+                .statement
+                .step()
+                .map_err(|error| running_error(&self.cancel_requested, error))?
+            else {
                 return Ok(None);
             };
             if chunk.is_empty() {

@@ -2,3 +2,5 @@
 crates/noetaxis-core/tests/fixtures/*.db binary
 # Parquet fixtures are binary too.
 crates/noetaxis-core/tests/fixtures/*.parquet binary
+# DuckDB database fixtures are binary as well.
+crates/noetaxis-core/tests/fixtures/*.duckdb binary

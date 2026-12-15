@@ -1,9 +1,10 @@
-//! The DuckDB file connector through the `Connector` and `Connection` traits:
-//! configuration, values and Arrow types per format, bounded batches and the
-//! capability report.
+//! The DuckDB connector through the `Connector` and `Connection` traits:
+//! configuration and naming, values and Arrow types per format, several files in
+//! one session, DuckDB database files, discovery, cancellation, bounded batches
+//! and the capability report.
 //!
-//! The CSV tests read the frozen files in `/fixtures/data` in place; the Parquet
-//! and JSON fixtures live in `tests/fixtures` (see its README).
+//! The CSV tests read the frozen files in `/fixtures/data` in place; the Parquet,
+//! JSON and DuckDB database fixtures live in `tests/fixtures` (see its README).
 //! No test writes a fixture; every path a test creates lives under
 //! `CARGO_TARGET_TMPDIR`.
 
@@ -12,14 +13,17 @@
 use std::fs;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use noetaxis_core::arrow::array::{
     Array, BooleanArray, Date32Array, Float64Array, Int64Array, RecordBatch, StringArray,
 };
 use noetaxis_core::duckdb::{DuckDbConnection, DuckDbConnector};
 use noetaxis_core::{
-    Capability, Connection, Connector, DataType, Error, QueryOptions, SchemaRef, Secret,
-    SourceConfig, SourceKind, Support,
+    Capability, ColumnMetadata, Connection, Connector, DataType, Error, QueryOptions, SchemaRef,
+    Secret, SourceConfig, SourceKind, SourceMetadata, Support,
 };
 
 /// A CSV file of the frozen oracle inputs.
@@ -59,6 +63,45 @@ fn connector(path: &Path) -> DuckDbConnector {
 
 fn connect(path: &Path) -> DuckDbConnection {
     connector(path).connect().unwrap()
+}
+
+/// A session over all of `paths`, as file sources named `data`.
+fn connect_files(paths: &[&Path]) -> DuckDbConnection {
+    let configs = paths
+        .iter()
+        .map(|path| config(SourceKind::File, path.to_str().unwrap()))
+        .collect();
+    DuckDbConnector::from_configs(configs)
+        .unwrap()
+        .connect()
+        .unwrap()
+}
+
+/// A session over the DuckDB database file at `path`.
+fn connect_database(path: &Path) -> DuckDbConnection {
+    DuckDbConnector::from_config(config(SourceKind::DuckDb, path.to_str().unwrap()))
+        .unwrap()
+        .connect()
+        .unwrap()
+}
+
+/// The names in `dir`, sorted.
+fn entries(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+/// The error `from_configs` returns for `configs`, failing the test if it
+/// accepts them.
+fn config_error(configs: Vec<SourceConfig>) -> Error {
+    match DuckDbConnector::from_configs(configs) {
+        Ok(connector) => panic!("accepted: {connector:?}"),
+        Err(error) => error,
+    }
 }
 
 fn rows(max: usize) -> QueryOptions {
@@ -501,18 +544,66 @@ fn invalid_targets_are_config_errors() {
         );
     }
 
-    let wrong_kind = DuckDbConnector::from_config(config(SourceKind::Sqlite, users));
-    assert!(
-        matches!(wrong_kind, Err(Error::Config { ref field, .. }) if field == "kind"),
-        "{wrong_kind:?}"
-    );
+    // A database file has no extension or name rule, but a glob is refused.
+    for location in ["data/users*.duckdb", "data/[a].db", "data/warehouse?"] {
+        let result = DuckDbConnector::from_config(config(SourceKind::DuckDb, location));
+        assert!(
+            matches!(result, Err(Error::Config { ref field, .. }) if field == "location"),
+            "{location}: {result:?}"
+        );
+    }
 
-    let credential = DuckDbConnector::from_config(
-        config(SourceKind::File, users).with_credential(Secret::new("hunter2")),
-    );
+    for kind in [SourceKind::Sqlite, SourceKind::Postgres] {
+        let wrong_kind = DuckDbConnector::from_config(config(kind, users));
+        assert!(
+            matches!(wrong_kind, Err(Error::Config { ref field, .. }) if field == "kind"),
+            "{kind}: {wrong_kind:?}"
+        );
+    }
+
+    for kind in [SourceKind::File, SourceKind::DuckDb] {
+        let credential = DuckDbConnector::from_config(
+            config(kind, users).with_credential(Secret::new("hunter2")),
+        );
+        assert!(
+            matches!(credential, Err(Error::Config { ref field, .. }) if field == "credential"),
+            "{kind}: {credential:?}"
+        );
+        assert!(!format!("{credential:?}").contains("hunter2"));
+    }
+
+    // A database file is opened alone, and a session needs a source.
+    let warehouse = fixture("warehouse.duckdb");
+    let warehouse = warehouse.to_str().unwrap();
+    for configs in [
+        Vec::new(),
+        vec![
+            config(SourceKind::DuckDb, warehouse),
+            config(SourceKind::File, users),
+        ],
+        vec![
+            config(SourceKind::File, users),
+            config(SourceKind::DuckDb, warehouse),
+        ],
+        vec![
+            config(SourceKind::DuckDb, warehouse),
+            config(SourceKind::DuckDb, warehouse),
+        ],
+    ] {
+        let count = configs.len();
+        let error = config_error(configs);
+        assert!(
+            matches!(error, Error::Config { ref field, .. } if field == "sources"),
+            "{count} configuration(s): {error:?}"
+        );
+    }
+    let error = config_error(vec![
+        config(SourceKind::File, users),
+        config(SourceKind::Sqlite, users),
+    ]);
     assert!(
-        matches!(credential, Err(Error::Config { ref field, .. }) if field == "credential"),
-        "{credential:?}"
+        matches!(error, Error::Config { ref field, .. } if field == "kind"),
+        "{error:?}"
     );
 }
 
@@ -581,8 +672,13 @@ fn capabilities_match_behavior() {
     let connection = connector.connect().unwrap();
     assert_eq!(connection.capabilities(), report);
 
+    assert_eq!(
+        report.get(Capability::MetadataDiscovery),
+        Support::Supported
+    );
     assert_eq!(report.get(Capability::QueryExecution), Support::Supported);
     assert_eq!(report.get(Capability::ResultStreaming), Support::Supported);
+    assert_eq!(report.get(Capability::Cancellation), Support::Supported);
     assert_eq!(report.get(Capability::Writes), Support::Unsupported);
     assert_eq!(
         report.get(Capability::MultipleCatalogs),
@@ -619,4 +715,562 @@ fn capabilities_match_behavior() {
             cancel.err()
         ),
     }
+
+    // Query execution and result streaming: rows arrive in bounded batches.
+    let mut connection = connection;
+    assert_bounded(&mut connection, "SELECT * FROM users ORDER BY id", 2);
+    // Writes are unsupported: every write is refused before it runs.
+    let write = connection
+        .execute("DELETE FROM users", &QueryOptions::default())
+        .err();
+    assert!(matches!(write, Some(Error::ReadOnly { .. })), "{write:?}");
+
+    // A database file session reports the same and behaves the same.
+    let database = DuckDbConnector::from_config(config(
+        SourceKind::DuckDb,
+        fixture("warehouse.duckdb").to_str().unwrap(),
+    ))
+    .unwrap();
+    assert_eq!(database.capabilities(), report);
+    let mut connection = database.connect().unwrap();
+    assert_eq!(connection.capabilities(), report);
+    assert!(connection.discover().is_ok());
+    assert!(connection.cancel_handle().is_ok());
+    let write = connection
+        .execute("DELETE FROM orders", &QueryOptions::default())
+        .err();
+    assert!(matches!(write, Some(Error::ReadOnly { .. })), "{write:?}");
+}
+
+/// Every relation of `metadata` as `(schema, relation, columns)`, with each
+/// column as `(name, declared type, nullable, ordinal)`.
+type Relation = (String, String, Vec<(String, String, bool, usize)>);
+
+fn relations(metadata: &SourceMetadata) -> Vec<Relation> {
+    metadata
+        .schemas
+        .iter()
+        .flat_map(|schema| {
+            schema.tables.iter().map(|table| {
+                assert_eq!(table.id.schema(), &schema.id);
+                assert!(table.constraints.is_empty(), "{:?}", table.constraints);
+                let columns = table
+                    .columns
+                    .iter()
+                    .map(
+                        |ColumnMetadata {
+                             name,
+                             declared_type,
+                             nullable,
+                             ordinal,
+                         }| {
+                            (
+                                name.clone(),
+                                declared_type.clone().unwrap(),
+                                *nullable,
+                                *ordinal,
+                            )
+                        },
+                    )
+                    .collect();
+                (
+                    schema.id.name().to_string(),
+                    table.id.name().to_string(),
+                    columns,
+                )
+            })
+        })
+        .collect()
+}
+
+/// The expected relation `table` in `main` with `columns` as
+/// `(name, type, nullable)`, numbered from 0.
+fn relation(table: &str, columns: &[(&str, &str, bool)]) -> Relation {
+    (
+        "main".to_string(),
+        table.to_string(),
+        columns
+            .iter()
+            .enumerate()
+            .map(|(ordinal, (name, data_type, nullable))| {
+                (name.to_string(), data_type.to_string(), *nullable, ordinal)
+            })
+            .collect(),
+    )
+}
+
+#[test]
+fn several_files_are_queried_together() {
+    let users = data("users.csv");
+    let payments = data("payments.csv");
+    let orders = fixture("orders.parquet");
+    let products = fixture("products.json");
+    let before = [&users, &payments, &orders, &products].map(|path| fs::read(path).unwrap());
+
+    let mut connection = connect_files(&[&users, &payments]);
+    let batch = single_batch(
+        &mut connection,
+        "SELECT u.name, count(*) AS payments FROM users u JOIN payments p ON p.user_id = u.id \
+         GROUP BY u.name ORDER BY u.name",
+    );
+    assert_eq!(names(&batch.schema()), ["name", "payments"]);
+    assert_eq!(texts(&batch, "name"), strings(&["Alice", "Carol", "Erin"]));
+    assert_eq!(ints(&batch, "payments"), some([3, 3, 2]));
+
+    // A CSV, a Parquet and a JSON file in one session.
+    let mut connection = connect_files(&[&users, &orders, &products]);
+    let batch = single_batch(
+        &mut connection,
+        "SELECT (SELECT count(*) FROM users) AS users, (SELECT count(*) FROM orders) AS orders, \
+         (SELECT count(*) FROM products) AS products",
+    );
+    assert_eq!(ints(&batch, "users"), [Some(5)]);
+    assert_eq!(ints(&batch, "orders"), [Some(6)]);
+    assert_eq!(ints(&batch, "products"), [Some(6)]);
+    let batch = single_batch(
+        &mut connection,
+        "SELECT u.name, count(*) AS orders, sum(o.amount) AS total FROM users u \
+         JOIN orders o ON o.customer = u.name GROUP BY u.name ORDER BY u.name",
+    );
+    assert_eq!(
+        texts(&batch, "name"),
+        strings(&["Alice", "Bob", "Carol", "Dan", "Erin"])
+    );
+    assert_eq!(ints(&batch, "orders"), some([2, 1, 1, 1, 1]));
+    assert_eq!(
+        reals(&batch, "total"),
+        [Some(97.5), Some(18.0), Some(99.99), None, Some(7.25)]
+    );
+
+    drop(connection);
+    assert_eq!(
+        [&users, &payments, &orders, &products].map(|path| fs::read(path).unwrap()),
+        before,
+        "a fixture changed"
+    );
+}
+
+#[test]
+fn colliding_file_names_are_config_errors() {
+    // The same stem in different directories and formats.
+    let error = config_error(vec![
+        config(SourceKind::File, "a/users.csv"),
+        config(SourceKind::File, "b/users.parquet"),
+    ]);
+    assert!(
+        matches!(
+            error,
+            Error::Config { ref field, ref message }
+                if field == "location"
+                    && message.contains("`a/users.csv`")
+                    && message.contains("`b/users.parquet`")
+                    && message.contains("`users`")
+        ),
+        "{error:?}"
+    );
+
+    // Stems that differ only in case, in different directories; DuckDB would
+    // resolve both names to one view.
+    let upper = scratch("collision-upper").join("Users.csv");
+    let lower = scratch("collision-lower").join("users.csv");
+    fs::copy(data("users.csv"), &upper).unwrap();
+    fs::copy(data("users.csv"), &lower).unwrap();
+    let (upper, lower) = (upper.to_str().unwrap(), lower.to_str().unwrap());
+    let error = config_error(vec![
+        config(SourceKind::File, upper),
+        config(SourceKind::File, lower),
+    ]);
+    assert!(
+        matches!(
+            error,
+            Error::Config { ref field, ref message }
+                if field == "location"
+                    && message.contains(upper)
+                    && message.contains(lower)
+                    && message.contains("`Users`")
+                    && message.contains("`users`")
+        ),
+        "{error:?}"
+    );
+
+    // The same file given twice.
+    let users = data("users.csv");
+    let users = users.to_str().unwrap();
+    let error = config_error(vec![
+        config(SourceKind::File, users),
+        config(SourceKind::File, users),
+    ]);
+    assert!(
+        matches!(
+            error,
+            Error::Config { ref field, ref message }
+                if field == "location" && message.contains(users) && message.contains("`users`")
+        ),
+        "{error:?}"
+    );
+
+    // Different stems are fine, whatever their directories.
+    assert!(
+        DuckDbConnector::from_configs(vec![
+            config(SourceKind::File, "a/users.csv"),
+            config(SourceKind::File, "a/users_2024.csv"),
+        ])
+        .is_ok()
+    );
+}
+
+#[test]
+fn an_invalid_file_name_is_a_config_error() {
+    let dir = scratch("invalid-name");
+    let users = data("users.csv");
+    for (name, stem) in [("daily sales.csv", "daily sales"), ("2024.csv", "2024")] {
+        // The file exists and is a valid CSV; only its name is refused.
+        let path = dir.join(name);
+        fs::copy(&users, &path).unwrap();
+        for configs in [
+            vec![config(SourceKind::File, path.to_str().unwrap())],
+            vec![
+                config(SourceKind::File, users.to_str().unwrap()),
+                config(SourceKind::File, path.to_str().unwrap()),
+            ],
+        ] {
+            let error = config_error(configs);
+            assert!(
+                matches!(
+                    error,
+                    Error::Config { ref field, ref message }
+                        if field == "location" && message.contains(&format!("`{stem}`"))
+                ),
+                "{name}: {error:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn database_file_answers_tables_and_views() {
+    let path = fixture("warehouse.duckdb");
+    let before = fs::read(&path).unwrap();
+    let mut connection = connect_database(&path);
+
+    let batch = single_batch(&mut connection, "SELECT * FROM orders ORDER BY order_id");
+    let schema = batch.schema();
+    assert_eq!(
+        names(&schema),
+        ["order_id", "customer", "amount", "ordered_on", "shipped"]
+    );
+    assert_eq!(
+        data_types(&schema),
+        [
+            DataType::Int64,
+            DataType::Utf8,
+            DataType::Float64,
+            DataType::Date32,
+            DataType::Boolean,
+        ]
+    );
+    assert_eq!(ints(&batch, "order_id"), some(1001..=1006));
+    assert_eq!(
+        texts(&batch, "customer"),
+        strings(&["Alice", "Bob", "Carol", "Dan", "Erin", "Alice"])
+    );
+    assert_eq!(
+        reals(&batch, "amount"),
+        [
+            Some(42.5),
+            Some(18.0),
+            Some(99.99),
+            None,
+            Some(7.25),
+            Some(55.0)
+        ]
+    );
+    let ordered_on: Vec<Option<i32>> = column::<Date32Array>(&batch, "ordered_on").iter().collect();
+    assert_eq!(ordered_on, some([20456, 20457, 20457, 20458, 20459, 20460]));
+    let shipped: Vec<Option<bool>> = column::<BooleanArray>(&batch, "shipped").iter().collect();
+    assert_eq!(shipped, some([true, false, true, false, true, true]));
+
+    let batch = single_batch(
+        &mut connection,
+        "SELECT * FROM shipped_orders ORDER BY order_id",
+    );
+    assert_eq!(names(&batch.schema()), ["order_id", "customer", "amount"]);
+    assert_eq!(ints(&batch, "order_id"), some([1001, 1003, 1005, 1006]));
+    assert_eq!(reals(&batch, "amount"), some([42.5, 99.99, 7.25, 55.0]));
+
+    // The stored schema qualifies the names too.
+    let batch = single_batch(
+        &mut connection,
+        "SELECT count(*) AS n FROM main.orders JOIN main.shipped_orders USING (order_id)",
+    );
+    assert_eq!(ints(&batch, "n"), [Some(4)]);
+
+    drop(connection);
+    assert_eq!(fs::read(&path).unwrap(), before, "warehouse.duckdb changed");
+}
+
+#[test]
+fn database_file_stays_byte_identical_without_sidecars() {
+    // The committed fixture, read in place, and a scratch copy alone in its
+    // directory.
+    let committed = fixture("warehouse.duckdb");
+    let dir = scratch("database-sidecars");
+    let copy = dir.join("warehouse.duckdb");
+    fs::copy(&committed, &copy).unwrap();
+
+    for path in [committed, copy] {
+        let parent = path.parent().unwrap();
+        let before = fs::read(&path).unwrap();
+        let listing = entries(parent);
+
+        let mut connection = connect_database(&path);
+        single_batch(&mut connection, "SELECT count(*) FROM orders");
+        single_batch(&mut connection, "SELECT * FROM shipped_orders");
+        connection.discover().unwrap();
+        for sql in [
+            "INSERT INTO orders VALUES (1, 'Mallory', 1.0, DATE '2026-01-01', true)",
+            "CREATE TABLE probe (a INTEGER)",
+            "CHECKPOINT",
+        ] {
+            let error = connection.execute(sql, &QueryOptions::default()).err();
+            assert!(
+                matches!(error, Some(Error::ReadOnly { .. })),
+                "{sql}: {error:?}"
+            );
+        }
+        // No sidecar appears while the session is open either.
+        assert_eq!(entries(parent), listing, "{}", path.display());
+        drop(connection);
+
+        assert_eq!(fs::read(&path).unwrap(), before, "{}", path.display());
+        assert_eq!(entries(parent), listing, "{}", path.display());
+    }
+    assert_eq!(entries(&dir), ["warehouse.duckdb"]);
+}
+
+#[test]
+fn database_file_with_a_misleading_extension_opens() {
+    let dir = scratch("database-extension");
+    for name in [
+        "warehouse.db",
+        "warehouse.csv",
+        "warehouse.sqlite",
+        "warehouse",
+    ] {
+        let path = dir.join(name);
+        fs::copy(fixture("warehouse.duckdb"), &path).unwrap();
+        let before = fs::read(&path).unwrap();
+
+        let mut connection = connect_database(&path);
+        let batch = single_batch(
+            &mut connection,
+            "SELECT (SELECT count(*) FROM orders) AS orders, \
+             (SELECT count(*) FROM shipped_orders) AS shipped",
+        );
+        assert_eq!(ints(&batch, "orders"), [Some(6)], "{name}");
+        assert_eq!(ints(&batch, "shipped"), [Some(4)], "{name}");
+        let tables: Vec<String> = connection
+            .discover()
+            .unwrap()
+            .tables()
+            .map(|table| table.id.name().to_string())
+            .collect();
+        assert_eq!(tables, ["orders", "shipped_orders"], "{name}");
+
+        drop(connection);
+        assert_eq!(fs::read(&path).unwrap(), before, "{name}");
+    }
+
+    // A file that is not a DuckDB database is a connection error naming it.
+    let csv = data("users.csv");
+    let location = csv.to_str().unwrap();
+    let error = DuckDbConnector::from_config(config(SourceKind::DuckDb, location))
+        .unwrap()
+        .connect()
+        .unwrap_err();
+    assert!(
+        matches!(error, Error::Connection { ref target, .. } if target == location),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn discover_lists_file_relations_with_duckdb_types() {
+    let users = data("users.csv");
+    let orders = fixture("orders.parquet");
+    let products = fixture("products.json");
+    let configs = vec![
+        SourceConfig::new("people", SourceKind::File, users.to_str().unwrap()).unwrap(),
+        SourceConfig::new("sales", SourceKind::File, orders.to_str().unwrap()).unwrap(),
+        SourceConfig::new("catalog", SourceKind::File, products.to_str().unwrap()).unwrap(),
+    ];
+    let connection = DuckDbConnector::from_configs(configs)
+        .unwrap()
+        .connect()
+        .unwrap();
+
+    let metadata = connection.discover().unwrap();
+    // The session is named after its first configuration.
+    assert_eq!(metadata.source.as_str(), "people");
+    assert_eq!(metadata.schemas.len(), 1);
+    assert_eq!(metadata.schemas[0].id.source(), &metadata.source);
+    assert_eq!(
+        relations(&metadata),
+        [
+            relation(
+                "orders",
+                &[
+                    ("order_id", "BIGINT", true),
+                    ("customer", "VARCHAR", true),
+                    ("amount", "DOUBLE", true),
+                    ("ordered_on", "DATE", true),
+                    ("shipped", "BOOLEAN", true),
+                ]
+            ),
+            relation(
+                "products",
+                &[
+                    ("id", "BIGINT", true),
+                    ("name", "VARCHAR", true),
+                    ("price", "DOUBLE", true),
+                    ("category", "VARCHAR", true),
+                    ("stock", "BIGINT", true),
+                ]
+            ),
+            relation(
+                "users",
+                &[
+                    ("id", "BIGINT", true),
+                    ("name", "VARCHAR", true),
+                    ("plan", "VARCHAR", true),
+                ]
+            ),
+        ]
+    );
+
+    // A single file is one relation, and discovery is repeatable.
+    let single = connect(&users).discover().unwrap();
+    assert_eq!(relations(&single), relations(&metadata)[2..]);
+    assert_eq!(connection.discover().unwrap(), metadata);
+}
+
+#[test]
+fn discover_lists_database_tables_and_views() {
+    let path = fixture("warehouse.duckdb");
+    let before = fs::read(&path).unwrap();
+    let connection = connect_database(&path);
+
+    let metadata = connection.discover().unwrap();
+    assert_eq!(metadata.source.as_str(), "data");
+    // Only the stored table and view: no internal relation, and nothing of the
+    // `system` or `temp` databases.
+    assert_eq!(
+        relations(&metadata),
+        [
+            relation(
+                "orders",
+                &[
+                    ("order_id", "BIGINT", false),
+                    ("customer", "VARCHAR", false),
+                    ("amount", "DOUBLE", true),
+                    ("ordered_on", "DATE", false),
+                    ("shipped", "BOOLEAN", false),
+                ]
+            ),
+            relation(
+                "shipped_orders",
+                &[
+                    ("order_id", "BIGINT", true),
+                    ("customer", "VARCHAR", true),
+                    ("amount", "DOUBLE", true),
+                ]
+            ),
+        ]
+    );
+
+    drop(connection);
+    assert_eq!(fs::read(&path).unwrap(), before, "warehouse.duckdb changed");
+}
+
+/// What the worker of `cancel_interrupts_a_long_query` reports.
+enum Report {
+    Handle(noetaxis_core::CancelHandle),
+    /// The first error of the long query, or `None` if it finished.
+    Long(Option<Error>),
+    /// The rows of the query that follows, or its error.
+    Next(Result<Vec<Option<i64>>, Error>),
+}
+
+#[test]
+fn cancel_interrupts_a_long_query() {
+    const LIMIT: Duration = Duration::from_secs(30);
+    let path = data("users.csv");
+    let (reports, received) = mpsc::channel();
+    let (go, wait) = mpsc::channel::<()>();
+
+    let worker = thread::spawn(move || {
+        let mut connection = connect(&path);
+        reports
+            .send(Report::Handle(connection.cancel_handle().unwrap()))
+            .unwrap();
+        // About 10^14 rows: hours, far beyond the limit, unless cancelled.
+        let long = match connection.execute(
+            "SELECT sum(a.i * b.i) AS total FROM range(10000000) a(i), range(10000000) b(i)",
+            &QueryOptions::default(),
+        ) {
+            Err(error) => Some(error),
+            Ok(mut stream) => stream.find_map(Result::err),
+        };
+        reports.send(Report::Long(long)).unwrap();
+
+        // The test cancels while nothing runs, then lets the next query start.
+        wait.recv().unwrap();
+        let next = connection
+            .execute("SELECT 1::BIGINT AS one", &QueryOptions::default())
+            .and_then(|stream| stream.collect::<Result<Vec<_>, Error>>())
+            .map(|batches| {
+                batches
+                    .iter()
+                    .flat_map(|batch| ints(batch, "one"))
+                    .collect()
+            });
+        reports.send(Report::Next(next)).unwrap();
+    });
+
+    let Ok(Report::Handle(handle)) = received.recv_timeout(LIMIT) else {
+        panic!("the worker did not connect within {LIMIT:?}");
+    };
+    // Give the query time to be running inside the engine, so the interrupt
+    // stops DuckDB itself; it must not finish on its own meanwhile.
+    assert!(matches!(
+        received.recv_timeout(Duration::from_millis(500)),
+        Err(mpsc::RecvTimeoutError::Timeout)
+    ));
+    let started = Instant::now();
+    let long = loop {
+        assert!(
+            started.elapsed() < LIMIT,
+            "the query was not cancelled within {LIMIT:?}"
+        );
+        handle.cancel();
+        match received.recv_timeout(Duration::from_millis(5)) {
+            Ok(Report::Long(long)) => break long,
+            Ok(_) => panic!("unexpected report"),
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => panic!("the worker stopped"),
+        }
+    };
+    assert!(matches!(long, Some(Error::Cancelled)), "{long:?}");
+    assert!(started.elapsed() < LIMIT);
+
+    // Interrupts while nothing runs do not cancel the next query.
+    for _ in 0..3 {
+        handle.cancel();
+    }
+    go.send(()).unwrap();
+    let Ok(Report::Next(next)) = received.recv_timeout(LIMIT) else {
+        panic!("the next query did not answer within {LIMIT:?}");
+    };
+    assert_eq!(next.unwrap(), [Some(1)]);
+    worker.join().unwrap();
 }

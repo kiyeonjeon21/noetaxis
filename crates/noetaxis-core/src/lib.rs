@@ -14,8 +14,10 @@
 //!   or refuses a target no single engine can run.
 //! - `sqlite`: a read-only SQLite connector, compiled only with the off-by-default
 //!   `sqlite` feature so the default build links no database engine.
-//! - `duckdb`: a contained, read-only connector for one CSV, Parquet or JSON file
-//!   on embedded DuckDB, compiled only with the off-by-default `duckdb` feature.
+//! - `duckdb`: a contained, read-only connector on embedded DuckDB for one or more
+//!   CSV, Parquet or JSON files queried together, or one DuckDB database file,
+//!   with discovery and cancellation, compiled only with the off-by-default
+//!   `duckdb` feature.
 //!
 //! Arrow types are re-exported here so connectors and surfaces use the same Arrow
 //! major as the core; see [`arrow`].
