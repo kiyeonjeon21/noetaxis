@@ -12,7 +12,7 @@ Its observable behavior, its artifact formats (including `.datactx/`), its eval 
 What it does today is recorded in [docs/migration/audit.md](../migration/audit.md) and [docs/migration/datactx-format.md](../migration/datactx-format.md).
 
 The phases table in [ROADMAP.md](../../ROADMAP.md) lists Phase 0 as delivered and Phase 1 as delivered and merged into `main` in pull request #30, with its Rust CI job passing on GitHub.
-It lists Phase 2 as delivered on the run branch `areteloop/20261215-075057-d343` and verified locally, not merged into `main`, not pushed, and with its CI jobs not yet run on GitHub.
+It lists Phase 2 as delivered in pull request #31, from the branch `areteloop/20261215-075057-d343`, with its CI jobs passing on GitHub and not yet merged into `main`.
 Phases 3 to 9 are planned.
 This document does not change any of those statuses.
 

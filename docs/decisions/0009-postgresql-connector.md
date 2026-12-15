@@ -306,7 +306,7 @@ The CLI's PostgreSQL tests follow the same rule through the same support module,
 The CI `rust` job runs the same image as a service container with the same password and database, a `pg_isready` health check over TCP and port 5432 published, then runs `enable-tls` on it by its `job.services.postgres.id` right after checkout, so nothing has to be mounted when the service starts.
 Both the workspace `Test` step and the postgres-only test step get the two variables, pointing at the service container.
 The pattern was checked locally on 2026-12-15 by running the image the way the service does (same environment and health check, published on another loopback port), running `enable-tls` on it by name, and running `tests/postgres_tls.rs` against it with `CI=true`, which passed all five tests.
-It is not proven by a live CI run: the workflow has not run with these steps.
+On GitHub the pattern ran on 2026-12-15, on pull request #31 at commit c07fd86: the service started, `enable-tls` succeeded, and the workspace `Test` step and the postgres-only test step passed against it with `CI` set.
 
 ### Build time
 
@@ -342,7 +342,7 @@ Refusing a value, rather than mapping it to a nearby one, fails a whole query fo
 - The read-only transaction does not stop the effects listed above; a role with only read privileges is the remedy.
 - The connect-time check of the session settings (the two read-only settings `on`, `TimeZone` `UTC`) is not tested against a server or proxy that drops startup options.
 - No test calls the connector from inside an async runtime.
-- The CI service container and `enable-tls` step have not run in GitHub Actions, and the `aws-lc-sys` build on the runner, now also in the workspace `Lint` and `Test` steps, is not measured.
+- The `aws-lc-sys` build on the runner is not measured on its own: on GitHub it is part of the workspace `Lint` step, which the DuckDB compile dominates ([ADR 0007](0007-embedded-duckdb.md), "Build time").
 
 ## Reversibility
 

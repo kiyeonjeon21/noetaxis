@@ -166,6 +166,7 @@ With an explicit target, host and target units are kept apart, and the build scr
 Without `--target`, the same four commands on a new empty target directory compiled the C++ in each of them.
 The duckdb-only commands still resolve another build script unit than the workspace ones even with a target, because their host dependencies differ.
 So both Rust jobs set `CARGO_BUILD_TARGET`, and the two duckdb-only steps run in a job of their own, `rust-duckdb-only`, in parallel with the `rust` job: each job compiles DuckDB once, about 14 minutes on the runner, inside its 30-minute limit.
+On the next run, at commit c07fd86 on 2026-12-15, every job passed: in the `rust` job the `Lint` step took 14 min 26 s and the `Test` step 2 min 56 s, reusing the C++ build, and the whole job 18 min 41 s; `rust-duckdb-only` took 13 min 32 s, with its test step 50 s; `parity` took 14 min 14 s.
 No cache is added: a cache helps only warm runs, the cold run after a lockfile change still has to fit the timeout, and a cache action would be a new third-party dependency of the workflow.
 
 ## Trade-offs
