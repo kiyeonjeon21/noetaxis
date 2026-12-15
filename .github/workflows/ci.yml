@@ -57,11 +57,13 @@ jobs:
 
   rust:
     runs-on: ubuntu-latest
-    # Raised from 15 for the duckdb steps below, which compile DuckDB from C++ source
-    # twice (the clippy step under the dev profile, the test step under the test
-    # profile). Measured locally and scaled to a 4-vCPU runner, a cold job is estimated
-    # at 8 to 16 minutes, so 15 left no margin; see "Build time" in
-    # docs/decisions/0007-embedded-duckdb.md. No cache is added.
+    # Raised from 15 for the steps that compile DuckDB from C++ source: the workspace
+    # Lint and Test steps (the CLI enables the duckdb feature) and the duckdb-only steps
+    # below, under the dev profile for clippy and the test profile for tests. Measured
+    # locally before the CLI enabled DuckDB and scaled to a 4-vCPU runner, a cold job
+    # was estimated at 8 to 16 minutes, so 15 left no margin; the job has not been
+    # measured again since. See "Build time" in docs/decisions/0007-embedded-duckdb.md.
+    # No cache is added.
     timeout-minutes: 30
 
     steps:
@@ -78,21 +80,30 @@ jobs:
       - name: Format
         run: cargo fmt --check
 
+      # The CLI enables both the sqlite and the duckdb feature of the core, so these
+      # two steps build both connectors together.
       - name: Lint
         run: cargo clippy --all-targets -- -D warnings
 
       - name: Test
         run: cargo test --workspace
 
-      # The core must also build without the sqlite feature, linking no database engine.
-      - name: Lint core without the sqlite feature
+      # The core, the execution router included, must also build with no feature,
+      # linking no database engine.
+      - name: Lint core without any engine feature
         run: cargo clippy -p noetaxis-core --no-default-features --all-targets -- -D warnings
 
-      - name: Test core without the sqlite feature
+      - name: Test core without any engine feature
         run: cargo test -p noetaxis-core --no-default-features
 
-      # The duckdb feature is off by default and no other step builds it, so the DuckDB
-      # connector is linted and tested on its own, without the sqlite feature.
+      # Each connector feature must also build, lint and test on its own, without the
+      # other one, which the workspace steps above cannot show.
+      - name: Lint core with only the sqlite feature
+        run: cargo clippy -p noetaxis-core --no-default-features --features sqlite --all-targets -- -D warnings
+
+      - name: Test core with only the sqlite feature
+        run: cargo test -p noetaxis-core --no-default-features --features sqlite
+
       - name: Lint core with only the duckdb feature
         run: cargo clippy -p noetaxis-core --no-default-features --features duckdb --all-targets -- -D warnings
 

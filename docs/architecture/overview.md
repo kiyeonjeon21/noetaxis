@@ -3,6 +3,7 @@
 ## Status
 
 The Phase 1 Rust foundation exists under `crates/`: the two crates `noetaxis-core` and `noetaxis-cli`, the core types, the connector and Arrow stream interfaces, one read-only SQLite connector and the `noetaxis` CLI with `schema` and `query`.
+The first Phase 2 pieces exist beside it: a contained, read-only DuckDB connector for local data files and DuckDB database files, and an execution router that the CLI uses to pick the engine.
 Where this document describes those, it uses the present tense.
 Every other Rust component, crate, binary and interface in it is planned, and is described in the future tense.
 The full-featured implementation is still the TypeScript one under `src/`, named QueryPad.
@@ -95,6 +96,12 @@ Must not own: any driver-specific code path, any persistence of workspaces or se
 It must not make DuckDB a mandatory gateway for every source (master-prompt.md section 9.2).
 
 Phase: Phase 2.
+Its first form exists as the module `route` of `crates/noetaxis-core` ([ADR 0008](../decisions/0008-execution-routing.md)).
+It decides from the name and kind of each source alone, with no feature and no I/O: one SQLite database runs on native SQLite, one or more local data files or one DuckDB database file run on embedded DuckDB, and one PostgreSQL source is assigned to native PostgreSQL.
+It refuses every other target before anything is opened, a PostgreSQL source with a local file as cross-source execution out of scope until Phase 8.
+No other core module uses it and it uses no connector, so the layer rules below hold at module level; the caller maps its decision to a connector.
+Its unit tests are `route::tests::*` in `crates/noetaxis-core/src/route.rs`, and `crates/noetaxis-cli/tests/routing.rs` runs it through the CLI.
+Choosing from reported capabilities, and enforcing bounded results, cancellation and resource controls, are still to come.
 
 ### Connectors
 
@@ -109,6 +116,9 @@ Phase: Phase 1 delivers one connector, SQLite, read-only.
 It is built on `rusqlite` with `bundled` and opens every database read-only ([technology-evaluation.md](technology-evaluation.md), "Implications for Phase 1 and 2", item 1).
 It discovers the schema, runs one read-only statement per query as a lazily stepped Arrow `RecordBatch` stream bounded by `max_batch_rows`, refuses writes before a statement is stepped, cancels through SQLite's interrupt, and reports exactly those capabilities; the rules are in the module documentation of `crates/noetaxis-core/src/sqlite.rs` and in the correction at the end of [ADR 0004](../decisions/0004-connector-strategy-adbc-deferred.md).
 Phase 2 adds PostgreSQL, DuckDB and local files.
+The DuckDB connector exists behind the off-by-default `duckdb` feature of `noetaxis-core` ([ADR 0007](../decisions/0007-embedded-duckdb.md)).
+It reads one or more CSV, Parquet or JSON files together, each as a view named by its file stem, or one DuckDB database file opened read-only, in a session that cannot read any other file, reach the network or load an extension.
+It discovers tables and views with their DuckDB types, streams bounded Arrow batches, cancels through DuckDB's interrupt, and refuses writes before a statement is prepared; `crates/noetaxis-core/tests/duckdb.rs` and `tests/duckdb_containment.rs` cover it, among them `discover_lists_database_tables_and_views`, `cancel_interrupts_a_long_query` and `capabilities_match_behavior`.
 ADBC is deferred, and the connector interface will be shaped so an ADBC-backed connector can implement it later ([ADR 0004](../decisions/0004-connector-strategy-adbc-deferred.md)).
 
 ### Daemon (noetaxisd)
@@ -151,7 +161,8 @@ Whether its planned dependencies build for iOS is not verified: the evaluation m
 The `noetaxis` CLI and the MCP server are surfaces, not layers.
 They consume libnoetaxis and the layers built on it, and no layer depends on them.
 The `noetaxis` CLI is a Phase 1 surface: `noetaxis schema` discovers a SQLite schema and `noetaxis query` runs a read-only query end to end, refusing writes ([ROADMAP.md](../../ROADMAP.md), Phase 1 deliverables).
-It reaches the connector only through the `Connector` and `Connection` traits.
+It now also detects whether each argument is a SQLite database, a DuckDB database file or a CSV, Parquet or JSON file, asks the execution router which engine runs the command, and prints that decision without running the query under `query --route`.
+It reaches the connectors only through the `Connector` and `Connection` traits.
 The MCP server is a Phase 5 surface.
 The initial vertical slice routes an agent's MCP queries through the daemon (master-prompt.md section 28); the exact shape of the Rust MCP server is decided in Phase 5.
 
@@ -199,7 +210,6 @@ The accepted decisions are indexed in [docs/decisions/README.md](../decisions/RE
 Future decisions, not made here:
 
 - The PostgreSQL driver for Phase 2.
-- How DuckDB is pinned and whether it is built from source.
 - The MCP SDK for the Rust MCP server.
 - Terminal integration for PTY sessions and the native clients.
 - Whether DataFusion is ever adopted as an execution backend.

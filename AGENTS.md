@@ -7,7 +7,7 @@ The vision is `docs/master-prompt.md`; the plan and its status are `ROADMAP.md`.
 
 There are two implementations side by side.
 The TypeScript one under `src/`, still named QueryPad, is the full-featured product: discovery, the semantic model, curation, the agent, MCP and the evals.
-The Rust workspace under `crates/` is the Phase 1 foundation: core types, one read-only SQLite connector, a contained DuckDB connector for one data file, and a `noetaxis` CLI with `schema` and `query` over SQLite; see [Rust workspace](#rust-workspace).
+The Rust workspace under `crates/` is the Phase 1 foundation plus the first Phase 2 pieces: core types, an engine-agnostic execution router, one read-only SQLite connector, a contained DuckDB connector for local data files and DuckDB database files, and a `noetaxis` CLI with `schema` and `query` over SQLite databases, DuckDB database files and CSV, Parquet and JSON files; see [Rust workspace](#rust-workspace).
 The TypeScript implementation is the **reference implementation and migration oracle** for the Rust core:
 
 - Do not change its observable behavior, its artifact formats or its eval inputs to make Rust parity easier.
@@ -30,16 +30,18 @@ Its default build links no database engine.
 
 - `ident` - source-qualified identifiers that keep the original spelling and case.
 - `metadata` - sources, schemas, tables, columns and constraints as declared.
-- `error` - the structured `Error` enum every fallible function returns, with dedicated `ReadOnly`, `Cancelled` and `Conversion` variants beside the generic `Query`.
-- `config` - source configuration, with a credential held in a redacting `Secret`.
+- `error` - the structured `Error` enum every fallible function returns, with dedicated `ReadOnly`, `Cancelled`, `Conversion` and `Routing` variants beside the generic `Query`.
+- `config` - source configuration, with a credential held in a redacting `Secret`, and the `SourceKind` of a source: `sqlite`, `file` (CSV, Parquet or JSON), `duckdb` (a DuckDB database file) or `postgres`.
 - `capability` - the explicit `Capabilities` report of a connector.
 - `stream` - the `RecordBatchStream` result interface and `QueryOptions::max_batch_rows`, the bound on rows per batch.
-- `connector` - the `Connector` and `Connection` traits and the `CancelHandle`.
+- `connector` - the `Connector` and `Connection` traits and the `CancelHandle`; `Connector::from_configs` opens several sources in one session, and its default accepts exactly one.
+- `route` - the execution router: `route` takes the sources a query names and returns a `RouteDecision` (engine, sources, reason, printed as three `engine:`, `source:` or `sources:`, and `reason:` lines) or refuses the target with `Error::Routing`, such as a PostgreSQL URL with a local file, which is cross-source execution and out of scope until Phase 8.
+  It reads only source names and kinds and compiles with no feature; its module documentation is the rules table, and [ADR 0008](docs/decisions/0008-execution-routing.md) records the decision.
 - `arrow` - the re-exported `arrow-array` and `arrow-schema` crates.
 - `sqlite` (`src/sqlite.rs`, `src/sqlite/`) - the read-only SQLite connector: schema discovery, query execution as a lazily stepped Arrow batch stream, and cancellation through SQLite's interrupt.
   Its module documentation is the specification of the read-only layers, the SQLite-to-Arrow type rule and the mixed-storage-class rule.
-- `duckdb` (`src/duckdb.rs`, `src/duckdb/`) - the contained DuckDB connector for exactly one CSV, Parquet or JSON file, exposed as one view named after the file, with query results as a lazily fetched Arrow batch stream.
-  Its module documentation is the specification of the containment settings and their order, the read-only check, and which layer refuses which action; [ADR 0007](docs/decisions/0007-embedded-duckdb.md) records the decision and the evidence.
+- `duckdb` (`src/duckdb.rs`, `src/duckdb/`) - the contained DuckDB connector for one or more CSV, Parquet or JSON files queried together, each exposed as one view named after its file stem, or for exactly one DuckDB database file opened read-only; it discovers tables and views with their DuckDB types from the engine catalog, streams query results as a lazily fetched Arrow batch stream, and cancels a running query through the `duckdb` crate's `interrupt_handle()`.
+  Its module documentation is the specification of the view naming (a colliding or non-identifier stem is an error, never a renamed view), the session shapes, the containment settings and their order, the read-only check, which layer refuses which action, discovery and cancellation; [ADR 0007](docs/decisions/0007-embedded-duckdb.md) records the decision and the evidence.
 
 Rules for the core:
 
@@ -48,8 +50,10 @@ Rules for the core:
 - No `rusqlite` type appears outside the `sqlite` module, so the engine stays behind the feature boundary.
 - The `duckdb` feature is off by default and is the only thing that pulls in the `duckdb` crate, pinned `~1.20001` with `default-features = false` and the `parquet` and `json` features, which compile DuckDB from source (`bundled`) with both formats linked in, so nothing is downloaded at build time or at run time.
 - No `duckdb` crate type appears outside the `duckdb` module, so that engine stays behind its feature boundary too.
-- A DuckDB session reads its one file and nothing else, and a statement that is not a single SELECT is refused with `Error::ReadOnly` before it is prepared.
+- A DuckDB session reads the data files or the one database file it was given and nothing else, and a statement that is not a single SELECT is refused with `Error::ReadOnly` before it is prepared.
   Do not loosen the containment settings or the read-only check.
+- The router stays engine-agnostic: it reads only the name and kind of each source, does no I/O, and its public items name no engine crate type and no item of the `sqlite` or `duckdb` modules.
+  A caller maps its `Engine` to a connector, and a session over several sources is opened only through `Connector::from_configs`, never through an engine-specific constructor.
 - Arrow comes only from `arrow-array` and `arrow-schema`, pinned once in the root manifest; do not add the `arrow` facade.
   Other crates reach Arrow through `noetaxis_core::arrow`, so the workspace has one Arrow major ([ADR 0003](docs/decisions/0003-arrow-data-plane-and-version-pin.md)).
 - SQLite is always opened read-only, and a statement that is not a single read-only statement returning rows is refused with `Error::ReadOnly` before it is stepped.
@@ -57,14 +61,17 @@ Rules for the core:
 
 ### `crates/noetaxis-cli`
 
-A binary crate that builds the executable `noetaxis` and enables the core's `sqlite` feature, but not its `duckdb` feature.
-It holds argument parsing, output rendering and process concerns, and talks to the connector only through the `Connector` and `Connection` traits.
+A binary crate that builds the executable `noetaxis` and enables the core's `sqlite` and `duckdb` features.
+It holds source detection, argument parsing, output rendering and process concerns, asks `noetaxis_core::route` which engine runs a command, and talks to the connectors only through the `Connector` and `Connection` traits.
 
-- `noetaxis schema <PATH>` prints every table of a SQLite file with its columns and constraints.
-- `noetaxis query <PATH> <SQL>` runs one read-only statement and prints a tab-separated header and rows, batch by batch.
-  The cell format (bare `NULL`, quoted text, `x'..'` blobs) is documented in `src/query.rs`.
+- `noetaxis schema <PATH>` prints every table and view of one source with its columns and constraints.
+- `noetaxis query <PATH>... <SQL>` runs one read-only statement on one SQLite database, one DuckDB database file, or one or more CSV, Parquet or JSON files queried together under their file stems, and prints a tab-separated header and rows, batch by batch.
+  The cell format (bare `NULL`, quoted text, `x'..'` blobs, bare `true` or `false`, bare `YYYY-MM-DD` dates) is documented in `src/query.rs`.
+- `noetaxis query --route <PATH>... <SQL>` prints the routing decision as `engine:`, `source:` or `sources:`, and `reason:` lines and exits without running the query.
+- `src/source.rs` detects each argument: a `postgres://` or `postgresql://` URL by its prefix, with its userinfo dropped; a SQLite database or a DuckDB database file by its first bytes, whatever its extension; then a `.csv`, `.parquet` or `.json` file by its extension.
+  A mix the router refuses, such as a SQLite database with a CSV file, or a PostgreSQL URL with a local file, is a one-line `error:` and exit code 1.
 
-Its tests spawn the built binary (`env!("CARGO_BIN_EXE_noetaxis")`) on the committed fixture.
+Its tests spawn the built binary (`env!("CARGO_BIN_EXE_noetaxis")`) on the committed fixtures.
 
 ### Code rules
 
@@ -85,6 +92,12 @@ Its tests spawn the built binary (`env!("CARGO_BIN_EXE_noetaxis")`) on the commi
   They open it read-only, assert that its bytes are unchanged, and write scratch files only under `CARGO_TARGET_TMPDIR`.
 - A schema change is mirrored in `expected()` in `crates/noetaxis-core/tests/sqlite.rs` and in `EXPECTED` in `crates/noetaxis-cli/tests/schema.rs`.
 
+### The DuckDB database fixture
+
+- `crates/noetaxis-core/tests/fixtures/warehouse.duckdb` was written once by the bundled DuckDB engine; the SQL that produced it, its relations and their types are in `crates/noetaxis-core/tests/fixtures/README.md`.
+  No `duckdb` CLI is needed or assumed: to change it, edit that SQL and run it the same way through the `duckdb` crate, then update the expected values in the core's `tests/duckdb.rs` and `tests/duckdb_containment.rs` and in the CLI's `tests/routing.rs`, `tests/sources_schema.rs` and `tests/sources_query.rs`.
+- Tests never write it: they open it read-only, in place or as a scratch copy, and compare its bytes and its directory listing before and after, so a sidecar such as a `.wal` file is noticed.
+
 ### Verification
 
 Run these after any change under `crates/` or to the root `Cargo.toml`:
@@ -95,13 +108,15 @@ cargo clippy --all-targets -- -D warnings
 cargo test --workspace
 cargo clippy -p noetaxis-core --no-default-features --all-targets -- -D warnings
 cargo test -p noetaxis-core --no-default-features
+cargo clippy -p noetaxis-core --no-default-features --features sqlite --all-targets -- -D warnings
+cargo test -p noetaxis-core --no-default-features --features sqlite
 cargo clippy -p noetaxis-core --no-default-features --features duckdb --all-targets -- -D warnings
 cargo test -p noetaxis-core --no-default-features --features duckdb
 ```
 
-`cargo test --workspace` builds the core with the `sqlite` feature, because the CLI enables it, so only the fourth and fifth commands prove the core without an engine.
-No other command builds the `duckdb` feature, so only the last two lint and test the DuckDB connector.
-The `rust` job in `.github/workflows/ci.yml` runs all seven.
+`cargo clippy --all-targets` and `cargo test --workspace` build the core with both the `sqlite` and the `duckdb` feature, because the CLI enables both, so they prove neither connector on its own.
+The fourth and fifth commands prove the core, the router included, without any engine, and the last four prove each connector with only its own feature.
+The `rust` job in `.github/workflows/ci.yml` runs all nine.
 
 ## TypeScript layout: core / engine / adapters
 

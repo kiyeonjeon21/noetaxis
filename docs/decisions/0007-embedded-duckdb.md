@@ -1,6 +1,6 @@
-# ADR 0007: Embedded DuckDB for one local data file
+# ADR 0007: Embedded DuckDB for local files
 
-Status: Accepted (2026-12-15)
+Status: Accepted (2026-12-15), amended by [ADR 0008](0008-execution-routing.md); see [Amendment](#amendment-2026-12-15)
 
 ## Context
 
@@ -30,15 +30,18 @@ This is the chosen option.
 
 ## Choice
 
-The root manifest pins `duckdb = { version = "~1.20001", default-features = false, features = ["parquet", "json"] }`, and `noetaxis-core` depends on it only through its `duckdb` feature, which is off by default; `noetaxis-cli` does not enable it.
+The root manifest pins `duckdb = { version = "~1.20001", default-features = false, features = ["parquet", "json"] }`, and `noetaxis-core` depends on it only through its `duckdb` feature, which is off by default; `noetaxis-cli` enables it since [ADR 0008](0008-execution-routing.md).
 In `libduckdb-sys` 1.20001.0 the `parquet` and `json` features each imply `bundled`, so DuckDB v2.0.1 is compiled from the C++ sources inside the crate with the `cc` crate, and the Parquet and JSON readers are linked into the library.
 `default-features = false` drops `download-lib`, so nothing is downloaded at build time.
 
 The connector is the module `noetaxis_core::duckdb` (`src/duckdb.rs`, `src/duckdb/stream.rs`), whose module documentation is the specification.
-It reads exactly one `.csv`, `.parquet` or `.json` file, chosen by extension, through an explicitly named reader function, and exposes it as one view named after the file stem.
+A session is either one or more `.csv`, `.parquet` or `.json` files queried together, or exactly one DuckDB database file, opened through `Connector::from_configs` ([ADR 0008](0008-execution-routing.md)).
+Each data file is read through an explicitly named reader function chosen by its extension and exposed as one view named after its file stem; two stems that are equal compared ASCII case-insensitively, and a stem that is not a plain identifier, are `Error::Config`, never a renamed or replaced view.
+A DuckDB database file is opened in place with `access_mode` set to `READ_ONLY`, whatever its extension, and its stored tables and views answer under their own names.
 `execute` refuses anything but a single SELECT with `Error::ReadOnly` before `prepare` is called, using DuckDB's own parser through `json_serialize_sql`, because `prepare` in `duckdb` 1.20001.0 runs every statement but the last of a multi-statement string.
 Results stream through `Statement::stream_arrow` and `Statement::step`, one engine chunk at a time, re-sliced to `QueryOptions::max_batch_rows`.
-`discover` and `cancel_handle` return `Error::Unsupported`, and the capability report says so.
+`discover` reads the engine catalog and reports each user table and view with its columns and DuckDB type text, and `cancel_handle` interrupts a running query through the crate's `interrupt_handle()`, which surfaces as `Error::Cancelled`; the capability report lists metadata discovery, query execution, result streaming and cancellation as supported, and writes as unsupported.
+The module documentation of `crates/noetaxis-core/src/duckdb.rs` specifies the naming, the session shapes, discovery and cancellation.
 No `duckdb` crate type appears outside the module.
 
 ### Source kind naming
@@ -46,11 +49,12 @@ No `duckdb` crate type appears outside the module.
 The configuration kind is `SourceKind::File`, written `file`, and not `SourceKind::Duckdb`.
 The kind says what the source is, one local data file, and the connector's `NAME`, `duckdb`, says which engine reads it.
 A later router can then send a file source to another engine, or a SQLite file to DuckDB for cross-source work, without renaming a configuration kind once configurations use it.
+[ADR 0008](0008-execution-routing.md) follows the same rule: its `SourceKind::DuckDb` says that the source is a DuckDB database file, not which engine reads a data file.
 
 ### Containment
 
-Each connection is a private in-memory database.
-`connect` opens it with the settings in the first six rows below, then sets `allowed_paths` to the one file, creates the view, sets `enable_external_access = false`, and finally sets `lock_configuration = true`.
+Each connection is a private session: a new in-memory database for data files, or the DuckDB database file itself opened with `access_mode = READ_ONLY`.
+`connect` opens it with the settings in the first six rows below, then sets `allowed_paths` to exactly the canonical paths of the given files, creates one view per data file, sets `enable_external_access = false`, and finally sets `lock_configuration = true`.
 The order is forced by DuckDB: `allowed_paths` can be set only after the database has started and only while external access is still on ([technology-evaluation.md](../architecture/technology-evaluation.md) section 2, "Verified in this repository").
 
 Two layers refuse forbidden actions.
@@ -68,7 +72,7 @@ Every setting, with its name and value exactly as in `src/duckdb.rs`:
 | `allow_persistent_secrets` | `"false"` | Loading the file-backed secret storage | Engine | No test asserts its value or effect; `engine_refuses_set_and_reset` and `containment_settings_cannot_be_changed_from_sql` prove it cannot be changed from SQL |
 | `extension_directory` | `"/dev/null"` | Writing or reading any extension file, and with external access off, `INSTALL` | Engine | `engine_refuses_install`, `no_extension_is_installed_or_loaded` |
 | `temp_directory` | `""` | Creating a temporary directory, and adding one to the allowed directories when external access is turned off | Engine | No test asserts its value or effect; `engine_refuses_set_and_reset` and `containment_settings_cannot_be_changed_from_sql` prove it cannot be changed from SQL |
-| `allowed_paths` | `SET allowed_paths = [<file>]`, the canonical path as a string literal | Every path but the one file, once external access is off | Engine | `containment_other_file_is_not_readable`; `engine_refuses_set_and_reset` and `containment_settings_cannot_be_changed_from_sql` assert the value is exactly the one file |
+| `allowed_paths` | `SET allowed_paths = [<file>, ...]`, the canonical paths of the given files as string literals | Every path but the given files, once external access is off; for a database file DuckDB adds the file's write-ahead log names itself, as the module documentation states | Engine | `containment_other_file_is_not_readable`, `containment_each_session_reads_no_other_file`; `engine_refuses_set_and_reset` and `containment_settings_cannot_be_changed_from_sql` assert the value of a one-file session, and `containment_each_session_allows_exactly_its_paths` that of a session over several files and over a database file |
 | `enable_external_access` | `SET enable_external_access = false` | Reading another local file, `http`, `https` and `s3` paths, `COPY ... TO` and `EXPORT DATABASE`, `ATTACH` of a file, `INSTALL`, `LOAD` | Engine | `containment_other_file_is_not_readable`, `containment_http_and_s3_paths_are_refused`, `engine_refuses_copy_and_export`, `engine_refuses_attach`, `engine_refuses_install`, `engine_refuses_load` |
 | `lock_configuration` | `SET lock_configuration = true` | `SET`, `SET GLOBAL`, `SET SESSION`, `RESET` and `RESET GLOBAL` of every setting above, and of `allowed_directories` | Engine | `engine_refuses_set_and_reset`; `containment_settings_cannot_be_changed_from_sql` then retries a forbidden read, which still fails |
 
@@ -85,6 +89,9 @@ Every forbidden action, and the layers that refuse it:
 | `LOAD` of an extension that is not compiled in, or of an extension file | Refuses | Refuses, through `enable_external_access` | `containment_load_is_refused`, `engine_refuses_load` |
 | `SET` or `RESET` of a containment setting | Refuses | Refuses, through `lock_configuration` | `containment_settings_cannot_be_changed_from_sql`, `engine_refuses_set_and_reset` |
 | `INSERT`, `UPDATE`, `DELETE`, `CREATE`, `DROP` of the view, `WITH ... DELETE`, several statements | Refuses with `Error::ReadOnly` | Not relied on | `writes_and_ddl_are_read_only_errors`, `non_select_and_multi_statement_sql_is_refused_before_it_runs` |
+
+Both tables describe a session over one data file, as this ADR introduced it.
+The refusal table in the module documentation of `crates/noetaxis-core/src/duckdb.rs` extends them to a session over several data files and to a session over a DuckDB database file, with the `containment_each_session_*` tests and the `engine_refuses_*_on_a_database` tests, including where the engine's answer differs for a database file.
 
 ### Extension policy
 
@@ -128,27 +135,33 @@ The previous `timeout-minutes: 15` left no margin for that, so the `rust` job's 
 No cache is added: a cache helps only warm runs, the cold run after a lockfile change still has to fit the timeout, and a cache action would be a new third-party dependency of the workflow.
 The first CI run with these steps will give the real figure; if it is far from the estimate, the timeout should be revisited.
 
+These figures predate [ADR 0008](0008-execution-routing.md).
+Since then `noetaxis-cli` enables the `duckdb` feature, so the workspace `cargo clippy --all-targets` and `cargo test --workspace` steps compile DuckDB as well, and the job also lints and tests the core with only the `sqlite` feature.
+The job was not measured again after that change.
+
 ## Trade-offs
 
 Compiling DuckDB from source makes the first build with the feature take minutes instead of seconds, locally and in CI, and the C++ is compiled twice in the CI job because `cargo clippy` and `cargo test` build under different profiles.
 In exchange the build needs no network, the binary links DuckDB statically, and the engine is exactly the v2.0.1 that the tilde pin selects.
-The feature is off by default, so neither the default core build nor the CLI pays that cost.
+The feature is off by default, so the default core build does not pay that cost; the CLI does since [ADR 0008](0008-execution-routing.md), because it enables the feature.
 Containment rests on DuckDB's own settings, so it is only as strong as DuckDB's enforcement of them; the tests attempt each forbidden action against the real engine, but they cannot prove the absence of a route they do not try.
 The gate uses DuckDB's parser instead of a hand-written one, so it agrees with the engine on what a statement is, at the cost of one extra query per `execute`.
 
 ## Limitations
 
-- One file per session, and one view named after it; several files in one session, name collisions and DuckDB database files are later work.
+- A data file is reached only under its file stem: a stem that is not a plain identifier, and two stems that are equal compared ASCII case-insensitively, are refused rather than renamed.
+- A DuckDB database file is queried alone, never together with data files or another database ([ADR 0008](0008-execution-routing.md)).
 - `extension_directory` is `/dev/null`, which is a Unix path; Windows is not covered.
 - `allow_persistent_secrets` and `temp_directory` are set and locked, but no test asserts their value or their effect.
-- `ATTACH ':memory:'` is refused only by the gate.
+- `ATTACH ':memory:'` is refused only by the gate in a session over data files.
 - Engine refusals inside a SELECT surface as `Error::Query` with DuckDB's message; the connector does not reclassify them.
 - The build time is a local measurement carried over to CI by estimate; the workflow has not been run with these steps.
-- Later milestones decide: discovery of tables and columns with DuckDB types, cancellation through `interrupt_handle()`, resource limits (rows, statement time, memory, threads), the CLI surface, and the execution router.
+- Discovery reports no constraints, and a column of a view over a data file always accepts NULL.
+- Later work decides resource limits (rows, statement time, memory, threads); the CLI surface and the execution router are [ADR 0008](0008-execution-routing.md).
 
 ## Reversibility
 
-The feature is off by default and no `duckdb` crate type leaves the module, so removing the connector is deleting the module, its tests and fixtures, the feature, the pin and the two CI steps.
+The feature is off by default and no `duckdb` crate type leaves the module, so removing the connector is deleting the module, its tests and fixtures, the feature, the pin, the two CI steps, and the `duckdb` feature and the DuckDB arm of the routed commands in `noetaxis-cli`.
 Switching to a prebuilt library is a change of the features in the root pin, but it brings back the network at build time and a shared library to ship.
 Moving to another `duckdb` release is a change of the tilde pin, after which the containment tests have to pass again, because setting names and their rules are engine behavior.
 `SourceKind::File` is public API of the core; renaming it later is a breaking change, cheap now because only tests construct it.
@@ -161,3 +174,10 @@ Moving to another `duckdb` release is a change of the tilde pin, after which the
 - [technology-evaluation.md](../architecture/technology-evaluation.md) section 2: the build modes, the tilde pin, and the facts verified in this repository (bundled v2.0.1, the extensions the `cc` build links, the automatic install and load defaults, the setting names, the `allowed_paths` rule, `prepare` running leading statements, and `step` after `stream_arrow`), each with its command, crate source path or test.
 - [ADR 0004](0004-connector-strategy-adbc-deferred.md): the connector traits, and the packaging cost of drivers that are shared libraries.
 - [ROADMAP.md](../../ROADMAP.md) "Principles": use DuckDB, but not as a gateway.
+- Several files, database files, discovery and cancellation, in the same test run: in `tests/duckdb.rs`, `several_files_are_queried_together`, `colliding_file_names_are_config_errors`, `an_invalid_file_name_is_a_config_error`, `database_file_answers_tables_and_views`, `database_file_stays_byte_identical_without_sidecars`, `database_file_with_a_misleading_extension_opens`, `discover_lists_file_relations_with_duckdb_types`, `discover_lists_database_tables_and_views` and `cancel_interrupts_a_long_query`; `capabilities_match_behavior` checks each stated capability against the matching method.
+
+## Amendment (2026-12-15)
+
+[ADR 0008](0008-execution-routing.md) extended this connector, and the text above was corrected in place where it had become false.
+What changed: a session reads one or more data files together or one DuckDB database file opened read-only, instead of exactly one data file; `discover` and `cancel_handle` are implemented and reported as supported instead of returning `Error::Unsupported`; `allowed_paths` lists every given file instead of one; `noetaxis-cli` enables the `duckdb` feature; and the title, which said "for one local data file", now says "for local files".
+The build mode, the pin, the settings, their order, the read-only check and the one-file containment tests are unchanged.
