@@ -17,6 +17,15 @@ const WRITING: [&str; 5] = ["INSERT", "UPDATE", "DELETE", "MERGE", "INTO"];
 /// The keywords that make `EXPLAIN` run the statement it explains.
 const ANALYZE: [&str; 2] = ["ANALYZE", "ANALYSE"];
 
+/// The keywords the statement that `EXPLAIN` explains may start with: the forms
+/// of a query, which leave out `CREATE TABLE ... AS`, `CREATE MATERIALIZED VIEW`,
+/// `REFRESH MATERIALIZED VIEW`, `EXECUTE` and `DECLARE`.
+const EXPLAINABLE: [&str; 4] = ["SELECT", "WITH", "VALUES", "TABLE"];
+
+/// The words of the legacy `EXPLAIN [ANALYZE] [VERBOSE]` form, which come
+/// between `EXPLAIN` and the statement it explains.
+const LEGACY_OPTIONS: [&str; 3] = ["ANALYZE", "ANALYSE", "VERBOSE"];
+
 /// One significant piece of SQL: everything but whitespace and comments.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Lexeme<'a> {
@@ -288,6 +297,75 @@ fn keyword(word: &str) -> Option<String> {
     .then(|| word.to_ascii_uppercase())
 }
 
+fn is_one_of(keywords: &[&str], word: &str) -> bool {
+    keywords
+        .iter()
+        .any(|keyword| keyword.eq_ignore_ascii_case(word))
+}
+
+/// Whether `lexemes` start a query `EXPLAIN` may explain: one of
+/// [`EXPLAINABLE`], or an opening parenthesis, which only a query can follow.
+fn starts_query(lexemes: &[Lexeme<'_>]) -> bool {
+    match lexemes.first() {
+        Some(Lexeme::Other("(")) => true,
+        Some(Lexeme::Word(word)) => is_one_of(&EXPLAINABLE, word),
+        _ => false,
+    }
+}
+
+/// Checks the statement `EXPLAIN` explains, given the lexemes of a statement
+/// that starts with `EXPLAIN`.
+///
+/// After the optional parenthesized option list and the legacy words of
+/// [`LEGACY_OPTIONS`], the statement must start a query (see [`starts_query`]).
+/// A quoted identifier in the option list is refused, because PostgreSQL reads
+/// `"analyze"` or `U&"analyze"` as the `ANALYZE` option.
+fn check_explain(lexemes: &[Lexeme<'_>]) -> Result<()> {
+    let explain = lexemes
+        .iter()
+        .position(|lexeme| *lexeme != Lexeme::Other("("))
+        .unwrap_or(lexemes.len());
+    let mut rest = lexemes.get(explain + 1..).unwrap_or_default();
+    if rest.first() == Some(&Lexeme::Other("(")) && !starts_query(rest.get(1..).unwrap_or_default())
+    {
+        let close = rest
+            .iter()
+            .position(|lexeme| *lexeme == Lexeme::Other(")"))
+            .unwrap_or(rest.len());
+        let quoted = rest
+            .get(1..close)
+            .unwrap_or_default()
+            .iter()
+            .any(|lexeme| matches!(lexeme, Lexeme::Other(text) if text.starts_with('"')));
+        if quoted {
+            return Err(Error::read_only(
+                "EXPLAIN options cannot be written in double quotes, because a quoted \
+                 ANALYZE runs the statement it explains",
+            ));
+        }
+        rest = rest.get(close + 1..).unwrap_or_default();
+    }
+    while let Some(Lexeme::Word(word)) = rest.first()
+        && is_one_of(&LEGACY_OPTIONS, word)
+    {
+        rest = rest.get(1..).unwrap_or_default();
+    }
+    if starts_query(rest) {
+        return Ok(());
+    }
+    let found = match rest.first() {
+        Some(Lexeme::Word(word)) => keyword(word),
+        _ => None,
+    };
+    Err(Error::read_only(format!(
+        "EXPLAIN can only explain a statement starting with {}{}",
+        EXPLAINABLE.join(", "),
+        found
+            .map(|word| format!(", not {word}"))
+            .unwrap_or_default()
+    )))
+}
+
 /// Checks that `sql` is a single read-only statement and returns it without
 /// anything after its end: a trailing `;` and the whitespace, comments and
 /// further `;` after it.
@@ -302,6 +380,7 @@ pub(super) fn check(sql: &str) -> Result<&str> {
     let mut analyze = false;
     let mut statement_end = None;
     let mut ended = false;
+    let mut lexemes = Vec::new();
 
     while let Some((lexeme, end)) = lexer.next_lexeme()? {
         if lexeme == Lexeme::Semicolon {
@@ -312,6 +391,7 @@ pub(super) fn check(sql: &str) -> Result<&str> {
             return Err(Error::read_only("only a single statement can run"));
         }
         statement_end = Some(end);
+        lexemes.push(lexeme);
         if leading.is_none() && lexeme != Lexeme::Other("(") {
             leading = Some(lexeme);
         }
@@ -363,6 +443,9 @@ pub(super) fn check(sql: &str) -> Result<&str> {
             "EXPLAIN ANALYZE runs the statement it explains; only EXPLAIN without ANALYZE \
              can run, and a column of that name must be written in double quotes",
         ));
+    }
+    if leading.eq_ignore_ascii_case("EXPLAIN") {
+        check_explain(&lexemes)?;
     }
     Ok(&sql[..statement_end])
 }
@@ -656,6 +739,72 @@ mod tests {
             assert!(refused(sql).starts_with("EXPLAIN ANALYZE"), "{sql}");
         }
         assert!(refused("EXPLAIN ANALYZE DELETE FROM t").contains("keyword DELETE"));
+
+        // PostgreSQL reads a quoted option name as the option, so `"analyze"` is ANALYZE.
+        for sql in [
+            "EXPLAIN (\"analyze\") SELECT 1",
+            "EXPLAIN (\"ANALYZE\" true) CREATE TABLE t AS SELECT 1",
+            "EXPLAIN (U&\"analyze\") SELECT 1",
+            "EXPLAIN (U&\"\\0061nalyze\" on) CREATE TABLE t AS SELECT 1",
+            "EXPLAIN (COSTS false, \"verbose\") SELECT 1",
+        ] {
+            assert_eq!(
+                refused(sql),
+                "EXPLAIN options cannot be written in double quotes, because a quoted \
+                 ANALYZE runs the statement it explains",
+                "{sql}"
+            );
+        }
+
+        // Only a query can be explained, whatever the options are.
+        for (sql, keyword) in [
+            ("EXPLAIN CREATE TABLE t AS SELECT 1", "CREATE"),
+            ("EXPLAIN (COSTS false) CREATE TABLE t AS SELECT 1", "CREATE"),
+            (
+                "EXPLAIN VERBOSE CREATE MATERIALIZED VIEW v AS SELECT 1",
+                "CREATE",
+            ),
+            ("EXPLAIN REFRESH MATERIALIZED VIEW v", "REFRESH"),
+            ("EXPLAIN EXECUTE p", "EXECUTE"),
+            ("EXPLAIN (FORMAT json) EXECUTE p(1)", "EXECUTE"),
+            ("EXPLAIN DECLARE c CURSOR FOR SELECT 1", "DECLARE"),
+            ("EXPLAIN SHOW work_mem", "SHOW"),
+            ("EXPLAIN (COSTS false", ""),
+            ("EXPLAIN", ""),
+        ] {
+            let message = refused(sql);
+            assert!(
+                message.starts_with(
+                    "EXPLAIN can only explain a statement starting with SELECT, WITH, VALUES, TABLE"
+                ),
+                "{sql}: {message}"
+            );
+            if keyword.is_empty() {
+                assert!(!message.contains(", not"), "{sql}: {message}");
+            } else {
+                assert!(
+                    message.ends_with(&format!("not {keyword}")),
+                    "{sql}: {message}"
+                );
+            }
+        }
+
+        for sql in [
+            "EXPLAIN SELECT 1",
+            "EXPLAIN VERBOSE SELECT 1",
+            "explain (costs false, format json) select 1",
+            "EXPLAIN (FORMAT 'json') SELECT 1",
+            "EXPLAIN WITH x AS (SELECT 1) SELECT * FROM x",
+            "EXPLAIN VALUES (1)",
+            "EXPLAIN TABLE t",
+            "EXPLAIN (SELECT 1)",
+            "EXPLAIN (VALUES (1))",
+            "EXPLAIN ((SELECT 1))",
+            "EXPLAIN (COSTS false) (SELECT 1) UNION (SELECT 2)",
+            "EXPLAIN SELECT \"analyze\" FROM t",
+        ] {
+            assert_eq!(accepted(sql), sql, "{sql}");
+        }
         assert_eq!(
             accepted("SELECT \"analyze\" FROM t"),
             "SELECT \"analyze\" FROM t"

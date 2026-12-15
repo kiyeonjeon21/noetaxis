@@ -114,12 +114,23 @@
 //!      `SELECT ... INTO` and `SELECT ... FOR UPDATE`; a column or table really
 //!      named so must be written in double quotes, such as `"update"`;
 //!    - if it starts with `EXPLAIN`, holds no unquoted `ANALYZE` or `ANALYSE`,
-//!      because `EXPLAIN ANALYZE` runs the statement.
+//!      because `EXPLAIN ANALYZE` runs the statement;
+//!    - if it starts with `EXPLAIN`, holds no quoted identifier in its
+//!      parenthesized option list, because PostgreSQL reads `("analyze")` and
+//!      `(U&"analyze")` as the `ANALYZE` option;
+//!    - if it starts with `EXPLAIN`, explains a query: after the optional
+//!      parenthesized option list and the legacy words `ANALYZE`, `ANALYSE` and
+//!      `VERBOSE`, the explained statement starts with `SELECT`, `WITH`,
+//!      `VALUES`, `TABLE` or an opening parenthesis.
+//!      This refuses `EXPLAIN` of `CREATE TABLE ... AS`,
+//!      `CREATE MATERIALIZED VIEW`, `REFRESH MATERIALIZED VIEW`, `EXECUTE` and
+//!      `DECLARE` whatever the options are.
 //!
 //!    So `INSERT`, `UPDATE`, `DELETE`, `MERGE`, every DDL statement (`CREATE`,
 //!    `ALTER`, `DROP`, `TRUNCATE`, `GRANT`, ...), `COPY` in either direction,
-//!    `SET` and `RESET`, transaction control, `CALL`, `DO`, `LOCK`, `PREPARE` and
-//!    any second statement are refused with [`Error::ReadOnly`], as is SQL with
+//!    `SET` and `RESET`, transaction control, `CALL`, `DO`, `LOCK`, `PREPARE`,
+//!    `EXPLAIN` of anything but a query and any second statement are refused
+//!    with [`Error::ReadOnly`], as is SQL with
 //!    an unterminated string, quoted identifier or comment, whose end cannot be
 //!    known.
 //!
@@ -156,6 +167,9 @@
 //! - functions with side effects outside the transaction, such as `dblink` or a
 //!   foreign data wrapper writing to another server, an untrusted procedural
 //!   language, or file and program access of a privileged role;
+//! - `EXPLAIN ANALYZE` of `CREATE TABLE ... AS`: PostgreSQL creates and fills
+//!   the table inside a read-only transaction, and only the rollback removes it,
+//!   which is why the client-side check lets `EXPLAIN` explain only a query;
 //! - advisory locks (`pg_advisory_lock`), which a session-level lock keeps after
 //!   the rollback, and the locks a query takes while it runs;
 //! - session settings changed by a function call, within the query that changes

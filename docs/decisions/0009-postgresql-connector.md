@@ -111,6 +111,7 @@ Writes are refused in two independent layers.
 1. **The client-side check** (`src/postgres/readonly.rs`) runs in `Connection::execute` before anything is sent to the worker.
    A lexer reads the SQL as PostgreSQL does with `standard_conforming_strings` on: `--` and nested `/* */` comments, `'...'`, `E'...'` and `U&'...'` strings, `"quoted identifiers"`, dollar-quoted strings and `$1` parameters, so nothing inside them counts.
    The SQL must hold exactly one statement, which starts with `SELECT`, `WITH`, `VALUES`, `TABLE`, `SHOW` or `EXPLAIN` (without `ANALYZE`), and holds no unquoted `INSERT`, `UPDATE`, `DELETE`, `MERGE` or `INTO`.
+   An `EXPLAIN` must explain a query: after its optional parenthesized option list and the legacy words `ANALYZE`, `ANALYSE` and `VERBOSE`, the explained statement starts with `SELECT`, `WITH`, `VALUES`, `TABLE` or an opening parenthesis, and its option list holds no quoted identifier, because PostgreSQL reads `("analyze")` and `(U&"analyze")` as the `ANALYZE` option.
    A trailing `;` is accepted, and only the statement before it is sent.
    A refusal is `Error::ReadOnly`.
 2. **The server-side layer.**
@@ -125,6 +126,7 @@ Which layer refuses which action:
 | `INSERT`, `UPDATE`, `DELETE`, DDL (`CREATE`, `ALTER`, `DROP`, `TRUNCATE`), `COPY ... FROM`, `SET`, a second statement such as `SELECT 1; DELETE ...` | Refuses with `Error::ReadOnly` before sending | Not reached | `every_forbidden_action_is_refused_before_execution` in `tests/postgres_readonly.rs`, which also asserts unchanged row counts; `postgres::readonly::tests::statements_outside_the_allowlist_are_refused` and `a_second_statement_is_refused` |
 | A data-modifying `WITH`, `SELECT ... INTO`, `SELECT ... FOR UPDATE` | Refuses | Not reached | `postgres::readonly::tests::a_data_modifying_with_is_refused`, `select_into_and_row_locks_are_refused` |
 | A write behind a leading comment, `EXPLAIN ANALYZE`, unterminated quoted text | Refuses | Not reached | `postgres::readonly::tests::a_write_behind_a_leading_comment_is_refused`, `explain_analyze_is_refused`, `unterminated_text_is_refused` |
+| `EXPLAIN` with a quoted option name such as `("analyze")` or `(U&"analyze")`, and `EXPLAIN` of anything but a query (`CREATE TABLE ... AS`, `CREATE MATERIALIZED VIEW`, `REFRESH MATERIALIZED VIEW`, `EXECUTE`, `DECLARE`) whatever its options | Refuses | Not reached; it would not refuse `EXPLAIN ANALYZE` of `CREATE TABLE ... AS` (see below) | `explain_of_a_statement_that_is_not_a_query_is_refused_before_execution` in `tests/postgres_readonly.rs`, which asserts the client check's message and no SQLSTATE; `postgres::readonly::tests::explain_analyze_is_refused` |
 | A `SELECT` calling a function that inserts, `nextval` on a sequence | Accepts, it is a single SELECT | Refuses with SQLSTATE 25006, surfaced as `Error::ReadOnly` | `the_read_only_transaction_refuses_a_write_the_client_check_accepts`, which also asserts `default_transaction_read_only` and `transaction_read_only` are `on` and the data and sequence are unchanged |
 | `SELECT set_config('default_transaction_read_only', 'off', false)` | Accepts | Runs; the rollback that ends the query undoes it | `a_session_setting_changed_by_a_function_does_not_outlive_the_query` |
 
@@ -135,6 +137,7 @@ The lexer's quoting rules are proven by `postgres::readonly::tests::semicolons_a
 A read-only transaction refuses writes to the database's tables and sequences, but not every effect:
 
 - functions with effects outside the transaction, such as `dblink` or a foreign data wrapper writing to another server, an untrusted procedural language, or file and program access of a privileged role;
+- `EXPLAIN ANALYZE` of `CREATE TABLE ... AS`: PostgreSQL 18.7 creates and fills the table inside a `START TRANSACTION READ ONLY`, and only the rollback removes it, as `explain_of_a_statement_that_is_not_a_query_is_refused_before_execution` in `tests/postgres_readonly.rs` shows on a raw driver session (the table exists inside the transaction and not after its rollback); the client-side check therefore lets `EXPLAIN` explain only a query;
 - advisory locks: a session-level `pg_advisory_lock` taken inside a read-only transaction is still held after its rollback, as a manual check on the fixture server showed (`START TRANSACTION READ ONLY; SELECT pg_advisory_lock(424242); ROLLBACK;` then `pg_locks` held one advisory lock for the session);
 - session settings changed by a function, for the rest of the query that changes them;
 - resource consumption: a query can run long, read much, sort on disk or hold back vacuum, and the connector has no time or row limit yet.
@@ -207,7 +210,7 @@ Changing the `sslmode` default to a weaker one would be a security regression an
 ## Evidence
 
 - Tests, all in `cargo test -p noetaxis-core --no-default-features --features postgres` against the fixture server (`bash scripts/postgres-fixture.sh run cargo test -p noetaxis-core --no-default-features --features postgres`):
-  - `tests/postgres_readonly.rs`: `every_forbidden_action_is_refused_before_execution`, `the_read_only_transaction_refuses_a_write_the_client_check_accepts`, `a_session_setting_changed_by_a_function_does_not_outlive_the_query`;
+  - `tests/postgres_readonly.rs`: `every_forbidden_action_is_refused_before_execution`, `the_read_only_transaction_refuses_a_write_the_client_check_accepts`, `explain_of_a_statement_that_is_not_a_query_is_refused_before_execution`, `a_session_setting_changed_by_a_function_does_not_outlive_the_query`;
   - `tests/postgres_tls.rs`: `disable_connects_without_encryption`, `require_connects_encrypted_without_verifying_the_certificate`, `verify_full_connects_encrypted_with_the_test_authority` (which also covers the default), `verify_full_refuses_a_host_name_the_certificate_does_not_name`, `verify_full_refuses_a_certificate_from_an_untrusted_authority`;
   - `tests/postgres_redaction.rs`: `a_password_in_the_url_never_appears`, `a_password_from_an_injected_pgpassword_lookup_never_appears`, `a_password_from_the_process_pgpassword_is_used_and_never_appears`;
   - `tests/postgres_query.rs`: `text_and_integer_columns_with_nulls_have_exact_schema_and_values`, `max_batch_rows_bounds_every_batch`, `a_stream_dropped_early_leaves_the_connection_usable`, `capabilities_match_behavior_and_the_server_version_is_reported`;

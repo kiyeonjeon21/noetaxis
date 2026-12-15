@@ -180,6 +180,109 @@ fn the_read_only_transaction_refuses_a_write_the_client_check_accepts() {
     assert_eq!(sequence_state(server), sequence);
 }
 
+/// Runs `statement` in a read-only transaction on a raw driver session of the
+/// fixture's superuser, and returns how many tables named `relname` exist in
+/// `shop` right after it, inside the same transaction, and after its rollback.
+fn read_only_transaction_effect(
+    server: &postgres_support::Server,
+    statement: &str,
+    relname: &str,
+) -> (i64, i64) {
+    let mut config = tokio_postgres::Config::new();
+    config
+        .host(&server.host)
+        .port(server.port)
+        .user(&server.user)
+        .password(&server.password)
+        .dbname(&server.dbname)
+        .ssl_mode(tokio_postgres::config::SslMode::Disable);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let (client, connection) = config.connect(tokio_postgres::NoTls).await.unwrap();
+        let connection = tokio::spawn(connection);
+        let tables = "SELECT count(*) FROM pg_catalog.pg_class c \
+                      JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+                      WHERE n.nspname = 'shop' AND c.relname = $1";
+        client
+            .batch_execute("START TRANSACTION READ ONLY")
+            .await
+            .unwrap();
+        client.batch_execute(statement).await.unwrap();
+        let inside: i64 = client.query_one(tables, &[&relname]).await.unwrap().get(0);
+        client.batch_execute("ROLLBACK").await.unwrap();
+        let after: i64 = client.query_one(tables, &[&relname]).await.unwrap().get(0);
+        drop(client);
+        connection.await.unwrap().unwrap();
+        (inside, after)
+    })
+}
+
+#[test]
+fn explain_of_a_statement_that_is_not_a_query_is_refused_before_execution() {
+    let Some(server) = server() else { return };
+
+    // The server alone does not stop it: EXPLAIN ANALYZE of CREATE TABLE AS
+    // creates and fills the table inside a read-only transaction, and only the
+    // rollback removes it.
+    assert_eq!(
+        read_only_transaction_effect(
+            server,
+            "EXPLAIN (ANALYZE) CREATE TABLE shop.explain_probe AS SELECT 1 AS a",
+            "explain_probe",
+        ),
+        (1, 0)
+    );
+
+    let mut connection = connect(&server.admin());
+    let before = counts(&mut connection);
+    let quoted = "EXPLAIN options cannot be written in double quotes, because a quoted \
+                  ANALYZE runs the statement it explains";
+    let not_a_query = "EXPLAIN can only explain a statement starting with SELECT, WITH, VALUES, TABLE, \
+         not CREATE";
+    for (sql, expected) in [
+        (
+            "EXPLAIN (\"analyze\") CREATE TABLE shop.explain_probe AS SELECT 1 AS a",
+            quoted,
+        ),
+        (
+            "EXPLAIN (U&\"analyze\") CREATE TABLE shop.explain_probe AS SELECT 1 AS a",
+            quoted,
+        ),
+        (
+            "EXPLAIN CREATE TABLE shop.explain_probe AS SELECT 1 AS a",
+            not_a_query,
+        ),
+        (
+            "EXPLAIN (COSTS false) CREATE MATERIALIZED VIEW shop.explain_probe AS SELECT 1 AS a",
+            not_a_query,
+        ),
+    ] {
+        match connection.execute(sql, &QueryOptions::default()) {
+            // The client check's message, not the server's SQLSTATE 25006.
+            Err(Error::ReadOnly { message }) => {
+                assert_eq!(message, expected, "{sql}");
+                assert!(!message.contains("SQLSTATE"), "{sql}: {message}");
+            }
+            Err(other) => panic!("{sql} was not refused by the client check: {other:?}"),
+            Ok(_) => panic!("{sql} was not refused"),
+        }
+    }
+    assert_eq!(counts(&mut connection), before);
+    assert_eq!(
+        text(
+            &mut connection,
+            "SELECT count(*)::text FROM pg_catalog.pg_class WHERE relname = 'explain_probe'"
+        )
+        .as_deref(),
+        Some("0")
+    );
+    // EXPLAIN of a query still runs.
+    assert!(text(&mut connection, "EXPLAIN (COSTS false) SELECT 1").is_some());
+}
+
 #[test]
 fn a_session_setting_changed_by_a_function_does_not_outlive_the_query() {
     let Some(server) = server() else { return };
