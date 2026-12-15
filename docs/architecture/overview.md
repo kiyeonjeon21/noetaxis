@@ -90,7 +90,8 @@ The core depends on `arrow-array` and `arrow-schema` rather than the `arrow` fac
 Responsibility: the execution router will decide where a query or operation runs.
 A query against one source will run natively inside that source, in its own SQL dialect.
 Local data and cross-source work will run in DuckDB.
-The router will choose from the capabilities each connector reports, and will enforce bounded results, cancellation and resource controls on the way.
+The router will choose from the capabilities each connector reports.
+Bounded results, cancellation and per-query resource controls are enforced by the connectors themselves, and the router will take resource and cost inputs into its decisions.
 
 Must not own: any driver-specific code path, any persistence of workspaces or sessions, any protocol or transport, and any semantic knowledge about the data.
 It must not make DuckDB a mandatory gateway for every source (master-prompt.md section 9.2).
@@ -101,7 +102,8 @@ It decides from the name and kind of each source alone, with no feature and no I
 It refuses every other target before anything is opened, a PostgreSQL source with a local file as cross-source execution out of scope until Phase 8.
 No other core module uses it and it uses no connector, so the layer rules below hold at module level; the caller maps its decision to a connector.
 Its unit tests are `route::tests::*` in `crates/noetaxis-core/src/route.rs`, and `crates/noetaxis-cli/tests/routing.rs` runs it through the CLI.
-Choosing from reported capabilities, and enforcing bounded results, cancellation and resource controls, are still to come.
+Bounded batches, cancellation, per-query row limits and statement timeouts already exist on the SQLite, DuckDB and PostgreSQL connectors, and the DuckDB connector also sets its memory limit and thread count explicitly; the `noetaxis query` flags set each of them.
+Only router decisions taken from reported capabilities, resource or cost inputs are still to come.
 
 ### Connectors
 

@@ -30,20 +30,36 @@ Its default build links no database engine.
 
 - `ident` - source-qualified identifiers that keep the original spelling and case.
 - `metadata` - sources, schemas, tables, columns and constraints as declared.
-- `error` - the structured `Error` enum every fallible function returns, with dedicated `ReadOnly`, `Cancelled`, `Conversion` and `Routing` variants beside the generic `Query`.
+- `error` - the structured `Error` enum every fallible function returns, with dedicated `ReadOnly`, `Cancelled`, `Conversion`, `Routing`, `RowLimit` and `Timeout` variants beside the generic `Query`.
+  `RowLimit { max_rows }` reads `row limit of N reached: the result was cut off`, and `Timeout { timeout }` reads `statement timeout of MS ms exceeded`.
 - `config` - source configuration, with a credential held in a redacting `Secret`, and the `SourceKind` of a source: `sqlite`, `file` (CSV, Parquet or JSON), `duckdb` (a DuckDB database file) or `postgres`.
 - `capability` - the explicit `Capabilities` report of a connector.
-- `stream` - the `RecordBatchStream` result interface and `QueryOptions::max_batch_rows`, the bound on rows per batch.
+- `stream` - the `RecordBatchStream` result interface and the `QueryOptions` limits every connector honors: `max_batch_rows`, the bound on rows per batch (8192 by default); `max_rows`, an optional bound on the rows of the whole result; and `statement_timeout`, an optional bound on how long a statement may run (below 1 ms it counts as 1 ms).
+  `QueryOptions::default()` and `QueryOptions::with_max_batch_rows` set neither `max_rows` nor `statement_timeout`; the chainable setters `max_rows` and `statement_timeout` add them.
+  Every connector applies `max_rows` by wrapping its stream in the one public adaptor `RowLimitStream`, which yields exactly `max_rows` rows and then a final `Err(Error::RowLimit)` when the result has more, never a clean end after dropped rows; a result with exactly `max_rows` rows, or fewer, ends cleanly.
+  A statement that runs past its timeout fails with `Error::Timeout`, which is distinct from `Error::Cancelled`: `Cancelled` comes only from a `CancelHandle`.
+  SQLite and DuckDB time a statement with the private `watchdog` module (compiled only with either feature), a timer thread that records that it fired before it interrupts the connection and is joined when the stream ends, fails or is dropped, so it never interrupts a later query.
 - `connector` - the `Connector` and `Connection` traits and the `CancelHandle`; `Connector::from_configs` opens several sources in one session, and its default accepts exactly one.
 - `route` - the execution router: `route` takes the sources a query names and returns a `RouteDecision` (engine, sources, reason, printed as three `engine:`, `source:` or `sources:`, and `reason:` lines) or refuses the target with `Error::Routing`, such as a PostgreSQL URL with a local file, which is cross-source execution and out of scope until Phase 8.
   It reads only source names and kinds and compiles with no feature; its module documentation is the rules table, and [ADR 0008](docs/decisions/0008-execution-routing.md) records the decision.
 - `arrow` - the re-exported `arrow-array` and `arrow-schema` crates.
 - `sqlite` (`src/sqlite.rs`, `src/sqlite/`) - the read-only SQLite connector: schema discovery, query execution as a lazily stepped Arrow batch stream, and cancellation through SQLite's interrupt.
-  Its module documentation is the specification of the read-only layers, the SQLite-to-Arrow type rule and the mixed-storage-class rule.
+  Its module documentation is the specification of the read-only layers, the SQLite-to-Arrow type rule, the mixed-storage-class rule and the limits.
+  A row limit drops the SQLite stream, which finalizes the statement; a statement timeout arms the watchdog before the first batch is stepped and interrupts the connection through the same SQLite interrupt as cancellation, and the interrupted step fails with `Error::Timeout`.
+  The timeout is wall-clock time from `execute` until the stream ends or is dropped, so the time the consumer spends between batches counts.
 - `duckdb` (`src/duckdb.rs`, `src/duckdb/`) - the contained DuckDB connector for one or more CSV, Parquet or JSON files queried together, each exposed as one view named after its file stem, or for exactly one DuckDB database file opened read-only; it discovers tables and views with their DuckDB types from the engine catalog, streams query results as a lazily fetched Arrow batch stream, and cancels a running query through the `duckdb` crate's `interrupt_handle()`.
-  Its module documentation is the specification of the view naming (a colliding or non-identifier stem is an error, never a renamed view), the session shapes, the containment settings and their order, the read-only check, which layer refuses which action, discovery and cancellation; [ADR 0007](docs/decisions/0007-embedded-duckdb.md) records the decision and the evidence.
+  Its module documentation is the specification of the view naming (a colliding or non-identifier stem is an error, never a renamed view), the session shapes, the containment settings and their order, the read-only check, which layer refuses which action, discovery, cancellation and the limits; [ADR 0007](docs/decisions/0007-embedded-duckdb.md) records the decision and the evidence.
+  A row limit drops the DuckDB stream and with it the statement and its pending result, which stops the query even inside an engine chunk; a statement timeout arms the watchdog before the read-only check and interrupts the connection through the same `interrupt_handle()` as cancellation, an engine failure seen once it fired is `Error::Timeout`, and a cancellation through the `CancelHandle` still wins as `Error::Cancelled`.
+  As on SQLite, the timeout is wall-clock time from `execute` until the stream ends or is dropped.
+  The session's `memory_limit` and `threads` are set explicitly, never left to DuckDB's machine-dependent defaults (80% of the memory, one thread per core): `DuckDbLimits` holds `memory_limit_bytes` and `threads`, 4 GiB (`DuckDbLimits::DEFAULT_MEMORY_LIMIT_BYTES`) and 4 (`DuckDbLimits::DEFAULT_THREADS`) by default, and `DuckDbConnector::with_limits` chooses others.
+  They are applied with the open settings, so before `allowed_paths`, external access off and `lock_configuration`, and no SQL can change them afterwards.
+  The session has no temporary directory, so DuckDB cannot spill to disk and a query that needs more than the memory limit fails with DuckDB's out-of-memory error, an `Error::Query`; hence the generous default.
 - `postgres` (`src/postgres.rs`, `src/postgres/`) - the read-only PostgreSQL connector on `tokio-postgres`, driven on one dedicated thread per connection with its own runtime: a `postgres://` or `postgresql://` URL with the password moved into a `Secret` (or taken from `PGPASSWORD`), TLS through rustls with `sslmode` `disable`, `require` or `verify-full` (the default), schema discovery from `pg_catalog`, queries as a lazily fetched Arrow batch stream with every listed PostgreSQL type mapped to Arrow exactly or refused with `Error::Conversion` naming the column and a cast to text, every session in the time zone UTC, and cancellation through the server's cancel token.
-  Its module documentation is the specification of the URL, the password sources, the `sslmode` rules, the two read-only layers and what a read-only transaction does not stop, the type mapping table with the field metadata key `noetaxis.postgres.type` (`POSTGRES_TYPE_METADATA_KEY`), the session time zone, discovery and cancellation; [ADR 0009](docs/decisions/0009-postgresql-connector.md) records the decision and the evidence.
+  Its module documentation is the specification of the URL, the password sources, the `sslmode` rules, the two read-only layers and what a read-only transaction does not stop, the type mapping table with the field metadata key `noetaxis.postgres.type` (`POSTGRES_TYPE_METADATA_KEY`), the session time zone, discovery, cancellation and the limits; [ADR 0009](docs/decisions/0009-postgresql-connector.md) records the decision and the evidence.
+  A row limit drops the PostgreSQL stream, so the worker fetches no further batch and rolls the query's transaction back.
+  A statement timeout is the server's own: the worker sends `SET LOCAL statement_timeout = <ms>` inside the query's read-only transaction before the statement is prepared, so the setting ends with the rollback and never stays on the session.
+  The server times each fetch of `max_batch_rows` rows through the portal on its own, so the timeout bounds the server's time for one batch, not the whole result, and the consumer's time between batches does not count.
+  The server reports a timeout and a cancel request with the same SQLSTATE 57014; for a query with a timeout, its message tells them apart into `Error::Timeout` and `Error::Cancelled`, and a message in another language is `Error::Cancelled` only when this connection's `CancelHandle` was called while the query ran.
   Values are decoded by hand from the server's binary format in `src/postgres/decode.rs`, so no decoding crate or driver `with-*` feature is pinned.
 
 Rules for the core:
@@ -59,6 +75,9 @@ Rules for the core:
   Do not loosen either layer.
 - A DuckDB session reads the data files or the one database file it was given and nothing else, and a statement that is not a single SELECT is refused with `Error::ReadOnly` before it is prepared.
   Do not loosen the containment settings or the read-only check.
+- The DuckDB `memory_limit` and `threads` stay inside the locked configuration: they are set with the open settings, before `lock_configuration`, and a unit test in `src/duckdb.rs` checks that SQL cannot change them after the lock.
+  Never set or relax either after the lock, and never unlock the configuration to do it.
+- A limit hit is never silent: a cut-off result ends with `Err(Error::RowLimit)` and a statement past its timeout fails with `Error::Timeout`, never with `Error::Cancelled` or a clean end.
 - The router stays engine-agnostic: it reads only the name and kind of each source, does no I/O, and its public items name no engine crate type and no item of the `sqlite` or `duckdb` modules.
   A caller maps its `Engine` to a connector, and a session over several sources is opened only through `Connector::from_configs`, never through an engine-specific constructor.
 - Arrow comes only from `arrow-array` and `arrow-schema`, pinned once in the root manifest; do not add the `arrow` facade.
@@ -78,10 +97,29 @@ It holds source detection, argument parsing, output rendering and process concer
   The Postgres connector is built with `PostgresConnector::from_url` from the URL exactly as given, named by its detected name.
   That is the one engine-specific constructor the CLI calls, because detection keeps only the URL's scheme, host and path, so the detected configuration no longer holds the user, the password, `sslmode` or `sslrootcert` the connector needs.
 - `noetaxis query --route <PATH>... <SQL>` prints the routing decision as `engine:`, `source:` or `sources:`, and `reason:` lines and exits without running the query.
+- `noetaxis query` takes five limit flags, defined in `src/limits.rs` and listed under `Limits` in `noetaxis query --help`:
+  - `--max-batch-rows <N>` - the most rows of one batch read from the engine, in rows, 8192 by default; it bounds memory and never changes the output.
+  - `--max-rows <N>` - the most rows the result may print, in rows, no limit by default.
+  - `--statement-timeout-ms <MS>` - the longest the query may run, in milliseconds, no timeout by default.
+  - `--duckdb-memory-limit <SIZE>` - the most memory embedded DuckDB may use, a whole number followed by B, KB, MB or GB (counting by 1000) or KiB, MiB or GiB (counting by 1024) in any case, 4GiB by default.
+  - `--duckdb-threads <N>` - the most threads embedded DuckDB runs a query on, 4 by default.
+
+  Without any of them, the query runs with `QueryOptions::default()` and the default `DuckDbLimits`, so behavior and output are unchanged.
+  Every value is parsed by a typed clap value parser, so a zero count, a non-numeric timeout or a malformed memory size is a usage error with exit status 2 before any source is opened.
+  The two `--duckdb-*` flags are refused with a one-line `error:` and exit status 1 when the query runs on SQLite or PostgreSQL; with `--route` every limit is accepted and ignored.
+- `noetaxis query` exits with these statuses, which its long help lists under `Exit status:`:
+  - 0 - the query printed every row of its result, or `--route` printed the decision, or the reader closed the output early.
+  - 1 - an error, such as a source that cannot be read, a refused statement or a failed query, reported as one `error:` line on stderr.
+  - 2 - a usage error, such as an unknown flag or an invalid flag value; nothing is opened.
+  - 3 - the row limit of `--max-rows` was reached: stdout holds the header and exactly that many rows, and stderr holds `error: row limit of N reached: the result was cut off` and a hint naming `--max-rows`.
+  - 4 - the statement timeout of `--statement-timeout-ms` was exceeded: stderr holds `error: statement timeout of MS ms exceeded`, and stdout holds at most the header and the rows printed before the timeout.
+
+  The rows printed before a limit is hit are flushed before the notice is written.
 - `src/source.rs` detects each argument: a `postgres://` or `postgresql://` URL by its prefix, named by its scheme, host and path only, so its userinfo, query string and fragment, and any password in them, are dropped; a SQLite database or a DuckDB database file by its first bytes, whatever its extension; then a `.csv`, `.parquet` or `.json` file by its extension.
   A mix the router refuses, such as a SQLite database with a CSV file, or a PostgreSQL URL with a local file, is a one-line `error:` and exit code 1.
 
 Its tests spawn the built binary (`env!("CARGO_BIN_EXE_noetaxis")`) on the committed fixtures.
+`tests/limits.rs` runs the limit flags on a CSV file, the SQLite fixture and the DuckDB database fixture: the row limit with status 3, the statement timeout with status 4, the DuckDB limits as the session reports them, `--max-batch-rows` that never changes the output, invalid values refused with status 2, and the `--duckdb-*` flags refused on SQLite; `tests/postgres.rs` runs the row limit and the statement timeout on the PostgreSQL fixture.
 The PostgreSQL tests in `tests/postgres.rs` spawn it against the fixture server and follow [the fixture rule](#the-postgresql-fixture) through the core's support module, which they include by `#[path]`; for that module, `tokio` and `tokio-postgres` are dev-dependencies of the CLI only.
 
 ### Code rules
