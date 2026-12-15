@@ -26,6 +26,7 @@ import { execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import path from "node:path";
 import test, { after, before } from "node:test";
+import { fileURLToPath } from "node:url";
 import { createNodeDb, type NodeDb } from "../../src/engine/duckdb/connection";
 import { loadFolder, type LoadFolderResult } from "../../src/engine/duckdb/load";
 
@@ -139,16 +140,22 @@ interface Table {
 
 // ---- Rust side -------------------------------------------------------------------
 
+/**
+ * The repository root, from this file's own location, so the check does not depend
+ * on the working directory it is started from. The binary runs there and gets the
+ * fixture paths relative to it, so its output holds no machine-specific path.
+ */
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 const FIXTURES = "fixtures/data";
-const BINARY = path.resolve("target", "debug", process.platform === "win32" ? "noetaxis.exe" : "noetaxis");
+const BINARY = path.join(ROOT, "target", "debug", process.platform === "win32" ? "noetaxis.exe" : "noetaxis");
 
 function noetaxis(args: string[]): string {
   if (!existsSync(BINARY)) {
     throw new Error(
-      `The Rust binary target/debug/noetaxis is missing: run \`cargo build -p noetaxis-cli\` from the repository root first.`
+      `The Rust binary ${BINARY} is missing: run \`cargo build -p noetaxis-cli\` in ${ROOT} first.`
     );
   }
-  return execFileSync(BINARY, args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+  return execFileSync(BINARY, args, { cwd: ROOT, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
 }
 
 function fixture(stem: string): string {
@@ -236,7 +243,7 @@ let loaded: LoadFolderResult;
 
 before(async () => {
   db = await createNodeDb();
-  loaded = await loadFolder(path.resolve(FIXTURES), db.runner);
+  loaded = await loadFolder(path.join(ROOT, FIXTURES), db.runner);
 });
 
 after(() => {
