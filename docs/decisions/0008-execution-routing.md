@@ -118,11 +118,11 @@ Detection reads the first bytes of each local file and never creates or changes 
   Engine crate paths appear only in `src/sqlite*` and `src/duckdb*`.
 - No other core module uses `route`, and `route` uses no connector, so the layer rule of [overview.md](../architecture/overview.md) holds at module level, as it does for the connectors.
 - The caller maps an `Engine` to a connector type.
-  In the CLI, `run` in `crates/noetaxis-cli/src/main.rs` sends `Engine::Sqlite` to `SqliteConnector` and `Engine::DuckDb` to `DuckDbConnector`, through code that is generic over the `Connector` and `Connection` traits.
+  In the CLI, `run` in `crates/noetaxis-cli/src/main.rs` sends `Engine::Sqlite` to `SqliteConnector`, `Engine::DuckDb` to `DuckDbConnector` and `Engine::Postgres` to `PostgresConnector`, through code that is generic over the `Connector` and `Connection` traits once the connector is built.
 - `Connector::from_configs(Vec<SourceConfig>)` is the only way a session over several sources is opened.
   Its provided default accepts exactly one configuration and delegates to `from_config` (`connector::tests::from_configs_default_opens_exactly_one_source`), which is what SQLite uses.
   The DuckDB connector overrides it to take one or more local files, or exactly one DuckDB database file, as its module documentation states.
-  The CLI calls no engine-specific constructor.
+  The CLI calls no engine-specific constructor for SQLite or DuckDB; for the one PostgreSQL source it calls `PostgresConnector::from_url` with the URL as given, because detection drops the parts of the URL that connecting needs ([ADR 0009](0009-postgresql-connector.md)).
 - The DuckDB connector checks its configurations again on its own: a database file with any other source, or a kind it cannot read, is `Error::Config` (`invalid_targets_are_config_errors`), so a caller that skips the router still cannot open a mixed session.
 
 ### `--route`
@@ -136,7 +136,7 @@ A refused target is an error with `--route` too.
 
 `noetaxis schema <PATH>` prints every table and view of one source, and `noetaxis query [--route] <PATH>... <SQL>` runs one read-only query on one SQLite database, one DuckDB database file, or one or more local files queried together under their file stems.
 The CLI enables the core's `sqlite` and `duckdb` features.
-A lone PostgreSQL URL gets a decision naming native PostgreSQL, and running it fails with `cannot connect to <scheme, host and path of the URL>: no PostgreSQL connector is available in this build`; that outcome is not tested, because the PostgreSQL connector is a later step of Phase 2.
+A lone PostgreSQL URL gets a decision naming native PostgreSQL; since the PostgreSQL connector was built ([ADR 0009](0009-postgresql-connector.md)), the CLI also enables the `postgres` feature and runs that decision, which `crates/noetaxis-cli/tests/postgres.rs` tests against a real server.
 
 ## Trade-offs
 
@@ -150,7 +150,6 @@ Because the CLI enables the `duckdb` feature, every build of the CLI, including 
 
 - The router does not read connector capabilities, resource limits or cost; [overview.md](../architecture/overview.md) describes a router that will.
 - No cross-source execution: a PostgreSQL source with local sources is refused until Phase 8, and so are a SQLite database with files, a DuckDB database file with files, and two databases.
-- No PostgreSQL connector exists yet, so a decision naming native PostgreSQL cannot run.
 - Detection knows only the SQLite header, the DuckDB magic at offset 8 as v2.0.1 writes it, and the three extensions; TSV, JSONL, compressed files, globs and directories are not sources.
 - An empty file without a data extension goes to SQLite, as every path did before; what SQLite reports for it is not covered by a test.
 - A PostgreSQL URL is named by its scheme, host and path only, so connection parameters such as `sslmode` do not appear in a decision or an error.

@@ -3,7 +3,7 @@
 ## Status
 
 The Phase 1 Rust foundation exists under `crates/`: the two crates `noetaxis-core` and `noetaxis-cli`, the core types, the connector and Arrow stream interfaces, one read-only SQLite connector and the `noetaxis` CLI with `schema` and `query`.
-The first Phase 2 pieces exist beside it: a contained, read-only DuckDB connector for local data files and DuckDB database files, and an execution router that the CLI uses to pick the engine.
+The first Phase 2 pieces exist beside it: a contained, read-only DuckDB connector for local data files and DuckDB database files, a read-only PostgreSQL connector, and an execution router that the CLI uses to pick the engine.
 Where this document describes those, it uses the present tense.
 Every other Rust component, crate, binary and interface in it is planned, and is described in the future tense.
 The full-featured implementation is still the TypeScript one under `src/`, named QueryPad.
@@ -119,6 +119,8 @@ Phase 2 adds PostgreSQL, DuckDB and local files.
 The DuckDB connector exists behind the off-by-default `duckdb` feature of `noetaxis-core` ([ADR 0007](../decisions/0007-embedded-duckdb.md)).
 It reads one or more CSV, Parquet or JSON files together, each as a view named by its file stem, or one DuckDB database file opened read-only, in a session that cannot read any other file, reach the network or load an extension.
 It discovers tables and views with their DuckDB types, streams bounded Arrow batches, cancels through DuckDB's interrupt, and refuses writes before a statement is prepared; `crates/noetaxis-core/tests/duckdb.rs` and `tests/duckdb_containment.rs` cover it, among them `discover_lists_database_tables_and_views`, `cancel_interrupts_a_long_query` and `capabilities_match_behavior`.
+The PostgreSQL connector exists behind the off-by-default `postgres` feature of `noetaxis-core` ([ADR 0009](../decisions/0009-postgresql-connector.md)), and the CLI enables it.
+It connects to one PostgreSQL database over TLS by default, refuses writes in a client-side check and in a read-only transaction, discovers schemas, tables, views and constraints from `pg_catalog`, streams bounded Arrow batches with each listed type mapped exactly or refused, and cancels a running query through the server's cancel token; `crates/noetaxis-core/tests/postgres_*.rs` cover it against a real server, among them `discovery_matches_the_fixture_exactly`, `every_mapped_type_has_its_arrow_type_metadata_and_exact_values` and `a_running_query_is_cancelled_on_the_server_and_the_connection_stays_usable`.
 ADBC is deferred, and the connector interface will be shaped so an ADBC-backed connector can implement it later ([ADR 0004](../decisions/0004-connector-strategy-adbc-deferred.md)).
 
 ### Daemon (noetaxisd)
@@ -209,7 +211,6 @@ The accepted decisions are indexed in [docs/decisions/README.md](../decisions/RE
 
 Future decisions, not made here:
 
-- The PostgreSQL driver for Phase 2.
 - The MCP SDK for the Rust MCP server.
 - Terminal integration for PTY sessions and the native clients.
 - Whether DataFusion is ever adopted as an execution backend.

@@ -7,7 +7,7 @@ The vision is `docs/master-prompt.md`; the plan and its status are `ROADMAP.md`.
 
 There are two implementations side by side.
 The TypeScript one under `src/`, still named QueryPad, is the full-featured product: discovery, the semantic model, curation, the agent, MCP and the evals.
-The Rust workspace under `crates/` is the Phase 1 foundation plus the first Phase 2 pieces: core types, an engine-agnostic execution router, one read-only SQLite connector, a contained DuckDB connector for local data files and DuckDB database files, a read-only PostgreSQL connector that the CLI does not use yet, and a `noetaxis` CLI with `schema` and `query` over SQLite databases, DuckDB database files and CSV, Parquet and JSON files; see [Rust workspace](#rust-workspace).
+The Rust workspace under `crates/` is the Phase 1 foundation plus the first Phase 2 pieces: core types, an engine-agnostic execution router, one read-only SQLite connector, a contained DuckDB connector for local data files and DuckDB database files, a read-only PostgreSQL connector, and a `noetaxis` CLI with `schema` and `query` over SQLite databases, DuckDB database files, CSV, Parquet and JSON files and PostgreSQL databases; see [Rust workspace](#rust-workspace).
 The TypeScript implementation is the **reference implementation and migration oracle** for the Rust core:
 
 - Do not change its observable behavior, its artifact formats or its eval inputs to make Rust parity easier.
@@ -42,9 +42,9 @@ Its default build links no database engine.
   Its module documentation is the specification of the read-only layers, the SQLite-to-Arrow type rule and the mixed-storage-class rule.
 - `duckdb` (`src/duckdb.rs`, `src/duckdb/`) - the contained DuckDB connector for one or more CSV, Parquet or JSON files queried together, each exposed as one view named after its file stem, or for exactly one DuckDB database file opened read-only; it discovers tables and views with their DuckDB types from the engine catalog, streams query results as a lazily fetched Arrow batch stream, and cancels a running query through the `duckdb` crate's `interrupt_handle()`.
   Its module documentation is the specification of the view naming (a colliding or non-identifier stem is an error, never a renamed view), the session shapes, the containment settings and their order, the read-only check, which layer refuses which action, discovery and cancellation; [ADR 0007](docs/decisions/0007-embedded-duckdb.md) records the decision and the evidence.
-- `postgres` (`src/postgres.rs`, `src/postgres/`) - the read-only PostgreSQL connector on `tokio-postgres`, driven on one dedicated thread per connection with its own runtime: a `postgres://` or `postgresql://` URL with the password moved into a `Secret` (or taken from `PGPASSWORD`), TLS through rustls with `sslmode` `disable`, `require` or `verify-full` (the default), schema discovery from `pg_catalog`, and plain-type queries (`boolean`, integers, text) as a lazily fetched Arrow batch stream.
-  Its module documentation is the specification of the URL, the password sources, the `sslmode` rules, the two read-only layers and what a read-only transaction does not stop, the result types and discovery; [ADR 0009](docs/decisions/0009-postgresql-connector.md) records the decision and the evidence.
-  The full type mapping, cancellation and the CLI integration are not built yet.
+- `postgres` (`src/postgres.rs`, `src/postgres/`) - the read-only PostgreSQL connector on `tokio-postgres`, driven on one dedicated thread per connection with its own runtime: a `postgres://` or `postgresql://` URL with the password moved into a `Secret` (or taken from `PGPASSWORD`), TLS through rustls with `sslmode` `disable`, `require` or `verify-full` (the default), schema discovery from `pg_catalog`, queries as a lazily fetched Arrow batch stream with every listed PostgreSQL type mapped to Arrow exactly or refused with `Error::Conversion` naming the column and a cast to text, every session in the time zone UTC, and cancellation through the server's cancel token.
+  Its module documentation is the specification of the URL, the password sources, the `sslmode` rules, the two read-only layers and what a read-only transaction does not stop, the type mapping table with the field metadata key `noetaxis.postgres.type` (`POSTGRES_TYPE_METADATA_KEY`), the session time zone, discovery and cancellation; [ADR 0009](docs/decisions/0009-postgresql-connector.md) records the decision and the evidence.
+  Values are decoded by hand from the server's binary format in `src/postgres/decode.rs`, so no decoding crate or driver `with-*` feature is pinned.
 
 Rules for the core:
 
@@ -68,17 +68,21 @@ Rules for the core:
 
 ### `crates/noetaxis-cli`
 
-A binary crate that builds the executable `noetaxis` and enables the core's `sqlite` and `duckdb` features.
-It holds source detection, argument parsing, output rendering and process concerns, asks `noetaxis_core::route` which engine runs a command, and talks to the connectors only through the `Connector` and `Connection` traits.
+A binary crate that builds the executable `noetaxis` and enables the core's `sqlite`, `duckdb` and `postgres` features.
+It holds source detection, argument parsing, output rendering and process concerns, asks `noetaxis_core::route` which engine runs a command, and talks to the connectors only through the `Connector` and `Connection` traits once one is built.
 
 - `noetaxis schema <PATH>` prints every table and view of one source with its columns and constraints.
-- `noetaxis query <PATH>... <SQL>` runs one read-only statement on one SQLite database, one DuckDB database file, or one or more CSV, Parquet or JSON files queried together under their file stems, and prints a tab-separated header and rows, batch by batch.
-  The cell format (bare `NULL`, quoted text, `x'..'` blobs, bare `true` or `false`, bare `YYYY-MM-DD` dates) is documented in `src/query.rs`.
+- `noetaxis query <PATH>... <SQL>` runs one read-only statement on one SQLite database, one DuckDB database file, one or more CSV, Parquet or JSON files queried together under their file stems, or one PostgreSQL database, and prints a tab-separated header and rows, batch by batch.
+  The cell format (bare `NULL`, quoted text, `x'..'` blobs, bare `true` or `false`, bare `YYYY-MM-DD` dates, and for PostgreSQL's types bare decimals with every digit of their scale, `HH:MM:SS[.ffffff]` times, ISO timestamps with a final `Z` for a `timestamptz`, ISO 8601 intervals and `[a, b]` lists) is documented in `src/query.rs`.
+- Both commands accept a `postgres://` or `postgresql://` URL, with the password in the URL or, so it never has to be on the command line, in `PGPASSWORD`; no output or message ever holds it.
+  The Postgres connector is built with `PostgresConnector::from_url` from the URL exactly as given, named by its detected name.
+  That is the one engine-specific constructor the CLI calls, because detection keeps only the URL's scheme, host and path, so the detected configuration no longer holds the user, the password, `sslmode` or `sslrootcert` the connector needs.
 - `noetaxis query --route <PATH>... <SQL>` prints the routing decision as `engine:`, `source:` or `sources:`, and `reason:` lines and exits without running the query.
 - `src/source.rs` detects each argument: a `postgres://` or `postgresql://` URL by its prefix, named by its scheme, host and path only, so its userinfo, query string and fragment, and any password in them, are dropped; a SQLite database or a DuckDB database file by its first bytes, whatever its extension; then a `.csv`, `.parquet` or `.json` file by its extension.
   A mix the router refuses, such as a SQLite database with a CSV file, or a PostgreSQL URL with a local file, is a one-line `error:` and exit code 1.
 
 Its tests spawn the built binary (`env!("CARGO_BIN_EXE_noetaxis")`) on the committed fixtures.
+The PostgreSQL tests in `tests/postgres.rs` spawn it against the fixture server and follow [the fixture rule](#the-postgresql-fixture) through the core's support module, which they include by `#[path]`; for that module, `tokio` and `tokio-postgres` are dev-dependencies of the CLI only.
 
 ### Code rules
 
@@ -133,7 +137,8 @@ The host needs only Docker and bash.
 - The fixture data is `crates/noetaxis-core/tests/fixtures/postgres.sql`.
   The tests load it themselves before the first test uses the server (`tests/postgres_support/mod.rs`): under a PostgreSQL advisory lock, in one transaction, and only when a content marker stored on the server differs from the file, so an edit is picked up by the next run.
   The fixtures README describes its relations and how to load it by hand.
-- The CI `rust` job runs the same image as a service container and runs `bash scripts/postgres-fixture.sh enable-tls <container>` on it after checkout, then the two `--features postgres` commands with both variables set.
+- The CLI's PostgreSQL tests (`crates/noetaxis-cli/tests/postgres.rs`) use the same server, variables and rule, so `cargo test --workspace` skips them locally without the URL and fails under `CI` without it.
+- The CI `rust` job runs the same image as a service container and runs `bash scripts/postgres-fixture.sh enable-tls <container>` on it after checkout, then the workspace `Test` step and the `--features postgres` test step with both variables set.
 
 ### Verification
 
@@ -153,9 +158,9 @@ cargo clippy -p noetaxis-core --no-default-features --features postgres --all-ta
 cargo test -p noetaxis-core --no-default-features --features postgres
 ```
 
-`cargo clippy --all-targets` and `cargo test --workspace` build the core with both the `sqlite` and the `duckdb` feature, because the CLI enables both, so they prove neither connector on its own, and they do not build the `postgres` feature at all.
+`cargo clippy --all-targets` and `cargo test --workspace` build the core with all three features, `sqlite`, `duckdb` and `postgres`, because the CLI enables them, so they prove no connector on its own.
 The fourth and fifth commands prove the core, the router included, without any engine, and the last six prove each connector with only its own feature.
-The last command tests PostgreSQL only with the fixture server's variables set (see [The PostgreSQL fixture](#the-postgresql-fixture)); run it as `bash scripts/postgres-fixture.sh run cargo test -p noetaxis-core --no-default-features --features postgres`.
+`cargo test --workspace` and the last command test PostgreSQL only with the fixture server's variables set (see [The PostgreSQL fixture](#the-postgresql-fixture)); run them as `bash scripts/postgres-fixture.sh run cargo test --workspace` and `bash scripts/postgres-fixture.sh run cargo test -p noetaxis-core --no-default-features --features postgres`.
 The `rust` job in `.github/workflows/ci.yml` runs all eleven, after one more step that enables TLS on its PostgreSQL service container.
 
 ## TypeScript layout: core / engine / adapters
