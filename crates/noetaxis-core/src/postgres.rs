@@ -372,11 +372,17 @@
 //! # Limits
 //!
 //! [`QueryOptions::max_rows`], when set, bounds the rows of the whole result:
-//! `execute` wraps the stream in a [`RowLimitStream`], which yields exactly that
-//! many rows and then a final [`Error::RowLimit`] when the result has more.
-//! Cutting the result off drops the PostgreSQL stream, so the worker fetches no
-//! further batch and rolls the query's transaction back, and the connection
-//! runs its next query as usual.
+//! the stream yields exactly that many rows and then a final [`Error::RowLimit`]
+//! when the result has more.
+//! The worker applies the limit itself rather than through a
+//! [`RowLimitStream`](crate::RowLimitStream), so it never fetches or converts
+//! rows past it: no fetch asks the portal for more rows than the limit leaves,
+//! and after the last allowed row one more fetch of a single row only checks
+//! whether the result goes on, without converting it.
+//! A value past the limit that has no exact Arrow value therefore never fails a
+//! query whose allowed rows convert.
+//! The worker then rolls the query's transaction back, and the connection runs
+//! its next query as usual.
 //! A result with at most that many rows ends cleanly.
 //!
 //! [`QueryOptions::statement_timeout`], when set, is the server's
@@ -429,7 +435,7 @@ use crate::connector::{CancelHandle, Connection, Connector};
 use crate::error::{Error, Result};
 use crate::ident::SourceId;
 use crate::metadata::SourceMetadata;
-use crate::stream::{QueryOptions, RecordBatchStream, RowLimitStream};
+use crate::stream::{QueryOptions, RecordBatchStream};
 
 mod decode;
 mod discover;
@@ -673,12 +679,10 @@ impl Connection for PostgresConnection {
         let stream = self.worker.query(
             statement,
             options.max_batch_rows.get(),
+            options.max_rows,
             options.statement_timeout,
         )?;
-        Ok(match options.max_rows {
-            Some(max_rows) => Box::new(RowLimitStream::new(stream, max_rows)),
-            None => Box::new(stream),
-        })
+        Ok(Box::new(stream))
     }
 
     /// A handle whose [`cancel`](CancelHandle::cancel) sends the server a cancel

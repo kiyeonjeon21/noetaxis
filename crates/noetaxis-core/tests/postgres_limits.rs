@@ -199,6 +199,47 @@ fn a_cut_off_result_yields_exactly_max_rows_then_the_row_limit() {
 }
 
 #[test]
+fn a_row_past_the_limit_is_never_converted() {
+    let Some(server) = server() else { return };
+    let mut connection = connect(&server.reader());
+    // Row 3 holds `infinity`, which has no Arrow Date32 value.
+    let sql = "SELECT i, d FROM (VALUES (1, DATE '2024-01-01'), (2, DATE '2024-01-02'), \
+               (3, 'infinity'::date)) AS t(i, d) ORDER BY i";
+
+    let error = outcome(&mut connection, sql, &QueryOptions::default()).unwrap_err();
+    assert!(matches!(error, Error::Conversion { .. }), "{error:?}");
+
+    // The first two rows convert, and row 3 lies past the limit, so the query
+    // yields them and ends with the row limit, with the default batch bound and
+    // with smaller ones.
+    for options in [
+        QueryOptions::default().max_rows(non_zero(2)),
+        limited(1, 2),
+        limited(2, 2),
+        limited(3, 2),
+    ] {
+        let (batches, error) = drain(&mut connection, sql, &options);
+        assert!(
+            matches!(error, Some(Error::RowLimit { max_rows: 2 })),
+            "{options:?}: expected the row limit, got {error:?}"
+        );
+        assert_eq!(values(&batches).0, [1, 2], "{options:?}: the allowed rows");
+        assert!(
+            batches
+                .iter()
+                .all(|batch| batch.num_rows() <= options.max_batch_rows.get()),
+            "{options:?}"
+        );
+        assert_usable(&mut connection);
+    }
+
+    // Row 3 is an allowed row, so it is converted and fails.
+    let error = outcome(&mut connection, sql, &limited(8192, 3)).unwrap_err();
+    assert!(matches!(error, Error::Conversion { .. }), "{error:?}");
+    assert_usable(&mut connection);
+}
+
+#[test]
 fn a_result_within_the_row_limit_ends_cleanly() {
     let Some(server) = server() else { return };
     let mut connection = connect(&server.reader());

@@ -36,7 +36,10 @@ Its default build links no database engine.
 - `capability` - the explicit `Capabilities` report of a connector.
 - `stream` - the `RecordBatchStream` result interface and the `QueryOptions` limits every connector honors: `max_batch_rows`, the bound on rows per batch (8192 by default); `max_rows`, an optional bound on the rows of the whole result; and `statement_timeout`, an optional bound on how long a statement may run (below 1 ms it counts as 1 ms).
   `QueryOptions::default()` and `QueryOptions::with_max_batch_rows` set neither `max_rows` nor `statement_timeout`; the chainable setters `max_rows` and `statement_timeout` add them.
-  Every connector applies `max_rows` by wrapping its stream in the one public adaptor `RowLimitStream`, which yields exactly `max_rows` rows and then a final `Err(Error::RowLimit)` when the result has more, never a clean end after dropped rows; a result with exactly `max_rows` rows, or fewer, ends cleanly.
+  A result cut off by `max_rows` yields exactly `max_rows` rows and then a final `Err(Error::RowLimit)`, never a clean end after dropped rows; a result with exactly `max_rows` rows, or fewer, ends cleanly.
+  DuckDB applies it by wrapping its stream in the public adaptor `RowLimitStream`.
+  SQLite and PostgreSQL convert each value, so they apply it in their own streams and never convert a row past the limit: no batch or fetch holds more rows than the limit leaves, and after the last allowed row one more step or one-row fetch only checks whether a row follows.
+  A value past the limit that cannot be converted therefore never fails a query whose allowed rows convert.
   A statement that runs past its timeout fails with `Error::Timeout`, which is distinct from `Error::Cancelled`: `Cancelled` comes only from a `CancelHandle`.
   SQLite and DuckDB time a statement with the private `watchdog` module (compiled only with either feature), a timer thread that records that it fired before it interrupts the connection and is joined when the stream ends, fails or is dropped, so it never interrupts a later query.
 - `connector` - the `Connector` and `Connection` traits and the `CancelHandle`; `Connector::from_configs` opens several sources in one session, and its default accepts exactly one.

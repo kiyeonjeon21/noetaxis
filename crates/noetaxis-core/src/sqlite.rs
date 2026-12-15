@@ -139,9 +139,16 @@
 //! # Limits
 //!
 //! [`QueryOptions::max_rows`], when set, bounds the rows of the whole result:
-//! `execute` wraps the stream in a [`RowLimitStream`], which yields exactly that
-//! many rows and then a final [`Error::RowLimit`] when the result has more.
-//! Cutting the result off drops the SQLite stream, which finalizes the statement.
+//! the stream yields exactly that many rows and then a final [`Error::RowLimit`]
+//! when the result has more.
+//! The stream applies the limit itself rather than through a
+//! [`RowLimitStream`](crate::RowLimitStream), so it never reads past it: no batch
+//! steps more rows than the limit leaves, the schema is fixed from the rows it
+//! yields, and after the last allowed row one more step only checks whether a
+//! row follows, without converting its values.
+//! A value past the limit, such as a different storage class in a later row,
+//! therefore never fails a query whose allowed rows convert.
+//! The statement stops there and is finalized when the stream is dropped.
 //! A result with at most that many rows ends cleanly.
 //!
 //! [`QueryOptions::statement_timeout`], when set, bounds how long a statement may
@@ -169,7 +176,7 @@ use crate::connector::{CancelHandle, Connection, Connector};
 use crate::error::{Error, Result};
 use crate::ident::{SchemaId, SourceId};
 use crate::metadata::{ColumnMetadata, Constraint, SchemaMetadata, SourceMetadata, TableMetadata};
-use crate::stream::{QueryOptions, RecordBatchStream, RowLimitStream};
+use crate::stream::{QueryOptions, RecordBatchStream};
 use crate::watchdog::Watchdog;
 
 mod stream;
@@ -455,11 +462,7 @@ impl Connection for SqliteConnection {
                     .map(|watchdog| StatementTimer::new(watchdog, timeout))
             })
             .transpose()?;
-        let stream = SqliteStream::start(statement, options, timer)?;
-        Ok(match options.max_rows {
-            Some(max_rows) => Box::new(RowLimitStream::new(stream, max_rows)),
-            None => Box::new(stream),
-        })
+        Ok(Box::new(SqliteStream::start(statement, options, timer)?))
     }
 
     /// A handle around SQLite's interrupt for this connection.

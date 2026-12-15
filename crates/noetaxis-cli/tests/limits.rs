@@ -168,6 +168,49 @@ fn max_rows_cuts_the_sqlite_fixture_off_with_a_notice_and_status_3() {
 }
 
 #[test]
+fn max_rows_never_converts_a_sqlite_row_past_the_limit() {
+    // Row 3 of `notes` is an INTEGER after a TEXT, which fails the whole query.
+    let all = "SELECT * FROM Customers";
+    let output = noetaxis(&["query", SAMPLE, all]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(text(&output.stdout).is_empty());
+    assert!(
+        text(&output.stderr).contains("found INTEGER at result row 3"),
+        "{}",
+        text(&output.stderr)
+    );
+
+    // Rows 1 and 2 convert, and row 3 lies past the limit.
+    let expected = "Customer ID\temail\tDisplay Name\tis_active\tcreated_at\tnotes\n\
+         1\t'ada@example.com'\t'Ada Lovelace'\t1\t'2024-01-05 09:00:00'\tNULL\n\
+         2\t'grace@example.com'\tNULL\t1\t'2024-02-11 14:30:00'\t'prefers email'\n";
+    for extra in [
+        &[][..],
+        &["--max-batch-rows", "2"],
+        &["--max-batch-rows", "3"],
+    ] {
+        let mut args = vec!["query", "--max-rows", "2"];
+        args.extend_from_slice(extra);
+        args.extend([SAMPLE, all]);
+        let output = noetaxis(&args);
+        let stderr = text(&output.stderr);
+        assert_eq!(output.status.code(), Some(3), "{args:?}: {stderr}");
+        assert_eq!(text(&output.stdout), expected, "{args:?}");
+        let mut lines = stderr.lines();
+        assert_eq!(
+            lines.next(),
+            Some("error: row limit of 2 reached: the result was cut off"),
+            "{args:?}: {stderr}"
+        );
+        assert!(
+            lines.next().unwrap_or_default().contains("--max-rows"),
+            "{args:?}: {stderr}"
+        );
+        assert_eq!(lines.next(), None, "{args:?}: {stderr}");
+    }
+}
+
+#[test]
 fn max_rows_cuts_a_duckdb_database_off_with_a_notice_and_status_3() {
     assert_cut_off(WAREHOUSE, ORDERS, 4, &[]);
     assert_cut_off(WAREHOUSE, ORDERS, 2, &["--max-batch-rows", "1"]);

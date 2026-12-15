@@ -10,7 +10,10 @@
 //!   batch may carry.
 //! - [`max_rows`](QueryOptions::max_rows), when set, bounds how many rows the whole
 //!   result may yield.
-//!   A connector applies it by wrapping its stream in a [`RowLimitStream`].
+//!   A connector applies it by wrapping its stream in a [`RowLimitStream`], or
+//!   applies it itself when it should not read past the limit, as SQLite and
+//!   PostgreSQL do, because they convert each value and a row past the limit
+//!   could fail the query.
 //! - [`statement_timeout`](QueryOptions::statement_timeout), when set, bounds how long
 //!   a statement may run.
 //!

@@ -8,6 +8,7 @@
 
 use std::io;
 use std::net::{IpAddr, SocketAddr};
+use std::num::NonZeroUsize;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -205,11 +206,12 @@ impl AsyncWrite for CancelSocket {
 
 /// A request to the worker thread.
 enum Command {
-    /// Run one checked statement, with its statement timeout if any, and send
-    /// its [`Event`]s.
+    /// Run one checked statement, with its row limit and statement timeout if
+    /// any, and send its [`Event`]s.
     Query {
         sql: String,
-        max_rows: usize,
+        max_batch_rows: usize,
+        max_rows: Option<NonZeroUsize>,
         timeout: Option<Duration>,
         events: SyncSender<Event>,
     },
@@ -292,11 +294,15 @@ impl Worker {
     /// `statement_timeout` set to `timeout` if any, and returns its stream once
     /// the first batch was fetched and converted.
     ///
+    /// Batches hold at most `max_batch_rows` rows, and with `max_rows` set the
+    /// stream yields at most that many rows and then ends with
+    /// [`Error::RowLimit`] if the result has more; see [`send_rows`].
     /// Anything that fails up to and including the first batch is returned here.
     pub(super) fn query(
         &self,
         sql: &str,
-        max_rows: usize,
+        max_batch_rows: usize,
+        max_rows: Option<NonZeroUsize>,
         timeout: Option<Duration>,
     ) -> Result<PostgresStream> {
         let (events, receiver) = mpsc::sync_channel(0);
@@ -305,6 +311,7 @@ impl Worker {
             .ok_or_else(stopped)?
             .send(Command::Query {
                 sql: sql.to_string(),
+                max_batch_rows,
                 max_rows,
                 timeout,
                 events,
@@ -499,6 +506,7 @@ fn run(
             match command {
                 Command::Query {
                     sql,
+                    max_batch_rows,
                     max_rows,
                     timeout,
                     events,
@@ -507,7 +515,11 @@ fn run(
                         timeout,
                         cancel_requested: &cancel_requested,
                     };
-                    run_query(&runtime, &mut client, &sql, max_rows, interrupts, &events);
+                    let fetch = Fetch {
+                        max_batch_rows,
+                        max_rows,
+                    };
+                    run_query(&runtime, &mut client, &sql, fetch, interrupts, &events);
                 }
                 Command::Discover { source, reply } => {
                     let metadata =
@@ -676,7 +688,7 @@ fn run_query(
     runtime: &Runtime,
     client: &mut Client,
     sql: &str,
-    max_rows: usize,
+    fetch: Fetch,
     interrupts: Interrupts<'_>,
     events: &SyncSender<Event>,
 ) {
@@ -688,7 +700,7 @@ fn run_query(
             return;
         }
     };
-    let outcome = send_rows(runtime, &transaction, sql, max_rows, interrupts, events);
+    let outcome = send_rows(runtime, &transaction, sql, fetch, interrupts, events);
     let rollback = match runtime.block_on(transaction.rollback()) {
         Err(cause) if is_cancelled(&cause) => roll_back(runtime, client),
         rollback => rollback,
@@ -723,8 +735,43 @@ fn roll_back(
     }
 }
 
+/// How many rows one query fetches: at most `max_batch_rows` per batch and, if
+/// set, at most `max_rows` in total.
+#[derive(Debug, Clone, Copy)]
+struct Fetch {
+    max_batch_rows: usize,
+    max_rows: Option<NonZeroUsize>,
+}
+
+impl Fetch {
+    /// How many rows the next fetch asks the portal for after `sent` rows: the
+    /// batch bound, never more than the row limit leaves, and at most
+    /// `i32::MAX`, the most one fetch can ask for.
+    /// It is at least 1, since asking the portal for 0 rows means every
+    /// remaining row; [`Fetch::reached`] tells when no row is left.
+    fn next(self, sent: usize) -> i32 {
+        let rows = self.max_rows.map_or(self.max_batch_rows, |max_rows| {
+            self.max_batch_rows.min(max_rows.get().saturating_sub(sent))
+        });
+        i32::try_from(rows.max(1)).unwrap_or(i32::MAX)
+    }
+
+    /// The row limit, once `sent` rows reached it.
+    fn reached(self, sent: usize) -> Option<usize> {
+        self.max_rows
+            .map(NonZeroUsize::get)
+            .filter(|&max_rows| sent >= max_rows)
+    }
+}
+
 /// Sets the statement timeout if any, then prepares, fetches and sends the rows
 /// of `sql` batch by batch.
+///
+/// No fetch asks for more rows than the row limit leaves, so a row past the
+/// limit is never converted and a value in it cannot fail the query.
+/// After the last allowed row, one more fetch of a single row only checks
+/// whether the result goes on, and the query fails with [`Error::RowLimit`] if
+/// it does.
 ///
 /// The error is `None` when the consumer dropped the stream, so nothing more is
 /// sent.
@@ -732,7 +779,7 @@ fn send_rows(
     runtime: &Runtime,
     transaction: &Transaction<'_>,
     sql: &str,
-    max_rows: usize,
+    fetch: Fetch,
     interrupts: Interrupts<'_>,
     events: &SyncSender<Event>,
 ) -> std::result::Result<(), Option<Error>> {
@@ -747,11 +794,10 @@ fn send_rows(
     let portal = runtime
         .block_on(transaction.bind(&statement, &[]))
         .map_err(failed)?;
-    let limit = i32::try_from(max_rows).unwrap_or(i32::MAX);
-    let max_rows = usize::try_from(limit).unwrap_or(max_rows);
-
+    let mut sent = 0;
+    let mut wanted = fetch.next(sent);
     let mut rows = runtime
-        .block_on(transaction.query_portal(&portal, limit))
+        .block_on(transaction.query_portal(&portal, wanted))
         .map_err(failed)?;
     // The first batch is converted before the start is reported, so a value of
     // it that cannot be converted fails `execute` itself.
@@ -765,11 +811,25 @@ fn send_rows(
         .map_err(|_| None)?;
     while let Some(ready) = batch.take() {
         events.send(Event::Batch(ready)).map_err(|_| None)?;
-        if rows.len() < max_rows {
+        if rows.len() < usize::try_from(wanted).unwrap_or(usize::MAX) {
             break;
         }
+        sent += rows.len();
+        if let Some(max_rows) = fetch.reached(sent) {
+            // One more row, never converted, tells a cut-off result from one
+            // that ends exactly at the limit.
+            let more = runtime
+                .block_on(transaction.query_portal(&portal, 1))
+                .map_err(failed)?;
+            return if more.is_empty() {
+                Ok(())
+            } else {
+                Err(Some(Error::RowLimit { max_rows }))
+            };
+        }
+        wanted = fetch.next(sent);
         rows = runtime
-            .block_on(transaction.query_portal(&portal, limit))
+            .block_on(transaction.query_portal(&portal, wanted))
             .map_err(failed)?;
         if !rows.is_empty() {
             batch = Some(stream::batch(&schema, &columns, &rows).map_err(Some)?);
@@ -781,6 +841,41 @@ fn send_rows(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn no_fetch_asks_for_rows_past_the_row_limit() {
+        let unbounded = Fetch {
+            max_batch_rows: 8192,
+            max_rows: None,
+        };
+        assert_eq!(unbounded.next(0), 8192);
+        assert_eq!(unbounded.next(1_000_000), 8192);
+        assert_eq!(unbounded.reached(1_000_000), None);
+
+        let bounded = Fetch {
+            max_batch_rows: 3,
+            max_rows: NonZeroUsize::new(7),
+        };
+        let sizes: Vec<i32> = [0, 3, 6].map(|sent| bounded.next(sent)).to_vec();
+        assert_eq!(sizes, [3, 3, 1]);
+        assert_eq!(bounded.reached(6), None);
+        assert_eq!(bounded.reached(7), Some(7));
+
+        let small_limit = Fetch {
+            max_batch_rows: 8192,
+            max_rows: NonZeroUsize::new(2),
+        };
+        assert_eq!(small_limit.next(0), 2);
+        assert_eq!(small_limit.reached(2), Some(2));
+        // Never 0, which would ask the portal for every remaining row.
+        assert_eq!(small_limit.next(2), 1);
+
+        let huge_batch = Fetch {
+            max_batch_rows: usize::MAX,
+            max_rows: None,
+        };
+        assert_eq!(huge_batch.next(0), i32::MAX);
+    }
 
     #[test]
     fn the_server_message_tells_a_timeout_from_a_cancel_request() {

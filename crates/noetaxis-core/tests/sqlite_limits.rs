@@ -189,6 +189,47 @@ fn a_cut_off_result_yields_exactly_max_rows_then_the_row_limit() {
 }
 
 #[test]
+fn a_row_past_the_limit_is_never_converted() {
+    let mut connection = connect();
+    let sql = "SELECT * FROM Customers ORDER BY \"Customer ID\"";
+
+    // Unbounded, `notes` is NULL, TEXT and then INTEGER in row 3, which fails.
+    let error = outcome(&mut connection, sql, &QueryOptions::default()).unwrap_err();
+    assert!(matches!(error, Error::Conversion { .. }), "{error:?}");
+
+    // The first two rows convert, and row 3 lies past the limit, so the query
+    // yields them and ends with the row limit, with the default batch bound and
+    // with a batch bound on or above the limit.
+    // (With one row per batch, the first batch would fix `notes` as NULL.)
+    for options in [
+        QueryOptions::default().max_rows(non_zero(2)),
+        limited(2, 2),
+        limited(3, 2),
+    ] {
+        let (batches, error) = drain(&mut connection, sql, &options);
+        assert!(
+            matches!(error, Some(Error::RowLimit { max_rows: 2 })),
+            "{options:?}: expected the row limit, got {error:?}"
+        );
+        assert_eq!(values(&batches).0, [1, 2], "{options:?}: the allowed rows");
+        let notes: Vec<Option<&str>> = batches
+            .iter()
+            .flat_map(|batch| texts(batch, 5).iter())
+            .collect();
+        assert_eq!(notes, [None, Some("prefers email")], "{options:?}");
+        let emails: Vec<&str> = batches
+            .iter()
+            .flat_map(|batch| texts(batch, 1).iter().flatten())
+            .collect();
+        assert_eq!(emails, ["ada@example.com", "grace@example.com"]);
+    }
+
+    // Row 3 is an allowed row, so it is converted and fails.
+    let error = outcome(&mut connection, sql, &limited(8192, 3)).unwrap_err();
+    assert!(matches!(error, Error::Conversion { .. }), "{error:?}");
+}
+
+#[test]
 fn a_result_within_the_row_limit_ends_cleanly() {
     let mut connection = connect();
 

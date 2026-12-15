@@ -3,6 +3,7 @@
 //!
 //! The rules this code follows are documented on the [`sqlite`](super) module.
 
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -332,6 +333,26 @@ fn timed_step(
     step(statement, names, builders, limit, rows_before).map_err(|error| timer.explain(error))
 }
 
+/// Steps `statement` once more, without reading the row's values, and reports
+/// whether the result has another row, unless the statement timeout of `timer`
+/// already expired; an interrupt caused by that timeout is [`Error::Timeout`].
+///
+/// The row limit uses this after its last allowed row, so a row past the limit
+/// is never converted and a value in it cannot fail the query.
+/// The statement must not be stepped again afterwards: dropping `Rows` here
+/// resets it, and SQLite already reset it if the result ended or failed.
+fn has_more(timer: Option<&StatementTimer>, statement: &mut Statement<'_>) -> Result<bool> {
+    let probe = |statement: &mut Statement<'_>| -> Result<bool> {
+        let mut rows = statement.raw_query();
+        rows.next().map(|row| row.is_some()).map_err(query_error)
+    };
+    let Some(timer) = timer else {
+        return probe(statement);
+    };
+    timer.check()?;
+    probe(statement).map_err(|error| timer.explain(error))
+}
+
 /// One batch stepped from the statement.
 struct Stepped {
     builders: Vec<Builder>,
@@ -411,6 +432,13 @@ fn batch(schema: &SchemaRef, columns: Vec<ArrayRef>, rows: usize) -> Result<Reco
 /// statement and stops the query.
 /// It also owns the statement timer, if any, which is dropped first, so the
 /// watchdog is stopped before the statement is finalized.
+///
+/// With [`QueryOptions::max_rows`] set, it applies the row limit itself: no batch
+/// steps past the limit, and after the last allowed row one more step only
+/// checks whether a row follows, without converting it, before the stream ends
+/// with [`Error::RowLimit`].
+/// A value past the limit therefore never fails the query, and the statement
+/// stops after at most one row more than the limit.
 pub(super) struct SqliteStream<'conn> {
     /// The statement timeout, until the stream is finished.
     timer: Option<StatementTimer>,
@@ -419,6 +447,8 @@ pub(super) struct SqliteStream<'conn> {
     names: Vec<String>,
     kinds: Vec<Kind>,
     max_batch_rows: usize,
+    /// The most rows the whole result may yield, if bounded.
+    max_rows: Option<NonZeroUsize>,
     /// The first batch, stepped by [`SqliteStream::start`] and yielded first.
     first: Option<RecordBatch>,
     /// Rows stepped so far, for error messages.
@@ -434,6 +464,8 @@ impl<'conn> SqliteStream<'conn> {
     ///
     /// `timer` is the statement timeout, armed before this call; it is checked
     /// before every step and dropped once the stream is finished.
+    /// The first batch holds at most [`QueryOptions::max_rows`] rows, so the
+    /// schema is fixed from rows the stream yields only.
     pub(super) fn start(
         mut statement: Statement<'conn>,
         options: &QueryOptions,
@@ -448,6 +480,7 @@ impl<'conn> SqliteStream<'conn> {
             })
             .collect::<Result<Vec<_>>>()?;
         let max_batch_rows = options.max_batch_rows.get();
+        let max_rows = options.max_rows;
 
         // A column whose declared type fixes its kind starts fixed; every other
         // column takes the kind of its first non-NULL value.
@@ -465,7 +498,7 @@ impl<'conn> SqliteStream<'conn> {
             &mut statement,
             &names,
             builders,
-            max_batch_rows,
+            batch_rows(max_batch_rows, max_rows, 0),
             0,
         )?;
 
@@ -490,6 +523,7 @@ impl<'conn> SqliteStream<'conn> {
             names,
             kinds,
             max_batch_rows,
+            max_rows,
             first,
             rows_read: stepped.rows,
             finished: stepped.done,
@@ -507,7 +541,7 @@ impl<'conn> SqliteStream<'conn> {
             &mut self.statement,
             &self.names,
             builders,
-            self.max_batch_rows,
+            batch_rows(self.max_batch_rows, self.max_rows, self.rows_read),
             self.rows_read,
         )?;
         self.rows_read += stepped.rows;
@@ -525,12 +559,35 @@ impl<'conn> SqliteStream<'conn> {
         batch(&self.schema, columns, stepped.rows).map(Some)
     }
 
+    /// After the last row the row limit allows: ends the stream cleanly when the
+    /// result has no further row, and with [`Error::RowLimit`] when it has one,
+    /// which is never converted.
+    fn cut_off(&mut self, max_rows: NonZeroUsize) -> Result<Option<RecordBatch>> {
+        let more = has_more(self.timer.as_ref(), &mut self.statement)?;
+        self.finish();
+        if more {
+            Err(Error::RowLimit {
+                max_rows: max_rows.get(),
+            })
+        } else {
+            Ok(None)
+        }
+    }
+
     /// Marks the stream finished and stops its statement timer, so a finished
     /// stream that is kept never fires.
     fn finish(&mut self) {
         self.finished = true;
         self.timer = None;
     }
+}
+
+/// How many rows the next batch may step: the batch bound, and never more than
+/// the row limit leaves after `rows_read` rows.
+fn batch_rows(max_batch_rows: usize, max_rows: Option<NonZeroUsize>, rows_read: usize) -> usize {
+    max_rows.map_or(max_batch_rows, |max_rows| {
+        max_batch_rows.min(max_rows.get().saturating_sub(rows_read))
+    })
 }
 
 impl Iterator for SqliteStream<'_> {
@@ -543,7 +600,10 @@ impl Iterator for SqliteStream<'_> {
         if self.finished {
             return None;
         }
-        let next = self.next_batch();
+        let next = match self.max_rows {
+            Some(max_rows) if self.rows_read >= max_rows.get() => self.cut_off(max_rows),
+            _ => self.next_batch(),
+        };
         if next.is_err() {
             self.finish();
         }
