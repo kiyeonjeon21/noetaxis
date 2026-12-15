@@ -57,7 +57,12 @@ jobs:
 
   rust:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    # Raised from 15 for the duckdb steps below, which compile DuckDB from C++ source
+    # twice (the clippy step under the dev profile, the test step under the test
+    # profile). Measured locally and scaled to a 4-vCPU runner, a cold job is estimated
+    # at 8 to 16 minutes, so 15 left no margin; see "Build time" in
+    # docs/decisions/0007-embedded-duckdb.md. No cache is added.
+    timeout-minutes: 30
 
     steps:
       - name: Checkout
@@ -85,3 +90,11 @@ jobs:
 
       - name: Test core without the sqlite feature
         run: cargo test -p noetaxis-core --no-default-features
+
+      # The duckdb feature is off by default and no other step builds it, so the DuckDB
+      # connector is linted and tested on its own, without the sqlite feature.
+      - name: Lint core with only the duckdb feature
+        run: cargo clippy -p noetaxis-core --no-default-features --features duckdb --all-targets -- -D warnings
+
+      - name: Test core with only the duckdb feature
+        run: cargo test -p noetaxis-core --no-default-features --features duckdb

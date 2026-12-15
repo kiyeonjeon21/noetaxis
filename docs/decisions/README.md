@@ -11,3 +11,4 @@ Upstream facts in these records come from [technology-evaluation.md](../architec
 | [0004](0004-connector-strategy-adbc-deferred.md) | Connector strategy, with ADBC deferred | Accepted (2026-12-15) |
 | [0005](0005-sqlite-wal-persistence.md) | SQLite in WAL mode for workspace metadata | Accepted (2026-12-15) |
 | [0006](0006-workspace-session-block-identity.md) | Workspace, session and block identity, and the durability boundary | Accepted (2026-12-15) |
+| [0007](0007-embedded-duckdb.md) | Embedded DuckDB for one local data file | Accepted (2026-12-15) |

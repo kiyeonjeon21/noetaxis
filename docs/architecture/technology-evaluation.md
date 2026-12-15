@@ -82,7 +82,8 @@ Build modes [4]:
 
 - `bundled`: compiles DuckDB from C++ source with the `cc` crate.
   The compressed `libduckdb-sys` 1.20001.0 crate is about 9.2 MB [6].
-  Wall-clock build cost: not verified (the README does not quantify it, and no measurement was made for this document).
+  Wall-clock build cost, measured on 2026-12-15 for `default-features = false` with the `parquet` and `json` features on an Apple M5 (10 cores, 32 GB, macOS arm64, `rustc 1.94.1`), on a cold target directory and with other load on the machine: `cargo clippy -p noetaxis-core --no-default-features --features duckdb --all-targets -- -D warnings` took 1 min 58 s to 2 min 13 s (about 760 to 790 CPU seconds), and the `cargo test -p noetaxis-core --no-default-features --features duckdb` that followed took 2 min 1 s to 2 min 25 s (about 855 to 885 CPU seconds), because the `test` profile compiles the C++ again.
+  The README does not quantify it; the full measurement and how it carries over to CI are in [ADR 0007](../decisions/0007-embedded-duckdb.md) "Build time".
 - Default (no `bundled`): the build script downloads a pinned prebuilt DuckDB shared library (`download-lib` feature, on by default, which pulls `ureq`/`rustls` into the build script) and links dynamically [4], [6].
   The pin file currently points at `https://install.duckdb.org/v2.0.1` [7].
 - `DUCKDB_LIB_DIR`: link a system library.
@@ -108,6 +109,25 @@ iOS: not verified (not mentioned in the README) [4].
 
 Maintenance: very active; releases roughly monthly through 2026 [1], repository pushed 2026-12-14 [12].
 A separate beta crate `duckdb-neo` 0.20001.0 ("Ergonomic wrapper for DuckDB's v2 C API (beta)") exists [13]; its future relationship to `duckdb` is not verified.
+
+### Verified in this repository (2026-12-15)
+
+These facts were checked against `duckdb` 1.20001.0 and `libduckdb-sys` 1.20001.0 as built by the core's `duckdb` feature (`default-features = false`, features `parquet` and `json`), with the evidence named on each line.
+Crate source paths are relative to `~/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/`.
+Test names are tests of `noetaxis-core`, run with `cargo test -p noetaxis-core --no-default-features --features duckdb`.
+
+- The bundled engine is DuckDB v2.0.1: `tar -xzOf libduckdb-sys-1.20001.0/duckdb.tar.gz duckdb/src/function/table/version/pragma_version.cpp | grep 'define DUCKDB_VERSION'` prints `#define DUCKDB_VERSION "v2.0.1"`.
+- The features `parquet` and `json` each imply `bundled` (`libduckdb-sys-1.20001.0/Cargo.toml`, `json = ["bundled"]` and `parquet = ["bundled"]`), and with `default-features = false` the build has no download path: `cargo tree -p noetaxis-core --no-default-features --features duckdb -e all | grep -cE 'ureq|rustls'` prints `0`.
+- The `cc` build links only the `core_functions` extension, plus `parquet`, `json` and `icu` when their features are on (`libduckdb-sys-1.20001.0/build_bundled_cc.rs`, `extension_enabled`, lines 37 to 44).
+- That build compiles with automatic extension install and load on by default (`libduckdb-sys-1.20001.0/build_bundled_cc.rs` lines 80 and 81 define `DUCKDB_EXTENSION_AUTOINSTALL_DEFAULT` and `DUCKDB_EXTENSION_AUTOLOAD_DEFAULT` as `1`), so a contained session has to turn both off itself.
+- These setting names exist in the bundled v2.0.1 source: `autoinstall_known_extensions`, `autoload_known_extensions`, `allow_community_extensions`, `allow_persistent_secrets`, `extension_directory`, `temp_directory`, `allowed_paths`, `enable_external_access` and `lock_configuration`.
+  `tar -xzOf libduckdb-sys-1.20001.0/duckdb.tar.gz duckdb/src/include/duckdb/main/settings.hpp | grep -cE 'Name = "(autoinstall_known_extensions|autoload_known_extensions|allow_community_extensions|allow_persistent_secrets|extension_directory|temp_directory|allowed_paths|enable_external_access|lock_configuration)"'` prints `9`.
+- `allowed_paths` can be set only after the database has started and only while `enable_external_access` is still on (`duckdb/src/main/settings/custom_settings.cpp` in `libduckdb-sys-1.20001.0/duckdb.tar.gz`, `AllowedPathsSetting::SetGlobal`, lines 363 to 378).
+- CSV, Parquet and JSON files are read with no extension installed or loaded at run time, with `autoinstall_known_extensions` and `autoload_known_extensions` off and the extension directory set to `/dev/null`: `csv_users_reads_names_types_and_values`, `parquet_orders_reads_names_types_and_values`, `json_products_reads_names_types_and_values` and `no_extension_is_installed_or_loaded`.
+- `Connection::prepare` runs every statement of a multi-statement string except the last, and prepares only the last (`duckdb-1.20001.0/src/inner_connection.rs`, `InnerConnection::prepare`, lines 142 to 161, "Execute all intermediate statements").
+  A read-only check therefore has to judge the whole string before `prepare` is called.
+- `Statement::step` fetches the chunks of the result that `Statement::stream_arrow` started: `stream_arrow` calls `execute_streaming` (`duckdb-1.20001.0/src/statement.rs` line 156, `duckdb-1.20001.0/src/raw_statement.rs` line 172), and the public `step` (`statement.rs` line 417) reads the next chunk of that executed result (`raw_statement.rs` line 83).
+  The connector's stream is built on exactly that pair, and `every_format_yields_batches_within_the_bound` and `results_beyond_the_vector_size_are_bounded_and_ordered` pass through it.
 
 Sources:
 
@@ -591,7 +611,7 @@ These are recommendations for the ADRs, each tied to the evidence above.
    Use `stream_arrow` for bounded streaming; it now returns per-batch `Result` rather than panicking (section 2).
    Give each worker its own connection via `try_clone()` because `Connection` is `!Sync`, and wire `interrupt_handle()` into the same cancellation path as SQLite (section 2).
    The default build downloads a prebuilt shared library at build time; `bundled` compiles DuckDB from source (section 2).
-   Measure `bundled` build time before choosing it for CI; it was not measured here.
+   `bundled` was measured on 2026-12-15 and chosen for the core's `duckdb` feature: on a cold target directory the CI job's clippy and test steps for that feature took 3 min 59 s to 4 min 38 s together on a 10-core Apple M5, compiling the C++ once per step (section 2, [ADR 0007](../decisions/0007-embedded-duckdb.md)).
 
 7. **DataFusion: not in Phase 1 or 2.**
    Its MSRV (1.95.0) is above the local toolchain (1.94.1), it ties the workspace to its arrow major, and it ships a new major every two to three months (section 8).

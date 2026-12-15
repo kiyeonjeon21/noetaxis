@@ -7,7 +7,7 @@ The vision is `docs/master-prompt.md`; the plan and its status are `ROADMAP.md`.
 
 There are two implementations side by side.
 The TypeScript one under `src/`, still named QueryPad, is the full-featured product: discovery, the semantic model, curation, the agent, MCP and the evals.
-The Rust workspace under `crates/` is the Phase 1 foundation: core types, one read-only SQLite connector and a `noetaxis` CLI with `schema` and `query`; see [Rust workspace](#rust-workspace).
+The Rust workspace under `crates/` is the Phase 1 foundation: core types, one read-only SQLite connector, a contained DuckDB connector for one data file, and a `noetaxis` CLI with `schema` and `query` over SQLite; see [Rust workspace](#rust-workspace).
 The TypeScript implementation is the **reference implementation and migration oracle** for the Rust core:
 
 - Do not change its observable behavior, its artifact formats or its eval inputs to make Rust parity easier.
@@ -38,12 +38,18 @@ Its default build links no database engine.
 - `arrow` - the re-exported `arrow-array` and `arrow-schema` crates.
 - `sqlite` (`src/sqlite.rs`, `src/sqlite/`) - the read-only SQLite connector: schema discovery, query execution as a lazily stepped Arrow batch stream, and cancellation through SQLite's interrupt.
   Its module documentation is the specification of the read-only layers, the SQLite-to-Arrow type rule and the mixed-storage-class rule.
+- `duckdb` (`src/duckdb.rs`, `src/duckdb/`) - the contained DuckDB connector for exactly one CSV, Parquet or JSON file, exposed as one view named after the file, with query results as a lazily fetched Arrow batch stream.
+  Its module documentation is the specification of the containment settings and their order, the read-only check, and which layer refuses which action; [ADR 0007](docs/decisions/0007-embedded-duckdb.md) records the decision and the evidence.
 
 Rules for the core:
 
 - The `sqlite` feature is off by default and is the only thing that pulls in `rusqlite` (with `bundled`, `hooks` for the authorizer that refuses setter pragmas, and `column_decltype` for the declared types that make a `DECIMAL` column `Float64`).
   The core must build, lint and test with `--no-default-features`.
 - No `rusqlite` type appears outside the `sqlite` module, so the engine stays behind the feature boundary.
+- The `duckdb` feature is off by default and is the only thing that pulls in the `duckdb` crate, pinned `~1.20001` with `default-features = false` and the `parquet` and `json` features, which compile DuckDB from source (`bundled`) with both formats linked in, so nothing is downloaded at build time or at run time.
+- No `duckdb` crate type appears outside the `duckdb` module, so that engine stays behind its feature boundary too.
+- A DuckDB session reads its one file and nothing else, and a statement that is not a single SELECT is refused with `Error::ReadOnly` before it is prepared.
+  Do not loosen the containment settings or the read-only check.
 - Arrow comes only from `arrow-array` and `arrow-schema`, pinned once in the root manifest; do not add the `arrow` facade.
   Other crates reach Arrow through `noetaxis_core::arrow`, so the workspace has one Arrow major ([ADR 0003](docs/decisions/0003-arrow-data-plane-and-version-pin.md)).
 - SQLite is always opened read-only, and a statement that is not a single read-only statement returning rows is refused with `Error::ReadOnly` before it is stepped.
@@ -51,7 +57,7 @@ Rules for the core:
 
 ### `crates/noetaxis-cli`
 
-A binary crate that builds the executable `noetaxis` and enables the core's `sqlite` feature.
+A binary crate that builds the executable `noetaxis` and enables the core's `sqlite` feature, but not its `duckdb` feature.
 It holds argument parsing, output rendering and process concerns, and talks to the connector only through the `Connector` and `Connection` traits.
 
 - `noetaxis schema <PATH>` prints every table of a SQLite file with its columns and constraints.
@@ -89,10 +95,13 @@ cargo clippy --all-targets -- -D warnings
 cargo test --workspace
 cargo clippy -p noetaxis-core --no-default-features --all-targets -- -D warnings
 cargo test -p noetaxis-core --no-default-features
+cargo clippy -p noetaxis-core --no-default-features --features duckdb --all-targets -- -D warnings
+cargo test -p noetaxis-core --no-default-features --features duckdb
 ```
 
-`cargo test --workspace` builds the core with the `sqlite` feature, because the CLI enables it, so only the last two commands prove the core without an engine.
-The `rust` job in `.github/workflows/ci.yml` runs all five.
+`cargo test --workspace` builds the core with the `sqlite` feature, because the CLI enables it, so only the fourth and fifth commands prove the core without an engine.
+No other command builds the `duckdb` feature, so only the last two lint and test the DuckDB connector.
+The `rust` job in `.github/workflows/ci.yml` runs all seven.
 
 ## TypeScript layout: core / engine / adapters
 
