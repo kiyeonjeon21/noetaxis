@@ -32,6 +32,9 @@ pub(super) fn query_error(error: rusqlite::Error) -> Error {
     }
 }
 
+/// The largest magnitude up to which every integer is exactly a `f64`: 2^53.
+const EXACT_IN_REAL: u64 = 1 << 53;
+
 /// The storage class a column holds once its type is fixed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
@@ -39,6 +42,9 @@ enum Kind {
     Null,
     Integer,
     Real,
+    /// A column declared with a fractional numeric type (`declared_kind`): REAL
+    /// values, and INTEGER values a REAL holds exactly.
+    Numeric,
     Text,
     Blob,
 }
@@ -48,7 +54,7 @@ impl Kind {
         match self {
             Self::Null => DataType::Null,
             Self::Integer => DataType::Int64,
-            Self::Real => DataType::Float64,
+            Self::Real | Self::Numeric => DataType::Float64,
             Self::Text => DataType::Utf8,
             Self::Blob => DataType::Binary,
         }
@@ -58,7 +64,7 @@ impl Kind {
         match self {
             Self::Null => "NULL",
             Self::Integer => "INTEGER",
-            Self::Real => "REAL",
+            Self::Real | Self::Numeric => "REAL",
             Self::Text => "TEXT",
             Self::Blob => "BLOB",
         }
@@ -76,6 +82,32 @@ impl Kind {
     }
 }
 
+/// The kind a result column's declared type fixes before any row is read, if any.
+///
+/// Only a fractional numeric type fixes one: a type with REAL affinity (its name
+/// holds `REAL`, `FLOA` or `DOUB`) or one named `DECIMAL` or `NUMERIC`, such as
+/// `DECIMAL(10,2)`.
+/// SQLite gives `DECIMAL` and `NUMERIC` NUMERIC affinity, which stores an integral
+/// value such as 12.0 as INTEGER, so such a column mixes INTEGER and REAL values.
+/// Affinity follows SQLite's rules in their order, so `INT` in a name wins, as
+/// in `FLOATING POINT`, and a text or blob type fixes nothing.
+/// Other NUMERIC-affinity names, such as `BOOLEAN`, `DATE` or `TIMESTAMP`, fix
+/// nothing either, because their values are as often integers or text.
+fn declared_kind(declared: &str) -> Option<Kind> {
+    let upper = declared.to_ascii_uppercase();
+    let has = |part: &str| upper.contains(part);
+    if has("INT") || has("CHAR") || has("CLOB") || has("TEXT") || has("BLOB") {
+        return None;
+    }
+    if has("REAL") || has("FLOA") || has("DOUB") {
+        return Some(Kind::Numeric);
+    }
+    let name = upper
+        .split(|character: char| character == '(' || character.is_whitespace())
+        .find(|word| !word.is_empty());
+    matches!(name, Some("DECIMAL" | "NUMERIC")).then_some(Kind::Numeric)
+}
+
 /// Collects the values of one column of one batch.
 enum Builder {
     /// First batch only: no non-NULL value yet, so the type is still open.
@@ -84,6 +116,7 @@ enum Builder {
     Null(usize),
     Integer(Int64Builder),
     Real(Float64Builder),
+    Numeric(Float64Builder),
     Text(StringBuilder),
     Blob(BinaryBuilder),
 }
@@ -92,17 +125,20 @@ enum Builder {
 enum Mismatch {
     /// A non-NULL value of another storage class.
     Class { expected: Kind, found: Kind },
+    /// An INTEGER in a declared fractional column that a REAL cannot hold exactly.
+    Inexact(i64),
     /// TEXT whose bytes are not UTF-8.
     NotUtf8,
 }
 
 impl Builder {
-    /// A builder for a column whose type the first batch fixed.
+    /// A builder for a column whose type is fixed.
     fn fixed(kind: Kind) -> Self {
         match kind {
             Kind::Null => Self::Null(0),
             Kind::Integer => Self::Integer(Int64Builder::new()),
             Kind::Real => Self::Real(Float64Builder::new()),
+            Kind::Numeric => Self::Numeric(Float64Builder::new()),
             Kind::Text => Self::Text(StringBuilder::new()),
             Kind::Blob => Self::Blob(BinaryBuilder::new()),
         }
@@ -112,7 +148,7 @@ impl Builder {
         match self {
             Self::Open(rows) | Self::Null(rows) => *rows += count,
             Self::Integer(builder) => builder.append_nulls(count),
-            Self::Real(builder) => builder.append_nulls(count),
+            Self::Real(builder) | Self::Numeric(builder) => builder.append_nulls(count),
             Self::Text(builder) => (0..count).for_each(|_| builder.append_null()),
             Self::Blob(builder) => (0..count).for_each(|_| builder.append_null()),
         }
@@ -124,6 +160,7 @@ impl Builder {
             Self::Open(_) | Self::Null(_) => Kind::Null,
             Self::Integer(_) => Kind::Integer,
             Self::Real(_) => Kind::Real,
+            Self::Numeric(_) => Kind::Numeric,
             Self::Text(_) => Kind::Text,
             Self::Blob(_) => Kind::Blob,
         }
@@ -142,7 +179,16 @@ impl Builder {
         }
         match (self, value) {
             (Self::Integer(builder), ValueRef::Integer(value)) => builder.append_value(value),
-            (Self::Real(builder), ValueRef::Real(value)) => builder.append_value(value),
+            (Self::Real(builder) | Self::Numeric(builder), ValueRef::Real(value)) => {
+                builder.append_value(value);
+            }
+            (Self::Numeric(builder), ValueRef::Integer(value)) => {
+                if value.unsigned_abs() > EXACT_IN_REAL {
+                    return Err(Mismatch::Inexact(value));
+                }
+                // Exact: the magnitude is at most 2^53.
+                builder.append_value(value as f64);
+            }
             (Self::Text(builder), ValueRef::Text(bytes)) => {
                 let text = std::str::from_utf8(bytes).map_err(|_| Mismatch::NotUtf8)?;
                 builder.append_value(text);
@@ -164,7 +210,7 @@ impl Builder {
         let array: ArrayRef = match self {
             Self::Open(rows) | Self::Null(rows) => Arc::new(NullArray::new(rows)),
             Self::Integer(mut builder) => Arc::new(builder.finish()),
-            Self::Real(mut builder) => Arc::new(builder.finish()),
+            Self::Real(mut builder) | Self::Numeric(mut builder) => Arc::new(builder.finish()),
             Self::Text(mut builder) => Arc::new(builder.finish()),
             Self::Blob(mut builder) => Arc::new(builder.finish()),
         };
@@ -177,8 +223,9 @@ impl Builder {
 /// in magnitude), BLOB when either is BLOB (its bytes need not be UTF-8), and TEXT
 /// otherwise.
 fn lossless_cast(a: Kind, b: Kind) -> Kind {
+    let real = |kind| matches!(kind, Kind::Real | Kind::Numeric);
     match (a, b) {
-        (Kind::Integer, Kind::Real) | (Kind::Real, Kind::Integer) => Kind::Real,
+        (Kind::Integer, other) | (other, Kind::Integer) if real(other) => Kind::Real,
         (Kind::Blob, _) | (_, Kind::Blob) => Kind::Blob,
         _ => Kind::Text,
     }
@@ -208,6 +255,11 @@ fn conversion_error(column: &str, row: usize, mismatch: Mismatch) -> Error {
             expected.name(),
             found.name(),
             lossless_cast(expected, found).name(),
+        ),
+        Mismatch::Inexact(value) => format!(
+            "found INTEGER {value} at result row {row}, which a REAL cannot hold exactly \
+             (beyond 2^53 in magnitude); CAST the column AS TEXT in the query to read it \
+             exactly"
         ),
         Mismatch::NotUtf8 => format!(
             "found TEXT that is not valid UTF-8 at result row {row}; \
@@ -323,8 +375,18 @@ impl<'conn> SqliteStream<'conn> {
             .collect::<Result<Vec<_>>>()?;
         let max_batch_rows = options.max_batch_rows.get();
 
-        let open = names.iter().map(|_| Builder::Open(0)).collect();
-        let stepped = step(&mut statement, &names, open, max_batch_rows, 0)?;
+        // A column whose declared type fixes its kind starts fixed; every other
+        // column takes the kind of its first non-NULL value.
+        let builders = statement
+            .columns()
+            .map(|column| {
+                column
+                    .decl_type()
+                    .and_then(declared_kind)
+                    .map_or(Builder::Open(0), Builder::fixed)
+            })
+            .collect();
+        let stepped = step(&mut statement, &names, builders, max_batch_rows, 0)?;
 
         let (kinds, columns): (Vec<Kind>, Vec<ArrayRef>) =
             stepped.builders.into_iter().map(Builder::finish).unzip();
@@ -400,5 +462,42 @@ impl Iterator for SqliteStream<'_> {
 impl RecordBatchStream for SqliteStream<'_> {
     fn schema(&self) -> SchemaRef {
         self.schema.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_fractional_numeric_declared_types_fix_a_kind() {
+        for declared in [
+            "DECIMAL(10,2)",
+            "decimal",
+            "NUMERIC",
+            "numeric(5, 1)",
+            "REAL",
+            "DOUBLE PRECISION",
+            "FLOAT",
+        ] {
+            assert_eq!(declared_kind(declared), Some(Kind::Numeric), "{declared}");
+        }
+        for declared in [
+            "",
+            "INTEGER",
+            "BIGINT",
+            // INT wins over FLOA, as in SQLite's affinity rules.
+            "FLOATING POINT",
+            "TEXT",
+            "VARCHAR(20)",
+            "BLOB",
+            "BOOLEAN",
+            "DATE",
+            "DATETIME",
+            "TIMESTAMP",
+            "NUMERICAL",
+        ] {
+            assert_eq!(declared_kind(declared), None, "{declared}");
+        }
     }
 }

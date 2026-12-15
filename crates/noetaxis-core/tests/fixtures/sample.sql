@@ -14,7 +14,7 @@
 -- distinct: INTEGER, REAL, TEXT and BLOB values, NULL next to an empty string and
 -- next to 0, and one column (Customers.notes) that mixes storage classes.
 -- DECIMAL columns have NUMERIC affinity, which stores an integral value such as
--- 12.0 as INTEGER, so their non-NULL values here all have a fractional part.
+-- 12.0 as INTEGER, so Orders.total holds one (order 2) next to REAL values.
 
 -- Mixed-case table name, a quoted identifier with a space as a rowid-alias
 -- INTEGER PRIMARY KEY, an inline UNIQUE constraint, several declared types and one
@@ -85,7 +85,7 @@ INSERT INTO Customers ("Customer ID", email, "Display Name", is_active, created_
 -- Order 3 has no total yet.
 INSERT INTO Orders (id, "Customer ID", region, order_number, placed_at, total) VALUES
     (1, 1, 'EU', 1001, '2024-03-01 10:00:00', 48.95),
-    (2, 1, 'US', 1001, '2024-03-02 11:00:00', 12.5),
+    (2, 1, 'US', 1001, '2024-03-02 11:00:00', 12.0),
     (3, 2, 'EU', 1002, '2024-03-05 16:45:00', NULL),
     (4, 4, 'APAC', 1001, '2024-04-01 07:30:00', 43.7);
 

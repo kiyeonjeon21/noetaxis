@@ -237,9 +237,100 @@ fn fixture_real_and_blob_columns_decode_with_their_nulls() {
     assert_eq!(totals.schema().field(1).data_type(), &DataType::Float64);
     let total = reals(&totals, 1);
     assert_eq!(total.value(0), 48.95);
-    assert_eq!(total.value(1), 12.5);
+    // SQLite stores 12.0 in the DECIMAL column as INTEGER 12.
+    assert_eq!(total.value(1), 12.0);
     assert!(total.is_null(2));
     assert_eq!(total.value(3), 43.7);
+}
+
+#[test]
+fn a_declared_fractional_column_is_real_whatever_its_first_values() {
+    // The first batch holds only order 2, whose total SQLite stored as INTEGER 12.
+    let (schema, batches) = run(
+        &mut connect(&fixture()),
+        "SELECT total FROM Orders WHERE total IS NOT NULL ORDER BY id = 2 DESC, id",
+        &rows(1),
+    )
+    .unwrap();
+    assert_eq!(schema.field(0).data_type(), &DataType::Float64);
+    let values: Vec<f64> = batches
+        .iter()
+        .flat_map(|batch| reals(batch, 0).values().to_vec())
+        .collect();
+    assert_eq!(values, [12.0, 48.95, 43.7]);
+
+    // A declared column that is NULL in the whole first batch is still REAL.
+    let batch = single_batch("SELECT total FROM Orders WHERE total IS NULL");
+    assert_eq!(batch.schema().field(0).data_type(), &DataType::Float64);
+    assert!(reals(&batch, 0).is_null(0));
+
+    // An expression has no declared type, so its first value still fixes it.
+    let batch = single_batch("SELECT total + 0 AS t FROM Orders WHERE id = 2");
+    assert_eq!(batch.schema().field(0).data_type(), &DataType::Int64);
+}
+
+#[test]
+fn declared_types_decide_which_columns_take_integers_as_reals() {
+    let path = scratch("declared-types.db");
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch(
+        "CREATE TABLE t (n NUMERIC, f FLOAT, b BOOLEAN, d DATETIME, big DECIMAL(30,0));
+         INSERT INTO t VALUES (7, 3, 1, '2024-01-01', 9007199254740992),
+                              (7.25, 3.5, 0, 1700000000, 9007199254740993);",
+    )
+    .unwrap();
+    drop(db);
+    let mut connection = connect(&path);
+
+    let (schema, batches) = run(
+        &mut connection,
+        "SELECT n, f, b FROM t",
+        &QueryOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        data_types(&schema),
+        [DataType::Float64, DataType::Float64, DataType::Int64]
+    );
+    assert_eq!(reals(&batches[0], 0).values(), &[7.0, 7.25]);
+    assert_eq!(reals(&batches[0], 1).values(), &[3.0, 3.5]);
+    assert_eq!(ints(&batches[0], 2).values(), &[1, 0]);
+
+    // DATETIME fixes nothing, so text then an integer is still a mixed column.
+    match connection.execute("SELECT d FROM t", &QueryOptions::default()) {
+        Err(Error::Conversion { column, message }) => {
+            assert_eq!(column, "d");
+            assert!(
+                message.contains("expected TEXT values, found INTEGER"),
+                "{message}"
+            );
+        }
+        other => panic!("expected a conversion error, got {:?}", other.map(|_| ())),
+    }
+
+    // 2^53 is exact in a REAL; 2^53 + 1 is not, so it is refused rather than rounded.
+    match connection.execute("SELECT big FROM t", &QueryOptions::default()) {
+        Err(Error::Conversion { column, message }) => {
+            assert_eq!(column, "big");
+            assert!(
+                message.contains("INTEGER 9007199254740993 at result row 2"),
+                "{message}"
+            );
+            assert!(message.contains("CAST the column AS TEXT"), "{message}");
+        }
+        other => panic!("expected a conversion error, got {:?}", other.map(|_| ())),
+    }
+    let batch = run(
+        &mut connection,
+        "SELECT CAST(big AS TEXT) AS big FROM t",
+        &QueryOptions::default(),
+    )
+    .unwrap()
+    .1
+    .remove(0);
+    let big = texts(&batch, 0);
+    assert_eq!(big.value(0), "9007199254740992");
+    assert_eq!(big.value(1), "9007199254740993");
 }
 
 #[test]
@@ -569,6 +660,51 @@ fn pragmas_that_read_still_run() {
 
     // Discovery reads the schema through the same pragmas.
     assert!(!connection.discover().unwrap().schemas[0].tables.is_empty());
+    drop(connection);
+
+    assert_fixture_untouched(&before);
+}
+
+#[test]
+fn a_pragma_sqlite_does_not_count_as_read_only_points_to_its_table_valued_form() {
+    let before = fs::read(fixture()).unwrap();
+    let mut connection = connect(&fixture());
+
+    // The authorizer allows a pragma without a value, but SQLite does not count
+    // journal_mode as read-only, so the statement check refuses it.
+    for sql in [
+        "PRAGMA journal_mode",
+        "  /* setting */ pragma main.journal_mode",
+    ] {
+        match connection.execute(sql, &QueryOptions::default()) {
+            Err(Error::ReadOnly { message }) => assert!(
+                message.contains("PRAGMA journal_mode")
+                    && message.contains("SELECT * FROM pragma_journal_mode"),
+                "{sql}: {message}"
+            ),
+            other => panic!(
+                "{sql}: expected a read-only error, got {:?}",
+                other.map(|_| ())
+            ),
+        }
+    }
+
+    // The form the message names runs and reads the setting.
+    let (_, batches) = run(
+        &mut connection,
+        "SELECT * FROM pragma_journal_mode",
+        &QueryOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(texts(&batches[0], 0).value(0), "delete");
+
+    // A refused statement that is not a PRAGMA keeps the general message.
+    match connection.execute("DELETE FROM Customers", &QueryOptions::default()) {
+        Err(Error::ReadOnly { message }) => {
+            assert!(!message.contains("pragma_"), "{message}");
+        }
+        other => panic!("expected a read-only error, got {:?}", other.map(|_| ())),
+    }
     drop(connection);
 
     assert_fixture_untouched(&before);

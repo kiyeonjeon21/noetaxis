@@ -4,8 +4,9 @@
 //! `CARGO_TARGET_TMPDIR`.
 
 use std::fs;
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 
 const FIXTURE: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -117,6 +118,42 @@ fn query_prints_reals_and_blobs() {
     );
     assert_eq!(stdout, expected);
     assert_eq!(success("SELECT 1.0 AS r"), "r\n1.0\n");
+    assert_eq!(
+        success("SELECT 1e300 AS big, 1e-7 AS small, 9e999 AS inf, -9e999 AS ninf"),
+        "big\tsmall\tinf\tninf\n1e300\t1e-7\t9.0e+999\t-9.0e+999\n"
+    );
+}
+
+#[test]
+fn query_prints_a_decimal_column_as_reals_even_where_sqlite_stored_an_integer() {
+    // Order 2's total is 12.0, which the DECIMAL column stores as INTEGER 12.
+    assert_eq!(
+        success("SELECT id, total FROM Orders ORDER BY id"),
+        "id\ttotal\n1\t48.95\n2\t12.0\n3\tNULL\n4\t43.7\n"
+    );
+}
+
+#[test]
+fn query_stops_quietly_when_the_reader_closes_stdout() {
+    // Far more output than a pipe buffers, and finite, so the test cannot hang.
+    let sql = "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n \
+               WHERE x < 1000000) SELECT x FROM n";
+    let mut child = Command::new(env!("CARGO_BIN_EXE_noetaxis"))
+        .args(["query", FIXTURE, sql])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut header = String::new();
+    stdout.read_line(&mut header).unwrap();
+    assert_eq!(header, "x\n");
+    // Closing the read end, as `| head -1` does, makes the next write fail.
+    drop(stdout);
+
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success(), "exit status: {}", output.status);
+    assert!(output.stderr.is_empty(), "stderr: {}", text(&output.stderr));
 }
 
 #[test]

@@ -53,14 +53,20 @@ enum Command {
     /// The output is a header line with the column names verbatim, then one line
     /// per row, with fields separated by a tab.
     /// NULL prints as a bare NULL, integers bare, reals with a fractional part
-    /// (1.0), text as a single-quoted SQL string with embedded quotes doubled ('' is
-    /// the empty string), and blobs as x'<lowercase hex>'.
+    /// (1.0) or an exponent (1e300, 1e-7) and infinities as 9.0e+999 and
+    /// -9.0e+999, text as a single-quoted SQL string with embedded quotes doubled
+    /// ('' is the empty string), and blobs as x'<lowercase hex>'.
+    /// A column declared REAL, FLOAT, DOUBLE, DECIMAL or NUMERIC prints as reals,
+    /// so an integral value stored as an integer prints as 12.0.
+    /// A column whose values mix types fails with an error that suggests a CAST.
     /// Control characters in text, such as a tab or a newline, are written as
     /// SQLite char() calls joined with ||, so 'a'||char(10)||'b' is a, a newline
     /// and b, and no field ever holds a tab or a line break.
     /// In the header, a backslash, tab, newline or carriage return in a column name
     /// is shown as \\, \t, \n or \r, and any other control character as \u{hex}.
     /// Rows are printed as they are read, batch by batch.
+    /// If the reader closes the output early, as `| head` does, the query stops
+    /// and the command exits successfully.
     Query {
         /// Path of the SQLite database file.
         #[arg(value_name = "PATH")]
@@ -106,6 +112,12 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     match run(cli.command) {
         Ok(()) => ExitCode::SUCCESS,
+        // The reader closed stdout, as `noetaxis query ... | head` does once it has
+        // its lines. That is the reader being done, not a failure: the query has
+        // already stopped, because returning dropped its stream.
+        Err(Failure::Output(error)) if error.kind() == io::ErrorKind::BrokenPipe => {
+            ExitCode::SUCCESS
+        }
         Err(failure) => {
             // Nothing is left to report to if stderr itself is gone.
             let _ = writeln!(io::stderr().lock(), "error: {failure}");

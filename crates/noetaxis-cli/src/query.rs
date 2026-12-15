@@ -18,6 +18,11 @@
 //! - An integer is printed bare, such as `0` or `-7`.
 //! - A real is printed with Rust's `{:?}`, so `1.0` keeps its fractional part and
 //!   never reads as an integer.
+//!   Very large and very small magnitudes take an exponent, such as `1e300` or
+//!   `1e-7`, and both forms are SQL literals.
+//!   An infinity is `9.0e+999` or `-9.0e+999`, as SQLite's `quote()` writes it,
+//!   which SQLite reads back as that infinity.
+//!   SQLite has no NaN: it stores one as NULL.
 //! - Text is a SQL string literal in single quotes with embedded single quotes
 //!   doubled, so the empty string is `''` and the text `NULL` is `'NULL'`.
 //!   Control characters, such as a tab, a newline or a carriage return, are taken
@@ -122,7 +127,7 @@ impl<'a> Column<'a> {
         match self {
             Self::Null => NULL.to_string(),
             Self::Int64(array) if array.is_valid(row) => array.value(row).to_string(),
-            Self::Float64(array) if array.is_valid(row) => format!("{:?}", array.value(row)),
+            Self::Float64(array) if array.is_valid(row) => real(array.value(row)),
             Self::Utf8(array) if array.is_valid(row) => text(array.value(row)),
             Self::Binary(array) if array.is_valid(row) => blob(array.value(row)),
             Self::Int64(_) | Self::Float64(_) | Self::Utf8(_) | Self::Binary(_) => NULL.to_string(),
@@ -141,6 +146,17 @@ fn downcast<'a, T: 'static>(name: &str, array: &'a dyn Array) -> Result<&'a T> {
             ),
         )
     })
+}
+
+/// A real as a SQL literal: `{:?}`, or `9.0e+999` and `-9.0e+999` for the infinities.
+fn real(value: f64) -> String {
+    if value == f64::INFINITY {
+        "9.0e+999".to_string()
+    } else if value == f64::NEG_INFINITY {
+        "-9.0e+999".to_string()
+    } else {
+        format!("{value:?}")
+    }
 }
 
 /// A SQL string literal: single-quoted, with embedded single quotes doubled.
@@ -267,6 +283,25 @@ mod tests {
             ],
         );
         assert_eq!(rows(&batch).unwrap(), "NULL\t''\t0\n");
+    }
+
+    #[test]
+    fn reals_are_sql_literals_including_exponents_and_infinities() {
+        let batch = batch(
+            vec![Field::new("r", DataType::Float64, true)],
+            vec![Arc::new(Float64Array::from(vec![
+                1.0,
+                -0.5,
+                1e300,
+                1e-7,
+                f64::INFINITY,
+                f64::NEG_INFINITY,
+            ]))],
+        );
+        assert_eq!(
+            rows(&batch).unwrap(),
+            "1.0\n-0.5\n1e300\n1e-7\n9.0e+999\n-9.0e+999\n"
+        );
     }
 
     #[test]

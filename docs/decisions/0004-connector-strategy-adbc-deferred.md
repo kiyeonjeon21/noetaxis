@@ -117,19 +117,25 @@ The connector in `crates/noetaxis-core/src/sqlite.rs` refuses writes in two laye
    A pragma with a value is allowed only if its argument names what it reads: `foreign_key_check`, `foreign_key_list`, `index_info`, `index_list`, `index_xinfo`, `integrity_check`, `quick_check`, `table_info`, `table_list` and `table_xinfo`, which are SQLite's pragmas that act as a query when given one argument, without `optimize`.
    Any other pragma is allowed only without a value, which reads its current setting, and `incremental_vacuum`, `optimize`, `shrink_memory` and `wal_checkpoint`, which act even without a value, are never allowed.
    The authorizer also sees the pragma SQLite prepares behind a table-valued function such as `pragma_optimize`, so that form is refused too, while the `pragma_table_info` style functions discovery reads still run.
+   A pragma the authorizer allows must still pass the statement check: `PRAGMA journal_mode` fails it even without a value, because SQLite does not count it as read-only.
+   The refusal of a PRAGMA names its table-valued form, such as `SELECT * FROM pragma_journal_mode`, which reads the setting.
 
 A refused statement is the dedicated error `Error::ReadOnly`, whose message starts with "read-only source", and it never reaches SQLite's own read-only failure.
 The other query errors are dedicated variants too: an interrupted statement (SQLite's `OperationInterrupted`) is `Error::Cancelled`, a value its column's Arrow type cannot hold is `Error::Conversion`, naming the column, and every other SQLite failure, such as a syntax error, is `Error::Query`.
 Cancellation works as "Choice" states: `cancel_handle` wraps the connection's `InterruptHandle` in a `CancelHandle` that can be called from another thread.
 
 The row-to-`RecordBatch` conversion steps rows on demand, at most `QueryOptions::max_batch_rows` per batch, and holds only the batch being built.
-Because SQLite declares no result types, `execute` steps the first batch before it returns and fixes each column's Arrow type from the storage class of its first non-NULL value in that batch: INTEGER is `Int64`, REAL is `Float64`, TEXT is `Utf8`, BLOB is `Binary`, and a column with no non-NULL value in the first batch (or a result with no rows) is `Null`.
+Because SQLite types values rather than columns, `execute` steps the first batch before it returns.
+A result column that names a table column declared with a fractional numeric type is `Float64` before any row is read: a type with REAL affinity (its name holds `REAL`, `FLOA` or `DOUB`) or one named `DECIMAL` or `NUMERIC`, read through `rusqlite`'s `column_decltype` feature.
+SQLite gives `DECIMAL` and `NUMERIC` NUMERIC affinity, which stores an integral value such as 12.0 as INTEGER, so a money column holds INTEGER and REAL values side by side; the column accepts INTEGER values up to 2^53 in magnitude, which `Float64` holds exactly, and refuses a larger one with `Error::Conversion` rather than rounding it.
+Other declared types, such as `BOOLEAN`, `DATE` or `TIMESTAMP`, fix nothing, because their values are as often integers or text.
+Every other column's Arrow type is fixed from the storage class of its first non-NULL value in the first batch: INTEGER is `Int64`, REAL is `Float64`, TEXT is `Utf8`, BLOB is `Binary`, and a column with no non-NULL value in the first batch (or a result with no rows) is `Null`.
 Every field is nullable, SQL NULL is an Arrow null, and field names are SQLite's result column names verbatim.
 
-The mixed-storage-class rule: values are never widened or coerced.
+The mixed-storage-class rule: apart from the integers of a declared fractional column, values are never widened or coerced.
 Once its type is fixed, a column accepts NULL and values of its own storage class only.
 A value of another class, a non-NULL value in a column fixed to `Null`, or TEXT that is not valid UTF-8 ends the result with `Error::Conversion`, whose message names the expected and the found class and suggests a `CAST`.
 The suggested `CAST` target does not truncate: REAL for INTEGER and REAL (exact for integers up to 2^53 in magnitude), BLOB when either class is BLOB, and TEXT otherwise; for a column fixed to `Null` the message suggests ordering the rows so a non-NULL value comes first.
-Because the type comes from the first batch, the outcome for such a column depends on which values the first batch holds.
+Where the type comes from the first batch, the outcome for such a column depends on which values the first batch holds.
 
-The tests are in `crates/noetaxis-core/tests/sqlite_query.rs`: "write_statements_are_refused_as_read_only", "statements_that_change_files_or_the_connection_are_refused" and "pragmas_that_read_still_run" for the refusal, the three `cancel_` tests for cancellation, "literals_map_each_storage_class_to_its_arrow_type" and the fixture tests for the type rule, and "a_mixed_storage_class_column_is_a_conversion_error" and "the_suggested_cast_does_not_truncate" for the mixed-class rule.
+The tests are in `crates/noetaxis-core/tests/sqlite_query.rs`: "write_statements_are_refused_as_read_only", "statements_that_change_files_or_the_connection_are_refused" and "pragmas_that_read_still_run" for the refusal, the three `cancel_` tests for cancellation, "literals_map_each_storage_class_to_its_arrow_type" and the fixture tests for the type rule, and "a_mixed_storage_class_column_is_a_conversion_error" and "the_suggested_cast_does_not_truncate" for the mixed-class rule, "a_declared_fractional_column_is_real_whatever_its_first_values" and "declared_types_decide_which_columns_take_integers_as_reals" for declared types, and "a_pragma_sqlite_does_not_count_as_read_only_points_to_its_table_valued_form" for the PRAGMA refusal.

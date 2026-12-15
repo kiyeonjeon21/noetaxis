@@ -41,7 +41,7 @@ Its default build links no database engine.
 
 Rules for the core:
 
-- The `sqlite` feature is off by default and is the only thing that pulls in `rusqlite` (with `bundled`, and `hooks` for the authorizer that refuses setter pragmas).
+- The `sqlite` feature is off by default and is the only thing that pulls in `rusqlite` (with `bundled`, `hooks` for the authorizer that refuses setter pragmas, and `column_decltype` for the declared types that make a `DECIMAL` column `Float64`).
   The core must build, lint and test with `--no-default-features`.
 - No `rusqlite` type appears outside the `sqlite` module, so the engine stays behind the feature boundary.
 - Arrow comes only from `arrow-array` and `arrow-schema`, pinned once in the root manifest; do not add the `arrow` facade.

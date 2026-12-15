@@ -42,6 +42,14 @@
 //!    That inner pragma is prepared when the query first steps, which `execute`
 //!    does before it returns, so it is refused before it runs.
 //!
+//!    A pragma the authorizer allows must still pass the two conditions above.
+//!    `PRAGMA journal_mode` fails them even without a value, because SQLite does
+//!    not count it as read-only, and `PRAGMA case_sensitive_like` returns no
+//!    columns.
+//!    The table-valued form reads such a setting where SQLite offers one, as
+//!    `SELECT * FROM pragma_journal_mode` does, and the refusal of a PRAGMA names
+//!    that form.
+//!
 //!    A refused statement is [`Error::ReadOnly`]; it never reaches SQLite's own
 //!    read-only failure.
 //!
@@ -61,8 +69,9 @@
 //!
 //! A query's rows are stepped on demand: each batch steps at most
 //! [`QueryOptions::max_batch_rows`] rows, and only the batch being built is held.
-//! `execute` steps the first batch before it returns, because SQLite declares no
-//! result types, so the schema is derived from that batch.
+//! `execute` steps the first batch before it returns, because SQLite types values
+//! rather than columns, so the schema is derived from the declared column types
+//! and that batch.
 //! Anything that fails while stepping the first batch, including a conversion
 //! failure or a cancellation, is returned by `execute`; a failure in a later batch
 //! is the last item of the stream.
@@ -71,8 +80,25 @@
 //! Field names are SQLite's result column names verbatim, so `"Customer ID"` and an
 //! alias such as `AS "Total Spent"` keep their case and spaces.
 //! Every field is nullable, and SQL NULL is an Arrow null.
-//! Each column's type is fixed by the storage class of its first non-NULL value in
-//! the first batch:
+//!
+//! A result column that names a table column declared with a fractional numeric
+//! type is `Float64` before any row is read.
+//! Those types are the ones with REAL affinity (the name holds `REAL`, `FLOA` or
+//! `DOUB`, such as `DOUBLE PRECISION`) and the ones named `DECIMAL` or `NUMERIC`,
+//! such as `DECIMAL(10,2)`; SQLite's affinity rules apply in their order, so
+//! `FLOATING POINT`, which holds `INT`, is not one.
+//! SQLite gives `DECIMAL` and `NUMERIC` NUMERIC affinity, which stores an integral
+//! value such as 12.0 as INTEGER, so such a column holds INTEGER and REAL values
+//! side by side.
+//! It accepts REAL values and INTEGER values up to 2^53 in magnitude, which are
+//! exact as `Float64`, so 12 reads as 12.0; a larger INTEGER is an
+//! [`Error::Conversion`] rather than a rounded value.
+//! Other declared types, such as `BOOLEAN`, `DATE` or `TIMESTAMP`, fix nothing,
+//! because their values are as often integers or text.
+//! An expression has no declared type.
+//!
+//! Every other column's type is fixed by the storage class of its first non-NULL
+//! value in the first batch:
 //!
 //! | SQLite storage class | Arrow type |
 //! | --- | --- |
@@ -83,12 +109,13 @@
 //! | no non-NULL value in the first batch (or no rows) | `Null` |
 //!
 //! SQLite lets one column hold values of different storage classes.
-//! Values are never widened or coerced: once fixed, a column accepts NULL and
-//! values of its own storage class only.
+//! Apart from the integers of a declared fractional column, values are never
+//! widened or coerced: once fixed, a column accepts NULL and values of its own
+//! storage class only.
 //! A value of another class, a non-NULL value in a column fixed to `Null`, or TEXT
 //! that is not valid UTF-8 ends the result with [`Error::Conversion`], naming the
 //! column, the expected and the found class.
-//! Because the type comes from the first batch, the outcome for such a column
+//! Where the type comes from the first batch, the outcome for such a column
 //! depends on which values the first batch holds: a column that is NULL in the
 //! whole first batch is `Null`, and a later non-NULL value in it is an error.
 //! `CAST` in the query gives a mixed column one type.
@@ -207,13 +234,49 @@ fn authorize(context: AuthContext<'_>) -> Authorization {
 /// Only a statement SQLite reports as read-only and that returns at least one
 /// column may run; see the module documentation for why both conditions hold.
 /// Pragmas are judged earlier, by [`authorize`] while the statement is prepared.
-fn ensure_read_only(statement: &rusqlite::Statement<'_>) -> Result<()> {
+/// A refused PRAGMA names its table-valued form, which reads the same setting.
+fn ensure_read_only(statement: &rusqlite::Statement<'_>, sql: &str) -> Result<()> {
     if statement.readonly() && statement.column_count() > 0 {
-        Ok(())
-    } else {
-        Err(Error::read_only(
-            "only a statement that reads data and returns rows can run",
-        ))
+        return Ok(());
+    }
+    Err(Error::read_only(match pragma_name(sql) {
+        Some(name) => format!(
+            "PRAGMA {name} is not a read-only statement in SQLite, even without a value; \
+             read its setting with SELECT * FROM pragma_{name} where SQLite offers that \
+             table-valued form"
+        ),
+        None => "only a statement that reads data and returns rows can run".to_string(),
+    }))
+}
+
+/// The pragma `sql` runs, if it is a PRAGMA statement: the name after the keyword,
+/// without a schema prefix such as `main.`.
+fn pragma_name(sql: &str) -> Option<&str> {
+    let rest = skip_trivia(sql);
+    if !rest.get(..6)?.eq_ignore_ascii_case("pragma") {
+        return None;
+    }
+    let rest = skip_trivia(rest.get(6..)?);
+    let end = rest
+        .find(|character: char| {
+            !(character.is_ascii_alphanumeric() || matches!(character, '_' | '.'))
+        })
+        .unwrap_or(rest.len());
+    let name = rest.get(..end)?.rsplit('.').next()?;
+    (!name.is_empty()).then_some(name)
+}
+
+/// `sql` without its leading whitespace and comments.
+fn skip_trivia(mut sql: &str) -> &str {
+    loop {
+        let trimmed = sql.trim_start();
+        if let Some(rest) = trimmed.strip_prefix("--") {
+            sql = rest.find('\n').map_or("", |end| &rest[end + 1..]);
+        } else if let Some(rest) = trimmed.strip_prefix("/*") {
+            sql = rest.find("*/").map_or("", |end| &rest[end + 2..]);
+        } else {
+            return trimmed;
+        }
     }
 }
 
@@ -357,7 +420,7 @@ impl Connection for SqliteConnection {
             }
             error => query_error(error),
         })?;
-        ensure_read_only(&statement)?;
+        ensure_read_only(&statement, sql)?;
         Ok(Box::new(SqliteStream::start(statement, options)?))
     }
 
@@ -632,5 +695,29 @@ impl Reader<'_> {
             referenced_table: schema.table(referenced),
             referenced_columns,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pragma_name_reads_the_pragma_after_comments_and_a_schema_prefix() {
+        for (sql, name) in [
+            ("PRAGMA journal_mode", Some("journal_mode")),
+            ("pragma main.journal_mode", Some("journal_mode")),
+            (
+                "  -- note\n/* x */ PRAGMA\tuser_version = 1",
+                Some("user_version"),
+            ),
+            ("PRAGMA table_info(Customers)", Some("table_info")),
+            ("SELECT 1", None),
+            ("-- PRAGMA journal_mode\nSELECT 1", None),
+            ("PRAGMA", None),
+            ("", None),
+        ] {
+            assert_eq!(pragma_name(sql), name, "{sql:?}");
+        }
     }
 }
