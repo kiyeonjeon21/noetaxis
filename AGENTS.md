@@ -213,7 +213,9 @@ cargo test -p noetaxis-core --no-default-features --features postgres
 `cargo clippy --all-targets` and `cargo test --workspace` build the core with all three features, `sqlite`, `duckdb` and `postgres`, because the CLI enables them, so they prove no connector on its own.
 The fourth and fifth commands prove the core, the router included, without any engine, and the last six prove each connector with only its own feature.
 `cargo test --workspace` and the last command test PostgreSQL only with the fixture server's variables set (see [The PostgreSQL fixture](#the-postgresql-fixture)); run them as `bash scripts/postgres-fixture.sh run cargo test --workspace` and `bash scripts/postgres-fixture.sh run cargo test -p noetaxis-core --no-default-features --features postgres`.
-The `rust` job in `.github/workflows/ci.yml` runs these eleven commands, after one more step that enables TLS on its PostgreSQL service container, and the workflow's separate `parity` job runs the parity check below.
+The `rust` job in `.github/workflows/ci.yml` runs these commands except the two duckdb-only ones, after one more step that enables TLS on its PostgreSQL service container.
+The `rust-duckdb-only` job runs the two duckdb-only commands in parallel, and the separate `parity` job runs the parity check below.
+Both Rust jobs set `CARGO_BUILD_TARGET`, so that their test steps reuse the DuckDB C++ build of their lint steps ("Build time" in [ADR 0007](docs/decisions/0007-embedded-duckdb.md)).
 
 Run the parity check after any change under `crates/` that can change what `noetaxis schema` or `noetaxis query` prints for a data file:
 

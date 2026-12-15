@@ -312,7 +312,7 @@ It is not proven by a live CI run: the workflow has not run with these steps.
 
 This is a build measurement, not a test result, taken on 2026-12-15 on a 10-core Apple M5 with a new empty `CARGO_TARGET_DIR`, other processes running.
 `cargo clippy -p noetaxis-core --no-default-features --features postgres --all-targets -- -D warnings` finished in 13.5 s, and `cargo test -p noetaxis-core --no-default-features --features postgres --no-run` right after it, on the same target directory, in 13.1 s; each compiled `aws-lc-sys` once.
-Even several times that on a 4-vCPU runner fits the margin of the 30-minute timeout that [ADR 0007](0007-embedded-duckdb.md) set for the DuckDB build, so the timeout stays and no cache is added.
+Even several times that on a 4-vCPU runner fits the margin of the 30-minute timeout that [ADR 0007](0007-embedded-duckdb.md) set for the DuckDB build, so the timeout stays and no cache is added; ADR 0007 also records why the Rust CI jobs set `CARGO_BUILD_TARGET`.
 Since the CLI enables the `postgres` feature, the workspace `Lint` and `Test` steps compile `aws-lc-sys` as well; no runner time has been measured for any of these steps.
 
 ## Trade-offs

@@ -57,22 +57,23 @@ jobs:
 
   rust:
     runs-on: ubuntu-latest
-    # Raised from 15 for the steps that compile DuckDB from C++ source: the workspace
-    # Lint and Test steps (the CLI enables the duckdb feature) and the duckdb-only steps
-    # below, under the dev profile for clippy and the test profile for tests. Measured
-    # locally before the CLI enabled DuckDB and scaled to a 4-vCPU runner, a cold job
-    # was estimated at 8 to 16 minutes, so 15 left no margin; the job has not been
-    # measured again since. See "Build time" in docs/decisions/0007-embedded-duckdb.md.
-    # The workspace Lint and Test steps (the CLI also enables the postgres feature) and
-    # the two postgres-only steps at the end compile aws-lc-sys (the rustls crypto
-    # provider) from C once per profile, and both test steps run against the service
-    # container below. On a cold target directory on a 10-core Apple M5 the
-    # postgres-only builds took 13.5 s and 13.1 s
-    # (docs/decisions/0009-postgresql-connector.md, "Build time"); no runner time has
-    # been measured for any of these steps. The 30 minutes are kept on the expectation
-    # that the aws-lc-sys builds stay small next to the DuckDB ones, and no cache is
-    # added, as before.
+    # The workspace Lint and Test steps compile DuckDB from C++ source (the CLI enables
+    # the duckdb feature). On ubuntu-latest one cold DuckDB compile took 14 min 16 s
+    # (the Lint step of the first run on pull request #31). That run compiled it twice
+    # more and hit the 30-minute limit: without an explicit target, cargo shares host
+    # build dependencies with target dependencies when their features match, so clippy
+    # and test resolved different units for the libduckdb-sys build script. With
+    # CARGO_BUILD_TARGET set, the Test step reuses the C++ build of the Lint step, so the
+    # job compiles DuckDB once. The duckdb-only steps resolve another build script unit
+    # even then, so they run in their own job, rust-duckdb-only, in parallel. See
+    # "Build time" in docs/decisions/0007-embedded-duckdb.md. The workspace steps and
+    # the postgres-only steps also compile aws-lc-sys (the rustls crypto provider) from
+    # C, which took about 13 s on a cold target directory on a 10-core Apple M5
+    # (docs/decisions/0009-postgresql-connector.md, "Build time"). No cache is added.
     timeout-minutes: 30
+
+    env:
+      CARGO_BUILD_TARGET: x86_64-unknown-linux-gnu
 
     # The PostgreSQL server of the postgres feature tests: the same pinned image as
     # scripts/postgres-fixture.sh, with the same password and database. The health
@@ -135,18 +136,13 @@ jobs:
         run: cargo test -p noetaxis-core --no-default-features
 
       # Each connector feature must also build, lint and test on its own, without the
-      # other one, which the workspace steps above cannot show.
+      # others, which the workspace steps above cannot show. The duckdb feature on its
+      # own is checked by the rust-duckdb-only job below.
       - name: Lint core with only the sqlite feature
         run: cargo clippy -p noetaxis-core --no-default-features --features sqlite --all-targets -- -D warnings
 
       - name: Test core with only the sqlite feature
         run: cargo test -p noetaxis-core --no-default-features --features sqlite
-
-      - name: Lint core with only the duckdb feature
-        run: cargo clippy -p noetaxis-core --no-default-features --features duckdb --all-targets -- -D warnings
-
-      - name: Test core with only the duckdb feature
-        run: cargo test -p noetaxis-core --no-default-features --features duckdb
 
       # The postgres feature on its own. CI is set on the runner, so a test without
       # NOETAXIS_TEST_POSTGRES_URL fails instead of skipping. The server certificate
@@ -160,17 +156,46 @@ jobs:
           NOETAXIS_TEST_POSTGRES_CA: ${{ github.workspace }}/target/postgres-fixture/ca.crt
         run: cargo test -p noetaxis-core --no-default-features --features postgres
 
+  # The duckdb feature of the core on its own, without the sqlite and postgres
+  # features. It is a job of its own because its build script unit for libduckdb-sys
+  # differs from the one of the workspace steps, so in the rust job it would compile
+  # DuckDB a second time; see the comment on the rust job. CARGO_BUILD_TARGET lets the
+  # Test step reuse the C++ build of the Lint step, so this job compiles DuckDB once.
+  rust-duckdb-only:
+    runs-on: ubuntu-latest
+    # One cold DuckDB compile, about 14 minutes on ubuntu-latest, with the margin of
+    # the rust job.
+    timeout-minutes: 30
+
+    env:
+      CARGO_BUILD_TARGET: x86_64-unknown-linux-gnu
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      # The same toolchain setup as the rust job.
+      - name: Setup Rust
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt,clippy
+          rustup default stable
+
+      - name: Lint core with only the duckdb feature
+        run: cargo clippy -p noetaxis-core --no-default-features --features duckdb --all-targets -- -D warnings
+
+      - name: Test core with only the duckdb feature
+        run: cargo test -p noetaxis-core --no-default-features --features duckdb
+
   # The Rust noetaxis binary against the TypeScript oracle on the CSV fixtures
   # (test/parity/rust-parity.test.ts). It needs both toolchains, which neither the
   # verify job (Node only) nor the rust job (Rust only) has, so it is a job of its own.
   # It needs no PostgreSQL service: the parity check reads local CSV files only.
   parity:
     runs-on: ubuntu-latest
-    # Building the CLI compiles DuckDB from C++ source once under the dev profile,
-    # with no cache, as the rust job does; see "Build time" in
-    # docs/decisions/0007-embedded-duckdb.md. The Node steps and the parity test
-    # itself take well under a minute, so the limit is set for the DuckDB build, with
-    # the same margin as the rust job. No runner time has been measured for this job.
+    # Building the CLI compiles DuckDB from C++ source once, with no cache; see "Build
+    # time" in docs/decisions/0007-embedded-duckdb.md. On the first run on pull request
+    # #31 the build step took 12 min 8 s and the whole job about 13 minutes, so the
+    # limit is set for the DuckDB build, with the same margin as the rust job.
     timeout-minutes: 30
 
     steps:

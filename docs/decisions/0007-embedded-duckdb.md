@@ -142,26 +142,35 @@ Run 2, every cargo step of the `rust` job in order, on another new empty target 
 | `cargo test -p noetaxis-core --no-default-features --features duckdb` | 2 min 1 s (build 1 min 54 s) | 884 s |
 | The whole job | 4 min 18 s | about 1,720 s |
 
-The test step does not reuse the C++ build of the clippy step.
-In both runs it compiled `libduckdb-sys` again, and the target directory then held two `libduckdb-sys` build script binaries and two build script outputs.
-`cargo test` builds under the `test` profile and `cargo clippy` under `dev`: `cargo check -v -p noetaxis-core --no-default-features --features duckdb --all-targets` on the same target directory right after run 1 reported `Fresh libduckdb-sys`, so the `dev` profile output is reused and the `test` profile one is separate.
-Running the test step first would not help, because the clippy step would then compile it again.
+In these runs the test step did not reuse the C++ build of the clippy step: it compiled `libduckdb-sys` again, and the target directory then held two `libduckdb-sys` build script binaries and two build script outputs.
+This record first put that down to the `dev` and `test` profiles; that was wrong, as the next part shows.
 
-How it carries over to CI: the measurement is local, and the CI runner was not measured.
-The C++ compile is parallel (`libduckdb-sys` builds it with the `cc` crate's `parallel` feature), so the job's CPU time is the better basis than this machine's wall clock.
-On the standard `ubuntu-latest` runner of a public repository, assumed here to have 4 vCPUs, about 1,720 CPU seconds take at least 7 minutes with perfect parallelism and per-core speed equal to this machine's, and about 14 minutes if a runner vCPU is half as fast.
-With checkout and the toolchain install, a cold job is therefore expected to take roughly 8 to 16 minutes.
-The previous `timeout-minutes: 15` left no margin for that, so the `rust` job's timeout is raised to 30, with the reason in a comment in `.github/workflows/ci.yml`.
+How it carries over to CI, measured on GitHub on 2026-12-15, on the first run on pull request #31 (`ubuntu-latest`, cold, no cache):
+
+- One cold compile of `libduckdb-sys` took 14 min 16 s: the workspace `cargo clippy --all-targets -- -D warnings` step ran from 14:42:41 to 14:56:57 UTC, almost all of it in that compile.
+- `cargo test --workspace` then compiled `libduckdb-sys` again, from 14:57:25 to 15:11:24 UTC, and the job hit its 30-minute limit while the tests ran, before the four duckdb-only and postgres-only steps.
+- The `parity` job's `cargo build -p noetaxis-cli` took 12 min 8 s.
+
+Why the C++ was compiled again, found on a new empty target directory on the machine above on 2026-12-16 by comparing the fingerprints in `target/debug/.fingerprint`: the two `libduckdb-sys` build script units had the same features and profile, but different dependency units.
+Down the graph, units such as `cfg-if`, `serde` and `sha2` differed in their profile, and `libc`'s build script in its features.
+Without `--target`, cargo builds a host dependency (a dependency of a build script) as the same unit as the target dependency when they match, so what the target side of each command needs changes the host units under `libduckdb-sys`'s build script, and with them its unit and its `OUT_DIR`.
+With an explicit target, host and target units are kept apart, and the build script unit no longer depends on the command:
+
+| Command, in this order, with `--target aarch64-apple-darwin` on one new empty target directory | C++ compiled | Wall clock |
+| --- | --- | --- |
+| `cargo clippy --all-targets -- -D warnings` | yes | 119 s |
+| `cargo test --workspace --no-run` | no, reused | 31 s |
+| `cargo clippy -p noetaxis-core --no-default-features --features duckdb --all-targets -- -D warnings` | yes | 127 s |
+| `cargo test -p noetaxis-core --no-default-features --features duckdb --no-run` | no, reused | 15 s |
+
+Without `--target`, the same four commands on a new empty target directory compiled the C++ in each of them.
+The duckdb-only commands still resolve another build script unit than the workspace ones even with a target, because their host dependencies differ.
+So both Rust jobs set `CARGO_BUILD_TARGET`, and the two duckdb-only steps run in a job of their own, `rust-duckdb-only`, in parallel with the `rust` job: each job compiles DuckDB once, about 14 minutes on the runner, inside its 30-minute limit.
 No cache is added: a cache helps only warm runs, the cold run after a lockfile change still has to fit the timeout, and a cache action would be a new third-party dependency of the workflow.
-The first CI run with these steps will give the real figure; if it is far from the estimate, the timeout should be revisited.
-
-These figures predate [ADR 0008](0008-execution-routing.md).
-Since then `noetaxis-cli` enables the `duckdb` feature, so the workspace `cargo clippy --all-targets` and `cargo test --workspace` steps compile DuckDB as well, and the job also lints and tests the core with only the `sqlite` feature.
-The job was not measured again after that change.
 
 ## Trade-offs
 
-Compiling DuckDB from source makes the first build with the feature take minutes instead of seconds, locally and in CI, and the C++ is compiled twice in the CI job because `cargo clippy` and `cargo test` build under different profiles.
+Compiling DuckDB from source makes the first build with the feature take minutes instead of seconds, locally and in CI, about 14 minutes per cold compile on the GitHub runner, and CI compiles it in three parallel jobs (`rust`, `rust-duckdb-only` and `parity`).
 In exchange the build needs no network, the binary links DuckDB statically, and the engine is exactly the v2.0.1 that the tilde pin selects.
 The feature is off by default, so the default core build does not pay that cost; the CLI does since [ADR 0008](0008-execution-routing.md), because it enables the feature.
 Containment rests on DuckDB's own settings, so it is only as strong as DuckDB's enforcement of them; the tests attempt each forbidden action against the real engine, but they cannot prove the absence of a route they do not try.
