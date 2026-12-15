@@ -91,3 +91,47 @@ Both relations are in the schema `main`.
 The tests open it read-only, in place or as a scratch copy, and also compare the listing of its directory before and after, so a sidecar such as a `.wal` file would be noticed.
 
 To change a fixture, edit the SQL here, run it the same way, and update the expected values in `tests/duckdb.rs` and `tests/duckdb_containment.rs`.
+
+## The PostgreSQL fixture
+
+`postgres.sql` is the fixture of the PostgreSQL connector, which the integration tests gated on the `postgres` feature run against a real server.
+The server is the pinned `postgres:18.7` image started by `scripts/postgres-fixture.sh` at the repository root, with TLS on and a test certificate authority generated inside the container; AGENTS.md describes the command and the variables.
+No certificate, key or database file is committed: the script generates them, and the test setup builds the data from `postgres.sql`.
+
+The script drops and recreates its own schemas, so it can run again on the same server.
+It holds no `BEGIN` or `COMMIT`, because it is meant to run inside one transaction through the simple query protocol.
+By hand, with the fixture server running, it loads with `docker exec -i noetaxis-postgres-fixture psql -U postgres -d noetaxis_test -v ON_ERROR_STOP=1 -1 -f - < crates/noetaxis-core/tests/fixtures/postgres.sql`.
+
+The test setup loads it before the tests use the server.
+It takes a PostgreSQL advisory lock, so concurrent tests and test binaries load it once at a time.
+It compares a content marker of the file stored on the server with the file's current content, and skips loading when they match.
+Otherwise it runs the whole file in one transaction and stores the new marker in that same transaction, so a failed load leaves the previous data and marker in place.
+Tests never write this file, and they never write the fixture data: every query they run goes through the connector's read-only path.
+
+| Relation | Kind | Rows | Columns (PostgreSQL type, nullable) | Constraints |
+| --- | --- | --- | --- | --- |
+| `shop.customers` | table | 4 | `id` integer NOT NULL, `email` character varying(40) NOT NULL, `name` text NOT NULL, `city` text NULL | `customers_pkey` primary key (`id`), `customers_email_key` unique (`email`) |
+| `shop.products` | table | 3 | `id` integer NOT NULL, `sku` text NOT NULL, `title` text NOT NULL, `price` numeric(10,2) NOT NULL, `active` boolean NOT NULL, `description` text NULL | `products_pkey` primary key (`id`), `products_sku_key` unique (`sku`) |
+| `shop.orders` | table | 4 | `id` bigint NOT NULL, `customer_id` integer NOT NULL, `status` text NOT NULL, `note` text NULL | `orders_pkey` primary key (`id`), `orders_customer_id_fkey` foreign key (`customer_id`) to `shop.customers` (`id`) |
+| `shop."OrderItems"` | table | 5 | `order_id` bigint NOT NULL, `product_id` integer NOT NULL, `quantity` smallint NOT NULL, `"unitPrice"` numeric(10,2) NOT NULL | `OrderItems_pkey` primary key (`order_id`, `product_id`), `OrderItems_order_id_fkey` foreign key (`order_id`) to `shop.orders` (`id`), `OrderItems_product_id_fkey` foreign key (`product_id`) to `shop.products` (`id`) |
+| `shop.audit_log` | table | 2 | `message` text NOT NULL | none |
+| `shop.customer_orders` | view | 4 | `customer_id` integer NULL, `customer_name` text NULL, `order_id` bigint NULL, `status` text NULL | none |
+| `analytics.events` | table | 2500 | `id` integer NOT NULL, `customer_id` integer NULL, `kind` text NOT NULL, `payload` text NULL | `events_pkey` primary key (`id`), `events_customer_id_fkey` foreign key (`customer_id`) to `shop.customers` (`id`) |
+
+The types are the canonical names PostgreSQL's `format_type` returns, which is how the server stores them.
+PostgreSQL 18 also records each `NOT NULL` as a constraint of type `n` in `pg_constraint`, named such as `customers_id_not_null`; the table lists only primary, foreign and unique constraints.
+
+The NULL values are the `city` of customer 2 (Bob), the `description` of product 2, the `note` of orders 1002 and 1003, the `customer_id` of every fifth event and the `payload` of every seventh event.
+`shop."OrderItems"` and its column `"unitPrice"` are quoted mixed-case identifiers, so discovery must return them with that exact case.
+`analytics.events` holds more rows than a small batch bound, for the batch size tests.
+
+Two objects exist for the server-side read-only tests and are not relations.
+`shop.ticket_numbers` is a sequence, so `nextval('shop.ticket_numbers')` writes.
+`shop.record_audit(message text)` is a SQL function that inserts a row into `shop.audit_log` and returns its row count, so `SELECT shop.record_audit('x')` passes as a single SELECT but writes on the server.
+In a read-only transaction both fail with SQLSTATE 25006.
+
+The script also creates or updates the login role `noetaxis_reader`, guarded in a `DO` block because roles belong to the whole server.
+Its password is `reader@noetaxis/pw:42% safe`, a test-only value that holds an at sign, a slash, a colon, a percent sign and a space, so a URL must percent-encode it as `reader%40noetaxis%2Fpw%3A42%25%20safe`.
+It has only `USAGE` on the schemas `shop` and `analytics` and `SELECT` on their tables and view.
+
+To change the fixture, edit `postgres.sql` and the table above, and update the expected values in the PostgreSQL tests; the next test run reloads it because its content changed.
