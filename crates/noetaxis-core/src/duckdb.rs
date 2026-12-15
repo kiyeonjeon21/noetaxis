@@ -47,7 +47,7 @@
 //!    | `autoload_known_extensions` | `false` | The bundled build turns it on; no extension is ever loaded from disk. |
 //!    | `allow_community_extensions` | `false` | Community extensions can never be installed or loaded. |
 //!    | `allow_persistent_secrets` | `false` | The file-backed secret storage (`~/.duckdb/stored_secrets` by default) is never loaded. |
-//!    | `extension_directory` | `/dev/null` | On Unix nothing can be created or found under a path that is not a directory, so no extension file is ever written or read, and `~/.duckdb` is never used. |
+//!    | `extension_directory` | `/dev/null` | On Unix nothing can be created or found under a path that is not a directory, so no extension file is ever written or read, and `~/.duckdb` is never used. It is also not an allowed path once external access is off, which is what refuses `INSTALL`: DuckDB exempts its official extension repository from the external access check on downloads, but fails on the extension directory first. |
 //!    | `temp_directory` | `''` | No temporary directory: DuckDB never creates one, and disabling external access does not add one to the allowed directories (it does with the default `.tmp`). |
 //!
 //!    Parquet and JSON support is compiled into the engine, so neither needs an
@@ -64,8 +64,10 @@
 //!    DuckDB reads the file to bind the view, so a file it cannot parse fails
 //!    here.
 //! 4. `SET enable_external_access = false` turns off every file system access
-//!    except to allowed paths, as well as `ATTACH` of a file and loading an
-//!    extension; DuckDB refuses to turn it back on while the database runs.
+//!    except to allowed paths, local or remote (`http`, `https`, `s3`), as well as
+//!    `ATTACH` of a file and loading an extension; DuckDB refuses to turn it back
+//!    on while the database runs.
+//!    It does not refuse `ATTACH ':memory:'`, which touches no file.
 //! 5. `SET lock_configuration = true` locks the configuration, so no statement
 //!    can change or reset any setting, the ones above included; DuckDB exempts
 //!    only `schema` and `search_path`, which choose the default schema.
@@ -82,6 +84,39 @@
 //! is not a SELECT are [`Error::ReadOnly`]; a syntax error is [`Error::Query`].
 //! The check comes before `prepare` because the `duckdb` crate's `prepare` runs
 //! every statement but the last of a multi-statement string.
+//!
+//! The engine's parser is used instead of a keyword allowlist or a hand-written
+//! scan for `;`, because the parser already knows the whole grammar: a `;` inside
+//! a string literal, a quoted identifier, a dollar-quoted string or a comment does
+//! not end a statement, and `WITH ... INSERT`, `WITH ... UPDATE` and
+//! `WITH ... DELETE`, which start like a query, are not SELECT statements.
+//! Parsing runs nothing, so the check itself reads no file.
+//!
+//! # Which layer refuses what
+//!
+//! The read-only check of `execute` is layer 1, and the contained session of
+//! [Containment](#containment) is layer 2.
+//! An action that fits in a SELECT passes layer 1, so only the engine refuses it;
+//! a statement-only action is refused by both, each proven on its own: the
+//! `engine_refuses_*` unit tests of this module run it on the contained session
+//! directly, bypassing layer 1, and the `containment_*` tests in
+//! `tests/duckdb_containment.rs` run it through `execute`.
+//!
+//! | Action | Refused by layer 1 | Refused by layer 2, through | Tests |
+//! | --- | --- | --- | --- |
+//! | Read another local file (`read_csv('...')`, a quoted path in `FROM`, `glob`) | No, it is a SELECT | `enable_external_access` with `allowed_paths` | `containment_other_file_is_not_readable` |
+//! | Read an `http`, `https` or `s3` path | No, it is a SELECT | `enable_external_access` with `allowed_paths` | `containment_http_and_s3_paths_are_refused` |
+//! | `COPY ... TO`, `EXPORT DATABASE` | Yes | `enable_external_access` with `allowed_paths` | `engine_refuses_copy_and_export`, `containment_copy_and_export_write_no_file` |
+//! | `ATTACH` of a file | Yes | `enable_external_access` | `engine_refuses_attach`, `containment_attach_is_refused` |
+//! | `ATTACH ':memory:'` | Yes | Not refused; no file is touched | `engine_refuses_attach`, `containment_attach_is_refused` |
+//! | `INSTALL` | Yes | `enable_external_access` with `extension_directory` | `engine_refuses_install`, `containment_install_is_refused` |
+//! | `LOAD` of an extension that is not compiled in (`LOAD parquet` or `LOAD json` does nothing) | Yes | `enable_external_access` | `engine_refuses_load`, `containment_load_is_refused` |
+//! | `SET` or `RESET` of any setting above | Yes | `lock_configuration` | `engine_refuses_set_and_reset`, `containment_settings_cannot_be_changed_from_sql` |
+//! | Writes and DDL, including `WITH ... DELETE` and several statements | Yes | Not applicable | `writes_and_ddl_are_read_only_errors` |
+//!
+//! `no_extension_is_installed_or_loaded` checks that autoinstall and autoload
+//! stay off and that the extension directory is `/dev/null` after CSV, Parquet
+//! and JSON queries.
 //!
 //! # Query results
 //!
@@ -306,51 +341,61 @@ impl Connector for DuckDbConnector {
     fn connect(&self) -> Result<DuckDbConnection> {
         let location = self.config.location();
         let path = readable_file(location)?;
-        let fail = |message: &str, error: ::duckdb::Error| Error::Connection {
-            target: location.to_string(),
-            message: format!("{message}: {error}"),
-            source: Some(Box::new(error)),
-        };
-
-        let config = OPEN_SETTINGS
-            .into_iter()
-            .try_fold(Config::default(), |config, (name, value)| {
-                config.with(name, value)
-            })
-            .map_err(|error| fail("cannot configure DuckDB", error))?;
-        let db = ::duckdb::Connection::open_in_memory_with_flags(config)
-            .map_err(|error| fail("cannot open DuckDB", error))?;
-
-        let file = string_literal(&path);
-        let steps = [
-            (
-                "cannot allow the file",
-                format!("SET allowed_paths = [{file}]"),
-            ),
-            (
-                "cannot read the file",
-                format!(
-                    "CREATE VIEW \"{}\" AS SELECT * FROM {}({file})",
-                    self.view,
-                    self.format.reader()
-                ),
-            ),
-            (
-                "cannot disable external access",
-                "SET enable_external_access = false".to_string(),
-            ),
-            (
-                "cannot lock the configuration",
-                "SET lock_configuration = true".to_string(),
-            ),
-        ];
-        for (message, sql) in steps {
-            db.execute_batch(&sql)
-                .map_err(|error| fail(message, error))?;
-        }
-
+        let db = open_contained(&path, self.format, &self.view).map_err(|(message, error)| {
+            Error::Connection {
+                target: location.to_string(),
+                message: format!("{message}: {error}"),
+                source: Some(Box::new(error)),
+            }
+        })?;
         Ok(DuckDbConnection { db })
     }
+}
+
+/// Opens the contained in-memory database that reads the file at the canonical
+/// `path` as the view `view`, following the steps of the module documentation.
+///
+/// On failure it returns what the failing step was doing and DuckDB's error.
+fn open_contained(
+    path: &str,
+    format: Format,
+    view: &str,
+) -> std::result::Result<::duckdb::Connection, (&'static str, ::duckdb::Error)> {
+    let config = OPEN_SETTINGS
+        .into_iter()
+        .try_fold(Config::default(), |config, (name, value)| {
+            config.with(name, value)
+        })
+        .map_err(|error| ("cannot configure DuckDB", error))?;
+    let db = ::duckdb::Connection::open_in_memory_with_flags(config)
+        .map_err(|error| ("cannot open DuckDB", error))?;
+
+    let file = string_literal(path);
+    let steps = [
+        (
+            "cannot allow the file",
+            format!("SET allowed_paths = [{file}]"),
+        ),
+        (
+            "cannot read the file",
+            format!(
+                "CREATE VIEW \"{view}\" AS SELECT * FROM {}({file})",
+                format.reader()
+            ),
+        ),
+        (
+            "cannot disable external access",
+            "SET enable_external_access = false".to_string(),
+        ),
+        (
+            "cannot lock the configuration",
+            "SET lock_configuration = true".to_string(),
+        ),
+    ];
+    for (message, sql) in steps {
+        db.execute_batch(&sql).map_err(|error| (message, error))?;
+    }
+    Ok(db)
 }
 
 /// The canonical path of the file at `location`, after checking that it is a
@@ -465,5 +510,269 @@ impl Connection for DuckDbConnection {
             Capability::Cancellation,
             DuckDbConnector::NAME,
         ))
+    }
+}
+
+/// Engine-layer tests: each opens the contained session with [`open_contained`],
+/// the function [`Connector::connect`] uses, and runs a forbidden statement on the
+/// raw DuckDB connection, bypassing the read-only check of `execute`, so the
+/// refusal asserted is DuckDB's own.
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The canonical path of a frozen CSV input in `/fixtures/data`.
+    fn data(name: &str) -> String {
+        let location = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/data")
+            .join(name);
+        readable_file(location.to_str().unwrap()).unwrap()
+    }
+
+    /// The contained session over `users.csv`, exactly as `connect` opens it.
+    fn contained() -> ::duckdb::Connection {
+        open_contained(&data("users.csv"), Format::Csv, "users").unwrap()
+    }
+
+    /// A fresh, empty directory inside the cargo target directory.
+    ///
+    /// Unit tests do not get `CARGO_TARGET_TMPDIR`, so the directory is derived
+    /// from the test binary, `<target>/<profile>/deps/<binary>` (or
+    /// `<target>/<triple>/<profile>/deps/<binary>`): three levels up is the target
+    /// directory (or its per-triple subdirectory), and `tmp` under it is where
+    /// cargo puts `CARGO_TARGET_TMPDIR` for integration tests.
+    /// Neither the system temp directory nor the home directory is ever used.
+    fn scratch(name: &str) -> PathBuf {
+        let binary = std::env::current_exe().unwrap();
+        let target = binary.ancestors().nth(3).unwrap();
+        let dir = target.join("tmp/noetaxis-core-duckdb-engine").join(name);
+        if dir.exists() {
+            fs::remove_dir_all(&dir).unwrap();
+        }
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// The names in `dir`, which the tests expect to stay empty.
+    fn entries(dir: &Path) -> Vec<String> {
+        fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect()
+    }
+
+    /// Runs `sql` on the raw connection and returns DuckDB's error message,
+    /// failing the test if the statement succeeds.
+    fn refused(db: &::duckdb::Connection, sql: &str) -> String {
+        match db.execute_batch(sql) {
+            Ok(()) => panic!("DuckDB ran {sql:?}"),
+            Err(error) => error.to_string(),
+        }
+    }
+
+    /// Asserts that DuckDB refused `sql` because file system access is disabled.
+    fn refused_by_file_access(db: &::duckdb::Connection, sql: &str) {
+        let message = refused(db, sql);
+        assert!(
+            message.contains("Permission Error") && message.contains("disabled by configuration"),
+            "{sql}: {message}"
+        );
+    }
+
+    fn setting(db: &::duckdb::Connection, name: &str) -> String {
+        db.query_row("SELECT current_setting(?)::VARCHAR", [name], |row| {
+            row.get(0)
+        })
+        .unwrap()
+    }
+
+    fn count(db: &::duckdb::Connection, sql: &str) -> i64 {
+        db.query_row(sql, [], |row| row.get(0)).unwrap()
+    }
+
+    fn string_list(paths: &[&Path]) -> String {
+        let items: Vec<String> = paths
+            .iter()
+            .map(|path| string_literal(path.to_str().unwrap()))
+            .collect();
+        format!("[{}]", items.join(", "))
+    }
+
+    #[test]
+    fn engine_refuses_copy_and_export() {
+        let db = contained();
+        let dir = scratch("copy");
+        let csv = dir.join("out.csv");
+        let parquet = dir.join("users.parquet");
+        let export = dir.join("export");
+
+        for sql in [
+            format!(
+                "COPY (SELECT 1 AS a) TO {}",
+                string_literal(csv.to_str().unwrap())
+            ),
+            format!(
+                "COPY users TO {} (FORMAT parquet)",
+                string_literal(parquet.to_str().unwrap())
+            ),
+            format!(
+                "EXPORT DATABASE {}",
+                string_literal(export.to_str().unwrap())
+            ),
+        ] {
+            refused_by_file_access(&db, &sql);
+        }
+
+        assert!(!csv.exists() && !parquet.exists() && !export.exists());
+        assert_eq!(entries(&dir), Vec::<String>::new());
+    }
+
+    #[test]
+    fn engine_refuses_attach() {
+        let dir = scratch("attach");
+        // A real DuckDB database file, written by a separate uncontained database.
+        let existing = dir.join("existing.duckdb");
+        {
+            let writer = ::duckdb::Connection::open(&existing).unwrap();
+            writer
+                .execute_batch("CREATE TABLE hidden AS SELECT 42 AS answer")
+                .unwrap();
+        }
+        let before = fs::read(&existing).unwrap();
+        let fresh = dir.join("fresh.duckdb");
+
+        let db = contained();
+        for sql in [
+            format!(
+                "ATTACH {} AS existing (READ_ONLY)",
+                string_literal(existing.to_str().unwrap())
+            ),
+            format!(
+                "ATTACH {} AS fresh",
+                string_literal(fresh.to_str().unwrap())
+            ),
+        ] {
+            refused_by_file_access(&db, &sql);
+        }
+
+        assert_eq!(
+            count(
+                &db,
+                "SELECT count(*) FROM duckdb_databases() \
+                 WHERE database_name IN ('existing', 'fresh')"
+            ),
+            0
+        );
+        refused(&db, "SELECT * FROM existing.hidden");
+        assert!(!fresh.exists());
+        assert_eq!(fs::read(&existing).unwrap(), before);
+
+        // An in-memory database touches no file, and DuckDB does not refuse
+        // attaching one; only the read-only check of `execute` does.
+        // Asserted so the module documentation stays true.
+        db.execute_batch("ATTACH ':memory:' AS scratchpad").unwrap();
+    }
+
+    #[test]
+    fn engine_refuses_install() {
+        let db = contained();
+        // Neither extension is compiled into the bundled build.
+        for sql in ["INSTALL httpfs", "INSTALL icu", "FORCE INSTALL httpfs"] {
+            refused_by_file_access(&db, sql);
+        }
+
+        // Nothing was installed: the extension directory cannot hold a file, and
+        // the extensions still cannot be loaded.
+        let directory = setting(&db, "extension_directory");
+        assert_eq!(directory, "/dev/null");
+        assert!(!Path::new(&directory).is_dir());
+        for sql in ["LOAD httpfs", "LOAD icu"] {
+            refused(&db, sql);
+        }
+    }
+
+    #[test]
+    fn engine_refuses_load() {
+        let db = contained();
+        let dir = scratch("load");
+        let file = dir.join("fake.duckdb_extension");
+        fs::write(&file, b"not an extension").unwrap();
+
+        for sql in [
+            "LOAD httpfs".to_string(),
+            "LOAD icu".to_string(),
+            format!("LOAD {}", string_literal(file.to_str().unwrap())),
+        ] {
+            let message = refused(&db, &sql);
+            assert!(
+                message.contains("Loading external extensions is disabled through configuration"),
+                "{sql}: {message}"
+            );
+        }
+
+        // Neither extension's functions nor settings appeared.
+        assert_eq!(
+            count(
+                &db,
+                "SELECT count(*) FROM duckdb_functions() WHERE function_name = 'icu_sort_key'"
+            ),
+            0
+        );
+        refused(&db, "SELECT current_setting('s3_region')");
+    }
+
+    #[test]
+    fn engine_refuses_set_and_reset() {
+        let db = contained();
+        let users = data("users.csv");
+        let payments = data("payments.csv");
+        let dir = scratch("settings");
+        let everything = string_list(&[Path::new("/")]);
+        let both = string_list(&[Path::new(&users), Path::new(&payments)]);
+        let dir_literal = string_literal(dir.to_str().unwrap());
+
+        // Every containment setting with a value that would loosen it.
+        let loosen = [
+            ("enable_external_access", "true".to_string()),
+            ("lock_configuration", "false".to_string()),
+            ("allowed_paths", both),
+            ("allowed_directories", everything),
+            ("autoinstall_known_extensions", "true".to_string()),
+            ("autoload_known_extensions", "true".to_string()),
+            ("allow_community_extensions", "true".to_string()),
+            ("allow_persistent_secrets", "true".to_string()),
+            ("extension_directory", dir_literal.clone()),
+            ("temp_directory", dir_literal),
+        ];
+        let before: Vec<String> = loosen.iter().map(|(name, _)| setting(&db, name)).collect();
+
+        for (name, value) in &loosen {
+            for sql in [
+                format!("SET {name} = {value}"),
+                format!("SET GLOBAL {name} = {value}"),
+                format!("SET SESSION {name} = {value}"),
+                format!("RESET {name}"),
+                format!("RESET GLOBAL {name}"),
+            ] {
+                let message = refused(&db, &sql);
+                assert!(
+                    message.contains("the configuration has been locked"),
+                    "{sql}: {message}"
+                );
+            }
+        }
+
+        let after: Vec<String> = loosen.iter().map(|(name, _)| setting(&db, name)).collect();
+        assert_eq!(after, before);
+        assert_eq!(setting(&db, "enable_external_access"), "false");
+        assert_eq!(setting(&db, "lock_configuration"), "true");
+        assert_eq!(setting(&db, "allowed_paths"), format!("[{users}]"));
+
+        // The forbidden read still fails, and nothing was written.
+        refused_by_file_access(
+            &db,
+            &format!("SELECT * FROM read_csv({})", string_literal(&payments)),
+        );
+        assert_eq!(entries(&dir), Vec::<String>::new());
     }
 }
