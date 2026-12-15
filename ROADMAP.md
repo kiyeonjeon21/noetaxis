@@ -62,8 +62,8 @@ Security, verification and an early cross-device prototype are not deferred to t
 | Phase | Goal | Status |
 |---|---|---|
 | 0 | Repository reconnaissance: factual audit, reproduced baseline | Delivered |
-| 1 | Rust foundation: workspace, core types, connector and Arrow interfaces, CLI, CI | Delivered; the Rust CI job passes on GitHub (PR #30) |
-| 2 | Connectivity and execution: PostgreSQL, DuckDB and local files, execution routing | Planned |
+| 1 | Rust foundation: workspace, core types, connector and Arrow interfaces, CLI, CI | Delivered and merged into `main` (PR #30); the Rust CI job passes on GitHub |
+| 2 | Connectivity and execution: PostgreSQL, DuckDB and local files, execution routing | Delivered on the run branch `areteloop/20261215-075057-d343`, verified locally; not merged into `main`, not pushed |
 | 3 | Data intelligence migration: profiling, relationships, Data Context Graph, `.datactx` migration | Planned |
 | 4 | Persistent daemon and session protocol: workspaces, sessions, events, replay | Planned |
 | 5 | Agent and terminal integration: MCP, PTY sessions, structured artifacts, approvals | Planned |
@@ -93,7 +93,7 @@ Each deliverable is in the repository:
 
 ### Phase 1 - Rust foundation
 
-Status: delivered on the local branch.
+Status: delivered, and merged into `main` in pull request #30 (merge commit 8454115).
 Each deliverable exists and is covered by a test under `crates/`; [`docs/capability-matrix.md`](docs/capability-matrix.md) names the tests.
 
 - A minimal Cargo workspace beside the TypeScript implementation: `crates/noetaxis-core` and `crates/noetaxis-cli` only, no placeholder crates.
@@ -113,9 +113,33 @@ Each deliverable exists and is covered by a test under `crates/`; [`docs/capabil
 Acceptance: the TypeScript checks still pass unchanged, and the Rust checks pass without suppressed warnings.
 Both are checked locally with the commands in [`AGENTS.md`](AGENTS.md); the Node job is unchanged.
 
-Not in Phase 1: PostgreSQL, DuckDB and local-file connectors, the execution router, any intelligence algorithm in Rust, `noetaxisd`, the session protocol and MCP in Rust.
+Not in Phase 1: PostgreSQL, DuckDB and local-file connectors and the execution router, which Phase 2 delivers, and any intelligence algorithm in Rust, `noetaxisd`, the session protocol and MCP in Rust.
 
-### Phase 2 and later
+### Phase 2 - Connectivity and execution
+
+Status: delivered on the run branch `areteloop/20261215-075057-d343` and verified locally.
+It is not merged into `main` and not pushed, and its CI jobs have not yet run on GitHub.
+Each deliverable exists and is covered by a test; [`docs/capability-matrix.md`](docs/capability-matrix.md) names the tests.
+
+- A DuckDB connector for local data.
+  Delivered behind the off-by-default `duckdb` feature of `noetaxis-core` (`crates/noetaxis-core/src/duckdb.rs`): one or more CSV, Parquet or JSON files queried together, each as a view named by its file stem, or one DuckDB database file opened read-only, in a session that reads nothing else, reaches no network and loads no extension ([ADR 0007](docs/decisions/0007-embedded-duckdb.md)).
+- A PostgreSQL connector.
+  Delivered behind the off-by-default `postgres` feature (`crates/noetaxis-core/src/postgres.rs`): a `postgres://` or `postgresql://` URL over TLS, discovery from `pg_catalog`, every listed type mapped to Arrow exactly or refused, two read-only layers and cancellation on the server, tested against a real `postgres:18.7` server started by `scripts/postgres-fixture.sh` ([ADR 0009](docs/decisions/0009-postgresql-connector.md)).
+- An execution router.
+  Delivered as the module `route` of `noetaxis-core`, which compiles with no feature: one SQLite database runs on SQLite, one PostgreSQL database natively on its server, and a DuckDB database file or one or more data files on embedded DuckDB ([ADR 0008](docs/decisions/0008-execution-routing.md)).
+- Resource controls.
+  Delivered as per-query row limits and statement timeouts on all three connectors, and an explicit memory limit and thread count for embedded DuckDB; a limit that is hit ends the result with an error of its own, never silently.
+- The CLI.
+  Delivered: `noetaxis schema` and `noetaxis query` accept every source above, `noetaxis query --route` prints the routing decision without running the query, and `noetaxis query` takes five limit flags and exits with status 3 for a row limit and 4 for a statement timeout.
+- A parity check against the TypeScript oracle.
+  Delivered as `test/parity/rust-parity.test.ts`, which compares the discovery and query results of the Rust binary on `fixtures/data/{users,payments,events}.csv` with those of the code in `src/`, after the recorded normalizations; the command is in [`AGENTS.md`](AGENTS.md).
+- CI.
+  The `rust` job in `.github/workflows/ci.yml` also lints and tests each connector feature on its own and runs the PostgreSQL tests against a service container, and a new `parity` job runs the parity check.
+  None of these steps has run on GitHub yet.
+
+Not in Phase 2: cross-source execution, such as a join of a PostgreSQL table with a local file, which the router refuses and which belongs to Phase 8; any intelligence algorithm in Rust; `noetaxisd`, the session protocol and MCP in Rust.
+
+### Phase 3 and later
 
 The scope of each later phase is in [`docs/master-prompt.md`](docs/master-prompt.md) section 27.
 Each gets its own milestone plan, with acceptance criteria, when it starts.

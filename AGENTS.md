@@ -7,7 +7,8 @@ The vision is `docs/master-prompt.md`; the plan and its status are `ROADMAP.md`.
 
 There are two implementations side by side.
 The TypeScript one under `src/`, still named QueryPad, is the full-featured product: discovery, the semantic model, curation, the agent, MCP and the evals.
-The Rust workspace under `crates/` is the Phase 1 foundation plus the first Phase 2 pieces: core types, an engine-agnostic execution router, one read-only SQLite connector, a contained DuckDB connector for local data files and DuckDB database files, a read-only PostgreSQL connector, and a `noetaxis` CLI with `schema` and `query` over SQLite databases, DuckDB database files, CSV, Parquet and JSON files and PostgreSQL databases; see [Rust workspace](#rust-workspace).
+The Rust workspace under `crates/` holds Phases 1 and 2: core types, an engine-agnostic execution router, one read-only SQLite connector, a contained DuckDB connector for local data files and DuckDB database files, a read-only PostgreSQL connector, and a `noetaxis` CLI with `schema` and `query` over SQLite databases, DuckDB database files, CSV, Parquet and JSON files and PostgreSQL databases, with `query --route` and five limit flags; see [Rust workspace](#rust-workspace).
+A parity check compares the Rust CLI with the TypeScript oracle on the CSV fixtures; see [Verification](#verification).
 The TypeScript implementation is the **reference implementation and migration oracle** for the Rust core:
 
 - Do not change its observable behavior, its artifact formats or its eval inputs to make Rust parity easier.
@@ -27,6 +28,7 @@ There are no placeholder crates; a crate is split out only when a criterion in [
 
 The engine-independent library.
 Its default build links no database engine.
+It has three features, all off by default, one per connector: `sqlite`, `duckdb` and `postgres`.
 
 - `ident` - source-qualified identifiers that keep the original spelling and case.
 - `metadata` - sources, schemas, tables, columns and constraints as declared.
@@ -90,7 +92,7 @@ Rules for the core:
 
 ### `crates/noetaxis-cli`
 
-A binary crate that builds the executable `noetaxis` and enables the core's `sqlite`, `duckdb` and `postgres` features.
+A binary crate that builds the executable `noetaxis` and enables the core's `sqlite`, `duckdb` and `postgres` features; it has no features of its own.
 It holds source detection, argument parsing, output rendering and process concerns, asks `noetaxis_core::route` which engine runs a command, and talks to the connectors only through the `Connector` and `Connection` traits once one is built.
 
 - `noetaxis schema <PATH>` prints every table and view of one source with its columns and constraints.
@@ -171,6 +173,12 @@ The host needs only Docker and bash.
   The second line holds the absolute path of this checkout; `eval "$(bash scripts/postgres-fixture.sh env)"` sets both.
 - Or do both in one step, which also suits a command that cannot `eval`: `bash scripts/postgres-fixture.sh run cargo test -p noetaxis-core --no-default-features --features postgres`.
   `run` starts or reuses the server, then runs the command with both variables exported; it can run again against the same server.
+- To run the CLI by hand against the fixture, append the certificate authority to the URL, because `sslmode` defaults to `verify-full` and the test authority is not a public root:
+
+  ```sh
+  bash scripts/postgres-fixture.sh run sh -c 'target/debug/noetaxis schema "$NOETAXIS_TEST_POSTGRES_URL?sslrootcert=$NOETAXIS_TEST_POSTGRES_CA"'
+  ```
+
 - Set `NOETAXIS_PG_PORT` for another host port, for `start`, `env` and `run` alike.
   A container already publishing another port is refused with a message, not reconfigured.
 - With `NOETAXIS_TEST_POSTGRES_URL` unset, each PostgreSQL test returns without testing anything and the test binary prints a notice naming the variable, so a plain `cargo test` passes on a machine without Docker.
@@ -205,7 +213,18 @@ cargo test -p noetaxis-core --no-default-features --features postgres
 `cargo clippy --all-targets` and `cargo test --workspace` build the core with all three features, `sqlite`, `duckdb` and `postgres`, because the CLI enables them, so they prove no connector on its own.
 The fourth and fifth commands prove the core, the router included, without any engine, and the last six prove each connector with only its own feature.
 `cargo test --workspace` and the last command test PostgreSQL only with the fixture server's variables set (see [The PostgreSQL fixture](#the-postgresql-fixture)); run them as `bash scripts/postgres-fixture.sh run cargo test --workspace` and `bash scripts/postgres-fixture.sh run cargo test -p noetaxis-core --no-default-features --features postgres`.
-The `rust` job in `.github/workflows/ci.yml` runs all eleven, after one more step that enables TLS on its PostgreSQL service container.
+The `rust` job in `.github/workflows/ci.yml` runs these eleven commands, after one more step that enables TLS on its PostgreSQL service container, and the workflow's separate `parity` job runs the parity check below.
+
+Run the parity check after any change under `crates/` that can change what `noetaxis schema` or `noetaxis query` prints for a data file:
+
+```sh
+cargo build -p noetaxis-cli && node --import tsx --test test/parity/rust-parity.test.ts
+```
+
+It compares the tables, columns, column types and query results that the built `target/debug/noetaxis` reports for `fixtures/data/users.csv`, `payments.csv` and `events.csv` with what the oracle code in `src/` reports for the same files, after the intended differences recorded in the file, which its output lists with their reasons.
+It runs offline and needs no PostgreSQL server, but it needs the Node dependencies, so run `npm ci` first.
+It sits outside `test/*.test.ts`, so `npm run test:cli` does not run it; the `parity` job in `.github/workflows/ci.yml` runs it after `npm ci` and `cargo build -p noetaxis-cli`.
+An intended difference is added to `INTENDED_DIFFERENCES` with its reason, and to the parity row of [`docs/capability-matrix.md`](docs/capability-matrix.md), only when the difference is deliberate; never change the oracle to make the check pass.
 
 ## TypeScript layout: core / engine / adapters
 

@@ -3,7 +3,7 @@
 ## Status
 
 The Phase 1 Rust foundation exists under `crates/`: the two crates `noetaxis-core` and `noetaxis-cli`, the core types, the connector and Arrow stream interfaces, one read-only SQLite connector and the `noetaxis` CLI with `schema` and `query`.
-The first Phase 2 pieces exist beside it: a contained, read-only DuckDB connector for local data files and DuckDB database files, a read-only PostgreSQL connector, and an execution router that the CLI uses to pick the engine.
+Phase 2 adds to it a contained, read-only DuckDB connector for local data files and DuckDB database files, a read-only PostgreSQL connector, an execution router that the CLI uses to pick the engine, per-query resource limits, and a parity check of the CLI against the TypeScript oracle.
 Where this document describes those, it uses the present tense.
 Every other Rust component, crate, binary and interface in it is planned, and is described in the future tense.
 The full-featured implementation is still the TypeScript one under `src/`, named QueryPad.
@@ -11,7 +11,9 @@ It is the reference implementation and migration oracle for the Rust core, as [A
 Its observable behavior, its artifact formats (including `.datactx/`), its eval inputs and its `querypad` runtime identifiers are frozen, so parity can be measured against it.
 What it does today is recorded in [docs/migration/audit.md](../migration/audit.md) and [docs/migration/datactx-format.md](../migration/datactx-format.md).
 
-The phases table in [ROADMAP.md](../../ROADMAP.md) lists Phase 0 as delivered, Phase 1 as delivered (its Rust CI job passes on GitHub) and every later phase as Planned.
+The phases table in [ROADMAP.md](../../ROADMAP.md) lists Phase 0 as delivered and Phase 1 as delivered and merged into `main` in pull request #30, with its Rust CI job passing on GitHub.
+It lists Phase 2 as delivered on the run branch `areteloop/20261215-075057-d343` and verified locally, not merged into `main`, not pushed, and with its CI jobs not yet run on GitHub.
+Phases 3 to 9 are planned.
 This document does not change any of those statuses.
 
 The architecture follows [docs/master-prompt.md](../master-prompt.md) sections 4 (architectural principles), 5 (high-level system architecture) and 23 (repository architecture).
@@ -87,9 +89,9 @@ The core depends on `arrow-array` and `arrow-schema` rather than the `arrow` fac
 
 ### Execution router
 
-Responsibility: the execution router will decide where a query or operation runs.
-A query against one source will run natively inside that source, in its own SQL dialect.
-Local data and cross-source work will run in DuckDB.
+Responsibility: the execution router decides where a query or operation runs.
+A query against one source runs natively inside that source, in its own SQL dialect.
+Local data runs in embedded DuckDB, and cross-source work will run there too from Phase 8.
 The router will choose from the capabilities each connector reports.
 Bounded results, cancellation and per-query resource controls are enforced by the connectors themselves, and the router will take resource and cost inputs into its decisions.
 
@@ -101,18 +103,20 @@ Its first form exists as the module `route` of `crates/noetaxis-core` ([ADR 0008
 It decides from the name and kind of each source alone, with no feature and no I/O: one SQLite database runs on native SQLite, one or more local data files or one DuckDB database file run on embedded DuckDB, and one PostgreSQL source is assigned to native PostgreSQL.
 It refuses every other target before anything is opened, a PostgreSQL source with a local file as cross-source execution out of scope until Phase 8.
 No other core module uses it and it uses no connector, so the layer rules below hold at module level; the caller maps its decision to a connector.
+The CLI prints a decision as `engine:`, `source:` or `sources:`, and `reason:` lines under `noetaxis query --route`, without opening any source.
 Its unit tests are `route::tests::*` in `crates/noetaxis-core/src/route.rs`, and `crates/noetaxis-cli/tests/routing.rs` runs it through the CLI.
 Bounded batches, cancellation, per-query row limits and statement timeouts already exist on the SQLite, DuckDB and PostgreSQL connectors, and the DuckDB connector also sets its memory limit and thread count explicitly; the `noetaxis query` flags set each of them.
 Only router decisions taken from reported capabilities, resource or cost inputs are still to come.
 
 ### Connectors
 
-Responsibility: each connector will implement the connector interface defined in libnoetaxis for one kind of source.
-It will open the source, discover metadata, run queries, stream results as Arrow `RecordBatch`es, support cancellation and report which capabilities it actually has.
-Unsupported capabilities will be reported as unsupported, not simulated.
+Responsibility: each connector implements the connector interface defined in libnoetaxis for one kind of source.
+It opens the source, discovers metadata, runs queries, streams results as Arrow `RecordBatch`es, supports cancellation, applies the per-query limits and reports which capabilities it actually has.
+Unsupported capabilities are reported as unsupported, not simulated.
+Every connector opens its source read-only and refuses a statement that could write before it runs.
 
 Must not own: routing decisions, cross-source planning, workspace or session state, or any knowledge of the daemon, the protocol or a client.
-Connectors will not depend on each other.
+Connectors do not depend on each other.
 
 Phase: Phase 1 delivers one connector, SQLite, read-only.
 It is built on `rusqlite` with `bundled` and opens every database read-only ([technology-evaluation.md](technology-evaluation.md), "Implications for Phase 1 and 2", item 1).
@@ -165,7 +169,8 @@ Whether its planned dependencies build for iOS is not verified: the evaluation m
 The `noetaxis` CLI and the MCP server are surfaces, not layers.
 They consume libnoetaxis and the layers built on it, and no layer depends on them.
 The `noetaxis` CLI is a Phase 1 surface: `noetaxis schema` discovers a SQLite schema and `noetaxis query` runs a read-only query end to end, refusing writes ([ROADMAP.md](../../ROADMAP.md), Phase 1 deliverables).
-It now also detects whether each argument is a SQLite database, a DuckDB database file or a CSV, Parquet or JSON file, asks the execution router which engine runs the command, and prints that decision without running the query under `query --route`.
+In Phase 2 it detects whether each argument is a SQLite database, a DuckDB database file, a CSV, Parquet or JSON file or a PostgreSQL URL, asks the execution router which engine runs the command, and prints that decision without running the query under `query --route`.
+Its `query` command sets the per-query limits from five flags and exits with status 3 when the row limit cut the result off and 4 when the statement timeout stopped the query.
 It reaches the connectors only through the `Connector` and `Connection` traits.
 The MCP server is a Phase 5 surface.
 The initial vertical slice routes an agent's MCP queries through the daemon (master-prompt.md section 28); the exact shape of the Rust MCP server is decided in Phase 5.
@@ -196,12 +201,16 @@ Forbidden edges:
 - No layer may depend on a surface: the CLI and the MCP server consume the core and are never depended on by it.
 - No Rust layer may call the TypeScript implementation at run time; it is measured against, not linked ([ROADMAP.md](../../ROADMAP.md), "Direction change").
 
-## Phase 1 crates
+## Crates
 
-The Phase 1 Cargo workspace contains exactly two crates, beside the TypeScript implementation:
+The Cargo workspace contains exactly two crates, beside the TypeScript implementation, and Phase 2 added none:
 
-- `crates/noetaxis-core`
-- `crates/noetaxis-cli`
+- `crates/noetaxis-core`, the library.
+  Its default build links no database engine.
+  Each connector sits behind an off-by-default feature that is the only thing pulling in its engine or driver: `sqlite` (`rusqlite` with `bundled`), `duckdb` (the `duckdb` crate with DuckDB compiled from source) and `postgres` (`tokio-postgres` with rustls and a `tokio` runtime).
+  The execution router and the core types need no feature.
+- `crates/noetaxis-cli`, the `noetaxis` binary.
+  It enables the core's `sqlite`, `duckdb` and `postgres` features and has none of its own.
 
 There are no placeholder crates.
 The long-term crate layout in master-prompt.md section 23 is a target, not a list to create up front; a crate is split out only when isolation, compilation, reuse, ownership or dependency management justifies it.
