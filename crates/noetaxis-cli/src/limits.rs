@@ -30,7 +30,11 @@ pub struct Limits {
     /// The most rows one batch read from the engine holds, a whole number of
     /// rows of at least 1.
     ///
-    /// It bounds the memory a batch takes and never changes the output.
+    /// It bounds the memory a batch takes, and a query that succeeds prints the
+    /// same rows at any N.
+    /// On SQLite, though, a column's type comes from the first batch, so a column
+    /// whose first batch holds only NULL, or a storage class that a later row
+    /// does not share, can fail the query with a smaller N.
     #[arg(
         long,
         value_name = "N",
@@ -50,10 +54,12 @@ pub struct Limits {
     /// The longest the query may run, in milliseconds, at least 1; by default
     /// there is no statement timeout.
     ///
-    /// The time counts from the start of the query until its last row is
-    /// printed.
-    /// A query that runs longer is stopped, reports the statement timeout on
-    /// stderr and exits with status 4.
+    /// On SQLite and DuckDB the time counts from the start of the query until its
+    /// last row is printed.
+    /// On PostgreSQL the server times each fetch of --max-batch-rows rows on its
+    /// own, so a result fetched in several batches can run longer in total.
+    /// A query that runs past the timeout is stopped, reports the statement
+    /// timeout on stderr and exits with status 4.
     #[arg(long, value_name = "MS", value_parser = positive::<NonZeroU64>)]
     pub statement_timeout_ms: Option<NonZeroU64>,
 

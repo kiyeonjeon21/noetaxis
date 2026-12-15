@@ -1,8 +1,9 @@
 //! The resource limit flags of `noetaxis query`, run as a real process: the row
 //! limit and its exit status 3, the statement timeout and its exit status 4, the
 //! DuckDB memory and thread limits as the session reports them, the batch bound
-//! that never changes the output, and the invalid values refused before any
-//! source is opened.
+//! that leaves the rows printed unchanged, a SQLite column typed by its first
+//! batch that fails with a smaller batch, and the invalid values refused before
+//! any source is opened.
 //!
 //! The fixtures are only ever read; every path these tests name that does not
 //! exist lives under `CARGO_TARGET_TMPDIR` and is never created.
@@ -335,7 +336,7 @@ fn duckdb_limit_flags_are_the_settings_the_session_reports() {
 }
 
 #[test]
-fn max_batch_rows_never_changes_the_output() {
+fn max_batch_rows_leaves_the_rows_printed_unchanged() {
     for (source, sql) in [
         (EVENTS, ALL_EVENTS),
         (SAMPLE, CUSTOMERS),
@@ -350,6 +351,30 @@ fn max_batch_rows_never_changes_the_output() {
             );
         }
     }
+}
+
+#[test]
+fn a_smaller_batch_can_fail_a_sqlite_column_typed_by_its_first_batch() {
+    // The first customer's notes are NULL and the second's are TEXT: a batch of
+    // two rows types the column TEXT, a batch of one row types it Null.
+    let sql = "SELECT \"Customer ID\", notes FROM Customers \
+               WHERE \"Customer ID\" <= 2 ORDER BY \"Customer ID\"";
+    let expected = "Customer ID\tnotes\n1\tNULL\n2\t'prefers email'\n";
+    assert_eq!(success(&["query", SAMPLE, sql]), expected);
+    assert_eq!(
+        success(&["query", "--max-batch-rows", "2", SAMPLE, sql]),
+        expected
+    );
+
+    let output = noetaxis(&["query", "--max-batch-rows", "1", SAMPLE, sql]);
+    let stderr = text(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert_eq!(text(&output.stdout), "Customer ID\tnotes\n1\tNULL\n");
+    assert!(
+        stderr.starts_with("error: cannot convert column `notes`: expected only NULL values"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("first batch"), "{stderr}");
 }
 
 #[test]

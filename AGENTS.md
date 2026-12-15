@@ -101,9 +101,12 @@ It holds source detection, argument parsing, output rendering and process concer
   That is the one engine-specific constructor the CLI calls, because detection keeps only the URL's scheme, host and path, so the detected configuration no longer holds the user, the password, `sslmode` or `sslrootcert` the connector needs.
 - `noetaxis query --route <PATH>... <SQL>` prints the routing decision as `engine:`, `source:` or `sources:`, and `reason:` lines and exits without running the query.
 - `noetaxis query` takes five limit flags, defined in `src/limits.rs` and listed under `Limits` in `noetaxis query --help`:
-  - `--max-batch-rows <N>` - the most rows of one batch read from the engine, in rows, 8192 by default; it bounds memory and never changes the output.
+  - `--max-batch-rows <N>` - the most rows of one batch read from the engine, in rows, 8192 by default; it bounds memory, and a query that succeeds prints the same rows at any size.
+    On SQLite, though, a column's type comes from the first batch, so a column whose first batch holds only NULL, or a storage class that a later row does not share, can fail the query with a smaller batch.
   - `--max-rows <N>` - the most rows the result may print, in rows, no limit by default.
   - `--statement-timeout-ms <MS>` - the longest the query may run, in milliseconds, no timeout by default.
+    On SQLite and DuckDB the time counts from the start of the query until its last row is printed.
+    On PostgreSQL the server times each fetch of `--max-batch-rows` rows on its own, so a result fetched in several batches can run longer in total.
   - `--duckdb-memory-limit <SIZE>` - the most memory embedded DuckDB may use, a whole number followed by B, KB, MB or GB (counting by 1000) or KiB, MiB or GiB (counting by 1024) in any case, 4GiB by default.
   - `--duckdb-threads <N>` - the most threads embedded DuckDB runs a query on, 4 by default.
 
@@ -122,7 +125,7 @@ It holds source detection, argument parsing, output rendering and process concer
   A mix the router refuses, such as a SQLite database with a CSV file, or a PostgreSQL URL with a local file, is a one-line `error:` and exit code 1.
 
 Its tests spawn the built binary (`env!("CARGO_BIN_EXE_noetaxis")`) on the committed fixtures.
-`tests/limits.rs` runs the limit flags on a CSV file, the SQLite fixture and the DuckDB database fixture: the row limit with status 3, the statement timeout with status 4, the DuckDB limits as the session reports them, `--max-batch-rows` that never changes the output, invalid values refused with status 2, and the `--duckdb-*` flags refused on SQLite; `tests/postgres.rs` runs the row limit and the statement timeout on the PostgreSQL fixture.
+`tests/limits.rs` runs the limit flags on a CSV file, the SQLite fixture and the DuckDB database fixture: the row limit with status 3, the statement timeout with status 4, the DuckDB limits as the session reports them, `--max-batch-rows` that leaves the rows printed unchanged, a SQLite column typed by its first batch that fails with a smaller batch, invalid values refused with status 2, and the `--duckdb-*` flags refused on SQLite; `tests/postgres.rs` runs the row limit and the statement timeout on the PostgreSQL fixture.
 The PostgreSQL tests in `tests/postgres.rs` spawn it against the fixture server and follow [the fixture rule](#the-postgresql-fixture) through the core's support module, which they include by `#[path]`; for that module, `tokio` and `tokio-postgres` are dev-dependencies of the CLI only.
 
 ### Code rules
