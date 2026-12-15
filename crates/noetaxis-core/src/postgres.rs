@@ -175,8 +175,9 @@
 //!   the rollback, and the locks a query takes while it runs;
 //! - session settings changed by a function call, within the query that changes
 //!   them (the rollback undoes them afterwards);
-//! - resource consumption: a query can run long, read much, sort on disk or
-//!   hold back vacuum, and nothing here limits time or rows yet.
+//! - resource consumption: a query can read much, sort on disk or hold back
+//!   vacuum; only its rows and its statement time can be bounded, see
+//!   [Limits](#limits).
 //!
 //! Use a role that has only read privileges (`USAGE` on the schemas and
 //! `SELECT` on the tables it should see), so that the database's own permission
@@ -347,6 +348,8 @@
 //! (`query_canceled`), which is [`Error::Cancelled`]: from
 //! [`Connection::execute`] while the first batch is fetched, or as the last item
 //! of the stream while a later batch is.
+//! The server reports a statement timeout with the same SQLSTATE;
+//! [Limits](#limits) tells how the two are told apart.
 //! The query's transaction is rolled back as after any other error, and the
 //! connection stays usable.
 //! [`Connection::discover`] interrupted the same way fails with
@@ -366,6 +369,51 @@
 //!   starts afresh.
 //!   A query whose rows were all delivered still ends normally.
 //!
+//! # Limits
+//!
+//! [`QueryOptions::max_rows`], when set, bounds the rows of the whole result:
+//! `execute` wraps the stream in a [`RowLimitStream`], which yields exactly that
+//! many rows and then a final [`Error::RowLimit`] when the result has more.
+//! Cutting the result off drops the PostgreSQL stream, so the worker fetches no
+//! further batch and rolls the query's transaction back, and the connection
+//! runs its next query as usual.
+//! A result with at most that many rows ends cleanly.
+//!
+//! [`QueryOptions::statement_timeout`], when set, is the server's
+//! `statement_timeout`: the worker sends `SET LOCAL statement_timeout = <ms>`,
+//! in whole milliseconds (at least 1, at most 2147483647), inside the query's
+//! read-only transaction before the statement is prepared.
+//! The setting ends with the rollback that ends the transaction, so it never
+//! stays on the session; the session's own `statement_timeout` applies to the
+//! next query again.
+//! A query without a timeout sends no `SET` and runs as before.
+//!
+//! The server times each fetch of [`QueryOptions::max_batch_rows`] rows through
+//! the portal on its own, as the test
+//! `the_timeout_bounds_each_fetch_of_the_portal_not_the_whole_result` shows: the
+//! timeout bounds the server's time for one batch, not for the whole result, and
+//! neither the sum over several fetches nor the time the consumer spends between
+//! batches counts.
+//! A smaller batch bound therefore also lets a slow result run longer in total.
+//!
+//! The statement that runs past the timeout fails with [`Error::Timeout`]
+//! carrying the configured timeout: from [`Connection::execute`] while the
+//! first batch is fetched, or as the last item of the stream while a later batch
+//! is.
+//! The query's transaction is rolled back as after any other error (the
+//! rollback is retried as after a cancel request), and the connection stays
+//! usable.
+//!
+//! The server reports both a statement timeout and a cancel request with
+//! SQLSTATE 57014.
+//! For a query with a timeout, the server's message tells them apart:
+//! `canceling statement due to statement timeout` is [`Error::Timeout`] and
+//! `canceling statement due to user request` is [`Error::Cancelled`].
+//! A message in another language, with the server's `lc_messages` set so, is
+//! [`Error::Cancelled`] when [`CancelHandle::cancel`] was called on this
+//! connection while the query ran, and [`Error::Timeout`] otherwise.
+//! For a query without a timeout, SQLSTATE 57014 is always [`Error::Cancelled`].
+//!
 //! # Capabilities
 //!
 //! Metadata discovery, query execution, result streaming and cancellation are
@@ -381,7 +429,7 @@ use crate::connector::{CancelHandle, Connection, Connector};
 use crate::error::{Error, Result};
 use crate::ident::SourceId;
 use crate::metadata::SourceMetadata;
-use crate::stream::{QueryOptions, RecordBatchStream};
+use crate::stream::{QueryOptions, RecordBatchStream, RowLimitStream};
 
 mod decode;
 mod discover;
@@ -613,14 +661,24 @@ impl Connection for PostgresConnection {
     /// before anything is sent; the server's read-only refusal is also
     /// [`Error::ReadOnly`]; other failures are [`Error::Query`], and a result
     /// column of an unmapped type is [`Error::Conversion`].
+    /// A statement that runs past [`QueryOptions::statement_timeout`] is
+    /// [`Error::Timeout`], and a result cut off by [`QueryOptions::max_rows`]
+    /// ends with [`Error::RowLimit`]; see the module documentation.
     fn execute(
         &mut self,
         sql: &str,
         options: &QueryOptions,
     ) -> Result<Box<dyn RecordBatchStream + '_>> {
         let statement = readonly::check(sql)?;
-        let stream = self.worker.query(statement, options.max_batch_rows.get())?;
-        Ok(Box::new(stream))
+        let stream = self.worker.query(
+            statement,
+            options.max_batch_rows.get(),
+            options.statement_timeout,
+        )?;
+        Ok(match options.max_rows {
+            Some(max_rows) => Box::new(RowLimitStream::new(stream, max_rows)),
+            None => Box::new(stream),
+        })
     }
 
     /// A handle whose [`cancel`](CancelHandle::cancel) sends the server a cancel

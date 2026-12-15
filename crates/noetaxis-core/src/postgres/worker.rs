@@ -9,6 +9,8 @@
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::task::{Context, Poll, ready};
 use std::thread::JoinHandle;
@@ -46,6 +48,16 @@ const CANCEL_TIMEOUT: Duration = Duration::from_secs(10);
 /// How many times a rollback a cancel request interrupted is retried.
 const ROLLBACK_ATTEMPTS: usize = 3;
 
+/// The largest `statement_timeout` sent, in milliseconds: the setting is a
+/// 32-bit signed integer of milliseconds on the server.
+const MAX_STATEMENT_TIMEOUT_MS: u128 = 2_147_483_647;
+
+/// The server's message of a statement its `statement_timeout` interrupted.
+const STATEMENT_TIMEOUT_MESSAGE: &str = "canceling statement due to statement timeout";
+
+/// The server's message of a statement a cancel request interrupted.
+const USER_REQUEST_MESSAGE: &str = "canceling statement due to user request";
+
 /// What the server reported about itself when the connection opened.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct ServerInfo {
@@ -65,6 +77,10 @@ pub(super) struct Canceller {
     tls: Tls,
     address: SocketAddr,
     host: String,
+    /// Whether [`cancel`](Self::cancel) was called since the session's current
+    /// query started: set before a request is sent, and cleared by the worker
+    /// when a query starts.
+    requested: Arc<AtomicBool>,
 }
 
 impl Canceller {
@@ -78,6 +94,7 @@ impl Canceller {
     /// A failure is dropped: the server does not report whether a cancel request
     /// had an effect, and the query it would have cancelled ends on its own.
     pub(super) fn cancel(&self) {
+        self.requested.store(true, Ordering::SeqCst);
         let canceller = self.clone();
         let sender = std::thread::Builder::new()
             .name("noetaxis-postgres-cancel".into())
@@ -188,10 +205,12 @@ impl AsyncWrite for CancelSocket {
 
 /// A request to the worker thread.
 enum Command {
-    /// Run one checked statement and send its [`Event`]s.
+    /// Run one checked statement, with its statement timeout if any, and send
+    /// its [`Event`]s.
     Query {
         sql: String,
         max_rows: usize,
+        timeout: Option<Duration>,
         events: SyncSender<Event>,
     },
     /// Read the catalog as the metadata of `source` and send the outcome.
@@ -269,11 +288,17 @@ impl Worker {
         }
     }
 
-    /// Runs `sql`, which passed the client-side check, and returns its stream once
+    /// Runs `sql`, which passed the client-side check, with the server's
+    /// `statement_timeout` set to `timeout` if any, and returns its stream once
     /// the first batch was fetched and converted.
     ///
     /// Anything that fails up to and including the first batch is returned here.
-    pub(super) fn query(&self, sql: &str, max_rows: usize) -> Result<PostgresStream> {
+    pub(super) fn query(
+        &self,
+        sql: &str,
+        max_rows: usize,
+        timeout: Option<Duration>,
+    ) -> Result<PostgresStream> {
         let (events, receiver) = mpsc::sync_channel(0);
         self.commands
             .as_ref()
@@ -281,6 +306,7 @@ impl Worker {
             .send(Command::Query {
                 sql: sql.to_string(),
                 max_rows,
+                timeout,
                 events,
             })
             .map_err(|_| stopped())?;
@@ -362,15 +388,33 @@ fn connection_error(target: &str, cause: tokio_postgres::Error) -> Error {
     }
 }
 
+/// What tells apart why a query was interrupted: its statement timeout, if any,
+/// and whether a cancel request was sent while it ran.
+#[derive(Clone, Copy)]
+struct Interrupts<'a> {
+    timeout: Option<Duration>,
+    cancel_requested: &'a AtomicBool,
+}
+
 /// Maps a driver error while running a query to the core error.
 ///
 /// The server's refusal to write in a read-only transaction (SQLSTATE 25006) is
-/// [`Error::ReadOnly`] carrying the SQLSTATE and the server's message, a
-/// statement a cancel request interrupted (SQLSTATE 57014, `query_canceled`) is
-/// [`Error::Cancelled`], and anything else is [`Error::Query`].
-pub(super) fn query_error(cause: tokio_postgres::Error) -> Error {
+/// [`Error::ReadOnly`] carrying the SQLSTATE and the server's message, and a
+/// statement interrupted with SQLSTATE 57014 (`query_canceled`) is
+/// [`Error::Cancelled`], or [`Error::Timeout`] when the query has a statement
+/// timeout and [`timed_out`] tells that it fired; anything else is
+/// [`Error::Query`].
+fn query_error(cause: tokio_postgres::Error, interrupts: Interrupts<'_>) -> Error {
     if is_cancelled(&cause) {
-        return Error::Cancelled;
+        let message = cause.as_db_error().map(|db| db.message());
+        return match interrupts.timeout {
+            Some(timeout)
+                if timed_out(message, interrupts.cancel_requested.load(Ordering::SeqCst)) =>
+            {
+                Error::Timeout { timeout }
+            }
+            _ => Error::Cancelled,
+        };
     }
     if let Some(db) = cause.as_db_error()
         && *db.code() == SqlState::READ_ONLY_SQL_TRANSACTION
@@ -387,10 +431,31 @@ pub(super) fn query_error(cause: tokio_postgres::Error) -> Error {
     }
 }
 
-/// Whether `cause` is the server's report that a cancel request interrupted
-/// the statement.
+/// Whether `cause` is the server's report that a cancel request or the
+/// statement timeout interrupted the statement.
 fn is_cancelled(cause: &tokio_postgres::Error) -> bool {
     cause.code() == Some(&SqlState::QUERY_CANCELED)
+}
+
+/// Whether a statement interrupted with SQLSTATE 57014 and the server's
+/// `message` ran out of its statement timeout rather than being cancelled.
+///
+/// The server's English message tells; a message in another language (with
+/// `lc_messages` set so) is a timeout unless a cancel request was sent while
+/// the query ran.
+fn timed_out(message: Option<&str>, cancel_requested: bool) -> bool {
+    match message {
+        Some(STATEMENT_TIMEOUT_MESSAGE) => true,
+        Some(USER_REQUEST_MESSAGE) => false,
+        _ => !cancel_requested,
+    }
+}
+
+/// The statement that sets the server's statement timeout to `timeout` for the
+/// rest of the current transaction, in whole milliseconds, at least 1.
+fn set_statement_timeout(timeout: Duration) -> String {
+    let millis = timeout.as_millis().clamp(1, MAX_STATEMENT_TIMEOUT_MS);
+    format!("SET LOCAL statement_timeout = {millis}")
 }
 
 /// The body of the worker thread.
@@ -423,6 +488,7 @@ fn run(
             return;
         }
     };
+    let cancel_requested = Arc::clone(&canceller.requested);
 
     let info = runtime
         .block_on(session_info(&client, target))
@@ -434,8 +500,15 @@ fn run(
                 Command::Query {
                     sql,
                     max_rows,
+                    timeout,
                     events,
-                } => run_query(&runtime, &mut client, &sql, max_rows, &events),
+                } => {
+                    let interrupts = Interrupts {
+                        timeout,
+                        cancel_requested: &cancel_requested,
+                    };
+                    run_query(&runtime, &mut client, &sql, max_rows, interrupts, &events);
+                }
                 Command::Discover { source, reply } => {
                     let metadata =
                         runtime.block_on(discover::discover(&mut client, &source, target));
@@ -522,6 +595,7 @@ async fn open(
                     tls: tls.clone(),
                     address: SocketAddr::new(*address, port),
                     host: host.to_string(),
+                    requested: Arc::new(AtomicBool::new(false)),
                 };
                 return Ok((client, connection, canceller));
             }
@@ -596,28 +670,32 @@ async fn session_info(client: &Client, target: &str) -> Result<ServerInfo> {
 
 /// Runs one statement in its own read-only transaction, sends its events, and
 /// rolls the transaction back, also when the consumer went away early.
+///
+/// The statement timeout, set inside the transaction, ends with it.
 fn run_query(
     runtime: &Runtime,
     client: &mut Client,
     sql: &str,
     max_rows: usize,
+    interrupts: Interrupts<'_>,
     events: &SyncSender<Event>,
 ) {
+    interrupts.cancel_requested.store(false, Ordering::SeqCst);
     let transaction = match runtime.block_on(client.build_transaction().read_only(true).start()) {
         Ok(transaction) => transaction,
         Err(cause) => {
-            drop(events.send(Event::Failed(query_error(cause))));
+            drop(events.send(Event::Failed(query_error(cause, interrupts))));
             return;
         }
     };
-    let outcome = send_rows(runtime, &transaction, sql, max_rows, events);
+    let outcome = send_rows(runtime, &transaction, sql, max_rows, interrupts, events);
     let rollback = match runtime.block_on(transaction.rollback()) {
         Err(cause) if is_cancelled(&cause) => roll_back(runtime, client),
         rollback => rollback,
     };
     let last = match (outcome, rollback) {
         (Ok(()), Ok(())) => Event::Done,
-        (Ok(()), Err(cause)) => Event::Failed(query_error(cause)),
+        (Ok(()), Err(cause)) => Event::Failed(query_error(cause, interrupts)),
         (Err(Some(error)), _) => Event::Failed(error),
         // The stream was dropped: nobody is listening any more.
         (Err(None), _) => return,
@@ -645,7 +723,8 @@ fn roll_back(
     }
 }
 
-/// Prepares, fetches and sends the rows of `sql` batch by batch.
+/// Sets the statement timeout if any, then prepares, fetches and sends the rows
+/// of `sql` batch by batch.
 ///
 /// The error is `None` when the consumer dropped the stream, so nothing more is
 /// sent.
@@ -654,9 +733,15 @@ fn send_rows(
     transaction: &Transaction<'_>,
     sql: &str,
     max_rows: usize,
+    interrupts: Interrupts<'_>,
     events: &SyncSender<Event>,
 ) -> std::result::Result<(), Option<Error>> {
-    let failed = |cause| Some(query_error(cause));
+    let failed = |cause| Some(query_error(cause, interrupts));
+    if let Some(timeout) = interrupts.timeout {
+        runtime
+            .block_on(transaction.batch_execute(&set_statement_timeout(timeout)))
+            .map_err(failed)?;
+    }
     let statement = runtime.block_on(transaction.prepare(sql)).map_err(failed)?;
     let (schema, columns) = stream::plan(&statement).map_err(Some)?;
     let portal = runtime
@@ -691,4 +776,43 @@ fn send_rows(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_server_message_tells_a_timeout_from_a_cancel_request() {
+        for cancel_requested in [false, true] {
+            assert!(timed_out(Some(STATEMENT_TIMEOUT_MESSAGE), cancel_requested));
+            assert!(!timed_out(Some(USER_REQUEST_MESSAGE), cancel_requested));
+        }
+        // A message in another language: a cancel request decides.
+        let translated = Some("a message translated with lc_messages");
+        assert!(timed_out(translated, false));
+        assert!(!timed_out(translated, true));
+        assert!(timed_out(None, false));
+        assert!(!timed_out(None, true));
+    }
+
+    #[test]
+    fn the_statement_timeout_is_sent_in_whole_milliseconds() {
+        assert_eq!(
+            set_statement_timeout(Duration::from_millis(200)),
+            "SET LOCAL statement_timeout = 200"
+        );
+        assert_eq!(
+            set_statement_timeout(Duration::from_micros(1_500_900)),
+            "SET LOCAL statement_timeout = 1500"
+        );
+        assert_eq!(
+            set_statement_timeout(Duration::from_micros(10)),
+            "SET LOCAL statement_timeout = 1"
+        );
+        assert_eq!(
+            set_statement_timeout(Duration::from_secs(u64::MAX)),
+            "SET LOCAL statement_timeout = 2147483647"
+        );
+    }
 }
