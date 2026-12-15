@@ -81,6 +81,14 @@ pub enum Error {
         message: String,
     },
 
+    /// A query target was refused because no single engine can execute it.
+    #[error("cannot route the query: {message}")]
+    Routing {
+        /// Why the target was refused, naming sources only by their source name,
+        /// never by a location or a credential.
+        message: String,
+    },
+
     /// A result value cannot be represented in the Arrow type of its column.
     #[error("cannot convert column `{column}`: {message}")]
     Conversion {
@@ -103,6 +111,13 @@ impl Error {
     /// A statement refused because it is not read-only.
     pub fn read_only(message: impl Into<String>) -> Self {
         Self::ReadOnly {
+            message: message.into(),
+        }
+    }
+
+    /// A query target refused by the router.
+    pub fn routing(message: impl Into<String>) -> Self {
+        Self::Routing {
             message: message.into(),
         }
     }
@@ -151,6 +166,12 @@ mod tests {
             "read-only source: only statements that return rows can run"
         );
 
+        let routing = Error::routing("no source was given");
+        assert_eq!(
+            routing.to_string(),
+            "cannot route the query: no source was given"
+        );
+
         let conversion = Error::conversion("Display Name", "expected TEXT, found INTEGER");
         assert_eq!(
             conversion.to_string(),
@@ -180,6 +201,10 @@ mod tests {
         assert!(matches!(
             Error::conversion("notes", "mixed"),
             Error::Conversion { ref column, ref message } if column == "notes" && message == "mixed"
+        ));
+        assert!(matches!(
+            Error::routing("mixed"),
+            Error::Routing { ref message } if message == "mixed"
         ));
         assert!(!matches!(Error::read_only("writes"), Error::Query { .. }));
     }

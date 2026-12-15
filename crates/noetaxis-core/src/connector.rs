@@ -4,7 +4,7 @@
 //!
 //! | Concern | Item |
 //! | --- | --- |
-//! | configuration | [`Connector::from_config`] |
+//! | configuration | [`Connector::from_config`], and [`Connector::from_configs`] for a connector that opens several sources in one session |
 //! | connect | [`Connector::connect`] |
 //! | metadata discovery | [`Connection::discover`] |
 //! | query execution | [`Connection::execute`] |
@@ -36,6 +36,27 @@ pub trait Connector: Sized {
     /// Builds a connector from a configuration, rejecting one it cannot use with
     /// [`Error::Config`](crate::Error::Config).
     fn from_config(config: SourceConfig) -> Result<Self>;
+
+    /// Builds a connector that opens all of `configs` in one session.
+    ///
+    /// The default accepts exactly one configuration and delegates to
+    /// [`from_config`](Self::from_config); any other number is
+    /// [`Error::Config`](crate::Error::Config) on the `sources` field.
+    /// A connector that can query several sources together overrides it.
+    fn from_configs(configs: Vec<SourceConfig>) -> Result<Self> {
+        let count = configs.len();
+        let mut configs = configs.into_iter();
+        match (configs.next(), configs.next()) {
+            (Some(config), None) => Self::from_config(config),
+            _ => Err(crate::Error::config(
+                "sources",
+                format!(
+                    "the {} connector opens exactly one source, but {count} were given",
+                    Self::NAME
+                ),
+            )),
+        }
+    }
 
     /// What connections from this connector can do.
     fn capabilities(&self) -> Capabilities;
@@ -231,6 +252,29 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn from_configs_default_opens_exactly_one_source() {
+        let config = |name: &str| SourceConfig::new(name, SourceKind::Sqlite, "memory").unwrap();
+
+        let one = MemoryConnector::from_configs(vec![config("OrderItems")]).unwrap();
+        assert_eq!(one.config.name(), "OrderItems");
+
+        for configs in [Vec::new(), vec![config("a"), config("b")]] {
+            let count = configs.len();
+            let error = MemoryConnector::from_configs(configs).err();
+            assert!(
+                matches!(
+                    error,
+                    Some(Error::Config { ref field, ref message })
+                        if field == "sources"
+                            && message.contains("memory connector opens exactly one source")
+                            && message.contains(&count.to_string())
+                ),
+                "{error:?}"
+            );
+        }
     }
 
     #[test]

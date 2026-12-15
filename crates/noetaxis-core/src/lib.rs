@@ -10,6 +10,8 @@
 //! - [`capability`]: the explicit [`Capabilities`] report of a connector.
 //! - [`stream`]: bounded Arrow [`RecordBatch`] streams, the result type of a query.
 //! - [`connector`]: the [`Connector`] and [`Connection`] traits that tie the above together.
+//! - [`route`](mod@route): the execution router that picks the [`Engine`] for a set of sources,
+//!   or refuses a target no single engine can run.
 //! - `sqlite`: a read-only SQLite connector, compiled only with the off-by-default
 //!   `sqlite` feature so the default build links no database engine.
 //! - `duckdb`: a contained, read-only connector for one CSV, Parquet or JSON file
@@ -38,6 +40,7 @@ pub mod duckdb;
 pub mod error;
 pub mod ident;
 pub mod metadata;
+pub mod route;
 #[cfg(feature = "sqlite")]
 pub mod sqlite;
 pub mod stream;
@@ -58,4 +61,5 @@ pub use connector::{CancelHandle, Connection, Connector};
 pub use error::{Error, Result};
 pub use ident::{ColumnId, SchemaId, SourceId, TableId};
 pub use metadata::{ColumnMetadata, Constraint, SchemaMetadata, SourceMetadata, TableMetadata};
+pub use route::{Engine, RouteDecision, route};
 pub use stream::{MemoryStream, QueryOptions, RecordBatchStream};
