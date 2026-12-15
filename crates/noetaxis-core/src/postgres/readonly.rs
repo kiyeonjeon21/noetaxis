@@ -106,11 +106,12 @@ impl<'a> Lexer<'a> {
         )
     }
 
-    /// Skips `--` up to and including the end of the line.
+    /// Skips `--` up to and including the end of the line, which is a `\n` or a
+    /// `\r` in PostgreSQL.
     fn skip_line_comment(&mut self) {
         while let Some(byte) = self.byte(0) {
             self.position += 1;
-            if byte == b'\n' {
+            if is_newline(byte) {
                 break;
             }
         }
@@ -141,6 +142,10 @@ impl<'a> Lexer<'a> {
 
     /// Skips a quoted string starting at the current `'`, in which `''` is a quote,
     /// and with `escapes`, a backslash escapes the next character.
+    ///
+    /// A segment continued on a later line (see [`Lexer::continuation`]) is part
+    /// of the same string and is read in the same mode, so the continuation of
+    /// an `E'...'` string keeps its escapes, as in PostgreSQL.
     fn skip_string(&mut self, escapes: bool) -> Result<()> {
         self.position += 1;
         loop {
@@ -149,7 +154,10 @@ impl<'a> Lexer<'a> {
                 Some(b'\'') if self.byte(1) == Some(b'\'') => self.position += 2,
                 Some(b'\'') => {
                     self.position += 1;
-                    return Ok(());
+                    match self.continuation() {
+                        Some(quote) => self.position += quote + 1,
+                        None => return Ok(()),
+                    }
                 }
                 Some(b'\\') if escapes => {
                     if self.byte(1).is_none() {
@@ -158,6 +166,38 @@ impl<'a> Lexer<'a> {
                     self.position += 2;
                 }
                 Some(_) => self.position += 1,
+            }
+        }
+    }
+
+    /// After the closing quote of a string, the offset of the `'` that continues
+    /// the same string, or `None` when the string ends here.
+    ///
+    /// PostgreSQL joins two string segments separated only by whitespace that
+    /// holds at least one newline, where a `--` comment counts as whitespace and
+    /// a `/* */` comment does not (`quotecontinue` in its `scan.l`):
+    /// `'a'\n'b'` and `'a' -- note\n'b'` are the one string `ab`.
+    fn continuation(&self) -> Option<usize> {
+        let mut offset = 0;
+        let mut newline = false;
+        loop {
+            match (self.byte(offset), self.byte(offset + 1)) {
+                (Some(b'\''), _) if newline => return Some(offset),
+                (Some(byte), _) if is_newline(byte) => {
+                    newline = true;
+                    offset += 1;
+                }
+                (Some(b' ' | b'\t' | 0x0b | 0x0c), _) => offset += 1,
+                (Some(b'-'), Some(b'-')) => {
+                    // The comment runs to the end of the line, and the newline that
+                    // ends it is read on the next turn; at the end of the SQL no
+                    // quote follows.
+                    offset += 2;
+                    while self.byte(offset).is_some_and(|byte| !is_newline(byte)) {
+                        offset += 1;
+                    }
+                }
+                _ => return None,
             }
         }
     }
@@ -209,6 +249,11 @@ impl<'a> Lexer<'a> {
             None => Err(unterminated("dollar-quoted string")),
         }
     }
+}
+
+/// A byte that ends a line for PostgreSQL's lexer: `\n` or `\r`.
+fn is_newline(byte: u8) -> bool {
+    byte == b'\n' || byte == b'\r'
 }
 
 /// `A-Z`, `a-z`, `_` or any byte of a multi-byte character, as in PostgreSQL.
@@ -384,6 +429,63 @@ mod tests {
         // With standard_conforming_strings on, the string is '\', so a DELETE follows.
         let message = refused("SELECT '\\'; DELETE FROM t; --'");
         assert_eq!(message, "only a single statement can run");
+    }
+
+    #[test]
+    fn a_string_continued_on_a_later_line_keeps_the_mode_of_its_first_segment() {
+        // PostgreSQL joins segments separated by whitespace holding a newline, and a
+        // continued E string keeps its escapes: `\'` is a quote, so the string
+        // closes before the `;` and a DELETE follows.
+        for sql in [
+            "SELECT E'a'\n'\\'' ; DELETE FROM shop.audit_log ; --'",
+            "SELECT E'a' -- note\n'\\'' ; DELETE FROM shop.audit_log ; --'",
+            "SELECT E'a'\n-- note\n  '\\'' ; DELETE FROM shop.audit_log ; --'",
+            "SELECT E'a'\r'\\'' ; DELETE FROM shop.audit_log ; --'",
+            "SELECT E'a' -- note\r'\\'' ; DELETE FROM shop.audit_log ; --'",
+            "SELECT E'a'\x0b\n\x0c '\\'' ; DELETE FROM shop.audit_log ; --'",
+            "SELECT E'a'\n'b'\n\n'\\'' ; DELETE FROM shop.audit_log ; --'",
+        ] {
+            assert_eq!(refused(sql), "only a single statement can run", "{sql:?}");
+        }
+        // Without a second statement, the continued E string is one string.
+        for sql in [
+            "SELECT E'a'\n'\\'; DELETE FROM t; --'",
+            "SELECT E'a' -- note\n'\\'; DELETE FROM t; --'",
+            "SELECT E'a'\n-- note\n'\\'; DELETE FROM t; --'",
+            "SELECT E'a'\n'b'\n\n  'c'",
+        ] {
+            assert_eq!(accepted(sql), sql, "{sql:?}");
+        }
+        // A standard string stays standard on its later lines.
+        assert_eq!(
+            refused("SELECT 'a'\n'\\'; DELETE FROM t; --'"),
+            "only a single statement can run"
+        );
+        assert_eq!(accepted("SELECT 'a'\n'b''c'"), "SELECT 'a'\n'b''c'");
+    }
+
+    #[test]
+    fn a_string_is_not_continued_without_a_newline_or_across_a_block_comment() {
+        // These segments are separate strings, so the second one has no escapes.
+        for sql in [
+            "SELECT E'a' '\\'; DELETE FROM t; --'",
+            "SELECT E'a' /* c */\n'\\'; DELETE FROM t; --'",
+            "SELECT E'a'\n/* c */ '\\'; DELETE FROM t; --'",
+        ] {
+            assert_eq!(refused(sql), "only a single statement can run", "{sql:?}");
+        }
+        // A comment or a newline at the end of the SQL continues nothing.
+        assert_eq!(accepted("SELECT E'a' -- note"), "SELECT E'a'");
+        assert_eq!(accepted("SELECT E'a'\n"), "SELECT E'a'");
+    }
+
+    #[test]
+    fn a_carriage_return_ends_a_line_comment() {
+        assert_eq!(
+            refused("SELECT 1 --\r; DELETE FROM t"),
+            "only a single statement can run"
+        );
+        assert_eq!(accepted("-- note\rSELECT 1\r"), "-- note\rSELECT 1");
     }
 
     #[test]

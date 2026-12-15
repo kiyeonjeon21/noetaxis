@@ -100,6 +100,12 @@
 //!    backslash escapes the next character), `"quoted identifiers"`,
 //!    dollar-quoted strings (`$$...$$`, `$tag$...$tag$`) and parameters such as
 //!    `$1` as single pieces, so nothing inside them counts.
+//!    A `--` comment ends at a `\n` or a `\r`.
+//!    A string continued on a later line (two segments separated only by
+//!    whitespace and `--` comments holding at least one newline, such as
+//!    `E'a'` and `'b'` on the next line) is one string, and its later segments
+//!    are read in the mode of the first, so a continued `E'...'` string keeps its
+//!    escapes, as in PostgreSQL.
 //!    The SQL must then hold exactly one statement, which
 //!    - starts, after any opening parentheses, with `SELECT`, `WITH`, `VALUES`,
 //!      `TABLE`, `SHOW` or `EXPLAIN`;
