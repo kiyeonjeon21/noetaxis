@@ -52,9 +52,10 @@ pub mod route;
 #[cfg(feature = "sqlite")]
 pub mod sqlite;
 pub mod stream;
-// Only its unit tests use the watchdog until the SQLite and DuckDB connectors arm
-// it; they drop the `test` condition, leaving `any(feature = "sqlite", feature = "duckdb")`.
-#[cfg(all(test, any(feature = "sqlite", feature = "duckdb")))]
+// The SQLite connector arms the watchdog; with DuckDB alone only its unit tests use
+// it until the DuckDB connector arms it too, which leaves
+// `any(feature = "sqlite", feature = "duckdb")`.
+#[cfg(any(feature = "sqlite", all(test, feature = "duckdb")))]
 mod watchdog;
 
 /// The Arrow crates the core is built on, re-exported so every crate in the

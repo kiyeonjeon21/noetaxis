@@ -4,6 +4,7 @@
 //! The rules this code follows are documented on the [`sqlite`](super) module.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use arrow_array::builder::{BinaryBuilder, Float64Builder, Int64Builder, StringBuilder};
 use arrow_array::{ArrayRef, NullArray, RecordBatch};
@@ -13,9 +14,11 @@ use rusqlite::{ErrorCode, Row, Statement};
 
 use crate::error::{Error, Result};
 use crate::stream::{QueryOptions, RecordBatchStream};
+use crate::watchdog::Watchdog;
 
 /// Maps a failure of SQLite to the core error: an interrupted statement is
-/// [`Error::Cancelled`], a pragma the connection's authorizer denied is
+/// [`Error::Cancelled`] (a stream with a statement timeout turns it into
+/// [`Error::Timeout`] when its watchdog fired, see [`StatementTimer`]), a pragma the connection's authorizer denied is
 /// [`Error::ReadOnly`], and every other failure is [`Error::Query`].
 pub(super) fn query_error(error: rusqlite::Error) -> Error {
     match error.sqlite_error_code() {
@@ -269,6 +272,66 @@ fn conversion_error(column: &str, row: usize, mismatch: Mismatch) -> Error {
     Error::conversion(column, message)
 }
 
+/// The statement timeout of one stream: the watchdog that interrupts the statement
+/// when the timeout expires, and that timeout.
+///
+/// Dropping it stops and joins the watchdog, so a stream drops it as soon as it is
+/// finished, and a finished stream that is kept cannot fire.
+pub(super) struct StatementTimer {
+    watchdog: Watchdog,
+    timeout: Duration,
+}
+
+impl StatementTimer {
+    /// A timer for a statement whose `watchdog` was armed with `timeout`.
+    pub(super) fn new(watchdog: Watchdog, timeout: Duration) -> Self {
+        Self { watchdog, timeout }
+    }
+
+    fn error(&self) -> Error {
+        Error::Timeout {
+            timeout: self.timeout,
+        }
+    }
+
+    /// [`Error::Timeout`] once the timeout expired, so the statement is never
+    /// stepped after it.
+    fn check(&self) -> Result<()> {
+        if self.watchdog.fired() {
+            Err(self.error())
+        } else {
+            Ok(())
+        }
+    }
+
+    /// An interrupted step is a timeout when the watchdog fired, since it sets its
+    /// flag before it interrupts; otherwise it stays [`Error::Cancelled`].
+    fn explain(&self, error: Error) -> Error {
+        match error {
+            Error::Cancelled if self.watchdog.fired() => self.error(),
+            error => error,
+        }
+    }
+}
+
+/// Steps the next batch like [`step`], unless the statement timeout of `timer`
+/// already expired, and reports an interrupt caused by that timeout as
+/// [`Error::Timeout`].
+fn timed_step(
+    timer: Option<&StatementTimer>,
+    statement: &mut Statement<'_>,
+    names: &[String],
+    builders: Vec<Builder>,
+    limit: usize,
+    rows_before: usize,
+) -> Result<Stepped> {
+    let Some(timer) = timer else {
+        return step(statement, names, builders, limit, rows_before);
+    };
+    timer.check()?;
+    step(statement, names, builders, limit, rows_before).map_err(|error| timer.explain(error))
+}
+
 /// One batch stepped from the statement.
 struct Stepped {
     builders: Vec<Builder>,
@@ -346,7 +409,11 @@ fn batch(schema: &SchemaRef, columns: Vec<ArrayRef>, rows: usize) -> Result<Reco
 ///
 /// It owns the prepared statement, so dropping the stream finalizes the
 /// statement and stops the query.
+/// It also owns the statement timer, if any, which is dropped first, so the
+/// watchdog is stopped before the statement is finalized.
 pub(super) struct SqliteStream<'conn> {
+    /// The statement timeout, until the stream is finished.
+    timer: Option<StatementTimer>,
     statement: Statement<'conn>,
     schema: SchemaRef,
     names: Vec<String>,
@@ -364,7 +431,14 @@ pub(super) struct SqliteStream<'conn> {
 
 impl<'conn> SqliteStream<'conn> {
     /// Steps the first batch of `statement` and fixes the schema from it.
-    pub(super) fn start(mut statement: Statement<'conn>, options: &QueryOptions) -> Result<Self> {
+    ///
+    /// `timer` is the statement timeout, armed before this call; it is checked
+    /// before every step and dropped once the stream is finished.
+    pub(super) fn start(
+        mut statement: Statement<'conn>,
+        options: &QueryOptions,
+        timer: Option<StatementTimer>,
+    ) -> Result<Self> {
         let names = (0..statement.column_count())
             .map(|index| {
                 statement
@@ -386,7 +460,14 @@ impl<'conn> SqliteStream<'conn> {
                     .map_or(Builder::Open(0), Builder::fixed)
             })
             .collect();
-        let stepped = step(&mut statement, &names, builders, max_batch_rows, 0)?;
+        let stepped = timed_step(
+            timer.as_ref(),
+            &mut statement,
+            &names,
+            builders,
+            max_batch_rows,
+            0,
+        )?;
 
         let (kinds, columns): (Vec<Kind>, Vec<ArrayRef>) =
             stepped.builders.into_iter().map(Builder::finish).unzip();
@@ -403,6 +484,7 @@ impl<'conn> SqliteStream<'conn> {
         };
 
         Ok(Self {
+            timer: if stepped.done { None } else { timer },
             statement,
             schema,
             names,
@@ -420,7 +502,8 @@ impl<'conn> SqliteStream<'conn> {
             .iter()
             .map(|&kind| Builder::fixed(kind))
             .collect();
-        let stepped = step(
+        let stepped = timed_step(
+            self.timer.as_ref(),
             &mut self.statement,
             &self.names,
             builders,
@@ -428,7 +511,9 @@ impl<'conn> SqliteStream<'conn> {
             self.rows_read,
         )?;
         self.rows_read += stepped.rows;
-        self.finished = stepped.done;
+        if stepped.done {
+            self.finish();
+        }
         if stepped.rows == 0 {
             return Ok(None);
         }
@@ -438,6 +523,13 @@ impl<'conn> SqliteStream<'conn> {
             .map(|builder| builder.finish().1)
             .collect();
         batch(&self.schema, columns, stepped.rows).map(Some)
+    }
+
+    /// Marks the stream finished and stops its statement timer, so a finished
+    /// stream that is kept never fires.
+    fn finish(&mut self) {
+        self.finished = true;
+        self.timer = None;
     }
 }
 
@@ -453,7 +545,7 @@ impl Iterator for SqliteStream<'_> {
         }
         let next = self.next_batch();
         if next.is_err() {
-            self.finished = true;
+            self.finish();
         }
         next.transpose()
     }

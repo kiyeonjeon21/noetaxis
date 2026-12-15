@@ -135,6 +135,28 @@
 //! next batch fail.
 //! An interrupt that arrives while no statement runs has no effect, so it does not
 //! cancel the next query.
+//!
+//! # Limits
+//!
+//! [`QueryOptions::max_rows`], when set, bounds the rows of the whole result:
+//! `execute` wraps the stream in a [`RowLimitStream`], which yields exactly that
+//! many rows and then a final [`Error::RowLimit`] when the result has more.
+//! Cutting the result off drops the SQLite stream, which finalizes the statement.
+//! A result with at most that many rows ends cleanly.
+//!
+//! [`QueryOptions::statement_timeout`], when set, bounds how long a statement may
+//! run, through the same SQLite interrupt as cancellation.
+//! `execute` starts a timer thread before it steps the first batch, and the
+//! stream owns it; when the timeout expires, the timer records that it fired and
+//! interrupts the connection.
+//! The interrupted step, or the next step if the stream was between batches,
+//! fails with [`Error::Timeout`] carrying the configured timeout, from `execute`
+//! or from the stream, like a cancellation; a cancellation through
+//! [`Connection::cancel_handle`] is still [`Error::Cancelled`].
+//! The timeout is wall-clock time from `execute` until the stream ends or is
+//! dropped, so it includes the time the consumer spends between batches.
+//! The timer is stopped and its thread joined as soon as the stream ends, fails or
+//! is dropped, so it never interrupts a later query.
 
 use std::path::Path;
 
@@ -147,11 +169,12 @@ use crate::connector::{CancelHandle, Connection, Connector};
 use crate::error::{Error, Result};
 use crate::ident::{SchemaId, SourceId};
 use crate::metadata::{ColumnMetadata, Constraint, SchemaMetadata, SourceMetadata, TableMetadata};
-use crate::stream::{QueryOptions, RecordBatchStream};
+use crate::stream::{QueryOptions, RecordBatchStream, RowLimitStream};
+use crate::watchdog::Watchdog;
 
 mod stream;
 
-use stream::{SqliteStream, query_error};
+use stream::{SqliteStream, StatementTimer, query_error};
 
 /// The flags every SQLite database is opened with.
 ///
@@ -405,8 +428,11 @@ impl Connection for SqliteConnection {
     /// change the connection, is refused with [`Error::ReadOnly`] before anything
     /// runs.
     /// Other failures are [`Error::Query`], a cancelled query is
-    /// [`Error::Cancelled`], and a value its column's type cannot hold is
-    /// [`Error::Conversion`].
+    /// [`Error::Cancelled`], a query that runs past
+    /// [`QueryOptions::statement_timeout`] is [`Error::Timeout`], and a value its
+    /// column's type cannot hold is [`Error::Conversion`].
+    /// A result cut off by [`QueryOptions::max_rows`] ends with
+    /// [`Error::RowLimit`]; see the module documentation on limits.
     fn execute(
         &mut self,
         sql: &str,
@@ -421,7 +447,19 @@ impl Connection for SqliteConnection {
             error => query_error(error),
         })?;
         ensure_read_only(&statement, sql)?;
-        Ok(Box::new(SqliteStream::start(statement, options)?))
+        let timer = options
+            .statement_timeout
+            .map(|timeout| {
+                let interrupt = self.db.get_interrupt_handle();
+                Watchdog::arm(timeout, move || interrupt.interrupt())
+                    .map(|watchdog| StatementTimer::new(watchdog, timeout))
+            })
+            .transpose()?;
+        let stream = SqliteStream::start(statement, options, timer)?;
+        Ok(match options.max_rows {
+            Some(max_rows) => Box::new(RowLimitStream::new(stream, max_rows)),
+            None => Box::new(stream),
+        })
     }
 
     /// A handle around SQLite's interrupt for this connection.
