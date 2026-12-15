@@ -27,6 +27,15 @@ const WAREHOUSE: &str = concat!(
 
 const POSTGRES: &str = "postgres://user:s3cret@127.0.0.1:1/db";
 
+/// PostgreSQL URLs that carry the password `s3cret` in their userinfo or in
+/// their query string.
+const POSTGRES_WITH_PASSWORD: [&str; 4] = [
+    POSTGRES,
+    "postgres://127.0.0.1:1/db?password=s3cret",
+    "postgresql://127.0.0.1:1/db?user=u&password=s3cret",
+    "postgres://127.0.0.1:1/db?user=a@b&password=s3cret",
+];
+
 /// How long a command that must not run a query may take.
 const BOUND: Duration = Duration::from_secs(10);
 
@@ -163,14 +172,33 @@ fn query_help_shows_the_route_flag() {
 
 #[test]
 fn a_postgres_url_with_a_local_file_is_refused_without_leaking_the_password() {
-    for args in [
-        vec!["query", POSTGRES, USERS, "SELECT 1"],
-        vec!["query", "--route", POSTGRES, USERS, "SELECT 1"],
-    ] {
-        let stderr = assert_one_line_error(&timed(&args));
-        assert!(stderr.contains("out of scope"), "stderr: {stderr}");
-        assert!(stderr.contains("Phase 8"), "stderr: {stderr}");
-        assert!(!stderr.contains("s3cret"), "stderr: {stderr}");
+    for url in POSTGRES_WITH_PASSWORD {
+        for args in [
+            vec!["query", url, USERS, "SELECT 1"],
+            vec!["query", "--route", url, USERS, "SELECT 1"],
+        ] {
+            let stderr = assert_one_line_error(&timed(&args));
+            assert!(stderr.contains("out of scope"), "stderr: {stderr}");
+            assert!(stderr.contains("Phase 8"), "stderr: {stderr}");
+            assert!(!stderr.contains("s3cret"), "stderr: {stderr}");
+        }
+    }
+}
+
+#[test]
+fn a_lone_postgres_url_never_prints_its_password() {
+    for url in POSTGRES_WITH_PASSWORD {
+        for args in [
+            vec!["query", url, "SELECT 1"],
+            vec!["query", "--route", url, "SELECT 1"],
+            vec!["schema", url],
+        ] {
+            let output = timed(&args);
+            let stdout = text(&output.stdout);
+            let stderr = text(&output.stderr);
+            assert!(!stdout.contains("s3cret"), "{args:?} stdout: {stdout}");
+            assert!(!stderr.contains("s3cret"), "{args:?} stderr: {stderr}");
+        }
     }
 }
 

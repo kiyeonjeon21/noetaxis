@@ -6,13 +6,19 @@
 //! 1. An argument starting with `postgres://` or `postgresql://`, compared ASCII
 //!    case-insensitively, is a [`SourceKind::Postgres`] source.
 //!    Nothing is opened or resolved.
-//!    Its name and location are the URL with the userinfo removed: everything
-//!    between `://` and the last `@` of the URL, that `@` included, so
-//!    `postgres://user:secret@host:5432/db` becomes `postgres://host:5432/db`.
+//!    Its name and location keep only the scheme, the host and the path: the
+//!    text after the last `@` of the URL, up to the first `?` or `#` after that
+//!    `@`, so the userinfo, the whole query string and the fragment are dropped.
+//!    `postgres://user:secret@host:5432/db?password=secret` becomes
+//!    `postgres://host:5432/db`.
 //!    Taking the last `@` of the whole URL means a password holding an unescaped
-//!    `/`, `?` or `#` is still removed; a URL with an `@` after its userinfo
-//!    loses more than its userinfo, but never keeps a password.
-//!    No password is ever stored in the configuration or printed.
+//!    `/` or `@` is still removed.
+//!    When a `?` or `#` comes before that last `@`, the `@` may belong to the
+//!    userinfo or to the query string or fragment, and either way the text
+//!    after it may hold a password, so only the scheme is kept:
+//!    `postgres://host/db?user=a@b&password=secret` becomes `postgres://`.
+//!    A password is a URL's userinfo or a query parameter, so neither the
+//!    configuration nor any output holds one.
 //! 2. Any other argument is the path of a local file, which is opened and whose
 //!    first bytes decide its kind by content, whatever its extension:
 //!    - the SQLite header `SQLite format 3` followed by a zero byte at offset 0
@@ -58,7 +64,7 @@ pub fn detect(arg: &str) -> Result<SourceConfig> {
         if let (Some(prefix), Some(rest)) = (arg.get(..scheme.len()), arg.get(scheme.len()..))
             && prefix.eq_ignore_ascii_case(scheme)
         {
-            let url = format!("{prefix}{}", without_userinfo(rest));
+            let url = format!("{prefix}{}", host_and_path(rest));
             return SourceConfig::new(url.clone(), SourceKind::Postgres, url);
         }
     }
@@ -84,9 +90,15 @@ pub fn detect(arg: &str) -> Result<SourceConfig> {
     SourceConfig::new(arg, kind, arg)
 }
 
-/// The part of a URL after its scheme, without everything up to its last `@`.
-fn without_userinfo(rest: &str) -> &str {
-    rest.rsplit_once('@').map_or(rest, |(_, after)| after)
+/// The host and path of the part of a URL after its scheme: the text after its
+/// last `@` up to the first `?` or `#`, or nothing when a `?` or `#` comes
+/// before that `@`, following the rules of the [module documentation](self).
+fn host_and_path(rest: &str) -> &str {
+    let (before, after) = rest.rsplit_once('@').unwrap_or(("", rest));
+    if before.contains(['?', '#']) {
+        return "";
+    }
+    after.split_once(['?', '#']).map_or(after, |(head, _)| head)
 }
 
 /// Whether the extension of `path` is one of [`DATA_EXTENSIONS`].
@@ -265,18 +277,37 @@ mod tests {
             ),
             (
                 "postgresql://user:s3cret@host/db?sslmode=disable",
-                "postgresql://host/db?sslmode=disable",
+                "postgresql://host/db",
             ),
             ("POSTGRES://u:s3cret@host/db", "POSTGRES://host/db"),
-            ("postgres://u:p/a?s#s3cret@host/db", "postgres://host/db"),
+            ("postgres://u:p/a@s3cret@host/db", "postgres://host/db"),
             ("postgres://host/db", "postgres://host/db"),
+            (
+                "postgres://127.0.0.1:1/db?password=s3cret",
+                "postgres://127.0.0.1:1/db",
+            ),
+            (
+                "postgresql://127.0.0.1:1/db?user=u&password=s3cret",
+                "postgresql://127.0.0.1:1/db",
+            ),
+            (
+                "postgres://u@host/db?sslmode=disable&PassWord=s3cret",
+                "postgres://host/db",
+            ),
+            ("postgres://host/db?pass%77ord=s3cret", "postgres://host/db"),
+            ("postgres://host/db#s3cret", "postgres://host/db"),
+            ("postgres://u:p/a?s#s3cret@host/db", "postgres://"),
+            ("postgres://host/db?user=a@b&password=s3cret", "postgres://"),
+            ("postgres://host/db?password=s3c@ret", "postgres://"),
         ] {
             let config = detect(url).unwrap();
             assert_eq!(config.kind(), SourceKind::Postgres, "{url}");
             assert_eq!(config.name(), expected, "{url}");
             assert_eq!(config.location(), expected, "{url}");
             assert!(config.credential().is_none());
-            assert!(!format!("{config:?}").contains("s3cret"), "{url}");
+            for leak in ["s3cret", "s3c", "ret"] {
+                assert!(!format!("{config:?}").contains(leak), "{url}");
+            }
         }
     }
 }

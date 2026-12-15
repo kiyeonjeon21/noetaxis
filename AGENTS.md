@@ -68,7 +68,7 @@ It holds source detection, argument parsing, output rendering and process concer
 - `noetaxis query <PATH>... <SQL>` runs one read-only statement on one SQLite database, one DuckDB database file, or one or more CSV, Parquet or JSON files queried together under their file stems, and prints a tab-separated header and rows, batch by batch.
   The cell format (bare `NULL`, quoted text, `x'..'` blobs, bare `true` or `false`, bare `YYYY-MM-DD` dates) is documented in `src/query.rs`.
 - `noetaxis query --route <PATH>... <SQL>` prints the routing decision as `engine:`, `source:` or `sources:`, and `reason:` lines and exits without running the query.
-- `src/source.rs` detects each argument: a `postgres://` or `postgresql://` URL by its prefix, with its userinfo dropped; a SQLite database or a DuckDB database file by its first bytes, whatever its extension; then a `.csv`, `.parquet` or `.json` file by its extension.
+- `src/source.rs` detects each argument: a `postgres://` or `postgresql://` URL by its prefix, named by its scheme, host and path only, so its userinfo, query string and fragment, and any password in them, are dropped; a SQLite database or a DuckDB database file by its first bytes, whatever its extension; then a `.csv`, `.parquet` or `.json` file by its extension.
   A mix the router refuses, such as a SQLite database with a CSV file, or a PostgreSQL URL with a local file, is a one-line `error:` and exit code 1.
 
 Its tests spawn the built binary (`env!("CARGO_BIN_EXE_noetaxis")`) on the committed fixtures.

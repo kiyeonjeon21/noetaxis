@@ -96,7 +96,9 @@ It turns each command-line argument into a `SourceConfig`, applying these rules 
 
 1. An argument starting with `postgres://` or `postgresql://`, compared ASCII case-insensitively, is a `Postgres` source.
    Nothing is opened or resolved.
-   Its name and location are the URL with everything between `://` and the last `@` removed, that `@` included, so no password is stored or printed.
+   Its name and location keep only the scheme, the host and the path: the text after the last `@` of the URL, up to the first `?` or `#` after that `@`.
+   The userinfo, the whole query string and the fragment are dropped, so a password given as userinfo or as a `password` query parameter, in any letter case or percent-encoding, is neither stored nor printed.
+   When a `?` or `#` comes before the last `@`, that `@` may belong to the query string or fragment, and the text after it may hold a password, so only the scheme is kept.
 2. Any other argument is a local path, and up to its first 16 bytes decide by content, whatever the extension: the SQLite header `SQLite format 3` followed by a zero byte at offset 0 is `Sqlite`, and DuckDB's magic bytes `DUCK` at offset 8 are `DuckDb`.
 3. Otherwise the extension `csv`, `parquet` or `json`, compared ASCII case-insensitively, makes a `File`.
 4. Otherwise a zero-byte file is `Sqlite`, which is where every path went before this decision.
@@ -134,7 +136,7 @@ A refused target is an error with `--route` too.
 
 `noetaxis schema <PATH>` prints every table and view of one source, and `noetaxis query [--route] <PATH>... <SQL>` runs one read-only query on one SQLite database, one DuckDB database file, or one or more local files queried together under their file stems.
 The CLI enables the core's `sqlite` and `duckdb` features.
-A lone PostgreSQL URL gets a decision naming native PostgreSQL, and running it fails with `cannot connect to <URL without userinfo>: no PostgreSQL connector is available in this build`; that outcome is not tested, because the PostgreSQL connector is a later step of Phase 2.
+A lone PostgreSQL URL gets a decision naming native PostgreSQL, and running it fails with `cannot connect to <scheme, host and path of the URL>: no PostgreSQL connector is available in this build`; that outcome is not tested, because the PostgreSQL connector is a later step of Phase 2.
 
 ## Trade-offs
 
@@ -151,7 +153,8 @@ Because the CLI enables the `duckdb` feature, every build of the CLI, including 
 - No PostgreSQL connector exists yet, so a decision naming native PostgreSQL cannot run.
 - Detection knows only the SQLite header, the DuckDB magic at offset 8 as v2.0.1 writes it, and the three extensions; TSV, JSONL, compressed files, globs and directories are not sources.
 - An empty file without a data extension goes to SQLite, as every path did before; what SQLite reports for it is not covered by a test.
-- A PostgreSQL URL with an `@` after its userinfo loses more than its userinfo when it is named, by design, so that no password is ever kept.
+- A PostgreSQL URL is named by its scheme, host and path only, so connection parameters such as `sslmode` do not appear in a decision or an error.
+- A PostgreSQL URL with a `?` or `#` before its last `@` is named by its scheme alone, by design, so that no password is ever kept.
 - Ctrl-C is not wired to cancellation in the CLI.
 
 ## Reversibility
@@ -164,11 +167,12 @@ Adding cross-source execution in Phase 8 replaces the refusal rows with a decisi
 ## Evidence
 
 - Router unit tests, in `cargo test -p noetaxis-core --no-default-features` and listed by its `-- --list`: `route::tests::route_refuses_an_empty_target`, `route_refuses_postgres_with_a_file_as_cross_source`, `route_refuses_two_databases`, `route_refuses_sqlite_with_a_file`, `route_refuses_database_file_with_a_file`, `route_single_sqlite_source_runs_natively`, `route_one_file_runs_on_embedded_duckdb`, `route_several_files_run_together_on_embedded_duckdb`, `route_duckdb_database_file_runs_on_embedded_duckdb`, `route_lone_postgres_source_runs_natively`, `route_decision_prints_three_lines` and `route_refusal_names_sources_but_not_locations`; also `connector::tests::from_configs_default_opens_exactly_one_source` and `config::tests::kind_names_agree_in_every_form`.
-- Detection unit tests, in `cargo test -p noetaxis-cli` (and `cargo test --workspace`): `source::tests::duckdb_magic_matches_the_committed_fixture`, `databases_are_detected_by_content`, `data_files_are_detected_by_extension_ignoring_case`, `an_empty_file_without_a_data_extension_is_sqlite`, `a_local_source_is_named_and_located_by_the_path_as_given`, `other_files_and_missing_paths_are_connection_errors` and `a_postgres_url_loses_its_userinfo_without_touching_the_file_system`.
+- Detection unit tests, in `cargo test -p noetaxis-cli` (and `cargo test --workspace`): `source::tests::duckdb_magic_matches_the_committed_fixture`, `databases_are_detected_by_content`, `data_files_are_detected_by_extension_ignoring_case`, `an_empty_file_without_a_data_extension_is_sqlite`, `a_local_source_is_named_and_located_by_the_path_as_given`, `other_files_and_missing_paths_are_connection_errors` and `a_postgres_url_loses_its_userinfo_without_touching_the_file_system`, which covers a password in the userinfo and in the query string.
 - CLI integration tests in `crates/noetaxis-cli/tests/routing.rs`, which spawn the built binary:
   - `route_on_the_sqlite_fixture_names_native_sqlite`, `route_on_two_csv_files_names_embedded_duckdb` and `route_on_a_duckdb_database_names_embedded_duckdb` run `query --route` with SQL that would fail (`SELECT * FROM no_such_table`), a write (`DELETE FROM users`) and a query that would run for hours, and assert exit 0, empty stderr, the printed decision, a finish within 10 seconds and unchanged source bytes;
   - `query_help_shows_the_route_flag`;
-  - `a_postgres_url_with_a_local_file_is_refused_without_leaking_the_password` asserts, with and without `--route`, exit 1, an empty stdout, one `error:` line holding `out of scope` and `Phase 8`, no `s3cret`, and a finish within 10 seconds, against `postgres://user:s3cret@127.0.0.1:1/db`;
+  - `a_postgres_url_with_a_local_file_is_refused_without_leaking_the_password` asserts, with and without `--route`, exit 1, an empty stdout, one `error:` line holding `out of scope` and `Phase 8`, no `s3cret`, and a finish within 10 seconds, against `postgres://user:s3cret@127.0.0.1:1/db` and URLs carrying `?password=s3cret` and `&password=s3cret`;
+  - `a_lone_postgres_url_never_prints_its_password` runs `query`, `query --route` and `schema` on those URLs alone and asserts that neither stdout nor stderr contains `s3cret`;
   - `the_sqlite_fixture_with_a_csv_file_is_refused` asserts its own one-line error without Phase 8;
   - `a_sqlite_database_with_a_misleading_name_runs_on_sqlite` and `a_duckdb_database_with_a_misleading_name_runs_on_duckdb` copy the fixtures under misleading names and run `--route`, `query` and `schema`;
   - `a_file_of_no_known_kind_and_a_missing_csv_fail_naming_the_path`.
