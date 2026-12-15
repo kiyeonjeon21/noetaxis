@@ -2,14 +2,99 @@
 
 ## Product direction
 
-QueryPad is **Cursor for Data** - a local-first, terminal-first AI CLI that
-understands datasets (discovers relationships, builds semantic models) before
-generating SQL.
-The web app was retired (tag `web-final`); the surfaces are the CLI and the MCP server.
-The planned flagship surface is a native macOS desktop app (Swift + libghostty) that runs Claude Code / Codex against the MCP server - the CLI and MCP stay first-class as its foundation, and the web only ever returns as an intro/landing page after the rename.
-See `ROADMAP.md` for the layered plan.
+This repository is **Noetaxis** (renamed from QueryPad on 2026-12-15): a Rust-powered, local-first, agent-native data workspace with persistent sessions that macOS, iOS and iPadOS clients reattach to.
+The vision is `docs/master-prompt.md`; the plan and its status are `ROADMAP.md`.
 
-## Layout: core / engine / adapters
+There are two implementations side by side.
+The TypeScript one under `src/`, still named QueryPad, is the full-featured product: discovery, the semantic model, curation, the agent, MCP and the evals.
+The Rust workspace under `crates/` is the Phase 1 foundation: core types, one read-only SQLite connector and a `noetaxis` CLI with `schema` and `query`; see [Rust workspace](#rust-workspace).
+The TypeScript implementation is the **reference implementation and migration oracle** for the Rust core:
+
+- Do not change its observable behavior, its artifact formats or its eval inputs to make Rust parity easier.
+  Parity is measured against it, so a moved oracle measures nothing.
+  Fix real defects in it as before, and say so.
+- Its runtime identifiers stay `querypad` until the Rust CLI replaces them: the `querypad` bin and npm package name, `QUERYPAD_AI_PROVIDER`, the MCP server name, the `# QueryPad semantic model` header and the `.datactx/` directory.
+- The Rust workspace sits beside it and never calls it at run time; it is measured against it, not linked.
+- `docs/history/querypad-roadmap.md` holds the measured history of the TypeScript implementation.
+  Its numbers are previously reported, not current: re-run them before citing them as current.
+
+## Rust workspace
+
+The root `Cargo.toml` declares exactly two members and pins every dependency once in `[workspace.dependencies]`.
+There are no placeholder crates; a crate is split out only when a criterion in [ADR 0002](docs/decisions/0002-initial-crate-boundaries.md) holds.
+
+### `crates/noetaxis-core`
+
+The engine-independent library.
+Its default build links no database engine.
+
+- `ident` - source-qualified identifiers that keep the original spelling and case.
+- `metadata` - sources, schemas, tables, columns and constraints as declared.
+- `error` - the structured `Error` enum every fallible function returns, with dedicated `ReadOnly`, `Cancelled` and `Conversion` variants beside the generic `Query`.
+- `config` - source configuration, with a credential held in a redacting `Secret`.
+- `capability` - the explicit `Capabilities` report of a connector.
+- `stream` - the `RecordBatchStream` result interface and `QueryOptions::max_batch_rows`, the bound on rows per batch.
+- `connector` - the `Connector` and `Connection` traits and the `CancelHandle`.
+- `arrow` - the re-exported `arrow-array` and `arrow-schema` crates.
+- `sqlite` (`src/sqlite.rs`, `src/sqlite/`) - the read-only SQLite connector: schema discovery, query execution as a lazily stepped Arrow batch stream, and cancellation through SQLite's interrupt.
+  Its module documentation is the specification of the read-only layers, the SQLite-to-Arrow type rule and the mixed-storage-class rule.
+
+Rules for the core:
+
+- The `sqlite` feature is off by default and is the only thing that pulls in `rusqlite` (with `bundled`, `hooks` for the authorizer that refuses setter pragmas, and `column_decltype` for the declared types that make a `DECIMAL` column `Float64`).
+  The core must build, lint and test with `--no-default-features`.
+- No `rusqlite` type appears outside the `sqlite` module, so the engine stays behind the feature boundary.
+- Arrow comes only from `arrow-array` and `arrow-schema`, pinned once in the root manifest; do not add the `arrow` facade.
+  Other crates reach Arrow through `noetaxis_core::arrow`, so the workspace has one Arrow major ([ADR 0003](docs/decisions/0003-arrow-data-plane-and-version-pin.md)).
+- SQLite is always opened read-only, and a statement that is not a single read-only statement returning rows is refused with `Error::ReadOnly` before it is stepped.
+  Do not loosen either layer.
+
+### `crates/noetaxis-cli`
+
+A binary crate that builds the executable `noetaxis` and enables the core's `sqlite` feature.
+It holds argument parsing, output rendering and process concerns, and talks to the connector only through the `Connector` and `Connection` traits.
+
+- `noetaxis schema <PATH>` prints every table of a SQLite file with its columns and constraints.
+- `noetaxis query <PATH> <SQL>` runs one read-only statement and prints a tab-separated header and rows, batch by batch.
+  The cell format (bare `NULL`, quoted text, `x'..'` blobs) is documented in `src/query.rs`.
+
+Its tests spawn the built binary (`env!("CARGO_BIN_EXE_noetaxis")`) on the committed fixture.
+
+### Code rules
+
+- No panic on a production path.
+  Both crates deny `clippy::unwrap_used`, `expect_used`, `panic`, `todo`, `unimplemented` and `unreachable` outside tests; return a structured `Error` instead.
+- No warning suppression: no `#[allow]` or `#[expect]`, no `RUSTFLAGS`, and no lint relaxation in a `clippy.toml` or `.cargo/config.toml`.
+  Fix the cause of a warning.
+- No `unsafe`.
+- No credential in an error message or in output: errors carry a location or a source name, never a connection string or a `Secret`.
+
+### The SQLite fixture
+
+- `crates/noetaxis-core/tests/fixtures/sample.sql` and `sample.db` are committed together.
+  Edit `sample.sql`, then, in that directory, delete `sample.db` and regenerate it with `sqlite3 sample.db < sample.sql`.
+  A test rebuilds a database from `sample.sql` and compares it with `sample.db`, so editing one without the other fails.
+- The fixture stays in the default rollback-journal mode; never switch it to WAL.
+- Tests never write the fixture.
+  They open it read-only, assert that its bytes are unchanged, and write scratch files only under `CARGO_TARGET_TMPDIR`.
+- A schema change is mirrored in `expected()` in `crates/noetaxis-core/tests/sqlite.rs` and in `EXPECTED` in `crates/noetaxis-cli/tests/schema.rs`.
+
+### Verification
+
+Run these after any change under `crates/` or to the root `Cargo.toml`:
+
+```sh
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test --workspace
+cargo clippy -p noetaxis-core --no-default-features --all-targets -- -D warnings
+cargo test -p noetaxis-core --no-default-features
+```
+
+`cargo test --workspace` builds the core with the `sqlite` feature, because the CLI enables it, so only the last two commands prove the core without an engine.
+The `rust` job in `.github/workflows/ci.yml` runs all five.
+
+## TypeScript layout: core / engine / adapters
 
 - `src/core/` - pure logic with **zero npm dependencies** (discovery, agent loop, sql utils, formatters, types).
   Keep it that way: no Node built-ins beyond types, no fetch, no fs.
@@ -85,4 +170,4 @@ core/engine are a type error, not a code-review catch.
 - Run `npm run check` after code/config changes (version metadata + lint + typecheck + build).
 - Run `npm run test:cli` when discovery/CLI logic changes (unit + spawn-based e2e).
 - Do not commit demo video artifacts or `.datactx/` inspection output.
-- `npm publish` is deferred until the product rename is settled; `private: true` stays.
+- `npm publish` stays deferred and `private: true` stays: the npm package is the legacy TypeScript CLI, and how Noetaxis is distributed is decided in `ROADMAP.md`.

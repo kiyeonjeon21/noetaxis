@@ -2,14 +2,14 @@
   "name": "querypad",
   "version": "0.7.0",
   "private": true,
-  "description": "Cursor for Data \u2014 a local-first AI CLI that understands datasets (discovers relationships, builds semantic models) and analyzes them with DuckDB.",
-  "author": "QueryPad Contributors",
+  "description": "QueryPad, the TypeScript reference implementation of Noetaxis: a local-first AI CLI that understands datasets (discovers relationships, builds semantic models) and analyzes them with DuckDB.",
+  "author": "Noetaxis Contributors",
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "https://github.com/kiyeonjeon21/querypad.git"
+    "url": "https://github.com/kiyeonjeon21/noetaxis.git"
   },
-  "homepage": "https://querypad.io",
+  "homepage": "https://github.com/kiyeonjeon21/noetaxis",
   "bin": {
     "querypad": "dist/querypad.mjs"
   },

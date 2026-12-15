@@ -1,0 +1,248 @@
+//! The connector interface every data source implements.
+//!
+//! The interface is synchronous and covers seven concerns:
+//!
+//! | Concern | Item |
+//! | --- | --- |
+//! | configuration | [`Connector::from_config`] |
+//! | connect | [`Connector::connect`] |
+//! | metadata discovery | [`Connection::discover`] |
+//! | query execution | [`Connection::execute`] |
+//! | result streaming | the [`RecordBatchStream`] that `execute` returns, bounded by [`QueryOptions`] |
+//! | cancellation | [`Connection::cancel_handle`] and [`CancelHandle`] |
+//! | capability reporting | [`Connector::capabilities`] and [`Connection::capabilities`] |
+//!
+//! An operation a connector does not implement returns
+//! [`Error::Unsupported`](crate::Error::Unsupported), and the capability report
+//! says so before anyone calls it.
+
+use std::fmt;
+use std::sync::Arc;
+
+use crate::capability::Capabilities;
+use crate::config::SourceConfig;
+use crate::error::Result;
+use crate::metadata::SourceMetadata;
+use crate::stream::{QueryOptions, RecordBatchStream};
+
+/// A kind of data source: validates configuration and opens connections.
+pub trait Connector: Sized {
+    /// The connection type this connector opens.
+    type Connection: Connection;
+
+    /// A short name of the connector, such as `sqlite`, used in errors.
+    const NAME: &'static str;
+
+    /// Builds a connector from a configuration, rejecting one it cannot use with
+    /// [`Error::Config`](crate::Error::Config).
+    fn from_config(config: SourceConfig) -> Result<Self>;
+
+    /// What connections from this connector can do.
+    fn capabilities(&self) -> Capabilities;
+
+    /// Opens a connection to the configured source.
+    fn connect(&self) -> Result<Self::Connection>;
+}
+
+/// An open connection to one source.
+pub trait Connection {
+    /// What this connection can do.
+    fn capabilities(&self) -> Capabilities;
+
+    /// Reads the source's schemas, tables, columns and constraints as declared.
+    fn discover(&self) -> Result<SourceMetadata>;
+
+    /// Runs `sql` and returns its rows as a bounded record batch stream.
+    ///
+    /// The stream borrows the connection, so the connection stays open until the
+    /// stream is dropped.
+    fn execute(
+        &mut self,
+        sql: &str,
+        options: &QueryOptions,
+    ) -> Result<Box<dyn RecordBatchStream + '_>>;
+
+    /// A handle that interrupts a running query from another thread.
+    fn cancel_handle(&self) -> Result<CancelHandle>;
+}
+
+/// A cloneable, thread-safe handle that cancels work on a connection.
+///
+/// It wraps whatever interrupt mechanism the engine offers, so the signature does
+/// not change between connectors.
+#[derive(Clone)]
+pub struct CancelHandle {
+    cancel: Arc<dyn Fn() + Send + Sync>,
+}
+
+impl CancelHandle {
+    /// A handle that calls `cancel` each time [`cancel`](Self::cancel) is invoked.
+    pub fn new(cancel: impl Fn() + Send + Sync + 'static) -> Self {
+        Self {
+            cancel: Arc::new(cancel),
+        }
+    }
+
+    /// Requests cancellation of the work currently running on the connection.
+    ///
+    /// Cancelling when nothing is running has no effect beyond what the engine
+    /// defines for an idle interrupt.
+    pub fn cancel(&self) {
+        (self.cancel)();
+    }
+}
+
+impl fmt::Debug for CancelHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CancelHandle").finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::capability::{Capability, Support};
+    use crate::config::SourceKind;
+    use crate::error::Error;
+    use crate::ident::SourceId;
+    use crate::stream::MemoryStream;
+    use arrow_array::{Int64Array, RecordBatch};
+    use arrow_schema::{DataType, Field, Schema};
+    use std::num::NonZeroUsize;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// An in-memory connector that proves the traits are implementable without
+    /// any database engine.
+    struct MemoryConnector {
+        config: SourceConfig,
+    }
+
+    struct MemoryConnection {
+        source: SourceId,
+        cancelled: Arc<AtomicUsize>,
+    }
+
+    impl Connector for MemoryConnector {
+        type Connection = MemoryConnection;
+        const NAME: &'static str = "memory";
+
+        fn from_config(config: SourceConfig) -> Result<Self> {
+            config.validate()?;
+            Ok(Self { config })
+        }
+
+        fn capabilities(&self) -> Capabilities {
+            Capabilities::supporting(&[
+                Capability::MetadataDiscovery,
+                Capability::QueryExecution,
+                Capability::ResultStreaming,
+                Capability::Cancellation,
+            ])
+        }
+
+        fn connect(&self) -> Result<MemoryConnection> {
+            Ok(MemoryConnection {
+                source: SourceId::new(self.config.name()),
+                cancelled: Arc::new(AtomicUsize::new(0)),
+            })
+        }
+    }
+
+    impl Connection for MemoryConnection {
+        fn capabilities(&self) -> Capabilities {
+            Capabilities::supporting(&[
+                Capability::MetadataDiscovery,
+                Capability::QueryExecution,
+                Capability::ResultStreaming,
+                Capability::Cancellation,
+            ])
+        }
+
+        fn discover(&self) -> Result<SourceMetadata> {
+            Ok(SourceMetadata {
+                source: self.source.clone(),
+                schemas: Vec::new(),
+            })
+        }
+
+        fn execute(
+            &mut self,
+            sql: &str,
+            options: &QueryOptions,
+        ) -> Result<Box<dyn RecordBatchStream + '_>> {
+            if sql.contains("INSERT") {
+                return Err(Error::unsupported(
+                    Capability::Writes,
+                    MemoryConnector::NAME,
+                ));
+            }
+            let schema = Arc::new(Schema::new(vec![Field::new("n", DataType::Int64, false)]));
+            let batch = RecordBatch::try_new(
+                schema.clone(),
+                vec![Arc::new(Int64Array::from_iter_values(0..10))],
+            )
+            .map_err(|error| Error::Query {
+                message: "cannot build batch".into(),
+                source: Some(Box::new(error)),
+            })?;
+            Ok(Box::new(MemoryStream::new(schema, vec![batch], options)?))
+        }
+
+        fn cancel_handle(&self) -> Result<CancelHandle> {
+            let cancelled = self.cancelled.clone();
+            Ok(CancelHandle::new(move || {
+                cancelled.fetch_add(1, Ordering::SeqCst);
+            }))
+        }
+    }
+
+    fn connector() -> MemoryConnector {
+        let config = SourceConfig::new("OrderItems", SourceKind::Sqlite, "memory").unwrap();
+        MemoryConnector::from_config(config).unwrap()
+    }
+
+    #[test]
+    fn traits_cover_every_concern_without_an_engine() {
+        let connector = connector();
+        assert!(
+            connector
+                .capabilities()
+                .is_supported(Capability::QueryExecution)
+        );
+        assert_eq!(
+            connector.capabilities().get(Capability::Writes),
+            Support::Unsupported
+        );
+
+        let mut connection = connector.connect().unwrap();
+        assert_eq!(connection.capabilities(), connector.capabilities());
+        assert_eq!(connection.discover().unwrap().source.as_str(), "OrderItems");
+
+        let options = QueryOptions::with_max_batch_rows(NonZeroUsize::new(4).unwrap());
+        let stream = connection.execute("SELECT n", &options).unwrap();
+        let sizes: Vec<usize> = stream.map(|batch| batch.unwrap().num_rows()).collect();
+        assert_eq!(sizes, [4, 4, 2]);
+
+        let write = connection.execute("INSERT INTO t VALUES (1)", &options);
+        assert!(matches!(
+            write.err(),
+            Some(Error::Unsupported {
+                capability: Capability::Writes,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn cancel_handle_is_cloneable_and_crosses_threads() {
+        let connection = connector().connect().unwrap();
+        let handle = connection.cancel_handle().unwrap();
+        let clone = handle.clone();
+
+        std::thread::spawn(move || clone.cancel()).join().unwrap();
+        handle.cancel();
+
+        assert_eq!(connection.cancelled.load(Ordering::SeqCst), 2);
+        assert_eq!(format!("{handle:?}"), "CancelHandle { .. }");
+    }
+}

@@ -1,0 +1,606 @@
+# Technology evaluation for the Noetaxis Rust core
+
+Status: research input for ADRs.
+All facts below were checked on 2026-12-15.
+Each section ends with a numbered source list, and every source entry carries its check date.
+Claims reference those sources as `[n]`.
+Where a fact could not be confirmed from a primary source, the text says "not verified".
+
+Version, license and MSRV values for crates come from the crates.io API record of the newest stable release (`max_stable_version`, `license`, `rust_version`).
+"MSRV" means the `rust-version` field the crate publishes; "none published" means the field is empty.
+
+Local toolchain on the development machine at the time of writing: `rustc 1.94.1` (output of `rustc --version`, 2026-12-15).
+This matters for crates whose MSRV is above 1.94 (see DataFusion).
+
+## 1. arrow-rs (`arrow`, `arrow-array`, `arrow-ipc`, `arrow-schema`)
+
+| Crate | Latest | Released | License | MSRV |
+| --- | --- | --- | --- | --- |
+| `arrow` | 60.2.0 | 2026-11-21 | Apache-2.0 | 1.88 |
+| `arrow-array` | 60.2.0 | 2026-11-21 | Apache-2.0 AND MIT | 1.88 |
+| `arrow-ipc` | 60.2.0 | 2026-11-21 | Apache-2.0 | 1.88 |
+| `arrow-schema` | 60.2.0 | 2026-11-21 | Apache-2.0 | 1.88 |
+
+Sources: [1], [2], [3], [4].
+
+Release cadence:
+
+- The project states it "releases approximately monthly", follows Semantic Versioning, and releases new major versions "at most once a quarter" [5].
+- Observed major releases: 57.0.0 (2025-10-23), 58.0.0 (2026-02-23), 59.0.0 (2026-06-09), 60.0.0 (2026-09-15 on crates.io) [1].
+  That is four majors in roughly eleven months.
+- Older majors receive maintenance patches: 57.3.3, 58.4.2 and 59.3.3 were all published 2026-11-17, from `57_maintenance` / `59_maintenance` style branches [1], [6].
+- MSRV "can only be updated in major releases", and minor releases keep the same MSRV [5].
+- Deprecated APIs generally stay for at least two major releases before removal [5].
+
+How breaking a major is:
+
+- 60.0.0 lists 24 entries under "Breaking changes" [6].
+  Most are Parquet or Flight, but several touch the in-memory API that a connector layer would use: schema and field metadata moved from `HashMap<String, String>` to a `Metadata` struct, FFI struct fields were made private, `FFI_ArrowSchema::with_metadata` became `unsafe`, and the MSRV moved to 1.88 [6].
+- 59.0.0 lists 10 breaking entries and 58.0.0 lists 7 [6].
+- Conclusion: every major is a real API break for some users, and the metadata change in 60 shows that even `arrow-schema` users are exposed.
+
+Crate layout relevant to a narrow dependency:
+
+- `arrow` 60.2.0 is a facade over `arrow-arith`, `arrow-array`, `arrow-buffer`, `arrow-cast`, `arrow-data`, `arrow-ord`, `arrow-row`, `arrow-schema`, `arrow-select`, `arrow-string`, with `arrow-ipc`, `arrow-csv`, `arrow-json` optional [7].
+- The Arrow C Data and C Stream interfaces are available directly in `arrow-array` behind its `ffi` feature (`arrow_array::ffi`, `arrow_array::ffi_stream`), and `RecordBatchReader` is defined in `arrow-array` [8], [9].
+- The C Data Interface is specified as ABI-stable: "Once this specification is supported in an official Arrow release, the C ABI is frozen", and it is designed for integration "without an explicit dependency (either at compile-time or runtime) on the Arrow software project" [10].
+  This is what makes it usable as a bridge between two different arrow-rs majors in one process.
+
+Platform support: arrow-rs is pure Rust; macOS and Linux are normal targets.
+iOS: not verified (no statement found in the README) [5].
+
+Maintenance: repository pushed 2026-12-14, not archived [11].
+
+Sources:
+
+1. https://crates.io/api/v1/crates/arrow (checked 2026-12-15)
+2. https://crates.io/api/v1/crates/arrow-array (checked 2026-12-15)
+3. https://crates.io/api/v1/crates/arrow-ipc (checked 2026-12-15)
+4. https://crates.io/api/v1/crates/arrow-schema (checked 2026-12-15)
+5. https://github.com/apache/arrow-rs/blob/main/README.md (checked 2026-12-15)
+6. https://api.github.com/repos/apache/arrow-rs/releases (release notes for 60.0.0, 59.0.0, 58.0.0, 57.3.3, 59.3.3; checked 2026-12-15)
+7. https://crates.io/api/v1/crates/arrow/60.2.0/dependencies (checked 2026-12-15)
+8. https://crates.io/api/v1/crates/arrow-array/60.2.0 (feature list; checked 2026-12-15)
+9. https://docs.rs/arrow-array/60.2.0/arrow_array/ffi_stream/index.html (checked 2026-12-15)
+10. https://arrow.apache.org/docs/format/CDataInterface.html (checked 2026-12-15)
+11. https://api.github.com/repos/apache/arrow-rs (checked 2026-12-15)
+
+## 2. duckdb-rs (`duckdb`)
+
+| Field | Value |
+| --- | --- |
+| Latest | 1.20001.0, released 2026-11-20 [1] |
+| Embedded DuckDB | v2.0.1 (DuckDB v2.0.1 released 2026-11-20) [2], [3] |
+| License | MIT [1] |
+| MSRV | 1.88 [1]; rolling, "may only be updated when the encoded DuckDB major/minor version changes" [4] |
+| Arrow | `arrow` `^60`, `default-features = false`, features `ffi` and `prettyprint`, non-optional [5] |
+
+Versioning: "Starting with DuckDB `v1.5.0`, the duckdb-rs version encodes the DuckDB version in its second semver component", format `1.MAJOR_MINOR_PATCH.x` [4].
+The README recommends a tilde requirement (`~1.20001.0`) "to receive duckdb-rs patch releases without automatically moving to a different bundled DuckDB version" [4].
+
+Build modes [4]:
+
+- `bundled`: compiles DuckDB from C++ source with the `cc` crate.
+  The compressed `libduckdb-sys` 1.20001.0 crate is about 9.2 MB [6].
+  Wall-clock build cost: not verified (the README does not quantify it, and no measurement was made for this document).
+- Default (no `bundled`): the build script downloads a pinned prebuilt DuckDB shared library (`download-lib` feature, on by default, which pulls `ureq`/`rustls` into the build script) and links dynamically [4], [6].
+  The pin file currently points at `https://install.duckdb.org/v2.0.1` [7].
+- `DUCKDB_LIB_DIR`: link a system library.
+- "Cross-compiling with `bundled` is best-effort (not covered by CI)" [4].
+- `libduckdb-sys` declares `links = "duckdb"`, so only one copy can exist in a dependency graph [8].
+
+Arrow interop API (on `Statement`) [9]:
+
+- `query_arrow(params) -> Result<Arrow<'_>>`: "returning a handle to the resulting vector of arrow RecordBatch".
+- `stream_arrow(params) -> Result<ArrowStream<'_>>`: same, "in streaming way"; it takes no schema argument in this version.
+- `step() -> Result<Option<StructArray>>`.
+- The 1.20000.x release notes state that `stream_arrow` "now yields `Result<RecordBatch>` and returns fetch errors (interrupts, cast errors, I/O) instead of panicking" (PR #664) [10].
+  Older examples that pass a schema to `stream_arrow` do not match the current signature.
+- Arrow into DuckDB: `vtab-arrow` (query an in-memory RecordBatch) and `appender-arrow` (bulk insert) features [4].
+
+Cancellation: `Connection::interrupt_handle()` returns `Arc<InterruptHandle>`, documented as "Get a handle to interrupt long-running queries"; the handle's `interrupt()` is called from another thread [11].
+
+Thread safety: `Connection` is `Send` and `!Sync` [11].
+`try_clone()` "Creates a new connection to the already-opened database" [11], which is the route to one connection per worker.
+
+Platforms: README covers Linux (glibc and musl prebuilt archives), macOS and Windows [4].
+iOS: not verified (not mentioned in the README) [4].
+
+Maintenance: very active; releases roughly monthly through 2026 [1], repository pushed 2026-12-14 [12].
+A separate beta crate `duckdb-neo` 0.20001.0 ("Ergonomic wrapper for DuckDB's v2 C API (beta)") exists [13]; its future relationship to `duckdb` is not verified.
+
+Sources:
+
+1. https://crates.io/api/v1/crates/duckdb (checked 2026-12-15)
+2. https://api.github.com/repos/duckdb/duckdb/releases (checked 2026-12-15)
+3. https://github.com/duckdb/duckdb-rs/blob/main/crates/libduckdb-sys/.duckdb-release (checked 2026-12-15)
+4. https://github.com/duckdb/duckdb-rs/blob/main/README.md (checked 2026-12-15)
+5. https://crates.io/api/v1/crates/duckdb/1.20001.0/dependencies (checked 2026-12-15)
+6. https://crates.io/api/v1/crates/libduckdb-sys/1.20001.0 (checked 2026-12-15)
+7. https://raw.githubusercontent.com/duckdb/duckdb-rs/main/crates/libduckdb-sys/.duckdb-release (checked 2026-12-15)
+8. https://github.com/duckdb/duckdb-rs/blob/main/crates/libduckdb-sys/Cargo.toml (checked 2026-12-15)
+9. https://docs.rs/duckdb/1.20001.0/duckdb/struct.Statement.html (checked 2026-12-15)
+10. https://github.com/duckdb/duckdb-rs/releases (v1.20000.1 and v1.20000.2 notes; checked 2026-12-15)
+11. https://docs.rs/duckdb/1.20001.0/duckdb/struct.Connection.html (checked 2026-12-15)
+12. https://api.github.com/repos/duckdb/duckdb-rs (checked 2026-12-15)
+13. https://crates.io/api/v1/crates/duckdb-neo (checked 2026-12-15)
+
+## 3. Apache ADBC for Rust
+
+### Rust crates from `apache/arrow-adbc`
+
+| Crate | Latest | Released | License | MSRV | Arrow requirement |
+| --- | --- | --- | --- | --- | --- |
+| `adbc_core` | 0.25.0 | 2026-10-26 | Apache-2.0 | 1.85 | `arrow-array`, `arrow-schema` `>=58, <61` |
+| `adbc_driver_manager` | 0.25.0 | 2026-10-26 | Apache-2.0 | 1.85 | `>=58, <61` |
+| `adbc_ffi` | 0.25.0 | 2026-10-26 | Apache-2.0 | 1.85 | `>=58, <61` |
+| `adbc_datafusion` | 0.23.0 | 2026-04-07 | Apache-2.0 | 1.88.0 | `^58.1.0`, `datafusion ^53` |
+| `adbc_snowflake` | 0.23.0 | 2026-04-07 | Apache-2.0 | 1.81 | `>=53.1.0, <59` |
+
+Sources: [1], [2], [3], [4], [5].
+These crates track the "ADBC Libraries 25" release (published 2026-10-21) [6].
+The `main` branch already narrowed the arrow range to `>=59, <61` [7].
+`adbc_datafusion` and `adbc_snowflake` were not republished for 24 or 25 and lag on arrow 58 [4], [5].
+
+What the Rust crates are [8]:
+
+- An abstract Rust API (`Driver`, `Database`, `Connection`, `Statement` traits) in `adbc_core`.
+- A driver manager that "dynamically loads drivers internally and forwards calls appropriately using the C API".
+- A driver exporter (`adbc_ffi::export_driver!`) to build a Rust driver as a C-ABI shared library.
+- Only a dummy driver lives in the Rust tree (`rust/driver/dummy`) [7].
+  There is no Apache-published Rust PostgreSQL or SQLite driver crate on crates.io [9].
+
+Loading drivers (`adbc_driver_manager` 0.25.0) [10], [11]:
+
+- `ManagedDriver::load_static` for a driver linked at build time, statically or dynamically.
+- `load_dynamic_from_name` / `load_dynamic_from_filename` via `dlopen`/`LoadLibrary` (`libloading`).
+- `load_from_name` resolves a name, a filename, or a TOML driver manifest, searching directories selected by `LoadFlags` plus optional extra search paths; it also supports `profile://` connection profiles.
+- Thread safety: the main types "can be used across threads though all of their operations are serialized under the hood" [10].
+
+### Drivers and their implementation languages
+
+The ADBC docs state that drivers "are typically built, distributed, and used as shared libraries" loaded at runtime by a client library [12].
+Selected drivers from the official table [12]:
+
+| Driver | Maintainer | Implementation | Evidence |
+| --- | --- | --- | --- |
+| PostgreSQL | ASF | C/C++ (`c/driver/postgresql/*.cc`) | [12], [13] |
+| SQLite | ASF | C/C++ (`c/driver/sqlite/sqlite.cc`, `statement_reader.c`) | [12], [13] |
+| Flight SQL | ASF | Go (`go/driver/flightsql`) | [12], [13] |
+| DuckDB | Vendor | built into DuckDB itself (C++) | [12] |
+| BigQuery | Foundry | Go and C# trees in one repo | [14] |
+| Snowflake | Foundry | Go and C# trees in one repo | [14] |
+| MySQL, Trino | Foundry | Go (GitHub primary language) | [14] |
+| DataFusion | Foundry | Rust | [14] |
+| ClickHouse | Vendor | Rust (`adbc_clickhouse` 0.1.2, arrow `^58`) | [9], [14] |
+
+Other listed drivers include Cassandra, chDB, Databricks, Druid, Exasol, Firebolt, MotherDuck, SQL Server, Presto, DuckDB Quack, Redshift, SingleStore and Spark [12].
+"Foundry" means the community ADBC Driver Foundry (adbc-drivers.org); the ADBC project says it "focuses primarily on the ADBC standard and client libraries, not on developing drivers and shipping driver binaries" [12].
+
+### Distribution
+
+- Prebuilt binaries come from an ADBC driver registry hosted by Columnar, "available for Windows (amd64), macOS (arm64), and Linux (amd64 and arm64), and are code-signed and notarized by Columnar" [12].
+  No macOS x86_64 and no iOS builds are listed [12].
+- The `dbc` CLI (Columnar, Go, Apache-2.0, latest v0.3.1 published 2026-10-01) installs "both the driver's shared library and its driver manifest" by slug, e.g. `dbc install postgresql` [12], [15].
+  The registry and `dbc` "are maintained independently of the Apache Arrow project" [12].
+- Apache-maintained drivers are also on PyPI, conda-forge and CRAN [12].
+
+### Is ADBC-first practical for a Rust binary today?
+
+Facts that bear on it:
+
+- The Rust side is a driver manager plus an API; the PostgreSQL and SQLite drivers that matter for Phase 1 and 2 are C/C++ shared libraries [12], [13].
+- Using them from a single Rust binary means either shipping the `.dylib`/`.so` next to the binary and loading it at runtime, or building the C/C++ driver in a build script and using `load_static`.
+  No crate on crates.io packages the ASF PostgreSQL or SQLite driver for Rust [9].
+- Prebuilt registry binaries do not cover macOS x86_64 or iOS [12].
+  Loading a separately downloaded driver library inside an iOS app: not verified, and no iOS builds exist to try.
+- The arrow range of the core crates (`>=58, <61`) currently overlaps arrow 60, so the type-level coupling is fine today [1].
+- Every query crosses the C ABI (Arrow C Data / C Stream Interface), which is zero-copy by design (section 1, source 10).
+
+Packaging cost, stated plainly: an ADBC-first design adds a second artifact per database per platform, a code-signing and notarization step for each on macOS, a discovery mechanism (manifests or explicit paths), and a dependency on Columnar's registry or on building the C/C++ drivers from source.
+
+Sources:
+
+1. https://crates.io/api/v1/crates/adbc_core and https://crates.io/api/v1/crates/adbc_core/0.25.0/dependencies (checked 2026-12-15)
+2. https://crates.io/api/v1/crates/adbc_driver_manager/0.25.0/dependencies (checked 2026-12-15)
+3. https://crates.io/api/v1/crates/adbc_ffi/0.25.0/dependencies (checked 2026-12-15)
+4. https://crates.io/api/v1/crates/adbc_datafusion/0.23.0/dependencies (checked 2026-12-15)
+5. https://crates.io/api/v1/crates/adbc_snowflake/0.23.0/dependencies (checked 2026-12-15)
+6. https://api.github.com/repos/apache/arrow-adbc/releases (checked 2026-12-15)
+7. https://github.com/apache/arrow-adbc/blob/main/rust/Cargo.toml and https://github.com/apache/arrow-adbc/tree/main/rust/driver (checked 2026-12-15)
+8. https://github.com/apache/arrow-adbc/blob/main/rust/README.md (checked 2026-12-15)
+9. https://crates.io/api/v1/crates?q=adbc (search listing; checked 2026-12-15)
+10. https://docs.rs/adbc_driver_manager/0.25.0/adbc_driver_manager/ (checked 2026-12-15)
+11. https://github.com/apache/arrow-adbc/blob/apache-arrow-adbc-25/rust/driver_manager/src/lib.rs (checked 2026-12-15)
+12. https://github.com/apache/arrow-adbc/blob/main/docs/source/driver/index.rst (checked 2026-12-15)
+13. https://github.com/apache/arrow-adbc/tree/apache-arrow-adbc-25/c/driver and https://github.com/apache/arrow-adbc/tree/apache-arrow-adbc-25/go/driver/flightsql (checked 2026-12-15)
+14. https://api.github.com/repos/adbc-drivers/bigquery, .../snowflake, .../mysql, .../trino, .../datafusion, https://api.github.com/repos/ClickHouse/adbc_clickhouse (language and contents; checked 2026-12-15)
+15. https://github.com/columnar-tech/dbc/releases (checked 2026-12-15)
+
+## 4. SQLite: rusqlite vs sqlx
+
+### rusqlite
+
+| Field | Value |
+| --- | --- |
+| Latest | 0.44.0, released 2026-12-10 [1] |
+| License | MIT [1] |
+| MSRV | 1.89.0 [1] |
+| Native crate | `libsqlite3-sys` 0.41.0 (`^0.41.0`), `links = "sqlite3"` [2], [3] |
+| Bundled SQLite | 3.55.0 as of rusqlite 0.44.0 / libsqlite3-sys 0.41.0 [4], [5] |
+| Minimum system SQLite | 3.45.3 when not bundled [4] |
+
+- `bundled` "uses a bundled version of SQLite", compiled from C source [4].
+- Read-only open: `Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY | ...)`; `SQLITE_OPEN_READ_ONLY` is documented as "The database is opened in read-only mode", erroring if the file does not exist [6], [7].
+  The default flags are `READ_WRITE | CREATE | URI | NO_MUTEX`, so read-only must be explicit [7].
+  `SQLITE_OPEN_NOFOLLOW` (reject symlinks) is also available [7].
+- `Statement::readonly()` "Returns true if the statement is read only" (wraps `sqlite3_stmt_readonly`), usable as a second check before execution [8].
+- Cancellation: `Connection::get_interrupt_handle()` returns an `InterruptHandle` "that can be used to interrupt long-running queries from another thread" [6].
+- Thread safety: `Connection` is `Send` and `!Sync`; "Rusqlite enforces thread-safety at compile time" and opens with `SQLITE_OPEN_NO_MUTEX` by default [6].
+- Arrow: rusqlite has no Arrow output; RecordBatches must be built by the caller [6].
+- Maintenance: four minor releases between 2026-10-24 and 2026-12-10 [1]; repository pushed 2026-12-13 [9].
+- iOS: not verified for `bundled` builds.
+
+### sqlx (SQLite)
+
+| Field | Value |
+| --- | --- |
+| Latest `sqlx` | 0.9.1, released 2026-11-18 [10] |
+| License | MIT OR Apache-2.0 [10] |
+| MSRV | 1.94.0 [10] |
+| Native crate | `sqlx-sqlite` 0.9.1 requires `libsqlite3-sys >=0.30.1, <0.41.0` [11] |
+
+- `SqliteConnectOptions::read_only(bool)` and `immutable(bool)` exist [12].
+- Interrupt/cancel support for SQLite in sqlx: not verified.
+- Compatibility conflict: `rusqlite` 0.44.0 needs `libsqlite3-sys ^0.41.0`, while `sqlx-sqlite` 0.9.1 needs `<0.41.0` [2], [11].
+  Because `libsqlite3-sys` declares `links = "sqlite3"` [3], Cargo allows only one version in a graph, so these two latest releases cannot be used in the same workspace build.
+  Anything else that pins `libsqlite3-sys` (for example `connectorx` 0.4.6 with `rusqlite ^0.37`, section 5) joins the same constraint [13].
+
+Sources:
+
+1. https://crates.io/api/v1/crates/rusqlite (checked 2026-12-15)
+2. https://crates.io/api/v1/crates/rusqlite/0.44.0/dependencies (checked 2026-12-15)
+3. https://github.com/rusqlite/rusqlite/blob/master/libsqlite3-sys/Cargo.toml (checked 2026-12-15)
+4. https://github.com/rusqlite/rusqlite/blob/master/README.md (checked 2026-12-15)
+5. https://github.com/rusqlite/rusqlite/blob/master/libsqlite3-sys/sqlite3/sqlite3.h (`SQLITE_VERSION`; checked 2026-12-15)
+6. https://docs.rs/rusqlite/0.44.0/rusqlite/struct.Connection.html (checked 2026-12-15)
+7. https://docs.rs/rusqlite/0.44.0/rusqlite/struct.OpenFlags.html (checked 2026-12-15)
+8. https://github.com/rusqlite/rusqlite/blob/master/src/statement.rs (checked 2026-12-15)
+9. https://api.github.com/repos/rusqlite/rusqlite (checked 2026-12-15)
+10. https://crates.io/api/v1/crates/sqlx (checked 2026-12-15)
+11. https://crates.io/api/v1/crates/sqlx-sqlite/0.9.1/dependencies (checked 2026-12-15)
+12. https://github.com/launchbadge/sqlx/blob/main/sqlx-sqlite/src/options/mod.rs (checked 2026-12-15)
+13. https://crates.io/api/v1/crates/connectorx/0.4.6/dependencies (checked 2026-12-15)
+
+## 5. PostgreSQL in Rust
+
+| Crate | Latest | Released | License | MSRV |
+| --- | --- | --- | --- | --- |
+| `tokio-postgres` | 0.7.19 | 2026-12-03 | MIT OR Apache-2.0 | 1.85 |
+| `postgres` (sync wrapper) | 0.19.15 | 2026-12-03 | MIT OR Apache-2.0 | 1.85 |
+| `sqlx` | 0.9.1 | 2026-11-18 | MIT OR Apache-2.0 | 1.94.0 |
+
+Sources: [1], [2], [3].
+
+tokio-postgres:
+
+- Cancellation: `Client::cancel_token()` "Constructs a cancellation token that can later be used to request cancellation of a query"; the older `cancel_query` is deprecated since 0.6.0 [4].
+- Streaming: `query_raw` / `query_typed_raw` return a `RowStream` rather than a `Vec<Row>` [4].
+- Binary protocol: the extended-query path binds with result format code `1` (binary) for all columns (`frontend::bind(..., Some(1), ...)` in `query.rs`) [5].
+  `simple_query` returns text, per its docs [4].
+- `copy_out` streams `COPY TO STDOUT`; a `binary_copy` module exists [4], [6].
+- Maintenance: repository pushed 2026-12-05 [7].
+
+sqlx (Postgres): server-side query cancellation support: not verified (no primary source found).
+
+Arrow-native PostgreSQL options:
+
+| Option | Latest | Arrow | Status and caveats |
+| --- | --- | --- | --- |
+| ADBC PostgreSQL driver | ADBC 25 | via C Data Interface | ASF-maintained, C/C++, shared library (section 3) [8] |
+| `connectorx` | 0.4.6 (2026-09-18), MIT | `arrow ^56` (optional), `datafusion ^50.3`, `sqlparser ^0.37` | Arrow and sqlparser are several majors behind current [9], [10] |
+| `pgpq` | 0.12.0 (2026-08-15), MIT | `arrow-array ^59` | Encodes Arrow into Postgres binary COPY ("Stream Apache Arrow RecordBatches into Postgres"); write direction only, not a reader [9], [11] |
+| `datafusion-table-providers-postgres` | 0.16.0 (2026-12-08), Apache-2.0 | `arrow ^60.1` | Built on `tokio-postgres ^0.7` and `datafusion ^56.0`; a DataFusion `TableProvider`, so it brings DataFusion along [9], [12] |
+
+Sources:
+
+1. https://crates.io/api/v1/crates/tokio-postgres (checked 2026-12-15)
+2. https://crates.io/api/v1/crates/postgres (checked 2026-12-15)
+3. https://crates.io/api/v1/crates/sqlx (checked 2026-12-15)
+4. https://docs.rs/tokio-postgres/0.7.19/tokio_postgres/struct.Client.html (checked 2026-12-15)
+5. https://github.com/rust-postgres/rust-postgres/blob/master/tokio-postgres/src/query.rs (checked 2026-12-15)
+6. https://github.com/rust-postgres/rust-postgres/blob/master/tokio-postgres/src/lib.rs (checked 2026-12-15)
+7. https://api.github.com/repos/rust-postgres/rust-postgres (checked 2026-12-15)
+8. https://github.com/apache/arrow-adbc/blob/main/docs/source/driver/index.rst (checked 2026-12-15)
+9. https://crates.io/api/v1/crates/connectorx, https://crates.io/api/v1/crates/pgpq, https://crates.io/api/v1/crates/datafusion-table-providers-postgres (checked 2026-12-15)
+10. https://crates.io/api/v1/crates/connectorx/0.4.6/dependencies (checked 2026-12-15)
+11. https://github.com/adriangb/pgpq/blob/main/README.md and https://crates.io/api/v1/crates/pgpq/0.12.0/dependencies (checked 2026-12-15)
+12. https://crates.io/api/v1/crates/datafusion-table-providers-postgres/0.16.0/dependencies (checked 2026-12-15)
+
+## 6. sqlparser-rs (`sqlparser`)
+
+| Field | Value |
+| --- | --- |
+| Latest | 0.64.0, released 2026-11-09 [1] |
+| License | Apache-2.0 [1] |
+| MSRV | none published [1] |
+| Cadence | 0.59 (2025-09-24), 0.60 (2025-12-07), 0.61 (2026-02-10), 0.62 (2026-05-07), 0.63 (2026-09-13), 0.64 (2026-11-09) [1] |
+
+Dialect modules in v0.64.0: ANSI, BigQuery, ClickHouse, Databricks, DuckDB, Generic, Hive, MS SQL, MySQL, Oracle, PostgreSQL, Redshift, Snowflake, Spark, SQLite, Teradata [2].
+
+Known limits, from the README [3]:
+
+- "This crate provides only a syntax parser, and tries to avoid applying any SQL semantics, and accepts queries that specific databases would reject, even when using that Database's specific `Dialect`."
+- Round trip is preserved except comments, whitespace and keyword case; "There are still some cases in this crate where different SQL with seemingly similar semantics are represented with the same AST."
+- Source locations (`Spanned`) are "Work in Progress".
+- Maintainers aim "to facilitate the integration of various features from various contributors, but not to provide the implementations ourselves", so missing syntax is typically a contribution.
+- Every 0.x release is semver-breaking by Cargo rules, and DataFusion 56.0.0 pins `sqlparser ^0.63.0`, one release behind latest [4].
+
+Sources:
+
+1. https://crates.io/api/v1/crates/sqlparser (checked 2026-12-15)
+2. https://github.com/apache/datafusion-sqlparser-rs/tree/v0.64.0/src/dialect (checked 2026-12-15)
+3. https://github.com/apache/datafusion-sqlparser-rs/blob/main/README.md (checked 2026-12-15)
+4. https://crates.io/api/v1/crates/datafusion/56.0.0/dependencies (checked 2026-12-15)
+
+## 7. MCP Rust SDK (`rmcp`)
+
+| Field | Value |
+| --- | --- |
+| Latest | 3.14.0, released 2026-12-14 [1] |
+| License | Apache-2.0 (crates.io) [1] |
+| MSRV | 1.88 [1] |
+| Repository | modelcontextprotocol/rust-sdk [1] |
+| Official tier | Rust SDK is listed as "Tier 1" on modelcontextprotocol.io [2] |
+| Spec | "implements the stable MCP `2026-07-28` specification while remaining fully compatible with the `2025-11-25` release and earlier versions" [3] |
+
+Transports, per the README table [3]:
+
+- stdio (`transport-io`, client and server).
+- Child process client (`transport-child-process`).
+- Streamable HTTP server (`transport-streamable-http-server`), exposed as a Tower service mountable on `axum`/`hyper`.
+- Streamable HTTP client (`transport-streamable-http-client-reqwest`); a `transport-streamable-http-client-unix-socket` feature also exists [4].
+- Worker / in-process (`transport-worker`).
+
+Maturity caveat: 3.0.0 shipped 2026-07-28 and 14 minor releases followed by 2026-12-14, roughly one per week [1].
+The API surface moves quickly; pinning to a minor and reading release notes on each bump is warranted.
+The GitHub API reports the repository license as `NOASSERTION` [5], so the crates.io `Apache-2.0` value is the one recorded here.
+
+Sources:
+
+1. https://crates.io/api/v1/crates/rmcp (checked 2026-12-15)
+2. https://modelcontextprotocol.io/docs/sdk (checked 2026-12-15)
+3. https://github.com/modelcontextprotocol/rust-sdk/blob/main/README.md (checked 2026-12-15)
+4. https://crates.io/api/v1/crates/rmcp/3.14.0 (feature list; checked 2026-12-15)
+5. https://api.github.com/repos/modelcontextprotocol/rust-sdk (checked 2026-12-15)
+
+## 8. Apache DataFusion (`datafusion`)
+
+| Field | Value |
+| --- | --- |
+| Latest | 56.0.0, released 2026-11-24 [1] |
+| License | Apache-2.0 [1] |
+| MSRV | 1.95.0 [1] (above the local `rustc 1.94.1`) |
+| Arrow | `arrow ^60.1.0`, `arrow-schema ^60.1.0`, `parquet ^60.1.0` (optional) [2] |
+| sqlparser | `^0.63.0` (optional, via `sql` feature) [2] |
+
+- Major cadence: 50.0.0 (2025-09-16), 51 (2025-11-19), 52 (2026-01-12), 53 (2026-03-23), 54 (2026-06-08), 55 (2026-08-18), 56 (2026-11-24) [1].
+  Seven majors in about fourteen months, each tied to an arrow major.
+- Arrow coupling history: 53.x and 54.x used arrow 58, 55.x used arrow 59, 56.0.0 uses arrow 60 [2], [3].
+  DataFusion types (`RecordBatch`, `SchemaRef`) are arrow-rs types, so DataFusion and any crate exchanging batches with it must agree on the arrow major.
+- Older DataFusion lines still get releases (54.2.0 and 55.3.0 on 2026-11-17) [1].
+
+Sources:
+
+1. https://crates.io/api/v1/crates/datafusion (checked 2026-12-15)
+2. https://crates.io/api/v1/crates/datafusion/56.0.0/dependencies (checked 2026-12-15)
+3. https://crates.io/api/v1/crates/datafusion/{53.0.0,54.0.0,54.2.0,55.0.0,55.3.0}/dependencies (checked 2026-12-15)
+
+## 9. Basics (version and license)
+
+| Crate | Latest | Released | License | Note |
+| --- | --- | --- | --- | --- |
+| `tokio` | 1.54.2 | 2026-12-11 | MIT | |
+| `axum` | 0.8.9 | 2026-04-14 | MIT | |
+| `serde` | 1.0.230 | 2026-12-08 | MIT OR Apache-2.0 | |
+| `clap` | 4.6.10 | 2026-11-24 | MIT OR Apache-2.0 | |
+| `tracing` | 0.1.44 | 2025-12-18 | MIT | |
+| `thiserror` | 2.0.21 | 2026-09-23 | MIT OR Apache-2.0 | |
+| `petgraph` | 0.8.3 | 2025-09-30 | MIT OR Apache-2.0 | |
+| `uniffi` | 0.33.0 | 2026-11-25 | MPL-2.0 | Only file-level copyleft license in this list |
+| `pyo3` | 0.30.1 | 2026-10-14 | MIT OR Apache-2.0 | |
+| `portable-pty` | 0.9.0 | 2025-02-11 | MIT | Lives in the wezterm monorepo; `pty/` still receives commits (latest 2026-11-29) but no crates.io release since 2025-02-11 [2] |
+
+Source for every row except the note: https://crates.io/api/v1/crates/{name} (checked 2026-12-15) [1].
+
+Sources:
+
+1. https://crates.io/api/v1/crates/tokio, .../axum, .../serde, .../clap, .../tracing, .../thiserror, .../petgraph, .../uniffi, .../pyo3, .../portable-pty (checked 2026-12-15)
+2. https://api.github.com/repos/wezterm/wezterm/commits?path=pty (checked 2026-12-15)
+
+## 10. Ghostty, libghostty and libghostty-vt
+
+Two different things share the "libghostty" name, and they have different stability:
+
+- `libghostty-vt`: the embeddable terminal emulation library.
+  The 1.0 release on 2026-11-06 "means both the library itself and the C ABI are now stable", with semantic versioning, strict ABI promises, libabigail checks in CI and versioned ELF symbols [1].
+  Latest is 1.1.0 [2]; the `vt-1.1.0` tag is dated 2026-12-10 [3].
+  The stability page says "A program built against one 1.x release keeps working with every later 1.x release"; minor releases may only add functions, types, enum values, and fields at the end of sized structs [4].
+  Exclusion: the snapshot byte format "may change in any release" [4].
+  Coverage of the Zig API by the stability promise: not stated, so not verified [4].
+- `ghostty.h` ("libghostty-internal"): the header in the main repository says "The only consumer of this API is the macOS app", it is "not designed for external use", and "External embedders should instead use `libghostty-vt` or other related packages" [5].
+  It defines `GHOSTTY_PLATFORM_MACOS` and `GHOSTTY_PLATFORM_IOS` [5].
+  This is the API that includes rendering (Metal) and is not stable.
+
+Scope of libghostty-vt: VT parsing, terminal state (cursor, styles, reflow, scrollback) and renderer state; it "contains no renderer drawing or windowing code; the consumer ... provides its own" [6].
+The Ghostling README calls it "a zero-dependency library (not even libc)" [6]; the 1.0 post states there is no copyleft code in its dependency tree [1].
+
+Platforms tested in CI for libghostty-vt 1.0 [1]:
+
+- macOS 13+: x86_64, aarch64.
+- iOS 13+: aarch64.
+- Linux (glibc, musl): x86_64, aarch64.
+- Also FreeBSD, Windows x86_64, Android, and WebAssembly (wasm32 freestanding).
+
+The repository ships examples for C, C++, Zig, WebAssembly and a `swift-vt-xcframework` example [7].
+
+Ghostling: `ghostty-org/ghostling`, MIT, C, "A minimum viable terminal emulator built on top of the libghostty C API" in a single C file using Raylib and a 2D renderer [6], [8].
+Its README warns it "isn't meant to be a full featured, daily use terminal" [6].
+The 1.0 post cites a terminal in "~1,500 lines of C" as an example [1].
+
+License: Ghostty repository is MIT [9]; libghostty-vt is MIT [1], [2].
+Ghostty app latest tag: v1.4.0, tagged 2026-10-27 [9].
+
+Sources:
+
+1. https://mitchellh.com/writing/libghostty-1-0 (checked 2026-12-15)
+2. https://lib.ghostty.org/vt/ (checked 2026-12-15)
+3. https://api.github.com/repos/ghostty-org/ghostty/git/tags/62d5ea833c7cb469d5c67e75c5c7616433d5b4ba (tag `vt-1.1.0`; checked 2026-12-15)
+4. https://lib.ghostty.org/vt/stability.html (checked 2026-12-15)
+5. https://github.com/ghostty-org/ghostty/blob/main/include/ghostty.h (checked 2026-12-15)
+6. https://github.com/ghostty-org/ghostling/blob/main/README.md (checked 2026-12-15)
+7. https://github.com/ghostty-org/ghostty/tree/main/example (checked 2026-12-15)
+8. https://api.github.com/repos/ghostty-org/ghostling (checked 2026-12-15)
+9. https://api.github.com/repos/ghostty-org/ghostty and its tags `v1.4.0` (checked 2026-12-15)
+
+## 11. "Rex"
+
+Identification: with high but not absolute confidence, "Rex" is **Rex by Superlogical**, a terminal and multiplexer from the company Mitchell Hashimoto announced on 2026-07-29.
+The master prompt does not link a source, so this is an inference from the match in description and from the pairing with "Ghostty-inspired infrastructure".
+
+Evidence:
+
+- Superlogical's own page describes sessions that run on a Rex Server on your machine, local or remote, persist through disconnects, and can be resumed from another device; it states "Rex is built directly on libghostty" and that "the team behind Ghostty" built it [1].
+- Platforms per that page: native clients for Mac, Windows, iPhone and iPad; server-only for Linux, FreeBSD and Windows; Tailscale and SSH supported natively; "We've published open protocols" so agents and scripts can interact with the terminal [1].
+- The App Store listing (seller Superlogical, Inc., free) says sessions "keep running on your computers", pairing is by QR code or host address, and it lists iOS 26.0 / iPadOS 26.0 as minimum; versions 0.1.0 (Nov 25) through 1.0.2 [2].
+- Hashimoto's post says Superlogical will build on libghostty "exactly as it was designed to be used", consuming the MIT-licensed components, and that the first product is a terminal multiplexer [3].
+
+This maps directly onto the master prompt's bullets: execution host owns sessions, clients attach, work continues on disconnect, multiple devices.
+
+Not verified:
+
+- Rex's software license. No license statement was found on superlogical.com [1], [4].
+  Third-party directories describe it as proprietary and free with self-hosting; these are secondary sources and are not relied on here.
+- The protocol specification and its license (secondary sources mention "OSC 7501, Program Status Protocol"; no primary document was found).
+
+Other candidates considered: the search for "Rex" with persistent sessions and multi-device attach surfaced no other project matching the description; unrelated projects named "rex" (a Ruby gem, a SourceForge "REX: Remote EXecution" project) do not match.
+
+Implication: Rex is a design reference, not a dependency.
+Any reuse must go through libghostty-vt (MIT) or the published protocols once their license is confirmed.
+
+Sources:
+
+1. https://superlogical.com/rex (checked 2026-12-15)
+2. https://apps.apple.com/us/app/rex-by-superlogical/id6813649254 (checked 2026-12-15)
+3. https://mitchellh.com/writing/superlogical (checked 2026-12-15)
+4. https://superlogical.com/ (checked 2026-12-15)
+
+## Arrow version compatibility
+
+Latest release of each crate and the arrow-rs major it depends on:
+
+| Crate (latest release) | Arrow requirement | Arrow major(s) accepted | Source |
+| --- | --- | --- | --- |
+| `arrow` 60.2.0 | n/a | 60 | [1] |
+| `duckdb` 1.20001.0 | `arrow ^60` | 60 | [2] |
+| `adbc_core` 0.25.0 | `arrow-array`, `arrow-schema` `>=58, <61` | 58, 59, 60 | [3] |
+| `adbc_driver_manager` 0.25.0 | `>=58, <61` | 58, 59, 60 | [3] |
+| `adbc_ffi` 0.25.0 | `>=58, <61` | 58, 59, 60 | [3] |
+| `datafusion` 56.0.0 | `arrow ^60.1.0` | 60 (>= 60.1) | [4] |
+| `datafusion-table-providers` 0.16.0 | `arrow ^60.1`; also `duckdb >=1.20000.1, <1.20100.0`, `adbc_core ^0.25` | 60 | [5] |
+| `datafusion-table-providers-postgres` 0.16.0 | `arrow ^60.1` | 60 | [5] |
+| `adbc_datafusion` 0.23.0 | `^58.1.0` | 58 | [3] |
+| `adbc_snowflake` 0.23.0 | `>=53.1.0, <59` | 53 to 58 | [3] |
+| `adbc_clickhouse` 0.1.2 | `^58.3` / `^58.4.1` | 58 | [5] |
+| `pgpq` 0.12.0 | `arrow-array ^59` | 59 | [5] |
+| `connectorx` 0.4.6 | `arrow ^56` (optional) | 56 | [5] |
+| `rusqlite`, `tokio-postgres`, `sqlx` | none | n/a | [5] |
+
+Do duckdb, ADBC and DataFusion agree today?
+Yes.
+`duckdb` 1.20001.0 (`^60`), `adbc_core`/`adbc_driver_manager`/`adbc_ffi` 0.25.0 (`>=58, <61`) and `datafusion` 56.0.0 (`^60.1.0`) can all resolve to a single `arrow` 60.2.0.
+`datafusion-table-providers` 0.16.0 is an existing published crate that depends on all three at once on arrow 60, which is evidence the combination resolves [5].
+
+Has it always been that way?
+No, and the history shows the agreement is temporary:
+
+- duckdb 1.10505.0 and 1.10506.0 (up to 2026-09-30) required `arrow ^58`, then 1.20000.0 (2026-10-22) jumped to `^60`, skipping 59 entirely [2].
+- DataFusion 55.0.0 to 55.3.0 (2026-08-18 to 2026-11-17) required `arrow ^59.2.0` [4].
+- So from 2026-08-18 to 2026-10-22, the latest duckdb (arrow 58) and the latest DataFusion (arrow 59) could not share RecordBatch types.
+- `adbc_core` 0.24.0 accepted `>=58, <60`, and 0.25.0 widened to `<61` [3]; the wide range makes ADBC the least likely of the three to block an upgrade.
+
+What it means for pinning in one Cargo workspace:
+
+- Cargo unifies semver-compatible requirements, so declaring `arrow-*` 60 once in `[workspace.dependencies]` gives one arrow copy today.
+- When requirements land on different majors (as in Aug to Oct 2026), Cargo builds both majors side by side.
+  The build succeeds, but `arrow_array::RecordBatch` from arrow 58 and from arrow 60 are distinct Rust types and will not typecheck against each other.
+- Crossing majors then requires a conversion at the boundary:
+  - Arrow C Data / C Stream Interface: export with one major's `ffi` / `ffi_stream`, import with the other's.
+    The C ABI is frozen by the Arrow spec [6], and the transfer is zero-copy.
+    It is `unsafe` code, and arrow 60 made FFI struct fields private and `FFI_ArrowSchema::with_metadata` unsafe [7].
+  - Arrow IPC: serialize with one major's `arrow-ipc`, read with the other's.
+    Safe code, but it copies data.
+- Practical rule: the workspace arrow major is set by the slowest of `duckdb` and `datafusion` that the workspace actually links.
+  An upgrade of either may have to wait for the other.
+
+Sources:
+
+1. https://crates.io/api/v1/crates/arrow (checked 2026-12-15)
+2. https://crates.io/api/v1/crates/duckdb/{1.10505.0,1.10506.0,1.20000.0,1.20000.1,1.20001.0}/dependencies (checked 2026-12-15)
+3. https://crates.io/api/v1/crates/{adbc_core,adbc_driver_manager,adbc_ffi}/0.25.0/dependencies, https://crates.io/api/v1/crates/adbc_core/0.24.0/dependencies, https://crates.io/api/v1/crates/{adbc_datafusion,adbc_snowflake}/0.23.0/dependencies (checked 2026-12-15)
+4. https://crates.io/api/v1/crates/datafusion/{55.0.0,55.3.0,56.0.0}/dependencies (checked 2026-12-15)
+5. https://crates.io/api/v1/crates/{datafusion-table-providers,datafusion-table-providers-postgres}/0.16.0/dependencies, https://crates.io/api/v1/crates/adbc_clickhouse/0.1.2/dependencies, https://crates.io/api/v1/crates/pgpq/0.12.0/dependencies, https://crates.io/api/v1/crates/connectorx/0.4.6/dependencies, https://crates.io/api/v1/crates/rusqlite/0.44.0/dependencies (checked 2026-12-15)
+6. https://arrow.apache.org/docs/format/CDataInterface.html (checked 2026-12-15)
+7. https://api.github.com/repos/apache/arrow-rs/releases (60.0.0 notes; checked 2026-12-15)
+
+## Implications for Phase 1 and 2
+
+These are recommendations for the ADRs, each tied to the evidence above.
+
+1. **SQLite crate: `rusqlite` with `bundled`.**
+   It has an explicit `SQLITE_OPEN_READ_ONLY` flag, `Statement::readonly()` as a second guard, and a cross-thread `InterruptHandle` for cancellation (section 4).
+   `bundled` pins SQLite 3.55.0 instead of depending on the host's version (section 4).
+   Do not add `sqlx` with SQLite to the same workspace: `sqlx-sqlite` 0.9.1 and `rusqlite` 0.44.0 require incompatible `libsqlite3-sys` versions and only one can link (section 4).
+   Open with `SQLITE_OPEN_READ_ONLY | SQLITE_OPEN_URI | SQLITE_OPEN_NO_MUTEX`, since the default flags include `READ_WRITE | CREATE` (section 4).
+
+2. **`noetaxis-core` should depend on `arrow-array` and `arrow-schema`, not on `arrow`.**
+   The connector trait, capability report and bounded RecordBatch stream need `RecordBatch`, `SchemaRef` and `RecordBatchReader`, all in `arrow-array`/`arrow-schema` (section 1).
+   The `arrow` facade adds compute crates (`arrow-cast`, `arrow-arith`, `arrow-string`, ...) the core does not need (section 1).
+   Declare the arrow major once in `[workspace.dependencies]` so every crate moves together.
+   Add `arrow-ipc` only where IPC is actually produced (daemon protocol, artifacts), and enable the `ffi` feature of `arrow-array` only where a C boundary exists.
+   This does not prevent DuckDB in Phase 2 from pulling the full `arrow` crate into the graph (`duckdb` depends on `arrow ^60` with `ffi` and `prettyprint`) (section 2); the point is to keep the core's public API narrow, not to avoid the compile.
+
+3. **Arrow major: start on 60.**
+   It is the only major that the latest `duckdb`, `adbc_*` 0.25 and `datafusion` 56 all accept (Arrow version compatibility).
+   Expect an arrow major roughly every quarter and treat each upgrade as an API change, since 60.0.0 changed schema metadata and FFI types (section 1).
+   Keep connector code from exposing arrow types that are not re-exported through `noetaxis-core`, so an upgrade touches one place.
+
+4. **ADBC: later, not in Phase 1.**
+   The drivers that matter (PostgreSQL, SQLite) are C/C++ shared libraries with no crates.io packaging; prebuilt binaries cover macOS arm64 and Linux but not macOS x86_64 or iOS; and distribution goes through a third-party registry (section 3).
+   That is a packaging and signing burden that does not pay off for a single SQLite connector.
+   Keep the door open: shape the connector trait so an ADBC-backed connector can implement it (Arrow C Stream in, `RecordBatch` stream out), and revisit when a warehouse connector (Snowflake, BigQuery, Databricks) is needed, where ADBC is the only maintained Arrow-native route found (section 3).
+
+5. **PostgreSQL in Phase 2: `tokio-postgres`.**
+   It has an explicit `CancelToken`, binary result format on the extended-query path, streaming `RowStream`, and binary `COPY` support (section 5).
+   sqlx's server-side cancellation is not verified, and its MSRV is 1.94.0 (section 5).
+   There is no maintained, standalone, arrow-60 Postgres-to-Arrow reader crate: `connectorx` is on arrow 56, `pgpq` writes rather than reads, and `datafusion-table-providers-postgres` requires DataFusion (section 5).
+   Plan to write the row-to-RecordBatch conversion in the connector, or accept the ADBC C++ driver and its packaging cost.
+
+6. **DuckDB in Phase 2: `duckdb` with a tilde pin, decide `bundled` per artifact.**
+   Use `~1.20001` so a patch release cannot silently change the embedded DuckDB (section 2).
+   Use `stream_arrow` for bounded streaming; it now returns per-batch `Result` rather than panicking (section 2).
+   Give each worker its own connection via `try_clone()` because `Connection` is `!Sync`, and wire `interrupt_handle()` into the same cancellation path as SQLite (section 2).
+   The default build downloads a prebuilt shared library at build time; `bundled` compiles DuckDB from source (section 2).
+   Measure `bundled` build time before choosing it for CI; it was not measured here.
+
+7. **DataFusion: not in Phase 1 or 2.**
+   Its MSRV (1.95.0) is above the local toolchain (1.94.1), it ties the workspace to its arrow major, and it ships a new major every two to three months (section 8).
+
+8. **MCP: `rmcp` when the Rust MCP server is built.**
+   It is the Tier 1 official SDK, supports stdio and Streamable HTTP, and targets the 2026-07-28 spec (section 7).
+   Pin a minor version; releases are roughly weekly (section 7).
+
+9. **Terminal integration: libghostty-vt only.**
+   It is the only Ghostty surface with a stated stable C ABI, and it is tested on macOS and iOS (section 10).
+   Do not build on `ghostty.h`; its own header says it is for the macOS app only (section 10).
+   Rex is a reference for the daemon and session model, not a dependency, and its license is not verified (section 11).

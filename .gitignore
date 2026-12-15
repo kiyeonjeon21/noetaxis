@@ -34,3 +34,6 @@ docs/SHOW-HN.md
 
 # typescript
 *.tsbuildinfo
+
+# rust build output
+/target

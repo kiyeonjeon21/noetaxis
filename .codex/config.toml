@@ -4,4 +4,4 @@
 type = "command"
 command = 'node "$(git rev-parse --show-toplevel)/scripts/check-version.mjs"'
 timeout = 10
-statusMessage = "Checking QueryPad version metadata"
+statusMessage = "Checking version metadata"

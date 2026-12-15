@@ -1,0 +1,207 @@
+# Noetaxis architecture overview
+
+## Status
+
+The Phase 1 Rust foundation exists under `crates/`: the two crates `noetaxis-core` and `noetaxis-cli`, the core types, the connector and Arrow stream interfaces, one read-only SQLite connector and the `noetaxis` CLI with `schema` and `query`.
+Where this document describes those, it uses the present tense.
+Every other Rust component, crate, binary and interface in it is planned, and is described in the future tense.
+The full-featured implementation is still the TypeScript one under `src/`, named QueryPad.
+It is the reference implementation and migration oracle for the Rust core, as [AGENTS.md](../../AGENTS.md) states.
+Its observable behavior, its artifact formats (including `.datactx/`), its eval inputs and its `querypad` runtime identifiers are frozen, so parity can be measured against it.
+What it does today is recorded in [docs/migration/audit.md](../migration/audit.md) and [docs/migration/datactx-format.md](../migration/datactx-format.md).
+
+The phases table in [ROADMAP.md](../../ROADMAP.md) lists Phase 0 as delivered, Phase 1 as delivered (its Rust CI job passes on GitHub) and every later phase as Planned.
+This document does not change any of those statuses.
+
+The architecture follows [docs/master-prompt.md](../master-prompt.md) sections 4 (architectural principles), 5 (high-level system architecture) and 23 (repository architecture).
+
+## Layers
+
+The planned system has six layers.
+Arrows in the diagram point from a dependent to what it depends on.
+The diagram shows the target shape after Phase 7, not the Phase 1 workspace.
+
+```
+  +--------------+   +--------------+   +---------------+
+  | macOS client |   |  iOS client  |   | iPadOS client |    clients        Phases 6, 7
+  +--------------+   +--------------+   +---------------+
+          |                  |                  |
+          +------------------+------------------+
+                             |
+                             v
+               +----------------------------+
+               | Noetaxis session protocol  |                protocol       Phase 4
+               +----------------------------+
+                             ^
+                             |
+               +----------------------------+
+               |    noetaxisd (daemon)      |                daemon         Phase 4
+               +----------------------------+
+                             |
+                             v
+               +----------------------------+
+               |      execution router      |                router         Phase 2
+               +----------------------------+
+                             |
+          +------------------+------------------+
+          v                  v                  v
+     +---------+      +------------+      +--------------+
+     | SQLite  |      | PostgreSQL |      | DuckDB and   |   connectors     Phases 1, 2
+     |         |      |            |      | local files  |
+     +---------+      +------------+      +--------------+
+          |                  |                  |
+          +------------------+------------------+
+                             |
+                             v
+               +----------------------------+
+               |        libnoetaxis         |                core           Phases 1, 3
+               |  types, connector and      |
+               |  Arrow interfaces, data    |
+               |  intelligence              |
+               +----------------------------+
+
+  Surfaces beside the stack:
+    noetaxis CLI  (Phase 1)  embeds libnoetaxis and the connectors it enables
+    MCP server    (Phase 5)  consumes the same layers; nothing depends on a surface
+```
+
+The daemon also depends on libnoetaxis directly, and the router depends on libnoetaxis as well as on the connectors; those edges are omitted from the diagram for readability and listed in [Dependency direction](#dependency-direction).
+
+### libnoetaxis (the embeddable Rust core)
+
+Responsibility: libnoetaxis will be the embeddable Rust library that every other layer builds on.
+It will own the core types (source-qualified identifiers that preserve original case, metadata types, structured errors, configuration with credential redaction), the connector interface with explicit capability reporting, and the bounded Arrow `RecordBatch` stream result interface.
+From Phase 3 it will also own the data intelligence migrated from the TypeScript implementation: profiling, relationship discovery, the Data Context Graph and `.datactx` migration.
+It will be usable embedded in another application without the daemon, as master-prompt.md section 5 requires.
+
+Must not own: any concrete database driver, any LLM provider binding, any daemon, session or network concern, any UI or terminal emulator, and any platform-specific application code.
+Engine and model access will reach it through interfaces that a caller supplies.
+The TypeScript core already works this way: its discovery algorithms are pure or take an injected `QueryRunner`, and its agent loop takes an injected `complete` function ([docs/migration/audit.md](../migration/audit.md) section 8).
+
+Phase: core types plus the connector and Arrow interfaces are Phase 1 and are delivered; the data intelligence migration into the core is Phase 3.
+Layers are not crates.
+In Phase 1 the libnoetaxis layer is the default-feature build of `crates/noetaxis-core`.
+The Phase 1 SQLite connector lives in the same crate as a separate module behind the off-by-default `sqlite` feature ([ADR 0002](../decisions/0002-initial-crate-boundaries.md)), so the layer rules hold at module level and a default-feature build links no database engine; the `rust` CI job builds and tests the core with `--no-default-features` to check that.
+The core depends on `arrow-array` and `arrow-schema` rather than the `arrow` facade, with the arrow major (60) declared once in `[workspace.dependencies]` ([technology-evaluation.md](technology-evaluation.md), "Implications for Phase 1 and 2", items 2 and 3), and re-exports them as `noetaxis_core::arrow` for the other crate.
+
+### Execution router
+
+Responsibility: the execution router will decide where a query or operation runs.
+A query against one source will run natively inside that source, in its own SQL dialect.
+Local data and cross-source work will run in DuckDB.
+The router will choose from the capabilities each connector reports, and will enforce bounded results, cancellation and resource controls on the way.
+
+Must not own: any driver-specific code path, any persistence of workspaces or sessions, any protocol or transport, and any semantic knowledge about the data.
+It must not make DuckDB a mandatory gateway for every source (master-prompt.md section 9.2).
+
+Phase: Phase 2.
+
+### Connectors
+
+Responsibility: each connector will implement the connector interface defined in libnoetaxis for one kind of source.
+It will open the source, discover metadata, run queries, stream results as Arrow `RecordBatch`es, support cancellation and report which capabilities it actually has.
+Unsupported capabilities will be reported as unsupported, not simulated.
+
+Must not own: routing decisions, cross-source planning, workspace or session state, or any knowledge of the daemon, the protocol or a client.
+Connectors will not depend on each other.
+
+Phase: Phase 1 delivers one connector, SQLite, read-only.
+It is built on `rusqlite` with `bundled` and opens every database read-only ([technology-evaluation.md](technology-evaluation.md), "Implications for Phase 1 and 2", item 1).
+It discovers the schema, runs one read-only statement per query as a lazily stepped Arrow `RecordBatch` stream bounded by `max_batch_rows`, refuses writes before a statement is stepped, cancels through SQLite's interrupt, and reports exactly those capabilities; the rules are in the module documentation of `crates/noetaxis-core/src/sqlite.rs` and in the correction at the end of [ADR 0004](../decisions/0004-connector-strategy-adbc-deferred.md).
+Phase 2 adds PostgreSQL, DuckDB and local files.
+ADBC is deferred, and the connector interface will be shaped so an ADBC-backed connector can implement it later ([ADR 0004](../decisions/0004-connector-strategy-adbc-deferred.md)).
+
+### Daemon (noetaxisd)
+
+Responsibility: `noetaxisd` will be the persistent execution host.
+It will own workspace and session lifecycle, active executions, database connections, event persistence, artifact storage, device authentication and client communication (master-prompt.md section 13).
+It will keep work running when a client disconnects, and will state which state is durable, which operations can resume and which must restart ([ADR 0006](../decisions/0006-workspace-session-block-identity.md)).
+Workspace and session metadata will be persisted in SQLite in WAL mode ([ADR 0005](../decisions/0005-sqlite-wal-persistence.md)).
+
+Must not own: data intelligence, connector code or routing logic, which it consumes from the layers below.
+It must not require a GUI on the execution host, and it must not become a prerequisite for embedding libnoetaxis.
+
+Phase: Phase 4.
+
+### Protocol
+
+Responsibility: the Noetaxis session protocol will be the versioned contract between clients and the daemon.
+It will carry workspace and session discovery, attach and detach, snapshots plus event replay with sequence numbers, query execution and cancellation, and artifact retrieval (master-prompt.md section 14).
+Tabular data will travel separately from control messages.
+
+Must not own: workspace business logic, which stays in the daemon, and any secret or large result set inside an event payload.
+It must not depend on the daemon's internals, so a client library can be built from the protocol alone.
+
+Phase: Phase 4.
+
+### Clients
+
+Responsibility: the native clients will present workspaces, sessions, agent conversations, queries, tables, charts and approvals to a person.
+A client will attach to a session the daemon owns, and a second client will be able to reattach to the same session.
+
+Must not own: execution state, database connections, credentials for data sources, or any engine code.
+A client will reach the engine only through the protocol and the daemon.
+
+Phase: Phase 6 for the native macOS client, Phase 7 for the iOS and iPadOS clients.
+Because clients reach the engine through the daemon, running libnoetaxis on iOS is not a client requirement.
+Whether its planned dependencies build for iOS is not verified: the evaluation marks iOS as not verified for arrow-rs and for `bundled` rusqlite ([technology-evaluation.md](technology-evaluation.md), sections 1 and 4).
+
+### Surfaces
+
+The `noetaxis` CLI and the MCP server are surfaces, not layers.
+They consume libnoetaxis and the layers built on it, and no layer depends on them.
+The `noetaxis` CLI is a Phase 1 surface: `noetaxis schema` discovers a SQLite schema and `noetaxis query` runs a read-only query end to end, refusing writes ([ROADMAP.md](../../ROADMAP.md), Phase 1 deliverables).
+It reaches the connector only through the `Connector` and `Connection` traits.
+The MCP server is a Phase 5 surface.
+The initial vertical slice routes an agent's MCP queries through the daemon (master-prompt.md section 28); the exact shape of the Rust MCP server is decided in Phase 5.
+
+## Dependency direction
+
+Allowed edges, from a dependent to what it may depend on:
+
+| Layer | May depend on |
+|---|---|
+| libnoetaxis | No other Noetaxis layer; only narrow general-purpose crates such as `arrow-array` and `arrow-schema` |
+| Connectors | libnoetaxis (types, connector interface, Arrow interfaces) and the one driver library each connector wraps |
+| Execution router | libnoetaxis, and connectors through the connector interface and the capabilities they report |
+| Daemon (`noetaxisd`) | libnoetaxis, the execution router, connectors, the protocol |
+| Protocol | The public types of libnoetaxis it serializes (identifiers, Arrow schemas), nothing else |
+| Clients | The protocol only |
+| Surfaces (CLI, MCP server) | libnoetaxis, the execution router and connectors when embedded; the protocol when talking to the daemon |
+
+Forbidden edges:
+
+- libnoetaxis must not depend on the daemon, the protocol, any client, any UI framework or terminal emulator, a specific database engine or driver, a specific LLM provider, or a specific cloud provider (master-prompt.md section 4.1).
+- libnoetaxis must not depend on the execution router or on any connector; they depend on its interfaces, not the reverse.
+- libnoetaxis must stay embeddable without the daemon: nothing in it may assume a running `noetaxisd`.
+- Connectors must not depend on the execution router, the daemon, the protocol, a client, or another connector.
+- The execution router must not depend on the daemon, the protocol or a client.
+- The protocol must not depend on the daemon's internals or on any client.
+- Clients must not depend on libnoetaxis, except through the types the protocol re-exports, nor on the execution router, connectors or the daemon's internals; they reach the engine only through the protocol and the daemon.
+- No layer may depend on a surface: the CLI and the MCP server consume the core and are never depended on by it.
+- No Rust layer may call the TypeScript implementation at run time; it is measured against, not linked ([ROADMAP.md](../../ROADMAP.md), "Direction change").
+
+## Phase 1 crates
+
+The Phase 1 Cargo workspace contains exactly two crates, beside the TypeScript implementation:
+
+- `crates/noetaxis-core`
+- `crates/noetaxis-cli`
+
+There are no placeholder crates.
+The long-term crate layout in master-prompt.md section 23 is a target, not a list to create up front; a crate is split out only when isolation, compilation, reuse, ownership or dependency management justifies it.
+The crate boundaries are recorded in [ADR 0002](../decisions/0002-initial-crate-boundaries.md).
+
+## Decisions
+
+The accepted decisions are indexed in [docs/decisions/README.md](../decisions/README.md).
+
+Future decisions, not made here:
+
+- The PostgreSQL driver for Phase 2.
+- How DuckDB is pinned and whether it is built from source.
+- The MCP SDK for the Rust MCP server.
+- Terminal integration for PTY sessions and the native clients.
+- Whether DataFusion is ever adopted as an execution backend.
+
+[technology-evaluation.md](technology-evaluation.md), "Implications for Phase 1 and 2", records the evidence each of these will start from.
