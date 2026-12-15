@@ -1030,6 +1030,8 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "noetaxis-core",
+ "tokio",
+ "tokio-postgres",
 ]
 
 [[package]]

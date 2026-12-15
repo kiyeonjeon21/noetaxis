@@ -86,8 +86,8 @@ pub fn server() -> Option<&'static Server> {
         NOTICE.call_once(|| {
             let notice = format!(
                 "notice: {URL_VARIABLE} is not set, so the PostgreSQL tests of this binary are \
-                 skipped; run them with `bash scripts/postgres-fixture.sh run cargo test -p \
-                 noetaxis-core --no-default-features --features postgres`\n"
+                 skipped; run them with the fixture server, such as `bash \
+                 scripts/postgres-fixture.sh run cargo test --workspace`\n"
             );
             std::io::stderr().write_all(notice.as_bytes()).unwrap();
         });

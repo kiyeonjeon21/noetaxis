@@ -13,4 +13,10 @@ path = "src/main.rs"
 
 [dependencies]
 clap.workspace = true
-noetaxis-core = { path = "../noetaxis-core", features = ["sqlite", "duckdb"] }
+noetaxis-core = { path = "../noetaxis-core", features = ["sqlite", "duckdb", "postgres"] }
+
+# The PostgreSQL tests load the fixture with the shared support module of the
+# core tests, which drives a raw driver client.
+[dev-dependencies]
+tokio.workspace = true
+tokio-postgres.workspace = true

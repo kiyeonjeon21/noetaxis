@@ -171,6 +171,25 @@ fn query_help_shows_the_route_flag() {
 }
 
 #[test]
+fn route_on_a_postgres_url_names_native_postgres_without_connecting() {
+    // Nothing listens on port 1, so the route is printed without a connection.
+    for url in [POSTGRES, "postgresql://user:s3cret@127.0.0.1:1/db"] {
+        let output = timed(&["query", "--route", url, "SELECT 1"]);
+        let stdout = text(&output.stdout);
+        assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+        assert!(output.stderr.is_empty(), "{}", text(&output.stderr));
+        let scheme = url.split_once("://").unwrap().0;
+        let lines: Vec<&str> = stdout.lines().collect();
+        assert_eq!(lines.len(), 3, "{stdout}");
+        assert_eq!(lines[0], "engine: native PostgreSQL");
+        assert_eq!(lines[1], format!("source: {scheme}://127.0.0.1:1/db"));
+        let reason = lines[2].strip_prefix("reason: ").unwrap();
+        assert!(!reason.trim().is_empty(), "{stdout}");
+        assert!(!stdout.contains("s3cret"), "{stdout}");
+    }
+}
+
+#[test]
 fn a_postgres_url_with_a_local_file_is_refused_without_leaking_the_password() {
     for url in POSTGRES_WITH_PASSWORD {
         for args in [
