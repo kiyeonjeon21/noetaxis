@@ -322,6 +322,29 @@ Arrow-native PostgreSQL options:
 | `pgpq` | 0.12.0 (2026-08-15), MIT | `arrow-array ^59` | Encodes Arrow into Postgres binary COPY ("Stream Apache Arrow RecordBatches into Postgres"); write direction only, not a reader [9], [11] |
 | `datafusion-table-providers-postgres` | 0.16.0 (2026-12-08), Apache-2.0 | `arrow ^60.1` | Built on `tokio-postgres ^0.7` and `datafusion ^56.0`; a DataFusion `TableProvider`, so it brings DataFusion along [9], [12] |
 
+### Verified in this repository (2026-12-15)
+
+These facts were checked against the crates the core's `postgres` feature builds, as locked in `Cargo.lock` (`tokio-postgres` 0.7.19, `tokio` 1.54.2, `tokio-postgres-rustls` 0.14.0, `rustls` 0.23.49, `webpki-roots` 1.0.12, `aws-lc-rs` 1.20.0, `aws-lc-sys` 0.48.0), and against two crates fetched only for comparison (`postgres` 0.19.15, `postgres-native-tls` 0.5.2), with the evidence named on each line.
+Crate source paths are relative to `~/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/`.
+Test names are tests of `noetaxis-core`, run with `bash scripts/postgres-fixture.sh run cargo test -p noetaxis-core --no-default-features --features postgres`.
+[ADR 0009](../decisions/0009-postgresql-connector.md) records the decisions these facts support.
+
+- The published MSRVs are 1.85 for `tokio-postgres` 0.7.19, `postgres` 0.19.15 and `tokio` 1.54.2, and 1.71 for `rustls` 0.23.49 and `webpki-roots` 1.0.12 (the `rust-version` field of each `Cargo.toml`).
+- The synchronous `postgres` wrapper builds a current-thread runtime and calls `block_on` on the calling thread when it connects (`postgres-0.19.15/src/config.rs`, lines 460 to 465), and on every later call (`postgres-0.19.15/src/connection.rs`, `Connection::block_on`, lines 51 to 66); tokio panics with "Cannot start a runtime from within a runtime" when `block_on` runs on a thread that drives a runtime (`tokio-1.54.2/src/runtime/context/runtime.rs`, line 69).
+- `tokio_postgres::Config` defaults to `SslMode::Prefer` (`tokio-postgres-0.7.19/src/config.rs`, line 256), its `SslMode` has only `Disable`, `Prefer` and `Require` (lines 46 to 53), and `Prefer` continues in plain text when the server declines TLS, while `Require` fails (`tokio-postgres-0.7.19/src/connect_tls.rs`, lines 22 to 47).
+  Certificate and host-name verification are left to the TLS connector.
+- `tokio-postgres-rustls` 0.14.0 hands the URL's host name to rustls as the `ServerName` to verify (`tokio-postgres-rustls-0.14.0/src/lib.rs`, line 70), and selects the crypto provider only through its `aws-lc-rs` or `ring` feature (`tokio-postgres-rustls-0.14.0/Cargo.toml`, `[features]`).
+- rustls 0.23.49 marks `rustls::crypto::ring::default_provider` `#[deprecated(since = "0.23.48", note = "no support for post-quantum algorithms")]` (`rustls-0.23.49/src/crypto/ring/mod.rs`, line 32).
+- `aws-lc-sys` 0.48.0 builds with the `cc` crate unless a FIPS build, a no-assembly build, a sanitizer, required bindgen or `AWS_LC_SYS_CMAKE_BUILDER` selects CMake (`aws-lc-sys-0.48.0/builder/main.rs`, lines 865 to 898), and ships `cc` build descriptions for Linux x86_64 and Apple targets (`aws-lc-sys-0.48.0/builder/cc_builder/`).
+  The local build took the `cc` path (its `out` directory holds the `cc` crate's object files and no `CMakeCache.txt`); the machine also has CMake, so this does not prove CMake is unnecessary.
+- `postgres-native-tls` 0.5.2 depends on `native-tls` 0.2, which uses OpenSSL on every target that is neither Windows nor Apple, Security.framework on Apple targets and SChannel on Windows (`native-tls-0.2.18/Cargo.toml`, its `target.'cfg(...)'.dependencies` tables).
+- `TransactionBuilder::read_only(true)` starts the transaction with `START TRANSACTION READ ONLY` (`tokio-postgres-0.7.19/src/transaction_builder.rs`, `start`, lines 65 to 93), and `Transaction::bind` and `Transaction::query_portal` fetch a prepared statement's rows at most `max_rows` at a time (`tokio-postgres-0.7.19/src/transaction.rs`, lines 214 and 246); `max_batch_rows_bounds_every_batch` passes through them.
+- The driver's connection task logs every server notice through the `log` facade at `info` level (`tokio-postgres-0.7.19/src/connection.rs`, line 351), and its `Config` redacts the password in its own `Debug` output (`tokio-postgres-0.7.19/src/config.rs`, lines 765 to 777).
+  `a_password_in_the_url_never_appears` and the other tests in `tests/postgres_redaction.rs` capture those log records.
+- PostgreSQL 18.7 (the `postgres:18.7` image; `SHOW server_version` prints `18.7 (Debian 18.7-1.pgdg13+5)`) refuses a write inside a read-only transaction with SQLSTATE 25006, also through a function or `nextval` (`the_read_only_transaction_refuses_a_write_the_client_check_accepts`), and its rollback undoes `set_config(..., false)` (`a_session_setting_changed_by_a_function_does_not_outlive_the_query`).
+- A session-level advisory lock taken inside a read-only transaction survives its rollback: on the fixture server, `START TRANSACTION READ ONLY; SELECT pg_advisory_lock(424242); ROLLBACK;` left one advisory lock of the session in `pg_locks`.
+- `ssl` can be switched on in a running `postgres:18.7` container with `ALTER SYSTEM SET ssl = on` and `pg_reload_conf()`, after installing a certificate and key in the data directory (`scripts/postgres-fixture.sh enable-tls`), which `verify_full_connects_encrypted_with_the_test_authority` then uses.
+
 Sources:
 
 1. https://crates.io/api/v1/crates/tokio-postgres (checked 2026-12-15)
@@ -605,6 +628,7 @@ These are recommendations for the ADRs, each tied to the evidence above.
    sqlx's server-side cancellation is not verified, and its MSRV is 1.94.0 (section 5).
    There is no maintained, standalone, arrow-60 Postgres-to-Arrow reader crate: `connectorx` is on arrow 56, `pgpq` writes rather than reads, and `datafusion-table-providers-postgres` requires DataFusion (section 5).
    Plan to write the row-to-RecordBatch conversion in the connector, or accept the ADBC C++ driver and its packaging cost.
+   The connector was built on `tokio-postgres` 0.7.19 with TLS from `tokio-postgres-rustls` and rustls on `aws-lc-rs`, writing the conversion itself for plain types first (section 5, [ADR 0009](../decisions/0009-postgresql-connector.md)).
 
 6. **DuckDB in Phase 2: `duckdb` with a tilde pin, decide `bundled` per artifact.**
    Use `~1.20001` so a patch release cannot silently change the embedded DuckDB (section 2).

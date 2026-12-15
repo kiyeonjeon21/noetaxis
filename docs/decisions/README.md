@@ -13,3 +13,4 @@ Upstream facts in these records come from [technology-evaluation.md](../architec
 | [0006](0006-workspace-session-block-identity.md) | Workspace, session and block identity, and the durability boundary | Accepted (2026-12-15) |
 | [0007](0007-embedded-duckdb.md) | Embedded DuckDB for local files | Accepted (2026-12-15) |
 | [0008](0008-execution-routing.md) | Execution routing | Accepted (2026-12-15) |
+| [0009](0009-postgresql-connector.md) | Native PostgreSQL connector | Accepted (2026-12-15) |

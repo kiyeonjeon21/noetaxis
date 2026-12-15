@@ -63,12 +63,41 @@ jobs:
     # locally before the CLI enabled DuckDB and scaled to a 4-vCPU runner, a cold job
     # was estimated at 8 to 16 minutes, so 15 left no margin; the job has not been
     # measured again since. See "Build time" in docs/decisions/0007-embedded-duckdb.md.
-    # No cache is added.
+    # The two postgres-only steps at the end compile aws-lc-sys (the rustls crypto
+    # provider) from C once per profile and run against the service container below.
+    # On a cold target directory on a 10-core Apple M5 their builds took 13.5 s and
+    # 13.1 s (docs/decisions/0009-postgresql-connector.md, "Build time"); even several
+    # times that on a 4-vCPU runner fits the margin the DuckDB estimate left, so the
+    # 30 minutes are kept, and no cache is added, as before.
     timeout-minutes: 30
+
+    # The PostgreSQL server of the postgres feature tests: the same pinned image as
+    # scripts/postgres-fixture.sh, with the same password and database. The health
+    # check connects over TCP, which only the final server of the image accepts, not
+    # the temporary one its first start runs for initialization.
+    services:
+      postgres:
+        image: postgres:18.7
+        env:
+          POSTGRES_PASSWORD: noetaxis-fixture-password
+          POSTGRES_DB: noetaxis_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -p 5432 -U postgres"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 60
 
     steps:
       - name: Checkout
         uses: actions/checkout@v6
+
+      # Generates a test certificate authority and server certificate inside the
+      # service container, switches ssl on, and copies the authority to
+      # target/postgres-fixture/ca.crt, exactly as the local fixture command does.
+      - name: Enable TLS on the PostgreSQL service
+        run: bash scripts/postgres-fixture.sh enable-tls "${{ job.services.postgres.id }}"
 
       # The workspace needs rust-version 1.89 and edition 2024; the current stable
       # toolchain satisfies both, with rustfmt and clippy for the checks below.
@@ -109,3 +138,15 @@ jobs:
 
       - name: Test core with only the duckdb feature
         run: cargo test -p noetaxis-core --no-default-features --features duckdb
+
+      # The postgres feature on its own. CI is set on the runner, so a test without
+      # NOETAXIS_TEST_POSTGRES_URL fails instead of skipping. The server certificate
+      # names localhost, so the URL uses that host name for sslmode=verify-full.
+      - name: Lint core with only the postgres feature
+        run: cargo clippy -p noetaxis-core --no-default-features --features postgres --all-targets -- -D warnings
+
+      - name: Test core with only the postgres feature
+        env:
+          NOETAXIS_TEST_POSTGRES_URL: postgres://postgres:noetaxis-fixture-password@localhost:5432/noetaxis_test
+          NOETAXIS_TEST_POSTGRES_CA: ${{ github.workspace }}/target/postgres-fixture/ca.crt
+        run: cargo test -p noetaxis-core --no-default-features --features postgres
