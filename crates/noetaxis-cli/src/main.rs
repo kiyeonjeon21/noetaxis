@@ -12,6 +12,7 @@
     )
 )]
 
+mod limits;
 mod query;
 mod render;
 mod source;
@@ -21,6 +22,7 @@ use std::io::{self, Write};
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
+use limits::Limits;
 use noetaxis_core::duckdb::DuckDbConnector;
 use noetaxis_core::postgres::PostgresConnector;
 use noetaxis_core::sqlite::SqliteConnector;
@@ -128,6 +130,15 @@ enum Command {
     /// Rows are printed as they are read, batch by batch.
     /// If the reader closes the output early, as `| head` does, the query stops
     /// and the command exits successfully.
+    ///
+    /// The limits below bound the rows, the time and, on embedded DuckDB, the
+    /// memory and threads of the query.
+    /// A limit that is hit is never silent: the rows printed before it stay on
+    /// stdout, the limit is reported on stderr, and the command exits with its own
+    /// status, listed below.
+    /// The DuckDB limits are refused for a query that runs on SQLite or
+    /// PostgreSQL; with --route every limit is accepted and ignored.
+    #[command(after_long_help = EXIT_STATUS_HELP)]
     Query {
         /// Print the engine, the sources and the reason of the routing decision,
         /// without running the query.
@@ -140,8 +151,30 @@ enum Command {
         /// The SQL query to run.
         #[arg(value_name = "SQL", required = true)]
         sql: String,
+        #[command(flatten)]
+        limits: Limits,
     },
 }
+
+/// The exit statuses of `noetaxis query`, as its long help lists them.
+const EXIT_STATUS_HELP: &str = "\
+Exit status:
+  0  The query ran and printed every row of its result, or --route printed the
+     routing decision, or the reader closed the output early.
+  1  An error, such as a source that cannot be read, a refused statement or a
+     failed query; one error line is written to stderr.
+  2  A usage error, such as an unknown flag or an invalid flag value; nothing is
+     opened.
+  3  The row limit of --max-rows was reached: stdout holds the header and exactly
+     that many rows, and the result was cut off.
+  4  The statement timeout of --statement-timeout-ms was exceeded and the query
+     was stopped.";
+
+/// The exit status of a query cut off by its row limit.
+const EXIT_ROW_LIMIT: u8 = 3;
+
+/// The exit status of a query stopped by its statement timeout.
+const EXIT_TIMEOUT: u8 = 4;
 
 /// Why a command failed.
 #[derive(Debug)]
@@ -184,6 +217,19 @@ fn main() -> ExitCode {
         Err(Failure::Output(error)) if error.kind() == io::ErrorKind::BrokenPipe => {
             ExitCode::SUCCESS
         }
+        // The rows the limit allows are already on stdout; the notice says they
+        // are not the whole result.
+        Err(Failure::Core(error @ noetaxis_core::Error::RowLimit { .. })) => {
+            let _ = writeln!(
+                io::stderr().lock(),
+                "error: {error}\nhint: raise --max-rows or leave it out to print every row"
+            );
+            ExitCode::from(EXIT_ROW_LIMIT)
+        }
+        Err(Failure::Core(error @ noetaxis_core::Error::Timeout { .. })) => {
+            let _ = writeln!(io::stderr().lock(), "error: {error}");
+            ExitCode::from(EXIT_TIMEOUT)
+        }
         Err(failure) => {
             // Nothing is left to report to if stderr itself is gone.
             let _ = writeln!(io::stderr().lock(), "error: {failure}");
@@ -210,6 +256,7 @@ fn run(command: Command) -> Result<(), Failure> {
         }
         Command::Query {
             route,
+            limits,
             sources,
             sql,
         } => {
@@ -220,16 +267,40 @@ fn run(command: Command) -> Result<(), Failure> {
                 stdout.flush()?;
                 return Ok(());
             }
-            match decision.engine() {
-                Engine::Sqlite => {
-                    print_query(SqliteConnector::from_configs(configs)?, &sql, &mut stdout)
-                }
-                Engine::DuckDb => {
-                    print_query(DuckDbConnector::from_configs(configs)?, &sql, &mut stdout)
-                }
-                Engine::Postgres => {
-                    print_query(postgres_connector(&sources, &configs)?, &sql, &mut stdout)
-                }
+            let engine = decision.engine();
+            if let Some(flag) = limits.duckdb_flag()
+                && engine != Engine::DuckDb
+            {
+                return Err(noetaxis_core::Error::config(
+                    flag,
+                    format!(
+                        "applies only to sources that run on embedded DuckDB, \
+                         and this query runs on {engine}"
+                    ),
+                )
+                .into());
+            }
+            let options = limits.query_options();
+            match engine {
+                Engine::Sqlite => print_query(
+                    SqliteConnector::from_configs(configs)?,
+                    &sql,
+                    &options,
+                    &mut stdout,
+                ),
+                Engine::DuckDb => print_query(
+                    DuckDbConnector::from_configs(configs)?
+                        .with_limits(limits.duckdb_limits().unwrap_or_default()),
+                    &sql,
+                    &options,
+                    &mut stdout,
+                ),
+                Engine::Postgres => print_query(
+                    postgres_connector(&sources, &configs)?,
+                    &sql,
+                    &options,
+                    &mut stdout,
+                ),
             }
         }
     }
@@ -272,17 +343,37 @@ fn discover<C: Connector>(connector: C) -> noetaxis_core::Result<SourceMetadata>
     connector.connect()?.discover()
 }
 
-/// Runs `sql` through the connector interface alone and writes its result to
-/// `out`.
+/// Runs `sql` with `options` through the connector interface alone and writes
+/// its result to `out`.
 ///
 /// The header is written only once the query has started, so a refused or failing
 /// query writes nothing; then each batch is written as the stream yields it.
-fn print_query<C: Connector>(connector: C, sql: &str, out: &mut impl Write) -> Result<(), Failure> {
+/// When the stream ends with the row limit or the statement timeout, the rows
+/// already written are flushed before the error is returned, so they reach the
+/// reader ahead of the notice on stderr; a failed flush, such as a closed pipe,
+/// does not hide the limit.
+fn print_query<C: Connector>(
+    connector: C,
+    sql: &str,
+    options: &QueryOptions,
+    out: &mut impl Write,
+) -> Result<(), Failure> {
     let mut connection = connector.connect()?;
-    let stream = connection.execute(sql, &QueryOptions::default())?;
+    let stream = connection.execute(sql, options)?;
     out.write_all(query::header(&stream.schema()).as_bytes())?;
     for batch in stream {
-        out.write_all(query::rows(&batch?)?.as_bytes())?;
+        let batch = match batch {
+            Ok(batch) => batch,
+            Err(
+                error @ (noetaxis_core::Error::RowLimit { .. }
+                | noetaxis_core::Error::Timeout { .. }),
+            ) => {
+                let _ = out.flush();
+                return Err(error.into());
+            }
+            Err(error) => return Err(error.into()),
+        };
+        out.write_all(query::rows(&batch)?.as_bytes())?;
     }
     out.flush()?;
     Ok(())
@@ -334,10 +425,13 @@ mod tests {
         ]) {
             Command::Query {
                 route,
+                limits,
                 sources,
                 sql,
             } => {
                 assert!(!route);
+                assert_eq!(limits.query_options(), QueryOptions::default());
+                assert_eq!(limits.duckdb_limits(), None);
                 assert_eq!(sources, ["data/Customer ID.db"]);
                 assert_eq!(sql, "SELECT \"Customer ID\" FROM Customers");
             }
@@ -352,6 +446,7 @@ mod tests {
         match parse(&["noetaxis", "query", "a.csv", "b.csv", "SELECT 1"]) {
             Command::Query {
                 route,
+                limits: _,
                 sources,
                 sql,
             } => {
@@ -368,6 +463,7 @@ mod tests {
         match parse(&["noetaxis", "query", "--route", "a.csv", "b.csv", "SELECT 1"]) {
             Command::Query {
                 route,
+                limits: _,
                 sources,
                 sql,
             } => {
@@ -378,6 +474,53 @@ mod tests {
             other => panic!("parsed as another command: {other:?}"),
         }
         assert!(Cli::try_parse_from(["noetaxis", "query", "--route", "a.csv"]).is_err());
+    }
+
+    #[test]
+    fn query_takes_the_limit_flags_before_the_paths() {
+        match parse(&[
+            "noetaxis",
+            "query",
+            "--max-batch-rows",
+            "2",
+            "--max-rows",
+            "3",
+            "--statement-timeout-ms",
+            "200",
+            "--duckdb-memory-limit",
+            "512MiB",
+            "--duckdb-threads",
+            "2",
+            "a.csv",
+            "b.csv",
+            "SELECT 1",
+        ]) {
+            Command::Query {
+                route,
+                limits,
+                sources,
+                sql,
+            } => {
+                assert!(!route);
+                let options = limits.query_options();
+                assert_eq!(options.max_batch_rows.get(), 2);
+                assert_eq!(options.max_rows.map(std::num::NonZeroUsize::get), Some(3));
+                assert_eq!(
+                    options.statement_timeout,
+                    Some(std::time::Duration::from_millis(200))
+                );
+                let duckdb = limits.duckdb_limits().unwrap();
+                assert_eq!(duckdb.memory_limit_bytes.get(), 512 << 20);
+                assert_eq!(duckdb.threads.get(), 2);
+                assert_eq!(sources, ["a.csv", "b.csv"]);
+                assert_eq!(sql, "SELECT 1");
+            }
+            other => panic!("parsed as another command: {other:?}"),
+        }
+        let error =
+            Cli::try_parse_from(["noetaxis", "query", "--max-rows", "0", "a.csv", "SELECT 1"])
+                .unwrap_err();
+        assert_eq!(error.exit_code(), 2);
     }
 
     #[test]
@@ -405,6 +548,22 @@ mod tests {
             "sslrootcert",
             "PGPASSWORD",
             "never printed",
+            "--max-batch-rows <N>",
+            "[default: 8192]",
+            "--max-rows <N>",
+            "--statement-timeout-ms <MS>",
+            "milliseconds",
+            "--duckdb-memory-limit <SIZE>",
+            "4GiB by default",
+            "--duckdb-threads <N>",
+            "4 by default",
+            "Refused for SQLite and PostgreSQL sources",
+            "Exit status:",
+            "0  The query ran",
+            "1  An error",
+            "2  A usage error",
+            "3  The row limit of --max-rows was reached",
+            "4  The statement timeout of --statement-timeout-ms was exceeded",
         ] {
             assert!(query.contains(text), "query help lacks {text:?}:\n{query}");
         }

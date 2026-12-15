@@ -616,3 +616,90 @@ fn a_url_without_a_password_needs_pgpassword() {
         assert_no_password(&output, READER_PASSWORD, &format!("{args:?}"));
     }
 }
+
+#[test]
+fn max_rows_cuts_the_products_off_with_a_notice_and_status_3() {
+    let Some(server) = server() else { return };
+    let url = server.reader().build();
+    let sql = "SELECT * FROM shop.products ORDER BY id";
+    let unlimited = success(&["query", &url, sql], None);
+    assert_eq!(unlimited.lines().count(), 4, "{unlimited}");
+
+    for extra in [&[][..], &["--max-batch-rows", "1"][..]] {
+        let mut args = vec!["query", "--max-rows", "2"];
+        args.extend_from_slice(extra);
+        args.extend([url.as_str(), sql]);
+        let output = noetaxis(&args, None);
+        let stdout = text(&output.stdout);
+        let stderr = text(&output.stderr);
+        let case = format!("--max-rows 2 {extra:?}");
+        assert_eq!(output.status.code(), Some(3), "{case}: {stderr}");
+        let expected: String = unlimited.split_inclusive('\n').take(3).collect();
+        assert_eq!(stdout, expected, "{case}");
+        let mut lines = stderr.lines();
+        assert_eq!(
+            lines.next(),
+            Some("error: row limit of 2 reached: the result was cut off"),
+            "{case}: {stderr}"
+        );
+        assert!(
+            lines.next().unwrap_or_default().contains("--max-rows"),
+            "{case}: {stderr}"
+        );
+        assert_eq!(lines.next(), None, "{case}: {stderr}");
+        assert_no_password(&output, READER_PASSWORD, &case);
+    }
+
+    // A result with exactly as many rows as the limit is whole.
+    assert_eq!(
+        success(&["query", "--max-rows", "3", &url, sql], None),
+        unlimited
+    );
+}
+
+#[test]
+fn statement_timeout_stops_a_long_query_with_status_4() {
+    let Some(server) = server() else { return };
+    let url = server.reader().build();
+    // The first run of a freshly built binary can be slow to start, so a run
+    // that must succeed comes first and the timed run measures the query.
+    assert_eq!(
+        success(&["query", &url, "SELECT 1 AS one"], None),
+        "one\n1\n"
+    );
+    // `pg_sleep` returns `void`, which has no Arrow mapping, so it is called in
+    // the FROM clause.
+    let args = [
+        "query",
+        "--statement-timeout-ms",
+        "200",
+        url.as_str(),
+        "SELECT true AS slept FROM pg_sleep(30)",
+    ];
+    let started = std::time::Instant::now();
+    let output = noetaxis(&args, None);
+    let elapsed = started.elapsed();
+    let stdout = text(&output.stdout);
+    let stderr = text(&output.stderr);
+    assert_eq!(output.status.code(), Some(4), "{stderr}");
+    assert_eq!(stderr, "error: statement timeout of 200 ms exceeded\n");
+    assert!(
+        stdout.is_empty() || stdout == "slept\n",
+        "stdout holds rows:\n{stdout}"
+    );
+    assert!(
+        elapsed < std::time::Duration::from_secs(10),
+        "stopped only after {elapsed:?}"
+    );
+    assert_no_password(&output, READER_PASSWORD, "--statement-timeout-ms 200");
+
+    // A DuckDB limit is refused before any connection is made.
+    let output = noetaxis(
+        &["query", "--duckdb-threads", "2", &url, "SELECT 1 AS one"],
+        None,
+    );
+    let stderr = failure(&output);
+    assert!(stderr.contains("--duckdb-threads"), "{stderr}");
+    assert!(stderr.contains("PostgreSQL"), "{stderr}");
+    assert_no_password(&output, READER_PASSWORD, "--duckdb-threads on PostgreSQL");
+}
