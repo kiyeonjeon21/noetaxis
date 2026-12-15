@@ -10,10 +10,12 @@ publish.workspace = true
 [features]
 default = []
 sqlite = ["dep:rusqlite"]
+duckdb = ["dep:duckdb"]
 
 [dependencies]
 arrow-array.workspace = true
 arrow-schema.workspace = true
+duckdb = { workspace = true, optional = true }
 rusqlite = { workspace = true, optional = true }
 serde.workspace = true
 thiserror.workspace = true

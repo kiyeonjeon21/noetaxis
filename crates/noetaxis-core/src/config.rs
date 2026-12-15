@@ -55,6 +55,9 @@ impl Serialize for Secret {
 pub enum SourceKind {
     /// A SQLite database file.
     Sqlite,
+    /// A single local data file, such as a CSV, Parquet or JSON file, read by an
+    /// embedded query engine.
+    File,
 }
 
 impl SourceKind {
@@ -62,6 +65,7 @@ impl SourceKind {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Sqlite => "sqlite",
+            Self::File => "file",
         }
     }
 }
@@ -202,6 +206,7 @@ mod tests {
             assert_eq!(config.name(), "My Shop");
             assert_eq!(config.location(), "Data/Shop.DB");
             assert_eq!(config.kind(), SourceKind::Sqlite);
+            assert_eq!(SourceKind::File.as_str(), "file");
             assert!(config.credential().is_none());
             assert!(config.validate().is_ok());
         }

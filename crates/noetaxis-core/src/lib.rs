@@ -12,6 +12,8 @@
 //! - [`connector`]: the [`Connector`] and [`Connection`] traits that tie the above together.
 //! - `sqlite`: a read-only SQLite connector, compiled only with the off-by-default
 //!   `sqlite` feature so the default build links no database engine.
+//! - `duckdb`: a contained, read-only connector for one CSV, Parquet or JSON file
+//!   on embedded DuckDB, compiled only with the off-by-default `duckdb` feature.
 //!
 //! Arrow types are re-exported here so connectors and surfaces use the same Arrow
 //! major as the core; see [`arrow`].
@@ -31,6 +33,8 @@
 pub mod capability;
 pub mod config;
 pub mod connector;
+#[cfg(feature = "duckdb")]
+pub mod duckdb;
 pub mod error;
 pub mod ident;
 pub mod metadata;

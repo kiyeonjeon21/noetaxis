@@ -1,2 +1,4 @@
 # SQLite fixtures are binary; never normalize or diff them as text.
 crates/noetaxis-core/tests/fixtures/*.db binary
+# Parquet fixtures are binary too.
+crates/noetaxis-core/tests/fixtures/*.parquet binary
