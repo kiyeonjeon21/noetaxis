@@ -85,6 +85,15 @@ pub trait Connection {
 
     /// A handle that interrupts a running query from another thread.
     fn cancel_handle(&self) -> Result<CancelHandle>;
+
+    /// The version of the server this connection talks to, as the server reports
+    /// it, such as `18.1`.
+    ///
+    /// The default is `None`, for a source that is not a separate server, such
+    /// as an embedded engine reading a local file.
+    fn server_version(&self) -> Option<String> {
+        None
+    }
 }
 
 /// A cloneable, thread-safe handle that cancels work on a connection.
@@ -237,6 +246,7 @@ mod tests {
 
         let mut connection = connector.connect().unwrap();
         assert_eq!(connection.capabilities(), connector.capabilities());
+        assert_eq!(connection.server_version(), None);
         assert_eq!(connection.discover().unwrap().source.as_str(), "OrderItems");
 
         let options = QueryOptions::with_max_batch_rows(NonZeroUsize::new(4).unwrap());

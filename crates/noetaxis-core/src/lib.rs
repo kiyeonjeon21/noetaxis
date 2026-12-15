@@ -18,6 +18,9 @@
 //!   CSV, Parquet or JSON files queried together, or one DuckDB database file,
 //!   with discovery and cancellation, compiled only with the off-by-default
 //!   `duckdb` feature.
+//! - `postgres`: a read-only connector to a PostgreSQL server over TCP, with
+//!   TLS, read-only enforcement on the client and the server, and plain-type
+//!   query execution, compiled only with the off-by-default `postgres` feature.
 //!
 //! Arrow types are re-exported here so connectors and surfaces use the same Arrow
 //! major as the core; see [`arrow`].
@@ -42,6 +45,8 @@ pub mod duckdb;
 pub mod error;
 pub mod ident;
 pub mod metadata;
+#[cfg(feature = "postgres")]
+pub mod postgres;
 pub mod route;
 #[cfg(feature = "sqlite")]
 pub mod sqlite;

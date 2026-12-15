@@ -1,0 +1,609 @@
+//! A read-only PostgreSQL connector, built only with the `postgres` feature.
+//!
+//! The connector implements the synchronous [`Connector`] and [`Connection`]
+//! traits on the asynchronous `tokio-postgres` driver, with TLS from rustls.
+//!
+//! # Configuration
+//!
+//! A source is a `postgres://` or `postgresql://` URL (the scheme is compared
+//! ASCII case-insensitively):
+//!
+//! ```text
+//! postgres://[user[:password]@]host[:port][/dbname][?key=value&...]
+//! ```
+//!
+//! - Every component may be percent-encoded, and a password holding `@`, `/`,
+//!   `:`, `%`, `?`, `#` or a space must be: `p@ss` is `p%40ss`.
+//!   A `+` stays a `+`, as in libpq.
+//! - As in libpq, the userinfo ends at the first `@` that comes before any `/`.
+//! - The host is a name, an IPv4 address or an IPv6 address in brackets, such as
+//!   `[::1]`; it is required.
+//!   Unix-domain sockets, several hosts and a URL fragment (`#...`) are refused.
+//!   A host name that resolves to several addresses, such as `localhost` to
+//!   `127.0.0.1` and `::1`, is tried address by address until one connects;
+//!   when none does, the [`Error::Connection`] names each address with its own
+//!   failure, so a refused certificate or password is never hidden behind
+//!   another address's refused TCP connection.
+//! - The port defaults to 5432.
+//! - Without a user name, the driver uses the operating-system user name, as
+//!   libpq does; without a database name, the server uses the user name.
+//! - The query parameters read are `user`, `password`, `sslmode` and
+//!   `sslrootcert`, each at most once and never both in the userinfo and as a
+//!   parameter.
+//!   Any other parameter is [`Error::Config`] naming it.
+//!
+//! [`PostgresConnector::from_url`] parses such a URL.
+//! It moves the password into the [`Secret`] credential of the [`SourceConfig`]
+//! and stores as the location the same URL without any password, with the port
+//! and `sslmode` written out, such as
+//! `postgres://reader@db.example.com:5432/shop?sslmode=verify-full`.
+//! [`Connector::from_config`] takes such a configuration directly; a location
+//! that still holds a password is [`Error::Config`] on `location`.
+//!
+//! ## Password sources
+//!
+//! The password comes from, in order of precedence:
+//!
+//! 1. the URL, in its userinfo or its `password` parameter, or the credential of
+//!    a configuration given to `from_config`;
+//! 2. the environment variable `PGPASSWORD`, read once when the connector is
+//!    built, only when the URL or the configuration has none.
+//!
+//! An empty password counts as none.
+//! `.pgpass` files and service files are not read.
+//! [`PostgresConnector::from_url_with_env`] takes the environment lookup as a
+//! function, so a caller or a test can supply `PGPASSWORD` without changing the
+//! process environment.
+//!
+//! The password lives only in a [`Secret`] and is handed to the driver's
+//! configuration builder (never parsed from a string) when a connection opens.
+//! No error, `Debug` output or log line of this module holds it: errors name the
+//! target as `host:port/database`, and every refusal of a URL names the field at
+//! fault without echoing its value or the URL.
+//!
+//! # TLS
+//!
+//! `sslmode` selects how the connection uses TLS.
+//! Three values are implemented; any other value, including libpq's `prefer`,
+//! `allow` and `verify-ca` and any misspelling, is [`Error::Config`] on
+//! `sslmode` and never falls back to a weaker mode.
+//!
+//! | `sslmode` | Encrypted | Server certificate |
+//! | --- | --- | --- |
+//! | `disable` | no | not used |
+//! | `require` | yes, or the connection fails | not verified: any certificate is accepted, as libpq does in this mode, though the server must hold its private key |
+//! | `verify-full` (the default) | yes, or the connection fails | its chain must lead to a trusted certificate authority and it must name the host of the URL |
+//!
+//! Without `sslmode`, the mode is `verify-full`, so a URL without it never
+//! connects without encryption or to a server it cannot verify.
+//! In `verify-full`, `sslrootcert` is the path of a PEM file of the trusted
+//! certificate authorities; without it, the Mozilla root certificates of the
+//! `webpki-roots` crate are trusted.
+//! A file that cannot be read or holds no certificate is [`Error::Connection`].
+//! `sslrootcert` with `disable` or `require` is [`Error::Config`], because libpq
+//! would then verify the certificate authority, which is `verify-ca`.
+//! A certificate that does not verify, such as one for another host name or one
+//! signed by an untrusted authority, makes [`Connector::connect`] fail with
+//! [`Error::Connection`].
+//! Client certificates are not supported.
+//!
+//! # Read-only access
+//!
+//! Writes are refused in two independent layers.
+//!
+//! 1. **The client-side check** runs in [`Connection::execute`] before anything is
+//!    sent to the server.
+//!    A small lexer reads the SQL as PostgreSQL does with
+//!    `standard_conforming_strings` on: it skips whitespace, `--` comments and
+//!    nested `/* */` comments, and reads `'...'` strings (where `''` is a quote
+//!    and a backslash is an ordinary character), `E'...'` strings (where a
+//!    backslash escapes the next character), `"quoted identifiers"`,
+//!    dollar-quoted strings (`$$...$$`, `$tag$...$tag$`) and parameters such as
+//!    `$1` as single pieces, so nothing inside them counts.
+//!    The SQL must then hold exactly one statement, which
+//!    - starts, after any opening parentheses, with `SELECT`, `WITH`, `VALUES`,
+//!      `TABLE`, `SHOW` or `EXPLAIN`;
+//!    - holds none of the unquoted keywords `INSERT`, `UPDATE`, `DELETE`, `MERGE`
+//!      or `INTO` anywhere, which refuses a data-modifying `WITH`,
+//!      `SELECT ... INTO` and `SELECT ... FOR UPDATE`; a column or table really
+//!      named so must be written in double quotes, such as `"update"`;
+//!    - if it starts with `EXPLAIN`, holds no unquoted `ANALYZE` or `ANALYSE`,
+//!      because `EXPLAIN ANALYZE` runs the statement.
+//!
+//!    So `INSERT`, `UPDATE`, `DELETE`, `MERGE`, every DDL statement (`CREATE`,
+//!    `ALTER`, `DROP`, `TRUNCATE`, `GRANT`, ...), `COPY` in either direction,
+//!    `SET` and `RESET`, transaction control, `CALL`, `DO`, `LOCK`, `PREPARE` and
+//!    any second statement are refused with [`Error::ReadOnly`], as is SQL with
+//!    an unterminated string, quoted identifier or comment, whose end cannot be
+//!    known.
+//!
+//!    A trailing `;` is accepted, as are whitespace, comments and further `;`
+//!    after it; only the statement before the first `;` is sent to the server.
+//!    SQL without any statement is [`Error::Query`].
+//! 2. **The server-side layer.**
+//!    Every session starts with the options
+//!    `-c default_transaction_read_only=on -c standard_conforming_strings=on`,
+//!    and [`Connector::connect`] fails with [`Error::Connection`] when the server
+//!    does not report both as `on` (a proxy that drops startup options would
+//!    otherwise leave the session writable).
+//!    Every statement then runs in its own `START TRANSACTION READ ONLY`, through
+//!    the extended query protocol, which itself refuses more than one statement,
+//!    and the transaction is always rolled back, also after an error or when the
+//!    stream is dropped early.
+//!    A write that passes the client-side check, such as a `SELECT` calling a
+//!    function that inserts rows or `nextval` on a sequence, is refused by the
+//!    server with SQLSTATE 25006 (`read_only_sql_transaction`), which surfaces as
+//!    [`Error::ReadOnly`] carrying that SQLSTATE and the server's message.
+//!
+//! Session state changed by a function inside a query does not outlive the
+//! query.
+//! `SELECT set_config('default_transaction_read_only', 'off', false)` passes the
+//! client-side check and runs, but its change is undone by the rollback that
+//! ends the query's transaction, so the next query sees `on` again; and that
+//! next query runs in its own read-only transaction regardless.
+//!
+//! ## What a read-only transaction does not stop
+//!
+//! PostgreSQL's read-only transaction refuses writes to tables and sequences of
+//! the database, but not everything with an effect:
+//!
+//! - functions with side effects outside the transaction, such as `dblink` or a
+//!   foreign data wrapper writing to another server, an untrusted procedural
+//!   language, or file and program access of a privileged role;
+//! - advisory locks (`pg_advisory_lock`), which a session-level lock keeps after
+//!   the rollback, and the locks a query takes while it runs;
+//! - session settings changed by a function call, within the query that changes
+//!   them (the rollback undoes them afterwards);
+//! - resource consumption: a query can run long, read much, sort on disk or
+//!   hold back vacuum, and nothing here limits time or rows yet.
+//!
+//! Use a role that has only read privileges (`USAGE` on the schemas and
+//! `SELECT` on the tables it should see), so that the database's own permission
+//! checks are a third layer the connector cannot bypass.
+//!
+//! # Query results
+//!
+//! Rows are fetched through a portal of the prepared statement, at most
+//! [`QueryOptions::max_batch_rows`] rows per round trip, and each fetch becomes
+//! one record batch.
+//! [`Connection::execute`] returns once the first batch was fetched, so anything
+//! that fails up to then, including the server's read-only refusal, is returned
+//! by `execute`; a failure in a later batch is the last item of the stream.
+//! The worker fetches the next batch only after the stream handed out the
+//! previous one, so at most one batch waits besides the one being read.
+//! An empty result yields the schema and no batch.
+//!
+//! Field names are the server's result column names verbatim, and every field
+//! is nullable, with SQL NULL as an Arrow null.
+//! The type of each result column is fixed by the prepared statement before any
+//! row is fetched:
+//!
+//! | PostgreSQL type | Arrow type |
+//! | --- | --- |
+//! | `boolean` | `Boolean` |
+//! | `smallint` (`int2`) | `Int16` |
+//! | `integer` (`int4`) | `Int32` |
+//! | `bigint` (`int8`) | `Int64` |
+//! | `text`, `character varying`, `character`, `name` | `Utf8` |
+//!
+//! A result column of any other type is [`Error::Conversion`] naming the column
+//! and its PostgreSQL type, returned by `execute` before any row is fetched;
+//! casting it in the query, such as `CAST(price AS text)`, reads it.
+//!
+//! # Discovery
+//!
+//! Metadata discovery is not implemented yet in this build:
+//! [`Connection::discover`] returns [`Error::Metadata`].
+//!
+//! # Threads and async callers
+//!
+//! The driver is asynchronous, the traits are not.
+//! Each [`PostgresConnection`] owns one dedicated thread, which builds its own
+//! current-thread tokio runtime and drives the driver's client and connection
+//! on it.
+//! The trait methods only send a request to that thread over a standard channel
+//! and wait on a standard channel for the answer, so the calling thread never
+//! enters a runtime: calling them from a thread of another async runtime does
+//! not panic, though it blocks that thread while it waits, as any synchronous
+//! call does, so async code should call them from a blocking task.
+//! Dropping the connection ends the session and waits for the thread to exit.
+//! A thread that is gone is reported as [`Error::Query`] (or
+//! [`Error::Connection`] while connecting), never a panic.
+//!
+//! # Capabilities
+//!
+//! Metadata discovery, query execution and result streaming are reported
+//! supported.
+//! Cancellation is not implemented yet: [`Connection::cancel_handle`] returns
+//! [`Error::Unsupported`].
+//! Writes are unsupported by design, and a connection exposes one database, so
+//! multiple catalogs are unsupported.
+
+use std::fmt;
+
+use crate::capability::{Capabilities, Capability};
+use crate::config::{Secret, SourceConfig, SourceKind};
+use crate::connector::{CancelHandle, Connection, Connector};
+use crate::error::{Error, Result};
+use crate::ident::SourceId;
+use crate::metadata::SourceMetadata;
+use crate::stream::{QueryOptions, RecordBatchStream};
+
+mod readonly;
+mod stream;
+mod tls;
+mod url;
+mod worker;
+
+use url::{Settings, SslMode};
+use worker::Worker;
+
+/// The startup options of every session; see the module documentation.
+const SESSION_OPTIONS: &str =
+    "-c default_transaction_read_only=on -c standard_conforming_strings=on";
+
+/// What every PostgreSQL connector and connection reports.
+fn postgres_capabilities() -> Capabilities {
+    Capabilities::supporting(&[
+        Capability::MetadataDiscovery,
+        Capability::QueryExecution,
+        Capability::ResultStreaming,
+    ])
+}
+
+/// Reads an environment variable of the process.
+fn process_environment(name: &str) -> Option<String> {
+    std::env::var(name).ok()
+}
+
+/// The PostgreSQL connector: a validated configuration and the connection
+/// settings read from its location.
+///
+/// Its `Debug` output holds no password: the configuration's credential is a
+/// redacted [`Secret`], and the settings hold none.
+#[derive(Debug, Clone)]
+pub struct PostgresConnector {
+    config: SourceConfig,
+    settings: Settings,
+}
+
+impl PostgresConnector {
+    /// Builds a connector named `name` from a `postgres://` or `postgresql://`
+    /// URL, taking a missing password from `PGPASSWORD`.
+    ///
+    /// See the module documentation for the URL, the password sources and the
+    /// errors.
+    pub fn from_url(name: impl Into<String>, url: &str) -> Result<Self> {
+        Self::from_url_with_env(name, url, process_environment)
+    }
+
+    /// [`from_url`](Self::from_url) with `lookup` standing in for the process
+    /// environment: it is asked for `PGPASSWORD` only when the URL holds no
+    /// password.
+    pub fn from_url_with_env(
+        name: impl Into<String>,
+        url: &str,
+        lookup: impl Fn(&str) -> Option<String>,
+    ) -> Result<Self> {
+        let parsed = url::parse(url)?;
+        let mut config = SourceConfig::new(name, SourceKind::Postgres, parsed.settings.location())?;
+        if let Some(password) = parsed
+            .password
+            .or_else(|| url::password_from_environment(&lookup))
+        {
+            config = config.with_credential(password);
+        }
+        Ok(Self {
+            config,
+            settings: parsed.settings,
+        })
+    }
+
+    /// [`from_config`](Connector::from_config) with `lookup` standing in for the
+    /// process environment, asked for `PGPASSWORD` only when `config` has no
+    /// credential.
+    pub fn from_config_with_env(
+        config: SourceConfig,
+        lookup: impl Fn(&str) -> Option<String>,
+    ) -> Result<Self> {
+        config.validate()?;
+        if config.kind() != SourceKind::Postgres {
+            return Err(Error::config(
+                "kind",
+                format!(
+                    "the postgres connector cannot open a {} source",
+                    config.kind()
+                ),
+            ));
+        }
+        let parsed = url::parse(config.location())?;
+        if parsed.password.is_some() {
+            return Err(Error::config(
+                "location",
+                "the location must not hold a password; pass it as the credential",
+            ));
+        }
+        let config = match config.credential() {
+            Some(_) => config,
+            None => match url::password_from_environment(&lookup) {
+                Some(password) => config.with_credential(password),
+                None => config,
+            },
+        };
+        Ok(Self {
+            config,
+            settings: parsed.settings,
+        })
+    }
+
+    /// The configuration: the source name, the location without a password and
+    /// the redacted credential.
+    pub fn config(&self) -> &SourceConfig {
+        &self.config
+    }
+
+    /// The driver configuration of these settings, with the password if any.
+    fn driver_config(&self) -> tokio_postgres::Config {
+        let mut config = tokio_postgres::Config::new();
+        config
+            .host(&self.settings.host)
+            .port(self.settings.port)
+            .options(SESSION_OPTIONS)
+            .ssl_mode(match self.settings.ssl_mode {
+                SslMode::Disable => tokio_postgres::config::SslMode::Disable,
+                SslMode::Require | SslMode::VerifyFull => tokio_postgres::config::SslMode::Require,
+            });
+        if let Some(user) = &self.settings.user {
+            config.user(user);
+        }
+        if let Some(dbname) = &self.settings.dbname {
+            config.dbname(dbname);
+        }
+        if let Some(password) = self.config.credential().map(Secret::expose) {
+            config.password(password);
+        }
+        config
+    }
+}
+
+impl Connector for PostgresConnector {
+    type Connection = PostgresConnection;
+
+    const NAME: &'static str = "postgres";
+
+    /// Accepts a [`SourceKind::Postgres`] configuration whose location is a URL
+    /// without a password; the password is its credential, or else
+    /// `PGPASSWORD`.
+    fn from_config(config: SourceConfig) -> Result<Self> {
+        Self::from_config_with_env(config, process_environment)
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        postgres_capabilities()
+    }
+
+    /// Opens a session on a new worker thread and checks its read-only settings.
+    ///
+    /// Any failure, such as an unreachable host, a refused password, a
+    /// certificate that does not verify or a session whose settings are not in
+    /// effect, is [`Error::Connection`] naming `host:port/database`.
+    fn connect(&self) -> Result<PostgresConnection> {
+        let target = self.settings.target();
+        let tls = tls::configure(
+            self.settings.ssl_mode,
+            self.settings.ssl_root_cert.as_deref(),
+            &target,
+        )?;
+        let (worker, server) = Worker::start(self.driver_config(), tls, &target)?;
+        Ok(PostgresConnection {
+            worker,
+            source: SourceId::new(self.config.name()),
+            target,
+            server_version: server.version,
+            server_version_num: server.version_num,
+        })
+    }
+}
+
+/// An open, read-only session on a PostgreSQL server, driven by its own thread.
+pub struct PostgresConnection {
+    worker: Worker,
+    source: SourceId,
+    target: String,
+    server_version: String,
+    server_version_num: u32,
+}
+
+impl PostgresConnection {
+    /// The server's `server_version_num`, such as `180001` for 18.1, read when
+    /// the connection opened.
+    pub fn server_version_num(&self) -> u32 {
+        self.server_version_num
+    }
+}
+
+impl fmt::Debug for PostgresConnection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PostgresConnection")
+            .field("source", &self.source)
+            .field("target", &self.target)
+            .field("server_version", &self.server_version)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Connection for PostgresConnection {
+    fn capabilities(&self) -> Capabilities {
+        postgres_capabilities()
+    }
+
+    /// Not implemented yet in this build; see the module documentation.
+    fn discover(&self) -> Result<SourceMetadata> {
+        // Interim: catalog discovery replaces this refusal.
+        Err(Error::Metadata {
+            target: self.target.clone(),
+            message: "metadata discovery of the postgres connector is not implemented yet".into(),
+            source: None,
+        })
+    }
+
+    /// Runs one read-only statement and streams its rows.
+    ///
+    /// The client-side check runs first and refuses with [`Error::ReadOnly`]
+    /// before anything is sent; the server's read-only refusal is also
+    /// [`Error::ReadOnly`]; other failures are [`Error::Query`], and a result
+    /// column of an unmapped type is [`Error::Conversion`].
+    fn execute(
+        &mut self,
+        sql: &str,
+        options: &QueryOptions,
+    ) -> Result<Box<dyn RecordBatchStream + '_>> {
+        let statement = readonly::check(sql)?;
+        let stream = self.worker.query(statement, options.max_batch_rows.get())?;
+        Ok(Box::new(stream))
+    }
+
+    /// Cancellation is not implemented yet: always [`Error::Unsupported`].
+    fn cancel_handle(&self) -> Result<CancelHandle> {
+        Err(Error::unsupported(
+            Capability::Cancellation,
+            PostgresConnector::NAME,
+        ))
+    }
+
+    /// The server's `server_version`, such as `18.1`, read when the connection
+    /// opened.
+    fn server_version(&self) -> Option<String> {
+        Some(self.server_version.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::REDACTED;
+
+    const SECRET: &str = "s3cret@pw/42%";
+    const ENCODED_SECRET: &str = "s3cret%40pw%2F42%25";
+
+    fn assert_no_secret(text: &str) {
+        for leak in [SECRET, ENCODED_SECRET, "s3cret"] {
+            assert!(!text.contains(leak), "{text}");
+        }
+    }
+
+    #[test]
+    fn from_url_moves_the_password_into_a_redacted_credential() {
+        let url = format!("postgres://reader:{ENCODED_SECRET}@db:6543/shop?sslmode=require");
+        let connector = PostgresConnector::from_url_with_env("Shop DB", &url, |_| None).unwrap();
+        let config = connector.config();
+        assert_eq!(config.name(), "Shop DB");
+        assert_eq!(config.kind(), SourceKind::Postgres);
+        assert_eq!(
+            config.location(),
+            "postgres://reader@db:6543/shop?sslmode=require"
+        );
+        assert_eq!(config.credential().map(Secret::expose), Some(SECRET));
+
+        let debug = format!("{connector:?} {connector:#?} {config:?}");
+        assert_no_secret(&debug);
+        assert!(debug.contains(REDACTED), "{debug}");
+        assert_no_secret(&format!("{:?}", connector.driver_config()));
+    }
+
+    #[test]
+    fn the_url_password_takes_precedence_over_pgpassword() {
+        let url = format!("postgres://reader:{ENCODED_SECRET}@db/shop");
+        let connector =
+            PostgresConnector::from_url_with_env("shop", &url, |_| Some("from-env".into()))
+                .unwrap();
+        assert_eq!(
+            connector.config().credential().map(Secret::expose),
+            Some(SECRET)
+        );
+
+        let connector =
+            PostgresConnector::from_url_with_env("shop", "postgres://reader@db/shop", |name| {
+                (name == "PGPASSWORD").then(|| SECRET.to_string())
+            })
+            .unwrap();
+        assert_eq!(
+            connector.config().credential().map(Secret::expose),
+            Some(SECRET)
+        );
+        assert_no_secret(&format!("{connector:?}"));
+
+        let connector =
+            PostgresConnector::from_url_with_env("shop", "postgres://reader@db/shop", |_| None)
+                .unwrap();
+        assert!(connector.config().credential().is_none());
+    }
+
+    #[test]
+    fn from_config_takes_a_location_without_a_password() {
+        let config = SourceConfig::new(
+            "shop",
+            SourceKind::Postgres,
+            "postgres://reader@db/shop?sslmode=disable",
+        )
+        .unwrap()
+        .with_credential(Secret::new(SECRET));
+        let connector =
+            PostgresConnector::from_config_with_env(config, |_| Some("from-env".into())).unwrap();
+        assert_eq!(
+            connector.config().credential().map(Secret::expose),
+            Some(SECRET)
+        );
+
+        let config =
+            SourceConfig::new("shop", SourceKind::Postgres, "postgres://reader@db/shop").unwrap();
+        let connector =
+            PostgresConnector::from_config_with_env(config, |_| Some(SECRET.into())).unwrap();
+        assert_eq!(
+            connector.config().credential().map(Secret::expose),
+            Some(SECRET)
+        );
+
+        let with_password = SourceConfig::new(
+            "shop",
+            SourceKind::Postgres,
+            format!("postgres://reader:{ENCODED_SECRET}@db/shop"),
+        )
+        .unwrap();
+        let error = PostgresConnector::from_config(with_password).err();
+        assert!(
+            matches!(error, Some(Error::Config { ref field, ref message })
+                if field == "location" && message.contains("credential")),
+            "{error:?}"
+        );
+        assert_no_secret(&format!("{error:?}"));
+
+        let wrong_kind = SourceConfig::new("shop", SourceKind::Sqlite, "shop.db").unwrap();
+        let error = PostgresConnector::from_config(wrong_kind).err();
+        assert!(
+            matches!(error, Some(Error::Config { ref field, .. }) if field == "kind"),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn an_unimplemented_sslmode_is_refused_by_the_connector() {
+        let url = format!("postgresql://reader:{ENCODED_SECRET}@db/shop?sslmode=prefer");
+        let error = PostgresConnector::from_url_with_env("shop", &url, |_| None).err();
+        assert!(
+            matches!(error, Some(Error::Config { ref field, .. }) if field == "sslmode"),
+            "{error:?}"
+        );
+        let error = error.map(|error| error.to_string()).unwrap_or_default();
+        assert!(error.contains("sslmode"), "{error}");
+        assert_no_secret(&error);
+    }
+
+    #[test]
+    fn the_connector_reports_its_capabilities_without_connecting() {
+        let connector =
+            PostgresConnector::from_url_with_env("shop", "postgres://db/shop", |_| None).unwrap();
+        assert_eq!(connector.capabilities(), postgres_capabilities());
+        assert_eq!(PostgresConnector::NAME, "postgres");
+    }
+}

@@ -1,0 +1,614 @@
+//! The client-side read-only check: a small lexer of PostgreSQL's SQL syntax and an
+//! allowlist of statements.
+//!
+//! The rules this code follows are documented on the [`postgres`](super) module.
+//! It runs before anything is sent to the server and needs no server to test.
+
+use crate::error::{Error, Result};
+
+/// The keywords a statement may start with.
+const LEADING: [&str; 6] = ["SELECT", "WITH", "VALUES", "TABLE", "SHOW", "EXPLAIN"];
+
+/// Keywords refused anywhere outside quotes and comments, because a statement
+/// holding them writes or locks rows: a data-modifying `WITH`, `SELECT ... INTO`
+/// or `SELECT ... FOR UPDATE`.
+const WRITING: [&str; 5] = ["INSERT", "UPDATE", "DELETE", "MERGE", "INTO"];
+
+/// The keywords that make `EXPLAIN` run the statement it explains.
+const ANALYZE: [&str; 2] = ["ANALYZE", "ANALYSE"];
+
+/// One significant piece of SQL: everything but whitespace and comments.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Lexeme<'a> {
+    /// An unquoted identifier or keyword, as written.
+    Word(&'a str),
+    /// A statement separator.
+    Semicolon,
+    /// Anything else: a literal, a quoted identifier, a parameter, a number or
+    /// an operator, as written.
+    Other(&'a str),
+}
+
+/// Splits SQL into [`Lexeme`]s the way PostgreSQL's lexer does with
+/// `standard_conforming_strings` on, as far as statement boundaries and
+/// keywords are concerned.
+struct Lexer<'a> {
+    sql: &'a str,
+    position: usize,
+}
+
+impl<'a> Lexer<'a> {
+    fn new(sql: &'a str) -> Self {
+        Self { sql, position: 0 }
+    }
+
+    fn byte(&self, offset: usize) -> Option<u8> {
+        self.sql.as_bytes().get(self.position + offset).copied()
+    }
+
+    /// The next lexeme and the byte offset just after it, or `None` at the end.
+    ///
+    /// An unterminated comment, quoted string, quoted identifier or
+    /// dollar-quoted string is [`Error::ReadOnly`]: the check cannot know where
+    /// the statement ends.
+    fn next_lexeme(&mut self) -> Result<Option<(Lexeme<'a>, usize)>> {
+        loop {
+            let Some(byte) = self.byte(0) else {
+                return Ok(None);
+            };
+            let start = self.position;
+            match byte {
+                b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c => self.position += 1,
+                b'-' if self.byte(1) == Some(b'-') => self.skip_line_comment(),
+                b'/' if self.byte(1) == Some(b'*') => self.skip_block_comment()?,
+                b';' => {
+                    self.position += 1;
+                    return Ok(Some((Lexeme::Semicolon, self.position)));
+                }
+                b'\'' => {
+                    self.skip_string(false)?;
+                    return Ok(Some(self.other(start)));
+                }
+                b'"' => {
+                    self.skip_quoted_identifier()?;
+                    return Ok(Some(self.other(start)));
+                }
+                b'$' => {
+                    self.skip_dollar()?;
+                    return Ok(Some(self.other(start)));
+                }
+                byte if is_identifier_start(byte) => {
+                    while self.byte(0).is_some_and(is_identifier_continue) {
+                        self.position += 1;
+                    }
+                    let word = &self.sql[start..self.position];
+                    // `E'...'` is an escape string, in which a backslash escapes a quote.
+                    if word.eq_ignore_ascii_case("e") && self.byte(0) == Some(b'\'') {
+                        self.skip_string(true)?;
+                        return Ok(Some(self.other(start)));
+                    }
+                    return Ok(Some((Lexeme::Word(word), self.position)));
+                }
+                _ => {
+                    // A digit, an operator or punctuation; every byte of a multi-byte
+                    // character is an identifier byte, so this is always one ASCII byte.
+                    self.position += 1;
+                    return Ok(Some(self.other(start)));
+                }
+            }
+        }
+    }
+
+    fn other(&self, start: usize) -> (Lexeme<'a>, usize) {
+        (
+            Lexeme::Other(&self.sql[start..self.position]),
+            self.position,
+        )
+    }
+
+    /// Skips `--` up to and including the end of the line.
+    fn skip_line_comment(&mut self) {
+        while let Some(byte) = self.byte(0) {
+            self.position += 1;
+            if byte == b'\n' {
+                break;
+            }
+        }
+    }
+
+    /// Skips a `/* ... */` comment, which nests in PostgreSQL.
+    fn skip_block_comment(&mut self) -> Result<()> {
+        self.position += 2;
+        let mut depth = 1_usize;
+        loop {
+            match (self.byte(0), self.byte(1)) {
+                (Some(b'/'), Some(b'*')) => {
+                    depth += 1;
+                    self.position += 2;
+                }
+                (Some(b'*'), Some(b'/')) => {
+                    depth -= 1;
+                    self.position += 2;
+                    if depth == 0 {
+                        return Ok(());
+                    }
+                }
+                (Some(_), _) => self.position += 1,
+                (None, _) => return Err(unterminated("comment")),
+            }
+        }
+    }
+
+    /// Skips a quoted string starting at the current `'`, in which `''` is a quote,
+    /// and with `escapes`, a backslash escapes the next character.
+    fn skip_string(&mut self, escapes: bool) -> Result<()> {
+        self.position += 1;
+        loop {
+            match self.byte(0) {
+                None => return Err(unterminated("quoted string")),
+                Some(b'\'') if self.byte(1) == Some(b'\'') => self.position += 2,
+                Some(b'\'') => {
+                    self.position += 1;
+                    return Ok(());
+                }
+                Some(b'\\') if escapes => {
+                    if self.byte(1).is_none() {
+                        return Err(unterminated("quoted string"));
+                    }
+                    self.position += 2;
+                }
+                Some(_) => self.position += 1,
+            }
+        }
+    }
+
+    /// Skips a `"quoted identifier"`, in which `""` is a quote.
+    fn skip_quoted_identifier(&mut self) -> Result<()> {
+        self.position += 1;
+        loop {
+            match self.byte(0) {
+                None => return Err(unterminated("quoted identifier")),
+                Some(b'"') if self.byte(1) == Some(b'"') => self.position += 2,
+                Some(b'"') => {
+                    self.position += 1;
+                    return Ok(());
+                }
+                Some(_) => self.position += 1,
+            }
+        }
+    }
+
+    /// Skips what starts with `$`: a parameter such as `$1`, a dollar-quoted
+    /// string such as `$$...$$` or `$tag$...$tag$`, or a lone `$`.
+    fn skip_dollar(&mut self) -> Result<()> {
+        self.position += 1;
+        if self.byte(0).is_some_and(|byte| byte.is_ascii_digit()) {
+            while self.byte(0).is_some_and(|byte| byte.is_ascii_digit()) {
+                self.position += 1;
+            }
+            return Ok(());
+        }
+        let tag_start = self.position;
+        if self.byte(0).is_some_and(is_identifier_start) {
+            while self.byte(0).is_some_and(is_dollar_tag_continue) {
+                self.position += 1;
+            }
+        }
+        if self.byte(0) != Some(b'$') {
+            // Not a dollar quote: PostgreSQL reads the `$` alone, and so does this.
+            self.position = tag_start;
+            return Ok(());
+        }
+        self.position += 1;
+        let delimiter = &self.sql[tag_start - 1..self.position];
+        match self.sql[self.position..].find(delimiter) {
+            Some(offset) => {
+                self.position += offset + delimiter.len();
+                Ok(())
+            }
+            None => Err(unterminated("dollar-quoted string")),
+        }
+    }
+}
+
+/// `A-Z`, `a-z`, `_` or any byte of a multi-byte character, as in PostgreSQL.
+fn is_identifier_start(byte: u8) -> bool {
+    byte.is_ascii_alphabetic() || byte == b'_' || byte >= 0x80
+}
+
+/// An identifier byte after the first: also a digit or `$`.
+fn is_identifier_continue(byte: u8) -> bool {
+    is_identifier_start(byte) || byte.is_ascii_digit() || byte == b'$'
+}
+
+/// A dollar-quote tag byte after the first: also a digit, but never `$`.
+fn is_dollar_tag_continue(byte: u8) -> bool {
+    is_identifier_start(byte) || byte.is_ascii_digit()
+}
+
+fn unterminated(what: &str) -> Error {
+    Error::read_only(format!(
+        "the SQL holds an unterminated {what}, so where the statement ends cannot be checked"
+    ))
+}
+
+/// A keyword as it may appear in a message: upper-cased when it is a short plain
+/// word, otherwise `None`.
+fn keyword(word: &str) -> Option<String> {
+    (!word.is_empty()
+        && word.len() <= 32
+        && word
+            .bytes()
+            .all(|byte| byte.is_ascii_alphabetic() || byte == b'_'))
+    .then(|| word.to_ascii_uppercase())
+}
+
+/// Checks that `sql` is a single read-only statement and returns it without
+/// anything after its end: a trailing `;` and the whitespace, comments and
+/// further `;` after it.
+///
+/// A refused statement is [`Error::ReadOnly`]; SQL that holds no statement at
+/// all is [`Error::Query`].
+/// See the module documentation of [`postgres`](super) for the rules.
+pub(super) fn check(sql: &str) -> Result<&str> {
+    let mut lexer = Lexer::new(sql);
+    let mut leading = None;
+    let mut writing = None;
+    let mut analyze = false;
+    let mut statement_end = None;
+    let mut ended = false;
+
+    while let Some((lexeme, end)) = lexer.next_lexeme()? {
+        if lexeme == Lexeme::Semicolon {
+            ended = true;
+            continue;
+        }
+        if ended {
+            return Err(Error::read_only("only a single statement can run"));
+        }
+        statement_end = Some(end);
+        if leading.is_none() && lexeme != Lexeme::Other("(") {
+            leading = Some(lexeme);
+        }
+        if let Lexeme::Word(word) = lexeme {
+            if writing.is_none()
+                && WRITING
+                    .iter()
+                    .any(|keyword| keyword.eq_ignore_ascii_case(word))
+            {
+                writing = Some(word);
+            }
+            analyze |= ANALYZE
+                .iter()
+                .any(|keyword| keyword.eq_ignore_ascii_case(word));
+        }
+    }
+
+    let Some(statement_end) = statement_end else {
+        return Err(Error::Query {
+            message: "the SQL holds no statement".into(),
+            source: None,
+        });
+    };
+    let leading = match leading {
+        Some(Lexeme::Word(word)) => word,
+        _ => "",
+    };
+    if !LEADING
+        .iter()
+        .any(|keyword| keyword.eq_ignore_ascii_case(leading))
+    {
+        return Err(Error::read_only(format!(
+            "only a statement starting with {} can run{}",
+            LEADING.join(", "),
+            keyword(leading)
+                .map(|word| format!(", not {word}"))
+                .unwrap_or_default()
+        )));
+    }
+    if let Some(word) = writing {
+        return Err(Error::read_only(format!(
+            "the statement holds the keyword {}, which writes or locks rows, so it cannot \
+             run; write a column or table of that name in double quotes",
+            keyword(word).unwrap_or_default()
+        )));
+    }
+    if analyze && leading.eq_ignore_ascii_case("EXPLAIN") {
+        return Err(Error::read_only(
+            "EXPLAIN ANALYZE runs the statement it explains; only EXPLAIN without ANALYZE \
+             can run, and a column of that name must be written in double quotes",
+        ));
+    }
+    Ok(&sql[..statement_end])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn accepted(sql: &str) -> &str {
+        match check(sql) {
+            Ok(statement) => statement,
+            Err(error) => panic!("{sql:?} was refused: {error}"),
+        }
+    }
+
+    fn refused(sql: &str) -> String {
+        match check(sql) {
+            Err(Error::ReadOnly { message }) => message,
+            other => panic!("{sql:?} was not refused with Error::ReadOnly: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn read_only_statements_are_accepted_unchanged() {
+        for sql in [
+            "SELECT 1",
+            "select id from shop.customers",
+            "  SELECT 1  ",
+            "WITH x AS (SELECT 1 AS n) SELECT n FROM x",
+            "WITH RECURSIVE t(n) AS (VALUES (1) UNION ALL SELECT n + 1 FROM t) SELECT n FROM t",
+            "VALUES (1, 'a'), (2, 'b')",
+            "TABLE shop.customers",
+            "SHOW default_transaction_read_only",
+            "EXPLAIN SELECT 1",
+            "(SELECT 1) UNION (SELECT 2)",
+            "SELECT insert_count, updated_at, into_x FROM t",
+            "SELECT $1::int",
+            "SELECT a$b FROM t",
+            "SELECT 1-2, 3/4, 5 * 6",
+        ] {
+            assert_eq!(accepted(sql), sql.trim_end(), "{sql}");
+        }
+    }
+
+    #[test]
+    fn semicolons_and_keywords_inside_string_literals_are_text() {
+        for sql in [
+            "SELECT 'a; b' AS s",
+            "SELECT 'DELETE FROM t; DROP TABLE t' AS s",
+            "SELECT 'it''s; DELETE FROM t' AS s",
+            "SELECT E'it\\'s; DELETE FROM t' AS s",
+            "SELECT e'\\\\'",
+            "SELECT U&'d\\0061t; INSERT' AS s",
+            "SELECT B'0101', X'1F', N'nat; UPDATE'",
+            // An E string: the backslash escapes the quote, so all of this is one string.
+            "SELECT E'\\'; DELETE FROM t; --'",
+        ] {
+            assert_eq!(accepted(sql), sql, "{sql}");
+        }
+    }
+
+    #[test]
+    fn a_backslash_does_not_escape_a_quote_in_a_standard_string() {
+        // With standard_conforming_strings on, the string is '\', so a DELETE follows.
+        let message = refused("SELECT '\\'; DELETE FROM t; --'");
+        assert_eq!(message, "only a single statement can run");
+    }
+
+    #[test]
+    fn quoted_identifiers_are_never_keywords() {
+        for sql in [
+            "SELECT \"update\", \"delete;\", \"INTO\" FROM \"insert\"",
+            "SELECT \"a\"\"; DELETE FROM t\" FROM t",
+            "SELECT U&\"d\\0061t\" FROM t",
+        ] {
+            assert_eq!(accepted(sql), sql, "{sql}");
+        }
+    }
+
+    #[test]
+    fn dollar_quoted_text_is_text() {
+        for sql in [
+            "SELECT $$; DELETE FROM t$$",
+            "SELECT $tag$ $$ ; INSERT INTO t VALUES (1) $tag$",
+            "SELECT $a$ $A$ ; UPDATE t SET x = 1 $a$",
+            "SELECT $_1$x;y$_1$",
+        ] {
+            assert_eq!(accepted(sql), sql, "{sql}");
+        }
+    }
+
+    #[test]
+    fn comments_are_skipped() {
+        for (sql, statement) in [
+            ("SELECT 1 -- ; DELETE FROM t", "SELECT 1"),
+            (
+                "/* ; DROP TABLE t */ SELECT 1",
+                "/* ; DROP TABLE t */ SELECT 1",
+            ),
+            ("-- INSERT INTO t\nSELECT 1", "-- INSERT INTO t\nSELECT 1"),
+            (
+                "/* outer /* inner ; DELETE */ still ; UPDATE */ SELECT 1",
+                "/* outer /* inner ; DELETE */ still ; UPDATE */ SELECT 1",
+            ),
+            ("SELECT 1 /* INTO */ + 2", "SELECT 1 /* INTO */ + 2"),
+            ("SELECT 1--2", "SELECT 1"),
+        ] {
+            assert_eq!(accepted(sql), statement, "{sql}");
+        }
+    }
+
+    #[test]
+    fn a_trailing_semicolon_ends_the_statement_and_is_not_sent() {
+        assert_eq!(accepted("SELECT 1;"), "SELECT 1");
+        assert_eq!(accepted("SELECT 1 ;  "), "SELECT 1");
+        assert_eq!(accepted("SELECT 1; -- done\n"), "SELECT 1");
+        assert_eq!(accepted("SELECT 1; /* done */ ;\n;"), "SELECT 1");
+        assert_eq!(accepted("SELECT 'x;' ; "), "SELECT 'x;'");
+        assert_eq!(
+            accepted("/* lead */ SELECT 1 /* tail */"),
+            "/* lead */ SELECT 1"
+        );
+    }
+
+    #[test]
+    fn a_write_behind_a_leading_comment_is_refused() {
+        for (sql, keyword) in [
+            ("/* harmless */ DELETE FROM t", "DELETE"),
+            ("-- SELECT\nINSERT INTO t VALUES (1)", "INSERT"),
+            ("/* a /* nested */ comment */ UPDATE t SET x = 1", "UPDATE"),
+        ] {
+            let message = refused(sql);
+            assert!(message.contains(&format!("not {keyword}")), "{message}");
+        }
+    }
+
+    #[test]
+    fn a_data_modifying_with_is_refused() {
+        for (sql, keyword) in [
+            (
+                "WITH d AS (DELETE FROM t RETURNING *) SELECT * FROM d",
+                "DELETE",
+            ),
+            (
+                "WITH i AS (INSERT INTO t VALUES (1) RETURNING *) SELECT 1",
+                "INSERT",
+            ),
+            (
+                "WITH u AS (UPDATE t SET x = 1 RETURNING x) SELECT x FROM u",
+                "UPDATE",
+            ),
+            (
+                "with m as (merge into t using s on true when matched then do nothing) select 1",
+                "MERGE",
+            ),
+        ] {
+            let message = refused(sql);
+            assert!(message.contains(&format!("keyword {keyword}")), "{message}");
+        }
+    }
+
+    #[test]
+    fn select_into_and_row_locks_are_refused() {
+        assert!(refused("SELECT * INTO new_table FROM t").contains("keyword INTO"));
+        assert!(refused("SELECT * FROM t FOR UPDATE").contains("keyword UPDATE"));
+        assert!(refused("SELECT * FROM t FOR NO KEY UPDATE").contains("keyword UPDATE"));
+        assert!(refused("SELECT shop.delete FROM shop").contains("double quotes"));
+    }
+
+    #[test]
+    fn a_second_statement_is_refused() {
+        for sql in [
+            "SELECT 1; DELETE FROM t",
+            "SELECT 1; SELECT 2",
+            "SELECT 1 /* ; */; DELETE FROM t",
+            "SELECT 1 -- comment\n; DELETE FROM t",
+            "SELECT 1 /* comment */ ; INSERT INTO t VALUES (1)",
+            "SELECT $$x$$; DELETE FROM t",
+            "SELECT $q$ ; $q$; DROP TABLE t",
+            "SELECT 'a'; DROP TABLE t",
+            "SELECT \"x\"; DROP TABLE t",
+            "; SELECT 1",
+        ] {
+            assert_eq!(refused(sql), "only a single statement can run", "{sql}");
+        }
+    }
+
+    #[test]
+    fn statements_outside_the_allowlist_are_refused() {
+        for (sql, keyword) in [
+            ("INSERT INTO t VALUES (1)", "INSERT"),
+            ("UPDATE t SET x = 1", "UPDATE"),
+            ("DELETE FROM t", "DELETE"),
+            (
+                "MERGE INTO t USING s ON true WHEN MATCHED THEN DELETE",
+                "MERGE",
+            ),
+            ("CREATE TABLE t (x int)", "CREATE"),
+            ("ALTER TABLE t ADD COLUMN y int", "ALTER"),
+            ("DROP TABLE t", "DROP"),
+            ("TRUNCATE t", "TRUNCATE"),
+            ("COPY t FROM STDIN", "COPY"),
+            ("SET default_transaction_read_only = off", "SET"),
+            ("RESET ALL", "RESET"),
+            ("BEGIN", "BEGIN"),
+            ("COMMIT", "COMMIT"),
+            ("CALL p()", "CALL"),
+            ("DO $$ BEGIN END $$", "DO"),
+            ("LOCK TABLE t", "LOCK"),
+            ("GRANT SELECT ON t TO PUBLIC", "GRANT"),
+            ("VACUUM", "VACUUM"),
+            ("PREPARE p AS SELECT 1", "PREPARE"),
+        ] {
+            let message = refused(sql);
+            assert!(
+                message.starts_with(
+                    "only a statement starting with SELECT, WITH, VALUES, TABLE, SHOW, EXPLAIN can run"
+                ),
+                "{message}"
+            );
+            assert!(message.ends_with(&format!("not {keyword}")), "{message}");
+        }
+        assert!(!refused("'text'").contains(", not"));
+        assert!(!refused("1 + 1").contains(", not"));
+    }
+
+    #[test]
+    fn explain_analyze_is_refused() {
+        for sql in [
+            "EXPLAIN ANALYZE SELECT 1",
+            "explain (analyse, buffers) select 1",
+            "EXPLAIN (ANALYZE true) SELECT 1",
+        ] {
+            assert!(refused(sql).starts_with("EXPLAIN ANALYZE"), "{sql}");
+        }
+        assert!(refused("EXPLAIN ANALYZE DELETE FROM t").contains("keyword DELETE"));
+        assert_eq!(
+            accepted("SELECT \"analyze\" FROM t"),
+            "SELECT \"analyze\" FROM t"
+        );
+        assert_eq!(accepted("SELECT analyze FROM t"), "SELECT analyze FROM t");
+    }
+
+    #[test]
+    fn unterminated_text_is_refused() {
+        for (sql, what) in [
+            ("SELECT 'abc", "quoted string"),
+            ("SELECT E'abc\\'", "quoted string"),
+            ("SELECT E'abc\\", "quoted string"),
+            ("SELECT \"abc", "quoted identifier"),
+            ("SELECT $$abc", "dollar-quoted string"),
+            ("SELECT $t$abc$$", "dollar-quoted string"),
+            ("SELECT 1 /* abc", "comment"),
+            ("SELECT 1 /* a /* b */", "comment"),
+        ] {
+            let message = refused(sql);
+            assert!(
+                message.contains(&format!("unterminated {what}")),
+                "{sql}: {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn sql_without_a_statement_is_a_query_error() {
+        for sql in ["", "   ", "-- only a comment", "/* nothing */", ";", " ; ;"] {
+            let result = check(sql);
+            assert!(
+                matches!(result, Err(Error::Query { ref message, .. }) if message == "the SQL holds no statement"),
+                "{sql:?}: {result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_lone_dollar_and_parameters_are_not_quotes() {
+        assert_eq!(accepted("SELECT $1, $23 FROM t"), "SELECT $1, $23 FROM t");
+        assert_eq!(accepted("SELECT 1 $ 2"), "SELECT 1 $ 2");
+        assert_eq!(
+            refused("SELECT $1; DELETE FROM t"),
+            "only a single statement can run"
+        );
+        assert_eq!(
+            refused("SELECT $x; DELETE FROM t"),
+            "only a single statement can run"
+        );
+    }
+
+    #[test]
+    fn multi_byte_characters_are_identifier_bytes() {
+        assert_eq!(accepted("SELECT 'é;' AS café"), "SELECT 'é;' AS café");
+        assert_eq!(accepted("SELECT 1 AS 名前;"), "SELECT 1 AS 名前");
+    }
+}
