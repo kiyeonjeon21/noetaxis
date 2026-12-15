@@ -2,6 +2,10 @@
 //!
 //! The output follows the order the connector reports: one block per table,
 //! blocks separated by a blank line.
+//! For a source routed to DuckDB, the relations include views, which print as
+//! `table` blocks too: a data file is one view, and a DuckDB database file lists
+//! its stored tables and views.
+//! DuckDB reports no constraint, so those blocks have no constraint line.
 //! A block starts with `table` and the schema-qualified table name, lists every
 //! column as its 1-based position, name, declared type and `NOT NULL` or `NULL`,
 //! then every constraint as `PRIMARY KEY (cols)`, `FOREIGN KEY (cols) REFERENCES

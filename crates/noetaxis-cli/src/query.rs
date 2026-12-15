@@ -31,13 +31,21 @@
 //!   `a`, a newline and `b` is `'a'||char(10)||'b'`, and a carriage return and a
 //!   newline alone are `char(13,10)`.
 //! - A blob is a SQL blob literal: `x'`, lowercase hex, then `'`.
+//! - A boolean, such as a DuckDB `BOOLEAN`, is a bare `true` or `false`.
+//! - A date, such as a DuckDB `DATE` (Arrow `Date32`), is a bare ISO date
+//!   `YYYY-MM-DD`, such as `2026-01-03`.
+//!   A date outside the years the Arrow conversion can represent is an error
+//!   naming the column.
 //!
 //! A column whose Arrow type is `Null` prints `NULL` in every row.
-//! A batch holding any other Arrow type is an error rather than a guess.
+//! A batch holding any other Arrow type, such as `Int32` or a timestamp, is an
+//! error naming the column rather than a guess.
 
 use std::fmt::Write as _;
 
-use noetaxis_core::arrow::array::{Array, BinaryArray, Float64Array, Int64Array, StringArray};
+use noetaxis_core::arrow::array::{
+    Array, BinaryArray, BooleanArray, Date32Array, Float64Array, Int64Array, StringArray,
+};
 use noetaxis_core::{DataType, Error, RecordBatch, Result, Schema};
 
 /// The marker shown for SQL NULL.
@@ -77,20 +85,30 @@ fn name(value: &str) -> String {
 
 /// Every row of `batch`, one line each, every line ending with a newline.
 ///
-/// Returns [`Error::Conversion`] when a column has an Arrow type this renderer
-/// does not print.
+/// Returns [`Error::Conversion`] naming the column when a column has an Arrow
+/// type this renderer does not print, or a date it cannot represent.
 pub fn rows(batch: &RecordBatch) -> Result<String> {
     let schema = batch.schema();
     let columns = schema
         .fields()
         .iter()
         .zip(batch.columns())
-        .map(|(field, array)| Column::new(field.name(), array.as_ref()))
+        .map(|(field, array)| Ok((field.name(), Column::new(field.name(), array.as_ref())?)))
         .collect::<Result<Vec<_>>>()?;
 
     let mut out = String::new();
     for row in 0..batch.num_rows() {
-        let cells: Vec<String> = columns.iter().map(|column| column.cell(row)).collect();
+        let cells = columns
+            .iter()
+            .map(|(name, column)| {
+                column.cell(row).ok_or_else(|| {
+                    Error::conversion(
+                        name.as_str(),
+                        "the date is outside the range of years that can be printed",
+                    )
+                })
+            })
+            .collect::<Result<Vec<String>>>()?;
         out.push_str(&cells.join("\t"));
         out.push('\n');
     }
@@ -104,6 +122,8 @@ enum Column<'a> {
     Float64(&'a Float64Array),
     Utf8(&'a StringArray),
     Binary(&'a BinaryArray),
+    Boolean(&'a BooleanArray),
+    Date32(&'a Date32Array),
 }
 
 impl<'a> Column<'a> {
@@ -114,6 +134,8 @@ impl<'a> Column<'a> {
             DataType::Float64 => Self::Float64(downcast(name, array)?),
             DataType::Utf8 => Self::Utf8(downcast(name, array)?),
             DataType::Binary => Self::Binary(downcast(name, array)?),
+            DataType::Boolean => Self::Boolean(downcast(name, array)?),
+            DataType::Date32 => Self::Date32(downcast(name, array)?),
             other => {
                 return Err(Error::conversion(
                     name,
@@ -123,15 +145,23 @@ impl<'a> Column<'a> {
         })
     }
 
-    fn cell(&self, row: usize) -> String {
-        match self {
+    /// The cell of `row`, or `None` for a date that cannot be represented.
+    fn cell(&self, row: usize) -> Option<String> {
+        Some(match self {
             Self::Null => NULL.to_string(),
             Self::Int64(array) if array.is_valid(row) => array.value(row).to_string(),
             Self::Float64(array) if array.is_valid(row) => real(array.value(row)),
             Self::Utf8(array) if array.is_valid(row) => text(array.value(row)),
             Self::Binary(array) if array.is_valid(row) => blob(array.value(row)),
-            Self::Int64(_) | Self::Float64(_) | Self::Utf8(_) | Self::Binary(_) => NULL.to_string(),
-        }
+            Self::Boolean(array) if array.is_valid(row) => array.value(row).to_string(),
+            Self::Date32(array) if array.is_valid(row) => array.value_as_date(row)?.to_string(),
+            Self::Int64(_)
+            | Self::Float64(_)
+            | Self::Utf8(_)
+            | Self::Binary(_)
+            | Self::Boolean(_)
+            | Self::Date32(_) => NULL.to_string(),
+        })
     }
 }
 
@@ -214,7 +244,7 @@ fn blob(value: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use noetaxis_core::arrow::array::{ArrayRef, BooleanArray, NullArray};
+    use noetaxis_core::arrow::array::{ArrayRef, Int32Array, NullArray, TimestampSecondArray};
     use noetaxis_core::{Field, SchemaRef};
     use std::sync::Arc;
 
@@ -355,17 +385,61 @@ mod tests {
     }
 
     #[test]
-    fn an_unexpected_type_is_an_error() {
+    fn booleans_and_dates_are_bare() {
         let batch = batch(
-            vec![Field::new("flag", DataType::Boolean, true)],
-            vec![Arc::new(BooleanArray::from(vec![true]))],
+            vec![
+                Field::new("shipped", DataType::Boolean, true),
+                Field::new("ordered_on", DataType::Date32, true),
+            ],
+            vec![
+                Arc::new(BooleanArray::from(vec![Some(true), Some(false), None])),
+                // 2026-01-03 is day 20456 after 1970-01-01.
+                Arc::new(Date32Array::from(vec![Some(20456), None, Some(-1)])),
+            ],
+        );
+        assert_eq!(
+            rows(&batch).unwrap(),
+            "true\t2026-01-03\nfalse\tNULL\nNULL\t1969-12-31\n"
+        );
+    }
+
+    #[test]
+    fn an_unrepresentable_date_is_an_error_naming_the_column() {
+        let batch = batch(
+            vec![Field::new("far", DataType::Date32, true)],
+            vec![Arc::new(Date32Array::from(vec![i32::MAX]))],
         );
         match rows(&batch) {
             Err(Error::Conversion { column, message }) => {
-                assert_eq!(column, "flag");
-                assert!(message.contains("Boolean"), "message: {message}");
+                assert_eq!(column, "far");
+                assert!(message.contains("date"), "message: {message}");
             }
             other => panic!("expected a conversion error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_unexpected_type_is_an_error() {
+        let unexpected: [(&str, ArrayRef, &str); 2] = [
+            ("small", Arc::new(Int32Array::from(vec![1])), "Int32"),
+            (
+                "at",
+                Arc::new(TimestampSecondArray::from(vec![0])),
+                "Timestamp",
+            ),
+        ];
+        for (name, array, kind) in unexpected {
+            let batch = batch(
+                vec![Field::new(name, array.data_type().clone(), true)],
+                vec![array],
+            );
+            match rows(&batch) {
+                Err(Error::Conversion { column, message }) => {
+                    assert_eq!(column, name);
+                    assert!(message.contains(kind), "message: {message}");
+                }
+                other => panic!("expected a conversion error, got {other:?}"),
+            }
         }
     }
 }
