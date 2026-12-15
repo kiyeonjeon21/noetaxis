@@ -8,8 +8,8 @@ Status: Accepted (2026-12-15)
 Recommendation 5 of [technology-evaluation.md](../architecture/technology-evaluation.md) proposes `tokio-postgres`, because it has an explicit cancel token, binary results on the extended-query path and a streaming `RowStream` (section 5).
 The core's `Connector` and `Connection` traits are synchronous ([ADR 0004](0004-connector-strategy-adbc-deferred.md)), and the driver is asynchronous, so the connector has to decide how the two meet.
 A PostgreSQL source is a remote server, unlike the SQLite and DuckDB sources, so the connector also has to decide on TLS, on where the password comes from and how it is kept out of output, and on how writes are refused when the server itself accepts them.
-This ADR records those decisions: connection, TLS, read-only enforcement and discovery from the connector's first milestone, and the row-to-Arrow type mapping, the session time zone, cancellation and the `noetaxis` CLI's use of the connector from its second.
-Statement timeouts, row limits and other resource controls are later work.
+This ADR records those decisions: connection, TLS, read-only enforcement and discovery from the connector's first milestone, the row-to-Arrow type mapping, the session time zone, cancellation and the `noetaxis` CLI's use of the connector from its second, and the row limit and statement timeout that came with the query limits of every engine.
+Memory, thread and other resource controls on the server are not part of it.
 
 ## Alternatives
 
@@ -142,7 +142,7 @@ A read-only transaction refuses writes to the database's tables and sequences, b
 - `EXPLAIN ANALYZE` of `CREATE TABLE ... AS`: PostgreSQL 18.7 creates and fills the table inside a `START TRANSACTION READ ONLY`, and only the rollback removes it, as `explain_of_a_statement_that_is_not_a_query_is_refused_before_execution` in `tests/postgres_readonly.rs` shows on a raw driver session (the table exists inside the transaction and not after its rollback); the client-side check therefore lets `EXPLAIN` explain only a query;
 - advisory locks: a session-level `pg_advisory_lock` taken inside a read-only transaction is still held after its rollback, as a manual check on the fixture server showed (`START TRANSACTION READ ONLY; SELECT pg_advisory_lock(424242); ROLLBACK;` then `pg_locks` held one advisory lock for the session);
 - session settings changed by a function, for the rest of the query that changes them;
-- resource consumption: a query can run long, read much, sort on disk or hold back vacuum, and the connector has no time or row limit yet.
+- resource consumption: a query can read much, sort on disk or hold back vacuum; only its rows and its statement time can be bounded, see [Row limit and statement timeout](#row-limit-and-statement-timeout).
 
 The module documentation lists the same items under "What a read-only transaction does not stop".
 
@@ -260,6 +260,23 @@ Cancellation races with the work it targets, as in PostgreSQL itself:
 
 `a_running_query_is_cancelled_on_the_server_and_the_connection_stays_usable` starts `pg_sleep(60)` on one thread, cancels from another with `verify-full` and with `disable`, and asserts `Error::Cancelled` within 5 seconds, that a second connection no longer sees the query in `pg_stat_activity`, and that the cancelled connection runs another query.
 
+### Row limit and statement timeout
+
+The connector applies the two query limits of `QueryOptions`; the module documentation of `src/postgres.rs` specifies them under "Limits".
+
+- `QueryOptions::max_rows`, when set, bounds the rows of the whole result: the stream yields exactly that many rows and then a final `Error::RowLimit` when the result has more, and a result with at most that many rows ends cleanly.
+  The worker applies the limit itself instead of wrapping the stream in the core's `RowLimitStream`, so it never fetches or converts a row past the limit.
+  No fetch asks the portal for more rows than the limit leaves, and after the last allowed row one more fetch of a single row only checks whether the result goes on, without converting it.
+  A value past the limit that has no exact Arrow value therefore never fails a query whose allowed rows convert (`a_row_past_the_limit_is_never_converted`), and the worker then rolls the transaction back as after any query.
+- `QueryOptions::statement_timeout`, when set, is the server's own `statement_timeout`: the worker sends `SET LOCAL statement_timeout = <ms>`, in whole milliseconds from 1 to 2147483647, inside the query's read-only transaction before the statement is prepared.
+  The setting ends with the rollback, so it never stays on the session, and a query without a timeout sends no `SET`.
+  The server times each fetch of `max_batch_rows` rows through the portal on its own, as `the_timeout_bounds_each_fetch_of_the_portal_not_the_whole_result` shows: the timeout bounds the server's time for one batch, not for the whole result, and neither the sum of several fetches nor the consumer's time between batches counts.
+  The statement that runs past it fails with `Error::Timeout` carrying the configured timeout, from `execute` or as the last item of the stream, and the connection stays usable.
+
+The server reports a statement timeout and a cancel request with the same SQLSTATE 57014.
+For a query with a timeout, the message `canceling statement due to statement timeout` is `Error::Timeout` and `canceling statement due to user request` is `Error::Cancelled`; a message in another language, with the server's `lc_messages` set so, is `Error::Cancelled` when `CancelHandle::cancel` was called on this connection during the query, and `Error::Timeout` otherwise.
+For a query without a timeout, SQLSTATE 57014 is always `Error::Cancelled`, as before.
+
 ### The `noetaxis` CLI
 
 The CLI enables the core's `postgres` feature, and `noetaxis schema`, `noetaxis query` and `noetaxis query --route` accept a `postgres://` or `postgresql://` URL.
@@ -267,6 +284,8 @@ Detection in the CLI (`src/source.rs`, [ADR 0008](0008-execution-routing.md)) na
 The connector is therefore built with `PostgresConnector::from_url`, named by the detected name and given the URL exactly as the user wrote it; `from_url` moves the password into a `Secret` and otherwise reads `PGPASSWORD`, so the password never has to be on the command line.
 This is the one engine-specific constructor the CLI calls; discovery and queries then go through the `Connector` and `Connection` traits, as for SQLite and DuckDB.
 `query --route` prints the decision without building a connector, so it never connects.
+`--max-batch-rows`, `--max-rows` and `--statement-timeout-ms` reach the connector as `QueryOptions`: a row limit that is hit exits with status 3 and a statement timeout with status 4, and the help of `--statement-timeout-ms` says that on PostgreSQL the server times each fetch of `--max-batch-rows` rows on its own.
+The DuckDB limit flags are refused for a PostgreSQL URL before any connection is made ([ADR 0008](0008-execution-routing.md)).
 How the CLI prints each Arrow type the connector produces is documented in `crates/noetaxis-cli/src/query.rs`, and the tests in `crates/noetaxis-cli/tests/postgres.rs` run the built binary against the fixture server under the same skip-locally, fail-in-CI rule, through the core's support module.
 
 ### Server version and capabilities
@@ -303,7 +322,9 @@ The synchronous traits stay as they are, at the cost of a channel hop per reques
 Rustls with `aws-lc-rs` gives the same certificate checks on every platform and no system OpenSSL, at the cost of compiling AWS-LC's C code with the feature.
 The `verify-full` default refuses a server with a self-signed certificate unless `sslrootcert` or `sslmode=require` says otherwise, which is stricter than libpq's `prefer`.
 The client-side check is a keyword allowlist, not a parser: it refuses some harmless SQL, such as an unquoted column named `update`, which must be written `"update"`, and it accepts any single `SELECT`, which is why the server-side layer exists.
-Every statement pays a `START TRANSACTION` and a `ROLLBACK` round trip.
+Every statement pays a `START TRANSACTION` and a `ROLLBACK` round trip, and a query with a statement timeout one more for its `SET LOCAL`.
+Using the server's own `statement_timeout` stops the work where it runs and needs no timer on the client, at the cost of bounding each fetch rather than the whole result.
+Applying the row limit in the worker costs one more single-row fetch after the last allowed row, in exchange for never converting a row the limit cuts off.
 The binary decoders are code the connector owns instead of a dependency's, at the cost of keeping them correct; each is checked against the server's own text of the same value.
 A `numeric` without a fitting type modifier is text, so a consumer that computes with it must parse it, in exchange for never losing a digit.
 Refusing a value, rather than mapping it to a nearby one, fails a whole query for one `infinity` or `NaN`, and the cast to text is the way around it.
@@ -311,7 +332,8 @@ Refusing a value, rather than mapping it to a nearby one, fails a whole query fo
 
 ## Limitations
 
-- No statement timeout, maximum row count or other resource limit is built; a query runs until it ends, fails or is cancelled through its `CancelHandle`.
+- The statement timeout bounds each fetch of `max_batch_rows` rows, not the whole result, so a result fetched in several batches can run longer in total, and a smaller batch bound lets a slow result run longer still.
+- No memory, temporary-file or other server resource limit is set; a query without a statement timeout runs until it ends, fails, hits its row limit or is cancelled through its `CancelHandle`.
 - The `noetaxis` CLI does not wire Ctrl-C to the `CancelHandle`, so interrupting the CLI sends no cancel request.
 - Types outside the [type mapping](#type-mapping), such as `timetz`, `money`, geometric, network, range, composite and `xml` types and arrays of them, are `Error::Conversion`, as are multi-dimensional arrays, arrays with a lower bound other than 1, and the refused values in the table; each must be cast to text in the query.
 - A domain is reported as its base type, without its name.
@@ -339,10 +361,11 @@ Changing the `sslmode` default to a weaker one would be a security regression an
   - `tests/postgres_query.rs`: `text_and_integer_columns_with_nulls_have_exact_schema_and_values`, `max_batch_rows_bounds_every_batch`, `a_stream_dropped_early_leaves_the_connection_usable`, `capabilities_match_behavior_and_the_server_version_is_reported` (which asserts cancellation is supported and `cancel_handle` succeeds);
   - `tests/postgres_types.rs`: `every_mapped_type_has_its_arrow_type_metadata_and_exact_values`, `every_value_matches_the_text_the_server_prints`, `numerics_are_exact_decimals_exact_text_or_refused_with_a_cast`, `inexact_temporal_values_and_other_arrays_are_refused_with_a_cast_that_reads_them`, `the_session_time_zone_is_utc_whatever_the_role_default`, `unsupported_types_are_refused_naming_the_column_and_the_type`, `non_plain_types_stream_in_bounded_batches_with_exact_values`, `a_refusal_in_a_later_batch_is_the_last_item_and_the_connection_stays_usable`;
   - `tests/postgres_cancel.rs`: `a_running_query_is_cancelled_on_the_server_and_the_connection_stays_usable`, `a_cancel_while_the_stream_waits_for_rows_ends_the_stream_with_cancelled`, `idle_cancels_do_not_reach_the_next_query`, `cancels_racing_short_queries_never_leave_the_session_unusable`, `cancels_racing_discovery_never_leave_the_session_unusable`;
+  - `tests/postgres_limits.rs`: `a_cut_off_result_yields_exactly_max_rows_then_the_row_limit`, `a_row_past_the_limit_is_never_converted`, `a_result_within_the_row_limit_ends_cleanly`, `a_statement_past_its_timeout_fails_with_the_timeout`, `a_timeout_does_not_leak_into_later_queries`, `the_timeout_bounds_each_fetch_of_the_portal_not_the_whole_result`, `a_cancel_under_a_long_timeout_is_still_a_cancellation`;
   - `tests/postgres_discovery.rs`: `discovery_matches_the_fixture_exactly`, `discovery_lists_the_same_catalog_for_any_role`, `a_quoted_mixed_case_table_and_column_keep_their_case`, `the_view_is_listed_with_its_columns`, `foreign_keys_name_the_referenced_table_and_columns`, `system_schemas_are_absent_and_an_empty_schema_is_listed`;
-  - unit tests without a server: `postgres::readonly::tests::*`, `postgres::url::tests::*` (among them `every_supported_sslmode_is_read`, `an_unimplemented_sslmode_is_a_config_error_without_the_password`, `a_root_certificate_needs_verify_full`, `the_environment_password_is_read_only_from_pgpassword`, `debug_of_a_parsed_url_is_redacted`), `postgres::tls::tests::*`, `postgres::tests::*` (among them `the_url_password_takes_precedence_over_pgpassword` and `an_unimplemented_sslmode_is_refused_by_the_connector`), `postgres::decode::tests::*` (`numeric_text_matches_postgresql`, `numeric_decimal_is_exact_or_refused`, `malformed_numerics_are_refused`, `fixed_size_values_need_their_exact_length`, `texts_json_and_uuids`, `dates_times_and_timestamps_shift_to_the_unix_epoch`, `intervals_are_exact_or_refused`, `one_dimensional_arrays_starting_at_one_are_read`, `other_arrays_are_refused`) and `postgres::stream::tests::*` (`numeric_type_modifiers_choose_decimal128_or_text`, `simple_types_map_to_their_arrow_types`, `refusals_quote_names_that_need_it`, `lists_hold_null_arrays_and_null_elements`).
+  - unit tests without a server: `postgres::readonly::tests::*`, `postgres::url::tests::*` (among them `every_supported_sslmode_is_read`, `an_unimplemented_sslmode_is_a_config_error_without_the_password`, `a_root_certificate_needs_verify_full`, `the_environment_password_is_read_only_from_pgpassword`, `debug_of_a_parsed_url_is_redacted`), `postgres::tls::tests::*`, `postgres::tests::*` (among them `the_url_password_takes_precedence_over_pgpassword` and `an_unimplemented_sslmode_is_refused_by_the_connector`), `postgres::decode::tests::*` (`numeric_text_matches_postgresql`, `numeric_decimal_is_exact_or_refused`, `malformed_numerics_are_refused`, `fixed_size_values_need_their_exact_length`, `texts_json_and_uuids`, `dates_times_and_timestamps_shift_to_the_unix_epoch`, `intervals_are_exact_or_refused`, `one_dimensional_arrays_starting_at_one_are_read`, `other_arrays_are_refused`) and `postgres::stream::tests::*` (`numeric_type_modifiers_choose_decimal128_or_text`, `simple_types_map_to_their_arrow_types`, `refusals_quote_names_that_need_it`, `lists_hold_null_arrays_and_null_elements`) and `postgres::worker::tests::*` (`no_fetch_asks_for_rows_past_the_row_limit`, `the_server_message_tells_a_timeout_from_a_cancel_request`, `the_statement_timeout_is_sent_in_whole_milliseconds`).
 - CLI tests, in `cargo test --workspace` against the fixture server (`bash scripts/postgres-fixture.sh run cargo test --workspace`):
-  - `crates/noetaxis-cli/tests/postgres.rs`: `schema_prints_the_fixture_for_both_schemes`, `query_prints_the_fixture_products_exactly`, `query_prints_every_mapped_type_losslessly`, `writes_are_refused_and_leave_the_table_unchanged`, `successful_commands_never_print_the_password`, `failing_commands_never_print_the_password`, `a_url_without_a_password_needs_pgpassword`;
+  - `crates/noetaxis-cli/tests/postgres.rs`: `schema_prints_the_fixture_for_both_schemes`, `query_prints_the_fixture_products_exactly`, `query_prints_every_mapped_type_losslessly`, `writes_are_refused_and_leave_the_table_unchanged`, `successful_commands_never_print_the_password`, `failing_commands_never_print_the_password`, `a_url_without_a_password_needs_pgpassword`, `max_rows_cuts_the_products_off_with_a_notice_and_status_3`, `statement_timeout_stops_a_long_query_with_status_4`;
   - `crates/noetaxis-cli/tests/routing.rs`: `route_on_a_postgres_url_names_native_postgres_without_connecting`, which needs no server;
   - unit tests of the cell formats in `crates/noetaxis-cli/src/query.rs`, among them `query::tests::decimals_keep_every_digit_of_their_scale`, `numeric_text_is_bare_and_other_tagged_text_is_a_literal`, `times_of_day_print_microseconds_only_when_not_zero`, `timestamps_are_iso_and_utc_instants_end_with_z`, `intervals_keep_months_days_and_nanoseconds_apart` and `lists_print_their_elements_by_the_same_rules`.
 - Without the URL under `CI`: `env -u NOETAXIS_TEST_POSTGRES_URL CI=true cargo test -p noetaxis-core --no-default-features --features postgres` fails, naming `NOETAXIS_TEST_POSTGRES_URL`, and so does `env -u NOETAXIS_TEST_POSTGRES_URL CI=true cargo test -p noetaxis-cli`.

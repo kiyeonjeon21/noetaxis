@@ -130,6 +130,7 @@ Detection reads the first bytes of each local file and never creates or changes 
 `noetaxis query --route <PATH>... <SQL>` prints the decision on stdout and exits 0 without building a connector, so the SQL is neither parsed nor run and no source is opened by an engine.
 `noetaxis query --help` lists the flag.
 A refused target is an error with `--route` too.
+Every limit flag of `noetaxis query` is accepted and ignored with `--route`, so the printed decision is the same with or without them (`route_accepts_and_ignores_every_limit_flag`).
 `schema` takes one source and routes it the same way, without a flag.
 
 ### The CLI after this decision
@@ -137,6 +138,14 @@ A refused target is an error with `--route` too.
 `noetaxis schema <PATH>` prints every table and view of one source, and `noetaxis query [--route] <PATH>... <SQL>` runs one read-only query on one SQLite database, one DuckDB database file, or one or more local files queried together under their file stems.
 The CLI enables the core's `sqlite` and `duckdb` features.
 A lone PostgreSQL URL gets a decision naming native PostgreSQL; since the PostgreSQL connector was built ([ADR 0009](0009-postgresql-connector.md)), the CLI also enables the `postgres` feature and runs that decision, which `crates/noetaxis-cli/tests/postgres.rs` tests against a real server.
+
+### Limits after routing
+
+`noetaxis query` takes five limit flags, defined in `crates/noetaxis-cli/src/limits.rs`: `--max-batch-rows`, `--max-rows` and `--statement-timeout-ms` set the `QueryOptions` that every engine takes, and `--duckdb-memory-limit` and `--duckdb-threads` set the session limits of embedded DuckDB ([ADR 0007](0007-embedded-duckdb.md)).
+An invalid value is a usage error with exit status 2, reported before any source is detected or opened.
+Which engine runs the query decides whether the DuckDB flags apply: when the decision names native SQLite or native PostgreSQL, either DuckDB flag is a one-line `error:` naming the flag and the engine, with exit status 1, before any connector is built.
+A row limit that is hit leaves the allowed rows on stdout, reports the limit on stderr and exits with status 3, and a statement timeout reports it on stderr and exits with status 4, on every engine.
+The router itself reads no limit: limits change neither the decision nor its reason.
 
 ## Trade-offs
 
@@ -176,6 +185,7 @@ Adding cross-source execution in Phase 8 replaces the refusal rows with a decisi
   - `a_sqlite_database_with_a_misleading_name_runs_on_sqlite` and `a_duckdb_database_with_a_misleading_name_runs_on_duckdb` copy the fixtures under misleading names and run `--route`, `query` and `schema`;
   - `a_file_of_no_known_kind_and_a_missing_csv_fail_naming_the_path`.
 - CLI integration tests of the routed engines, in `crates/noetaxis-cli/tests/sources_schema.rs` and `sources_query.rs`: `schema_of_a_csv_file`, `schema_of_a_parquet_file`, `schema_of_a_json_file`, `schema_of_a_duckdb_database_lists_its_table_and_view`, `query_joins_two_csv_files_under_their_derived_names`, `query_reads_a_csv_file`, `query_reads_every_row_of_a_parquet_file_with_dates_booleans_and_null`, `query_reads_a_json_file`, `query_reads_a_table_and_a_view_of_a_duckdb_database`, `query_still_answers_on_the_sqlite_fixture`, `writes_to_data_files_are_refused` and `writes_to_a_duckdb_database_are_refused`.
+- The limit flags after routing, in `crates/noetaxis-cli/tests/limits.rs`: `route_accepts_and_ignores_every_limit_flag`, `duckdb_limit_flags_are_refused_for_a_query_that_runs_on_sqlite` and `invalid_limit_values_are_usage_errors_before_any_source_is_opened`; `statement_timeout_stops_a_long_query_with_status_4` in `crates/noetaxis-cli/tests/postgres.rs` also refuses `--duckdb-threads` on a PostgreSQL URL before any connection is made; `target/debug/noetaxis query --help` lists the five limit flags and exit statuses 0 to 4.
 - The connector side of a multi-source session, in `cargo test -p noetaxis-core --no-default-features --features duckdb`: `several_files_are_queried_together`, `colliding_file_names_are_config_errors`, `an_invalid_file_name_is_a_config_error` and `invalid_targets_are_config_errors` in `tests/duckdb.rs`; the containment of the new session shapes is recorded in the module documentation of `crates/noetaxis-core/src/duckdb.rs` and in [ADR 0007](0007-embedded-duckdb.md).
 - The boundary: `grep -rnE '(duckdb|rusqlite)::' crates/noetaxis-core/src` finds engine crate paths only in `src/duckdb*` and `src/sqlite*`, and `cargo clippy -p noetaxis-core --no-default-features --all-targets -- -D warnings` builds the router with no engine.
 - [ROADMAP.md](../../ROADMAP.md): Phase 2 (execution routing), Phase 8 (verification and federation) and the principle to run single-source queries in the source database.
