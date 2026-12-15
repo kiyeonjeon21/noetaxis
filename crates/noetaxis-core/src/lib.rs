@@ -52,10 +52,8 @@ pub mod route;
 #[cfg(feature = "sqlite")]
 pub mod sqlite;
 pub mod stream;
-// The SQLite connector arms the watchdog; with DuckDB alone only its unit tests use
-// it until the DuckDB connector arms it too, which leaves
-// `any(feature = "sqlite", feature = "duckdb")`.
-#[cfg(any(feature = "sqlite", all(test, feature = "duckdb")))]
+// The statement timeout timer of the embedded engines, which both arm.
+#[cfg(any(feature = "sqlite", feature = "duckdb"))]
 mod watchdog;
 
 /// The Arrow crates the core is built on, re-exported so every crate in the

@@ -69,7 +69,8 @@
 //! [`Connector::connect`] first resolves every location to its canonical path
 //! (`std::fs::canonicalize`), then sets the session up in this order:
 //!
-//! 1. The database opens with these settings (`OPEN_SETTINGS`):
+//! 1. The database opens with these settings (`OPEN_SETTINGS`, then the two
+//!    limits of the connector's [`DuckDbLimits`]):
 //!
 //!    | Setting | Value | Why |
 //!    | --- | --- | --- |
@@ -79,6 +80,8 @@
 //!    | `allow_persistent_secrets` | `false` | The file-backed secret storage (`~/.duckdb/stored_secrets` by default) is never loaded. |
 //!    | `extension_directory` | `/dev/null` | On Unix nothing can be created or found under a path that is not a directory, so no extension file is ever written or read, and `~/.duckdb` is never used. It is also not an allowed path once external access is off, which is what refuses `INSTALL`: DuckDB exempts its official extension repository from the external access check on downloads, but fails on the extension directory first. |
 //!    | `temp_directory` | `''` | No temporary directory: DuckDB never creates one, and disabling external access does not add one to the allowed directories (it does with the default `.tmp`). |
+//!    | `memory_limit` | [`DuckDbLimits::memory_limit_bytes`] as `'<n> bytes'`, 4 GiB by default ([`DuckDbLimits::DEFAULT_MEMORY_LIMIT_BYTES`]) | DuckDB's own default is 80% of the machine's memory; an explicit limit bounds what one session may hold whatever the machine. DuckDB parses an integer count of bytes exactly. Without a temporary directory nothing can spill to disk, so a query that needs more fails with DuckDB's out-of-memory error, hence the generous default. |
+//!    | `threads` | [`DuckDbLimits::threads`], 4 by default ([`DuckDbLimits::DEFAULT_THREADS`]) | DuckDB's own default is one thread per core; an explicit count bounds the load one query puts on the machine whatever its core count. |
 //!
 //!    For data files the database is a new in-memory database.
 //!    A database file is opened itself with `access_mode` set to `READ_ONLY` as
@@ -110,8 +113,9 @@
 //!    The session never writes them, and `COPY` refuses to write to any file
 //!    that belongs to an attached database.
 //! 5. `SET lock_configuration = true` locks the configuration, so no statement
-//!    can change or reset any setting, the ones above included; DuckDB exempts
-//!    only `schema` and `search_path`, which choose the default schema.
+//!    can change or reset any setting, the ones above included, `memory_limit`
+//!    and `threads` as well; DuckDB exempts only `schema` and `search_path`,
+//!    which choose the default schema.
 //!
 //! A stored view of a database file that reads another file, such as
 //! `CREATE VIEW v AS SELECT * FROM read_csv('<other file>')`, is refused like
@@ -160,7 +164,7 @@
 //! | `ATTACH ':memory:'` | Yes | Not refused for data files, where no file is touched; refused by read-only mode for a database file | `engine_refuses_attach`, `engine_refuses_attach_on_a_database`, `containment_attach_is_refused` |
 //! | `INSTALL` | Yes | `enable_external_access` with `extension_directory` | `engine_refuses_install`, `engine_refuses_install_and_load_on_a_database`, `containment_install_is_refused`, `containment_each_session_refuses_install_and_load` |
 //! | `LOAD` of an extension that is not compiled in (`LOAD parquet` or `LOAD json` does nothing) | Yes | `enable_external_access` | `engine_refuses_load`, `engine_refuses_install_and_load_on_a_database`, `containment_load_is_refused`, `containment_each_session_refuses_install_and_load` |
-//! | `SET` or `RESET` of any setting above | Yes | `lock_configuration` | `engine_refuses_set_and_reset`, `engine_refuses_set_and_reset_on_a_database`, `containment_settings_cannot_be_changed_from_sql`, `containment_each_session_settings_cannot_be_changed_from_sql` |
+//! | `SET` or `RESET` of any setting above, `memory_limit` and `threads` included | Yes | `lock_configuration` | `engine_refuses_set_and_reset`, `engine_refuses_set_and_reset_on_a_database`, `containment_settings_cannot_be_changed_from_sql`, `containment_each_session_settings_cannot_be_changed_from_sql` |
 //! | Writes and DDL, including `WITH ... DELETE` and several statements | Yes | For a database file, `access_mode = READ_ONLY` refuses every write to it (temporary objects live in memory); not applicable to data files, whose views are in memory | `writes_and_ddl_are_read_only_errors`, `engine_refuses_writes_on_a_database`, `containment_each_session_writes_and_ddl_are_read_only_errors` |
 //!
 //! Only layer 1 refuses a `COPY` over a given data file: the engine writes an
@@ -220,6 +224,38 @@
 //! nothing runs does not cancel the next query, and the connection answers the
 //! next query normally after a cancelled one.
 //!
+//! # Limits
+//!
+//! [`QueryOptions::max_rows`], when set, bounds the rows of the whole result:
+//! `execute` wraps the stream in a [`RowLimitStream`], which yields exactly that
+//! many rows and then a final [`Error::RowLimit`] when the result has more.
+//! Cutting the result off drops the DuckDB stream and with it the statement and
+//! its pending result, which stops the query, even inside an engine chunk.
+//! A result with at most that many rows ends cleanly.
+//!
+//! [`QueryOptions::statement_timeout`], when set, bounds how long a query may
+//! run, through the same DuckDB interrupt as cancellation.
+//! `execute` starts a timer thread before the read-only check, and the stream
+//! owns it; when the timeout expires, the timer records that it fired and
+//! interrupts the connection.
+//! An engine failure seen once it fired, from the read-only check to the last
+//! chunk, is [`Error::Timeout`] carrying the configured timeout, from `execute`
+//! or as the last item of the stream; a cancellation through
+//! [`Connection::cancel_handle`] wins and is still [`Error::Cancelled`].
+//! As with cancellation, an interrupt that arrives between two chunks is seen
+//! before the next fetch, which then is not started; the rows of a chunk already
+//! fetched are still yielded, so with a [`QueryOptions::max_batch_rows`] below
+//! the chunk size a few more batches can arrive first.
+//! The timeout is wall-clock time from `execute` until the stream ends or is
+//! dropped, so it includes the time the consumer spends between batches.
+//! The timer is stopped and its thread joined as soon as the stream ends, fails or
+//! is dropped, so it never interrupts a later query.
+//!
+//! The memory limit and the thread count of [`DuckDbLimits`] belong to the
+//! session, not to a query: they are set when it opens, see
+//! [Containment](#containment), and [`DuckDbConnector::with_limits`] chooses
+//! them.
+//!
 //! # Errors
 //!
 //! A file that is missing, is not a regular file or cannot be read is
@@ -229,8 +265,10 @@
 //! the engine while connecting is [`Error::Connection`] naming every location,
 //! such as a database file DuckDB cannot open.
 //! A failure while reading the catalog is [`Error::Metadata`].
-//! A cancelled query is [`Error::Cancelled`], and every other failure while
-//! running a query is [`Error::Query`] with DuckDB's message.
+//! A cancelled query is [`Error::Cancelled`], a query past its statement timeout
+//! is [`Error::Timeout`], and every other failure while running a query is
+//! [`Error::Query`] with DuckDB's message, including running out of the memory
+//! limit.
 //! That includes an action the containment forbids inside a SELECT, such as
 //! reading another file: DuckDB refuses it with a permission error, and the
 //! connector does not reclassify engine errors by their text.
@@ -239,6 +277,7 @@
 
 use std::fs::{self, File};
 use std::io;
+use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -251,12 +290,13 @@ use crate::connector::{CancelHandle, Connection, Connector};
 use crate::error::{BoxError, Error, Result};
 use crate::ident::SourceId;
 use crate::metadata::SourceMetadata;
-use crate::stream::{QueryOptions, RecordBatchStream};
+use crate::stream::{QueryOptions, RecordBatchStream, RowLimitStream};
+use crate::watchdog::Watchdog;
 
 mod discover;
 mod stream;
 
-use stream::{DuckDbStream, query_error, running_error};
+use stream::{DuckDbStream, Interrupts, StatementTimer, query_error};
 
 /// The settings every DuckDB database is opened with; see the module
 /// documentation for why each one is set.
@@ -268,6 +308,64 @@ const OPEN_SETTINGS: [(&str, &str); 6] = [
     ("extension_directory", "/dev/null"),
     ("temp_directory", ""),
 ];
+
+/// The memory and thread limits of a DuckDB session.
+///
+/// Both are set when the database opens, together with the containment settings,
+/// and locked with them, so no SQL can change them; see the module documentation.
+/// [`Default`] gives [`DEFAULT_MEMORY_LIMIT_BYTES`](Self::DEFAULT_MEMORY_LIMIT_BYTES)
+/// and [`DEFAULT_THREADS`](Self::DEFAULT_THREADS).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DuckDbLimits {
+    /// The most memory DuckDB's buffer manager may hold, in bytes (DuckDB's
+    /// `memory_limit`).
+    ///
+    /// The session has no temporary directory, so DuckDB cannot spill to disk: a
+    /// query that needs more memory than this fails with DuckDB's out-of-memory
+    /// error, an [`Error::Query`].
+    /// DuckDB reads [`u64::MAX`] bytes as no limit at all.
+    pub memory_limit_bytes: NonZeroU64,
+
+    /// The most threads DuckDB runs a query on (DuckDB's `threads`).
+    pub threads: NonZeroUsize,
+}
+
+impl DuckDbLimits {
+    /// The default memory limit: 4 GiB, generous because the session cannot spill
+    /// to disk, yet fixed so the limit does not depend on the machine (DuckDB's own
+    /// default is 80% of the physical memory).
+    pub const DEFAULT_MEMORY_LIMIT_BYTES: NonZeroU64 = match NonZeroU64::new(4 << 30) {
+        Some(bytes) => bytes,
+        None => NonZeroU64::MIN,
+    };
+
+    /// The default thread count: 4, fixed so the load a query puts on the machine
+    /// does not depend on its core count (DuckDB's own default is one thread per
+    /// core).
+    pub const DEFAULT_THREADS: NonZeroUsize = match NonZeroUsize::new(4) {
+        Some(threads) => threads,
+        None => NonZeroUsize::MIN,
+    };
+
+    /// The DuckDB settings that apply these limits, as `(name, value)`.
+    ///
+    /// The memory limit is given in bytes, which DuckDB parses exactly.
+    fn settings(self) -> [(&'static str, String); 2] {
+        [
+            ("memory_limit", format!("{} bytes", self.memory_limit_bytes)),
+            ("threads", self.threads.to_string()),
+        ]
+    }
+}
+
+impl Default for DuckDbLimits {
+    fn default() -> Self {
+        Self {
+            memory_limit_bytes: Self::DEFAULT_MEMORY_LIMIT_BYTES,
+            threads: Self::DEFAULT_THREADS,
+        }
+    }
+}
 
 /// The characters DuckDB treats as a glob pattern in a file path.
 const GLOB_CHARACTERS: [char; 3] = ['*', '?', '['];
@@ -433,12 +531,28 @@ impl Sources {
 }
 
 /// The DuckDB connector: validated configurations naming one or more data files,
-/// or one DuckDB database file.
+/// or one DuckDB database file, and the limits of the session.
 #[derive(Debug, Clone)]
 pub struct DuckDbConnector {
     /// The source name of the session: the name of its first configuration.
     source: SourceId,
     sources: Sources,
+    limits: DuckDbLimits,
+}
+
+impl DuckDbConnector {
+    /// This connector with the session opened under `limits` instead of
+    /// [`DuckDbLimits::default`].
+    #[must_use]
+    pub fn with_limits(mut self, limits: DuckDbLimits) -> Self {
+        self.limits = limits;
+        self
+    }
+
+    /// The memory and thread limits every session of this connector opens with.
+    pub fn limits(&self) -> DuckDbLimits {
+        self.limits
+    }
 }
 
 impl Connector for DuckDbConnector {
@@ -457,6 +571,8 @@ impl Connector for DuckDbConnector {
     /// a `.csv`, `.parquet` or `.json` file with a plain identifier as its stem
     /// and no two with the same view name, or exactly one [`SourceKind::DuckDb`]
     /// configuration; none takes a credential.
+    /// The session opens with [`DuckDbLimits::default`]; use
+    /// [`with_limits`](Self::with_limits) to choose others.
     /// See the module documentation.
     ///
     /// Only the paths' text is checked here; the files themselves are opened by
@@ -489,6 +605,7 @@ impl Connector for DuckDbConnector {
             return Ok(Self {
                 source,
                 sources: Sources::Database(first.location().to_string()),
+                limits: DuckDbLimits::default(),
             });
         }
 
@@ -528,6 +645,7 @@ impl Connector for DuckDbConnector {
         Ok(Self {
             source,
             sources: Sources::Files(files),
+            limits: DuckDbLimits::default(),
         })
     }
 
@@ -558,7 +676,7 @@ impl Connector for DuckDbConnector {
             Sources::Database(location) => Session::Database(readable_file(location)?),
         };
         let target = self.sources.target();
-        let db = open_contained(&session).map_err(|failure| {
+        let db = open_contained(&session, self.limits).map_err(|failure| {
             let failed = match (&self.sources, failure.file) {
                 (Sources::Files(files), Some(index)) => {
                     files.get(index).map(|file| file.location.clone())
@@ -600,9 +718,12 @@ struct OpenFailure {
     error: ::duckdb::Error,
 }
 
-/// Opens the contained DuckDB session of `session`, following the steps of the
-/// module documentation.
-fn open_contained(session: &Session) -> std::result::Result<::duckdb::Connection, OpenFailure> {
+/// Opens the contained DuckDB session of `session` under `limits`, following the
+/// steps of the module documentation.
+fn open_contained(
+    session: &Session,
+    limits: DuckDbLimits,
+) -> std::result::Result<::duckdb::Connection, OpenFailure> {
     let fail = |step: &'static str| {
         move |error: ::duckdb::Error| OpenFailure {
             file: None,
@@ -614,6 +735,12 @@ fn open_contained(session: &Session) -> std::result::Result<::duckdb::Connection
         .into_iter()
         .try_fold(Config::default(), |config, (name, value)| {
             config.with(name, value)
+        })
+        .and_then(|config| {
+            limits
+                .settings()
+                .into_iter()
+                .try_fold(config, |config, (name, value)| config.with(name, value))
         })
         .map_err(fail("cannot configure DuckDB"))?;
 
@@ -748,17 +875,6 @@ pub struct DuckDbConnection {
     cancel_requested: Arc<AtomicBool>,
 }
 
-impl DuckDbConnection {
-    /// [`Error::Cancelled`] if a cancellation was requested since the query
-    /// started.
-    fn ensure_not_cancelled(&self) -> Result<()> {
-        if self.cancel_requested.load(Ordering::SeqCst) {
-            return Err(Error::Cancelled);
-        }
-        Ok(())
-    }
-}
-
 impl Connection for DuckDbConnection {
     fn capabilities(&self) -> Capabilities {
         duckdb_capabilities()
@@ -777,28 +893,38 @@ impl Connection for DuckDbConnection {
     /// SQL holding more than one statement, or a statement that is not a SELECT,
     /// is refused with [`Error::ReadOnly`] before anything runs.
     /// A query cancelled through [`cancel_handle`](Self::cancel_handle) is
-    /// [`Error::Cancelled`], and other failures are [`Error::Query`].
+    /// [`Error::Cancelled`], a query that runs past
+    /// [`QueryOptions::statement_timeout`] is [`Error::Timeout`], and other
+    /// failures are [`Error::Query`].
+    /// A result cut off by [`QueryOptions::max_rows`] ends with
+    /// [`Error::RowLimit`]; see the module documentation on limits.
     fn execute(
         &mut self,
         sql: &str,
         options: &QueryOptions,
     ) -> Result<Box<dyn RecordBatchStream + '_>> {
         self.cancel_requested.store(false, Ordering::SeqCst);
-        ensure_single_select(&self.db, sql).map_err(|error| match error {
-            Error::Query { .. } if self.cancel_requested.load(Ordering::SeqCst) => Error::Cancelled,
-            error => error,
-        })?;
-        self.ensure_not_cancelled()?;
+        let timer = options
+            .statement_timeout
+            .map(|timeout| {
+                let interrupt = self.db.interrupt_handle();
+                Watchdog::arm(timeout, move || interrupt.interrupt())
+                    .map(|watchdog| StatementTimer::new(watchdog, timeout))
+            })
+            .transpose()?;
+        let interrupts = Interrupts::new(Arc::clone(&self.cancel_requested), timer);
+        ensure_single_select(&self.db, sql).map_err(|error| interrupts.explain(error))?;
+        interrupts.check()?;
         let statement = self
             .db
             .prepare(sql)
-            .map_err(|error| running_error(&self.cancel_requested, error))?;
-        self.ensure_not_cancelled()?;
-        Ok(Box::new(DuckDbStream::start(
-            statement,
-            options,
-            Arc::clone(&self.cancel_requested),
-        )?))
+            .map_err(|error| interrupts.running_error(error))?;
+        interrupts.check()?;
+        let stream = DuckDbStream::start(statement, options, interrupts)?;
+        Ok(match options.max_rows {
+            Some(max_rows) => Box::new(RowLimitStream::new(stream, max_rows)),
+            None => Box::new(stream),
+        })
     }
 
     /// A handle that requests cancellation and interrupts the query DuckDB is
@@ -831,11 +957,10 @@ mod tests {
 
     /// The contained session over `users.csv`, exactly as `connect` opens it.
     fn contained() -> ::duckdb::Connection {
-        open_contained(&Session::Files(vec![(
-            data("users.csv"),
-            Format::Csv,
-            "users".to_string(),
-        )]))
+        open_contained(
+            &Session::Files(vec![(data("users.csv"), Format::Csv, "users".to_string())]),
+            DuckDbLimits::default(),
+        )
         .unwrap()
     }
 
@@ -849,7 +974,7 @@ mod tests {
         )
         .unwrap();
         let path = readable_file(copy.to_str().unwrap()).unwrap();
-        let db = open_contained(&Session::Database(path.clone())).unwrap();
+        let db = open_contained(&Session::Database(path.clone()), DuckDbLimits::default()).unwrap();
         (path, db)
     }
 
@@ -925,7 +1050,8 @@ mod tests {
         format!("[{}]", items.join(", "))
     }
 
-    /// Every containment setting with a value that would loosen it.
+    /// Every containment setting and session limit with a value that would
+    /// loosen it.
     fn loosening_settings(allowed: &[&Path], dir: &Path) -> Vec<(&'static str, String)> {
         let dir_literal = string_literal(dir.to_str().unwrap());
         vec![
@@ -939,6 +1065,8 @@ mod tests {
             ("allow_persistent_secrets", "true".to_string()),
             ("extension_directory", dir_literal.clone()),
             ("temp_directory", dir_literal),
+            ("memory_limit", "'1TB'".to_string()),
+            ("threads", "64".to_string()),
         ]
     }
 
@@ -1003,11 +1131,10 @@ mod tests {
         fs::copy(data("users.csv"), &copy).unwrap();
         let path = readable_file(copy.to_str().unwrap()).unwrap();
         let before = fs::read(&copy).unwrap();
-        let db = open_contained(&Session::Files(vec![(
-            path.clone(),
-            Format::Csv,
-            "users".to_string(),
-        )]))
+        let db = open_contained(
+            &Session::Files(vec![(path.clone(), Format::Csv, "users".to_string())]),
+            DuckDbLimits::default(),
+        )
         .unwrap();
 
         // With DuckDB's default temporary file, the write is refused.
@@ -1299,6 +1426,50 @@ mod tests {
         drop(db);
         assert_eq!(fs::read(&path).unwrap(), before);
         assert_eq!(entries(&dir), ["payments.csv", "warehouse.duckdb"]);
+    }
+
+    /// The limits reach the engine exactly as configured, before the lock.
+    #[test]
+    fn engine_applies_the_limits_exactly() {
+        let dir = scratch("database-limits");
+        let copy = dir.join("warehouse.duckdb");
+        fs::copy(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/warehouse.duckdb"),
+            &copy,
+        )
+        .unwrap();
+        let path = readable_file(copy.to_str().unwrap()).unwrap();
+        // 1000 bytes is no multiple of a binary unit, so DuckDB prints it as it
+        // is: the value reached the engine to the byte.
+        // A database file needs no view, so such a small limit still opens it,
+        // but no query fits in it, so the limit is read from DuckDB's
+        // out-of-memory error, which names it.
+        let limits = DuckDbLimits {
+            memory_limit_bytes: NonZeroU64::new(1000).unwrap(),
+            threads: NonZeroUsize::new(3).unwrap(),
+        };
+        assert_eq!(limits.settings()[0].1, "1000 bytes");
+        let db = open_contained(&Session::Database(path), limits).unwrap();
+        let message = refused(&db, "SELECT current_setting('memory_limit')");
+        assert!(
+            message.contains("Out of Memory Error") && message.contains("/1000 bytes used)"),
+            "{message}"
+        );
+
+        // 1.5 GiB in bytes, which DuckDB prints exactly, on data files.
+        let limits = DuckDbLimits {
+            memory_limit_bytes: NonZeroU64::new(1_610_612_736).unwrap(),
+            threads: NonZeroUsize::new(5).unwrap(),
+        };
+        assert_eq!(limits.settings()[0].1, "1610612736 bytes");
+        let db = open_contained(
+            &Session::Files(vec![(data("users.csv"), Format::Csv, "users".to_string())]),
+            limits,
+        )
+        .unwrap();
+        assert_eq!(setting(&db, "memory_limit"), "1.5 GiB");
+        assert_eq!(setting(&db, "threads"), "5");
+        assert_eq!(setting(&db, "lock_configuration"), "true");
     }
 
     #[test]
