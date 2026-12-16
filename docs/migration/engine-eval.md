@@ -14,11 +14,13 @@ Every case of both files was reported `pass`, with no `fail` and no `error`.
 
 ## How it was measured
 
-- Commit measured: `870456b00a7fd08054a4802e4ae4a59dd1b8c72f`, the last commit that changes code in the third milestone of Phase 3, which adds the profiling dialect layer, the row budget, observations and declared relationships ([ADR 0012](../decisions/0012-profiling-dialect-layer-and-resource-budget.md)).
+- Commit measured: `c01645acef4e75f68a69a417fdee8c5bff05d0fc`, the tip of the Phase 3 code.
+  It holds the Data Context Graph work of the fourth and fifth milestones ([ADR 0013](../decisions/0013-data-context-graph-model-and-storage.md), [ADR 0014](../decisions/0014-knowledge-status-and-revision-semantics.md), [ADR 0015](../decisions/0015-datactx-import-and-portable-graph-export.md)) and the tests and documentation of the sixth.
+  Nothing under `crates/*/src` and no manifest or lock file (`Cargo.toml`, `Cargo.lock`, `crates/*/Cargo.toml`) changes after it.
   The runs were made from a clean working tree at that commit, as `git rev-parse HEAD` printed it, with the default `--row-budget`, under which every table of both datasets is read whole.
-  The commit that updates this file comes after it and changes documentation only.
+  The commit that updates this file comes after it and changes only this file.
 - Date: 2026-12-16.
-- Host: macOS (Darwin, arm64), `rustc 1.94.1`, a debug build.
+- Host: macOS (`uname -sm` printed `Darwin arm64`), `rustc 1.94.1 (e408947bf 2026-03-25)`, a debug build.
 - Build: `cargo build -p noetaxis-cli`.
 - Commands, run from the repository root:
 
@@ -28,7 +30,7 @@ Every case of both files was reported `pass`, with no `fail` and no `error`.
   ```
 
   The first uses the defaults `--dataset evals/dataset` and `--cases-file evals/cases/engine.json`, with no glossary.
-  Each run took a few seconds, exited 0 and wrote nothing into the repository.
+  Each run took about ten seconds or less, exited 0 and wrote nothing into the repository.
 
 The grading is a port of the oracle's `src/evals/run-engine.ts`, in `crates/noetaxis-core/src/intelligence/eval.rs`; no case is skipped or special-cased.
 The integration tests `the_engine_suite_passes_every_case_on_the_evaluation_dataset` and `the_hard_engine_suite_passes_every_case_with_its_glossary` in `crates/noetaxis-cli/tests/eval.rs` assert the same two results in `cargo test --workspace`.
