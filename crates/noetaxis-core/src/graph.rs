@@ -34,10 +34,10 @@
 //!
 //! # Statuses
 //!
-//! - `declared`: the source states it, such as a table, a column or a foreign
-//!   key constraint.
-//! - `observed`: profiling measured it, such as a statistic or an
-//!   observation.
+//! - `declared`: the source states it, such as a foreign key constraint, or a
+//!   table or a column that profiling could not measure.
+//! - `observed`: profiling measured it, such as a profiled table or column,
+//!   which carries its statistics, or an observation.
 //! - `inferred`: discovery or the semantic model derived it, such as an
 //!   inferred relationship, an entity, a dimension or a measure.
 //! - `generated`: a generator wrote it, such as a glossary term, whatever its
@@ -107,12 +107,30 @@
 //! glossary, is one transaction, so a write that fails or is abandoned leaves
 //! the last committed state.
 
+//!
+//! # Recording and traversal
+//!
+//! [`record`] turns one run of discovery over a source into a
+//! [`RunSnapshot`], measures the conflicts of decided relationships, and
+//! rebuilds the semantic model from a graph, [`GraphView::semantic_model`];
+//! `GraphStore::record_discovery` runs it and records the snapshot in one
+//! transaction.
+//! [`traverse`](mod@traverse) returns the part of a graph relevant to some
+//! terms or tables.
+
 pub mod model;
+pub mod record;
 #[cfg(feature = "graph-store")]
 pub mod store;
+pub mod traverse;
 
 pub use model::{
     Conflict, ConflictCandidate, ConflictReason, Decision, DecisionRecord, Edge, EdgeId, EdgeKind,
     GRAPH_SCHEMA_VERSION, GraphView, IngestItem, Node, NodeId, NodeKind, RelationshipFacts,
     Revision, RunSnapshot, Status,
+};
+pub use record::{DecidedRelationship, conflict_candidates, observe};
+pub use traverse::{
+    Selector, Subgraph, SubgraphColumn, SubgraphEntity, SubgraphMeasure, SubgraphRelationship,
+    SubgraphTable, traverse,
 };

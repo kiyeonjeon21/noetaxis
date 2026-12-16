@@ -306,7 +306,8 @@ pub use profile::{
 };
 pub use relationships::{
     CONFIDENCE_FLOOR, CROSS_SOURCE_REFUSAL, Cardinality, DECLARED_CONFIDENCE, Discovery, Endpoint,
-    Provenance, Relationship, RelationshipKind, discover_relationships, relationship_key,
+    Provenance, Relationship, RelationshipKind, discover_relationships, measure_value_overlap,
+    relationship_key,
 };
 pub use semantic::{
     Aggregation, DimensionKind, SemanticDimension, SemanticEntity, SemanticMeasure, SemanticModel,

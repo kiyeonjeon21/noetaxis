@@ -32,9 +32,13 @@ use super::model::{
     GRAPH_SCHEMA_VERSION, GraphView, IngestItem, Node, NodeId, NodeKind, Revision, RunSnapshot,
     Status, parse_cardinality, parse_signals, signals_json, unix_millis,
 };
+use super::record::{DecidedRelationship, observe};
+use crate::connector;
 use crate::error::{Error, Result};
 use crate::ident::SourceId;
-use crate::intelligence::{GlossaryEntry, Verdict, VerdictsDocument};
+use crate::intelligence::{GlossaryEntry, ProfileOptions, Verdict, VerdictsDocument};
+use crate::metadata::TableMetadata;
+use crate::stream::QueryOptions;
 
 /// One numbered step of the graph file's schema.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -290,108 +294,68 @@ impl GraphStore {
     /// is refused before anything is written.
     /// Decisions are never touched.
     pub fn record_run(&mut self, snapshot: &RunSnapshot) -> Result<RecordOutcome> {
-        for node in &snapshot.nodes {
-            refuse_promoted_node(node)?;
-        }
-        for edge in &snapshot.edges {
-            refuse_promoted_edge(edge)?;
-        }
-        let observed_at = unix_millis(snapshot.observed_at)?;
-
+        refuse_promoted(snapshot)?;
         let path = &self.path;
         let transaction = begin(&mut self.connection, path)?;
-        match read_source(&transaction, path)? {
-            Some(bound) if bound != snapshot.source => {
-                return Err(Error::graph_input(
-                    snapshot.source.as_str(),
-                    format!(
-                        "the graph holds source {bound}, so source {} cannot be recorded into it",
-                        snapshot.source
-                    ),
-                ));
-            }
-            Some(_) => {}
-            None => {
-                transaction
-                    .execute(
-                        "INSERT INTO meta (key, value) VALUES ('source', ?1)",
-                        [snapshot.source.as_str()],
-                    )
-                    .map_err(|error| sql_error(path, "cannot bind the source", error))?;
-            }
-        }
-
-        let number: i64 = transaction
-            .query_row(
-                "SELECT COALESCE(MAX(number), 0) + 1 FROM revisions",
-                [],
-                |row| row.get(0),
-            )
-            .map_err(|error| sql_error(path, "cannot read the revisions", error))?;
-        transaction
-            .execute(
-                "INSERT INTO revisions (number, observed_at) VALUES (?1, ?2)",
-                params![number, observed_at],
-            )
-            .map_err(|error| sql_error(path, "cannot write the revision", error))?;
-        write_nodes(&transaction, path, number, &snapshot.nodes)?;
-        write_edges(&transaction, path, number, &snapshot.edges)?;
-
-        let decided = latest_decisions(&transaction, path)?;
-        let revision = revision_number(number, path)?;
-        let mut conflicts: Vec<Conflict> = Vec::new();
-        for candidate in &snapshot.conflict_candidates {
-            let Some(stored) = decided
-                .iter()
-                .find(|stored| stored.record.relationship == candidate.relationship)
-            else {
-                continue;
-            };
-            let applies = match candidate.reason {
-                ConflictReason::EndpointMissing => true,
-                ConflictReason::OverlapBelowFloor { .. } => {
-                    stored.record.decision.verdict == Verdict::Accepted
-                }
-            };
-            if !applies
-                || conflicts
-                    .iter()
-                    .any(|conflict| conflict.relationship == candidate.relationship)
-            {
-                continue;
-            }
-            let overlap = match candidate.reason {
-                ConflictReason::OverlapBelowFloor { overlap } => Some(overlap),
-                ConflictReason::EndpointMissing => None,
-            };
-            transaction
-                .execute(
-                    "INSERT INTO conflicts (relationship, revision, key, reason, overlap)
-                     VALUES (?1, ?2, ?3, ?4, ?5)",
-                    params![
-                        candidate.relationship.as_str(),
-                        number,
-                        stored.record.key,
-                        candidate.reason.as_str(),
-                        overlap,
-                    ],
-                )
-                .map_err(|error| sql_error(path, "cannot write a conflict", error))?;
-            conflicts.push(Conflict {
-                relationship: candidate.relationship.clone(),
-                key: stored.record.key.clone(),
-                reason: candidate.reason,
-                revision,
-            });
-        }
+        let outcome = record_in(&transaction, path, snapshot)?;
         commit(transaction, path)?;
-        Ok(RecordOutcome {
-            revision: Revision {
-                number: revision,
-                observed_at: from_millis(observed_at, path)?,
-            },
-            conflicts,
-        })
+        Ok(outcome)
+    }
+
+    /// Runs discovery on `tables` of `connection` with `options` and
+    /// `profile_options`, observed at `observed_at`, and records it as a new
+    /// revision, in one transaction that reads the graph's decisions, runs
+    /// [`observe`] with them and records its snapshot as
+    /// [`record_run`](Self::record_run) does; it returns the revision and the
+    /// conflicts of decided relationships the run found, each with its
+    /// `relationshipKey` and reason.
+    ///
+    /// Tables of a source other than the one the graph is bound to are
+    /// refused, naming both, before any statement runs.
+    /// Any failed statement ends the run with its error, and nothing is
+    /// recorded.
+    pub fn record_discovery<'a>(
+        &mut self,
+        connection: &mut (impl connector::Connection + ?Sized),
+        tables: impl IntoIterator<Item = &'a TableMetadata>,
+        options: &QueryOptions,
+        profile_options: &ProfileOptions,
+        observed_at: SystemTime,
+    ) -> Result<RecordOutcome> {
+        let tables: Vec<&TableMetadata> = tables.into_iter().collect();
+        let path = &self.path;
+        let transaction = begin(&mut self.connection, path)?;
+        let bound = read_source(&transaction, path)?;
+        let decided = match &bound {
+            Some(bound) => {
+                if let Some(table) = tables.first() {
+                    refuse_other_source(bound, table.id.schema().source())?;
+                }
+                latest_decisions(&transaction, path)?
+                    .iter()
+                    .map(|stored| {
+                        DecidedRelationship::from_node(
+                            bound,
+                            &stored.node,
+                            stored.record.decision.verdict,
+                        )
+                    })
+                    .collect::<Result<Vec<_>>>()?
+            }
+            None => Vec::new(),
+        };
+        let snapshot = observe(
+            connection,
+            tables,
+            options,
+            profile_options,
+            &decided,
+            observed_at,
+        )?;
+        refuse_promoted(&snapshot)?;
+        let outcome = record_in(&transaction, path, &snapshot)?;
+        commit(transaction, path)?;
+        Ok(outcome)
     }
 
     /// Stores items supplied from outside a recording run, in one
@@ -687,6 +651,125 @@ impl GraphStore {
             ))
         }
     }
+}
+
+/// Refuses a snapshot with a node or an edge that claims status approved, or a
+/// node that carries a decision, before anything is written.
+fn refuse_promoted(snapshot: &RunSnapshot) -> Result<()> {
+    for node in &snapshot.nodes {
+        refuse_promoted_node(node)?;
+    }
+    for edge in &snapshot.edges {
+        refuse_promoted_edge(edge)?;
+    }
+    Ok(())
+}
+
+/// Refuses a run over `source` into a graph bound to `bound`, naming both.
+fn refuse_other_source(bound: &SourceId, source: &SourceId) -> Result<()> {
+    if bound == source {
+        return Ok(());
+    }
+    Err(Error::graph_input(
+        source.as_str(),
+        format!("the graph holds source {bound}, so source {source} cannot be recorded into it"),
+    ))
+}
+
+/// Records `snapshot` as a new revision inside `transaction` and returns it
+/// with the conflicts of decided relationships it recorded.
+///
+/// The first run binds the graph to its source; a run over another source is
+/// refused, naming both.
+/// Decisions are never touched.
+fn record_in(
+    transaction: &Transaction<'_>,
+    path: &Path,
+    snapshot: &RunSnapshot,
+) -> Result<RecordOutcome> {
+    let observed_at = unix_millis(snapshot.observed_at)?;
+    match read_source(transaction, path)? {
+        Some(bound) => refuse_other_source(&bound, &snapshot.source)?,
+        None => {
+            transaction
+                .execute(
+                    "INSERT INTO meta (key, value) VALUES ('source', ?1)",
+                    [snapshot.source.as_str()],
+                )
+                .map_err(|error| sql_error(path, "cannot bind the source", error))?;
+        }
+    }
+
+    let number: i64 = transaction
+        .query_row(
+            "SELECT COALESCE(MAX(number), 0) + 1 FROM revisions",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|error| sql_error(path, "cannot read the revisions", error))?;
+    transaction
+        .execute(
+            "INSERT INTO revisions (number, observed_at) VALUES (?1, ?2)",
+            params![number, observed_at],
+        )
+        .map_err(|error| sql_error(path, "cannot write the revision", error))?;
+    write_nodes(transaction, path, number, &snapshot.nodes)?;
+    write_edges(transaction, path, number, &snapshot.edges)?;
+
+    let decided = latest_decisions(transaction, path)?;
+    let revision = revision_number(number, path)?;
+    let mut conflicts: Vec<Conflict> = Vec::new();
+    for candidate in &snapshot.conflict_candidates {
+        let Some(stored) = decided
+            .iter()
+            .find(|stored| stored.record.relationship == candidate.relationship)
+        else {
+            continue;
+        };
+        let applies = match candidate.reason {
+            ConflictReason::EndpointMissing => true,
+            ConflictReason::OverlapBelowFloor { .. } => {
+                stored.record.decision.verdict == Verdict::Accepted
+            }
+        };
+        if !applies
+            || conflicts
+                .iter()
+                .any(|conflict| conflict.relationship == candidate.relationship)
+        {
+            continue;
+        }
+        let overlap = match candidate.reason {
+            ConflictReason::OverlapBelowFloor { overlap } => Some(overlap),
+            ConflictReason::EndpointMissing => None,
+        };
+        transaction
+            .execute(
+                "INSERT INTO conflicts (relationship, revision, key, reason, overlap)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    candidate.relationship.as_str(),
+                    number,
+                    stored.record.key,
+                    candidate.reason.as_str(),
+                    overlap,
+                ],
+            )
+            .map_err(|error| sql_error(path, "cannot write a conflict", error))?;
+        conflicts.push(Conflict {
+            relationship: candidate.relationship.clone(),
+            key: stored.record.key.clone(),
+            reason: candidate.reason,
+            revision,
+        });
+    }
+    Ok(RecordOutcome {
+        revision: Revision {
+            number: revision,
+            observed_at: from_millis(observed_at, path)?,
+        },
+        conflicts,
+    })
 }
 
 /// The one function that writes status approved: it appends `decision` on

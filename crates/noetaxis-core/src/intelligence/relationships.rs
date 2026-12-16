@@ -602,6 +602,53 @@ fn candidates(profiles: &[TableProfile]) -> Vec<Pair<'_>> {
     candidates
 }
 
+/// The value overlap of the column pair from `from` to `to`, measured as
+/// discovery measures it: the share of the distinct non-null values of `from`
+/// that are values of `to`, and 0 when `from` has no non-null value, with one
+/// statement on `connection` with `options`, written in the connection's
+/// dialect.
+///
+/// Each side reads the rows its profile in `profiles` describes: the whole
+/// table, or the sample of a table over the row budget.
+/// It is `None`, and no statement is sent, when the table or the column of
+/// either endpoint has no profile in `profiles`.
+/// Every error of the statement is returned unchanged.
+pub fn measure_value_overlap(
+    connection: &mut (impl Connection + ?Sized),
+    profiles: &[TableProfile],
+    from: &Endpoint,
+    to: &Endpoint,
+    options: &QueryOptions,
+) -> Result<Option<f64>> {
+    let profiled = |endpoint: &Endpoint| {
+        let table = profiles
+            .iter()
+            .find(|profile| profile.table == endpoint.table)?;
+        let column = table
+            .columns
+            .iter()
+            .find(|column| column.name == endpoint.column)?;
+        Some((table, column))
+    };
+    let (Some((foreign_table, foreign_column)), Some((key_table, key_column))) =
+        (profiled(from), profiled(to))
+    else {
+        return Ok(None);
+    };
+    let pair = Pair {
+        key_table,
+        key_column,
+        foreign_table,
+        foreign_column,
+        name_score: name_similarity(
+            &foreign_column.name,
+            &key_column.name,
+            key_table.table.name(),
+        ),
+    };
+    measure_overlap(connection, &pair, options).map(Some)
+}
+
 /// The share of the foreign column's distinct non-null values that are values of
 /// the key column, and 0 when the foreign column has no non-null value.
 ///
@@ -841,6 +888,82 @@ mod tests {
         let forward = relationship_key(&payments, &users);
         assert_eq!(forward, "payments.user_id->users.id");
         assert_ne!(forward, relationship_key(&users, &payments));
+    }
+
+    #[test]
+    fn the_overlap_of_a_given_pair_is_measured_with_the_discovery_statement() {
+        let profiles = vec![
+            table("users", 4, vec![key("id", 4)]),
+            table("payments", 8, vec![key("id", 8), reference("user_id")]),
+        ];
+        let mut connection = answering(
+            &profiles,
+            &[(("payments", "user_id"), ("users", "id"), (8, 2))],
+        );
+        let options = QueryOptions::default().max_rows(std::num::NonZeroUsize::MIN);
+
+        let overlap = measure_value_overlap(
+            &mut connection,
+            &profiles,
+            &endpoint("payments", "user_id"),
+            &endpoint("users", "id"),
+            &options,
+        )
+        .unwrap();
+
+        assert_eq!(overlap, Some(0.25));
+        assert_eq!(
+            connection.executed(),
+            [overlap_of(
+                &profiles,
+                ("payments", "user_id"),
+                ("users", "id")
+            )]
+        );
+        assert!(
+            connection
+                .options_seen()
+                .iter()
+                .all(|seen| *seen == options)
+        );
+
+        // An endpoint without a profiled table or column sends nothing.
+        for (from, to) in [
+            (endpoint("payments", "gone"), endpoint("users", "id")),
+            (endpoint("payments", "user_id"), endpoint("missing", "id")),
+        ] {
+            let mut silent = StubConnection::new(Vec::new());
+            let overlap =
+                measure_value_overlap(&mut silent, &profiles, &from, &to, &options).unwrap();
+            assert_eq!(overlap, None);
+            assert!(silent.executed().is_empty());
+        }
+    }
+
+    #[test]
+    fn a_failed_overlap_statement_of_a_given_pair_is_returned_unchanged() {
+        let profiles = vec![
+            table("users", 4, vec![key("id", 4)]),
+            table("payments", 8, vec![reference("user_id")]),
+        ];
+        let statement = overlap_of(&profiles, ("payments", "user_id"), ("users", "id"));
+        for failure in Failure::ALL {
+            let mut connection = answering(
+                &profiles,
+                &[(("payments", "user_id"), ("users", "id"), (8, 2))],
+            )
+            .failing(&statement, failure);
+            let error = measure_value_overlap(
+                &mut connection,
+                &profiles,
+                &endpoint("payments", "user_id"),
+                &endpoint("users", "id"),
+                &QueryOptions::default(),
+            )
+            .err()
+            .unwrap();
+            assert!(failure.produced(&error), "{failure:?}: {error:?}");
+        }
     }
 
     #[test]
