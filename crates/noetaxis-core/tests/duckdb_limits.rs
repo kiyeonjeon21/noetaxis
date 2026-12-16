@@ -29,6 +29,14 @@ const ENDLESS: &str = "SELECT i FROM range(100000000000) t(i)";
 /// How long a query that is expected to stop may take before the test fails.
 const PROMPT: Duration = Duration::from_secs(5);
 
+/// A timeout that a step expected to succeed under it stays well within, even
+/// on a busy machine.
+/// The short timeouts of these tests only bound queries that must time out:
+/// a query on the fixture or the first chunk of a stream can take longer than
+/// 150 ms when other tests load the CPU, as on a GitHub runner, and would then
+/// time out where the test expects a result.
+const AMPLE: Duration = Duration::from_secs(2);
+
 /// A CSV file of the frozen oracle inputs.
 fn data(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -298,14 +306,17 @@ fn a_statement_past_its_timeout_fails_with_the_timeout() {
 #[test]
 fn the_timeout_counts_the_time_between_chunks() {
     let mut connection = events();
-    let timeout = Duration::from_millis(150);
+    // The first chunk has to arrive within the timeout, so it is ample.
+    let timeout = AMPLE;
 
     // With the default bound each batch is a whole engine chunk, so the next
     // batch needs a fetch, which sees the expired timeout first.
+    // The timeout runs from the start of the statement, so a sleep of the whole
+    // timeout after the first chunk is past it.
     let mut stream = connection.execute(ENDLESS, &timed(timeout)).unwrap();
     let first = stream.next().unwrap().unwrap();
     assert_eq!(ints(&first, 0).value(0), 0);
-    thread::sleep(timeout * 2);
+    thread::sleep(timeout + timeout / 4);
 
     let next = stream.next();
     assert!(
@@ -325,7 +336,7 @@ fn a_timeout_does_not_leak_into_later_queries() {
         single_int(
             &mut connection,
             "SELECT count(*) FROM events",
-            &timed(timeout)
+            &timed(AMPLE)
         ),
         10
     );
@@ -351,7 +362,7 @@ fn a_timeout_does_not_leak_into_later_queries() {
 
     // Past every earlier timeout, a query without a timeout returns its exact
     // result.
-    thread::sleep(timeout * 3);
+    thread::sleep(AMPLE + timeout);
     let (batches, error) = drain(
         &mut connection,
         "SELECT count(*), sum(i)::BIGINT FROM range(10000000) t(i)",
