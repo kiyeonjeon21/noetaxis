@@ -107,7 +107,7 @@ Each command's long help lists its output form and its exit statuses.
 A verdicts file, a glossary file and a case file that cannot be read, is not valid JSON or does not have the documented shape is an error naming the file, and for a parse error the JSON path at fault, such as `error: verdicts.json: $.overrides[0].confidence: ...`, never an empty curation or an empty suite.
 This is stricter than the oracle, which reads each of them with an unchecked cast of `JSON.parse` (`readJson<T>` in `src/adapters/cli/artifacts.ts`, `loadGlossary` and `loadEngineCases` in `src/evals/run-engine.ts`), so a malformed file there gives a later runtime failure or a silently empty input.
 Inside a well-formed glossary document, the entries themselves are read with the lenient field rules of the oracle's `parseGlossary`.
-An override in a verdicts file that names a table the sources do not have is an error before any statement runs.
+An override in a verdicts file that names a table the sources do not have is the same error, naming the file and the JSON path of the table name, such as `error: verdicts.json: $.overrides[0].from.table: ...`, once the tables of the sources are discovered and before any table is profiled.
 
 ### Bare table names
 
