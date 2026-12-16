@@ -135,7 +135,7 @@ Each deliverable exists and is covered by a test; [`docs/capability-matrix.md`](
   Delivered as `test/parity/rust-parity.test.ts`, which compares the discovery and query results of the Rust binary on `fixtures/data/{users,payments,events}.csv` with those of the code in `src/`, after the recorded normalizations; the command is in [`AGENTS.md`](AGENTS.md).
 - CI.
   The `rust` job in `.github/workflows/ci.yml` also lints and tests the `sqlite` and `postgres` features on their own and runs the PostgreSQL tests against a service container, a new `rust-duckdb-only` job lints and tests the `duckdb` feature on its own, and a new `parity` job runs the parity check.
-  None of these steps has run on GitHub yet.
+  All of these jobs passed on GitHub on 2026-12-15.
 
 Not in Phase 2: cross-source execution, such as a join of a PostgreSQL table with a local file, which the router refuses and which belongs to Phase 8; any intelligence algorithm in Rust; `noetaxisd`, the session protocol and MCP in Rust.
 
