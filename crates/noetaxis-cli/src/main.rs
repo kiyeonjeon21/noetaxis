@@ -13,6 +13,7 @@
 )]
 
 mod curation;
+mod eval;
 mod intelligence;
 mod limits;
 mod query;
@@ -22,6 +23,7 @@ mod source;
 
 use std::fmt;
 use std::io::{self, Write};
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
@@ -374,7 +376,79 @@ enum Command {
         #[command(flatten)]
         curation: CurationFiles,
     },
+    /// Run an evaluation suite and print its report.
+    Eval {
+        #[command(subcommand)]
+        suite: EvalSuite,
+    },
 }
+
+#[derive(Debug, Subcommand)]
+enum EvalSuite {
+    /// Grade what the engine derives from a dataset directory against the
+    /// deterministic cases of a case file, and print one line per case and a
+    /// summary.
+    ///
+    /// The case file is a JSON array of cases, each with an id and a kind:
+    /// relationship asserts an inferred edge, entity an entity of the semantic
+    /// model, metric a metric request that compiles or is refused, and term a
+    /// business term that resolves to a target; any other kind fails.
+    /// The case file and the glossary of --glossary are read and parsed before
+    /// anything else is opened.
+    /// The data files of the dataset directory, its top-level .csv, .parquet and
+    /// .json files in any case, are read together in one embedded DuckDB
+    /// session in ascending file-name order, each as a table named by its file
+    /// stem.
+    /// They are profiled, their relationships inferred, the model built and the
+    /// glossary merged, as `noetaxis model` does without --verdicts.
+    /// Every file is opened read-only and is never modified, and nothing is
+    /// stored or read from a cache.
+    ///
+    /// The output is one line per case, in case order:
+    /// <id>, a tab, pass, fail or error, a tab and the first line of the detail,
+    /// which is empty for a case that passes.
+    /// Each detail of several lines then follows in full, after an empty line,
+    /// as a line <id>: and the detail with every line indented by two spaces.
+    /// The report ends with an empty line and the summary line
+    /// engine: <passed>/<total> passed (<percent>%), followed by , <n> failed
+    /// and , <n> errored when they are not zero.
+    /// The report is printed in full whether or not every case passes.
+    /// The same files always print the same bytes.
+    ///
+    /// The limits below apply to each statement on its own.
+    /// A failed statement or a limit that is hit ends the run with nothing on
+    /// stdout and one error line on stderr.
+    #[command(after_long_help = EVAL_EXIT_STATUS_HELP)]
+    Engine {
+        /// The dataset directory whose data files are graded.
+        #[arg(long, value_name = "DIR", default_value = "evals/dataset")]
+        dataset: PathBuf,
+        /// The case file, a JSON array of engine cases.
+        #[arg(long, value_name = "FILE", default_value = "evals/cases/engine.json")]
+        cases_file: PathBuf,
+        /// A glossary file, in the form --glossary of `noetaxis model` takes,
+        /// merged into the semantic model after it is built; by default there
+        /// is none.
+        #[arg(long, value_name = "FILE")]
+        glossary: Option<PathBuf>,
+        #[command(flatten)]
+        limits: Limits,
+    },
+}
+
+/// The exit statuses of `noetaxis eval engine`, as its long help lists them.
+const EVAL_EXIT_STATUS_HELP: &str = "\
+Exit status:
+  0  Every case passed: none failed and none could not be graded.
+  1  A case failed or could not be graded, with the whole report on stdout; or
+     an error, such as a case file or glossary file that cannot be read or
+     parsed, a dataset directory that cannot be read or holds no data file, or
+     a failed statement, with one error line on stderr and nothing on stdout.
+  2  A usage error, such as an unknown flag or an invalid flag value; nothing is
+     opened.
+  3  A statement returned more rows than --max-rows allows; nothing is printed.
+  4  A statement ran past --statement-timeout-ms and was stopped; nothing is
+     printed.";
 
 /// The exit statuses of `noetaxis profile` and `noetaxis discover`, as their
 /// long help lists them.
@@ -452,6 +526,17 @@ enum Failure {
     Curation(CurationError),
     /// The metric compiler refused the request, for the reason given.
     Refused(String),
+    /// An input of the evaluation, such as its case file or its dataset
+    /// directory, cannot be read or parsed.
+    Input {
+        /// The path as given on the command line.
+        path: String,
+        /// What is wrong with it.
+        reason: String,
+    },
+    /// The evaluation report is written, and a case failed or could not be
+    /// graded.
+    Unpassed,
 }
 
 impl fmt::Display for Failure {
@@ -461,6 +546,8 @@ impl fmt::Display for Failure {
             Self::Output(error) => write!(f, "cannot write to stdout: {error}"),
             Self::Curation(error) => write!(f, "{error}"),
             Self::Refused(reason) => write!(f, "{reason}"),
+            Self::Input { path, reason } => write!(f, "{path}: {reason}"),
+            Self::Unpassed => write!(f, "a case did not pass"),
         }
     }
 }
@@ -503,6 +590,8 @@ fn main() -> ExitCode {
             );
             ExitCode::from(EXIT_ROW_LIMIT)
         }
+        // The report on stdout already says which cases did not pass.
+        Err(Failure::Unpassed) => ExitCode::FAILURE,
         Err(Failure::Core(error @ noetaxis_core::Error::Timeout { .. })) => {
             let _ = writeln!(io::stderr().lock(), "error: {error}");
             ExitCode::from(EXIT_TIMEOUT)
@@ -639,6 +728,15 @@ fn run(command: Command) -> Result<(), Failure> {
                 CompileResult::Refused { reason } => Err(Failure::Refused(reason)),
             }
         }
+        Command::Eval {
+            suite:
+                EvalSuite::Engine {
+                    dataset,
+                    cases_file,
+                    glossary,
+                    limits,
+                },
+        } => eval::run_engine(&dataset, &cases_file, glossary.as_deref(), &limits),
     }
 }
 
@@ -1225,6 +1323,125 @@ mod tests {
             assert!(
                 metric.contains(text),
                 "metric help lacks {text:?}:\n{metric}"
+            );
+        }
+    }
+
+    /// The dataset, case file, glossary and limits of a parsed `eval engine`
+    /// command.
+    fn eval_engine_args(args: &[&str]) -> (PathBuf, PathBuf, Option<PathBuf>, Limits) {
+        match parse(args) {
+            Command::Eval {
+                suite:
+                    EvalSuite::Engine {
+                        dataset,
+                        cases_file,
+                        glossary,
+                        limits,
+                    },
+            } => (dataset, cases_file, glossary, limits),
+            other => panic!("parsed as another command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn eval_engine_defaults_to_the_committed_dataset_and_cases_without_a_glossary() {
+        let (dataset, cases_file, glossary, limits) =
+            eval_engine_args(&["noetaxis", "eval", "engine"]);
+        assert_eq!(dataset, PathBuf::from("evals/dataset"));
+        assert_eq!(cases_file, PathBuf::from("evals/cases/engine.json"));
+        assert_eq!(glossary, None);
+        assert_eq!(limits.query_options(), QueryOptions::default());
+        assert_eq!(limits.duckdb_limits(), None);
+    }
+
+    #[test]
+    fn eval_engine_takes_a_dataset_a_case_file_a_glossary_and_the_limit_flags() {
+        let (dataset, cases_file, glossary, limits) = eval_engine_args(&[
+            "noetaxis",
+            "eval",
+            "engine",
+            "--dataset",
+            "data/hard",
+            "--cases-file",
+            "cases/hard.json",
+            "--glossary",
+            "curation/glossary.json",
+            "--max-rows",
+            "3",
+            "--statement-timeout-ms",
+            "200",
+            "--duckdb-threads",
+            "2",
+        ]);
+        assert_eq!(dataset, PathBuf::from("data/hard"));
+        assert_eq!(cases_file, PathBuf::from("cases/hard.json"));
+        assert_eq!(glossary, Some(PathBuf::from("curation/glossary.json")));
+        let options = limits.query_options();
+        assert_eq!(options.max_rows.map(std::num::NonZeroUsize::get), Some(3));
+        assert_eq!(
+            options.statement_timeout,
+            Some(std::time::Duration::from_millis(200))
+        );
+        assert_eq!(limits.duckdb_limits().unwrap().threads.get(), 2);
+
+        // A missing suite, an unknown suite, a positional PATH, an unknown flag,
+        // an invalid limit or a flag without its value is a usage error.
+        for args in [
+            &["noetaxis", "eval"][..],
+            &["noetaxis", "eval", "agent"],
+            &["noetaxis", "eval", "engine", "a.csv"],
+            &["noetaxis", "eval", "engine", "--no-such-flag"],
+            &["noetaxis", "eval", "engine", "--max-rows", "0"],
+            &["noetaxis", "eval", "engine", "--dataset"],
+            &["noetaxis", "eval", "engine", "--cases-file"],
+            &["noetaxis", "eval", "engine", "--glossary"],
+            &["noetaxis", "eval", "engine", "--verdicts", "v.json"],
+        ] {
+            let error = Cli::try_parse_from(args).unwrap_err();
+            assert_eq!(error.exit_code(), 2, "{args:?}");
+        }
+    }
+
+    #[test]
+    fn help_documents_eval_engine() {
+        let help = Cli::command().render_help().to_string();
+        assert!(help.contains("eval"), "{help}");
+        let mut command = Cli::command();
+        let engine = command
+            .find_subcommand_mut("eval")
+            .unwrap()
+            .find_subcommand_mut("engine")
+            .unwrap()
+            .render_long_help()
+            .to_string();
+        for text in [
+            "--dataset <DIR>",
+            "[default: evals/dataset]",
+            "--cases-file <FILE>",
+            "[default: evals/cases/engine.json]",
+            "--glossary <FILE>",
+            "--max-rows <N>",
+            "--statement-timeout-ms <MS>",
+            "relationship",
+            "entity",
+            "metric",
+            "term",
+            "ascending file-name order",
+            "read-only",
+            "pass, fail or error",
+            "first line of the detail",
+            "indented by two spaces",
+            "engine: <passed>/<total> passed (<percent>%)",
+            "same bytes",
+            "Exit status:",
+            "0  Every case passed",
+            "1  A case failed or could not be graded",
+            "2  A usage error",
+        ] {
+            assert!(
+                engine.contains(text),
+                "eval engine help lacks {text:?}:\n{engine}"
             );
         }
     }
