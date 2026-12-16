@@ -6,16 +6,20 @@
  *   cargo build -p noetaxis-cli && node --import tsx --test test/parity/rust-parity.test.ts
  *
  * Schemas and query rows are compared live on fixtures/data/{users,payments,events}.csv.
- * Column profiles and inferred relationships are compared live on every data file
- * of fixtures/data, evals/dataset and evals/dataset-hard.
+ * Column profiles, inferred relationships and the semantic model are compared
+ * live on every data file of fixtures/data, evals/dataset and evals/dataset-hard.
+ * The semantic model comparison covers each entity's name and table in order, its
+ * synonyms, every dimension (name, column, kind, grain, values), every measure
+ * (name, agg, column, grain) and its belongsTo, hasMany and hasOne.
  * The oracle side is the code in src/ itself, in memory, writing nothing:
  * `loadFolder` for discovery, `db.query` for rows, `profileTable` for profiles,
- * and `discoverRelationships` with `relationshipKey` for relationships, each
- * dataset in its own database.
+ * `discoverRelationships` with `relationshipKey` for relationships, each
+ * dataset in its own database, and `buildSemanticModel` over the loaded table
+ * names, those profiles and those relationships for the semantic model.
  * The Rust side is the built binary `target/debug/noetaxis`, spawned without a
- * shell: `schema`, `query`, `profile` and `discover`.
- * `profile` and `discover` get a dataset's files in the order of the oracle's
- * loaded tables, so both sides iterate candidates, and break ties, alike.
+ * shell: `schema`, `query`, `profile`, `discover` and `model`.
+ * `profile`, `discover` and `model` get a dataset's files in the order of the
+ * oracle's loaded tables, so both sides iterate candidates, and break ties, alike.
  *
  * Both sides are parsed into the same typed values and compared with
  * `assert.deepStrictEqual`.
@@ -35,6 +39,7 @@ import path from "node:path";
 import test, { after, before } from "node:test";
 import { fileURLToPath } from "node:url";
 import { discoverRelationships, relationshipKey } from "../../src/core/discovery/relationships";
+import { buildSemanticModel } from "../../src/core/discovery/semantic-model";
 import type { TableProfile } from "../../src/core/types";
 import type { Relationship } from "../../src/core/types/discovery";
 import { createNodeDb, type NodeDb } from "../../src/engine/duckdb/connection";
@@ -111,9 +116,15 @@ const INTENDED_DIFFERENCES = [
   },
   {
     id: "relationship-order",
-    where: "inferred relationships (noetaxis discover)",
-    what: "Rust orders relationships by confidence descending, then by key ascending; the oracle orders by confidence only and keeps its map insertion order among equal confidences. The oracle's list is put in the Rust order before the ordered comparison.",
+    where: "inferred relationships (noetaxis discover) and the associations of the semantic model (noetaxis model)",
+    what: "Rust orders relationships by confidence descending, then by key ascending; the oracle orders by confidence only and keeps its map insertion order among equal confidences. The oracle's list is put in the Rust order before the ordered comparison, and the oracle's buildSemanticModel gets that reordered list, which also fixes the order of belongsTo, hasMany and hasOne; the association lists themselves are never sorted.",
     why: "A documented total order makes the output independent of insertion order inside discovery; the set of relationships and every field of each are unchanged (docs/decisions/0010-intelligence-engine-boundary.md).",
+  },
+  {
+    id: "model-generated-at",
+    where: "semantic model (noetaxis model)",
+    what: "The oracle's buildSemanticModel stamps the model with generatedAt, the caller's clock in milliseconds; Rust prints no timestamp. The oracle's generatedAt is checked to be a number, then dropped.",
+    why: "A timestamp differs on every run, so the Rust output leaves it out to stay byte-identical across runs (docs/decisions/0010-intelligence-engine-boundary.md).",
   },
 ] as const satisfies readonly IntendedDifference[];
 
@@ -464,7 +475,11 @@ function datasetFiles(dataset: string): string[] {
 }
 
 /** The `field` of the JSON document `noetaxis <command>` prints for the files of `dataset`. */
-function rustDocumentField(command: "profile" | "discover", field: string, dataset: string): unknown {
+function rustDocumentField(
+  command: "profile" | "discover" | "model",
+  field: string,
+  dataset: string
+): unknown {
   const output = noetaxis([command, ...datasetFiles(dataset)]);
   assert.ok(output.endsWith("}\n"), "the JSON output ends with one newline");
   const document: unknown = JSON.parse(output);
@@ -511,6 +526,139 @@ function oracleRelationship(relationship: Relationship): ComparedRelationship {
   };
 }
 
+// ---- Semantic model ----------------------------------------------------------------------
+//
+// Both sides go through the same parser into the same typed shape.
+// An optional key (grain, values, column) is copied only when present, so an absent
+// key stays absent and a key present on one side only is a difference
+// `assert.deepStrictEqual` reports.
+// A key outside the compared shape fails the parser instead of being dropped.
+
+interface ComparedDimension {
+  name: string;
+  column: string;
+  kind: string;
+  grain?: string;
+  values?: string[];
+}
+
+interface ComparedMeasure {
+  name: string;
+  agg: string;
+  column?: string;
+  grain?: string;
+}
+
+interface ComparedEntity {
+  name: string;
+  table: string;
+  synonyms: string[];
+  dimensions: ComparedDimension[];
+  measures: ComparedMeasure[];
+  belongsTo: string[];
+  hasMany: string[];
+  hasOne: string[];
+}
+
+/** `value` as a plain object whose keys are all among `known`. */
+function modelObject(value: unknown, known: readonly string[], what: string): Record<string, unknown> {
+  assert.ok(value !== null && typeof value === "object" && !Array.isArray(value), `${what} is an object`);
+  const record = value as Record<string, unknown>;
+  const unknown = Object.keys(record).filter((key) => !known.includes(key));
+  assert.deepStrictEqual(unknown, [], `keys of ${what} outside the compared shape`);
+  return record;
+}
+
+function modelString(record: Record<string, unknown>, key: string, what: string): string {
+  const value = record[key];
+  assert.equal(typeof value, "string", `${what}.${key} is a string`);
+  return value as string;
+}
+
+function modelStrings(record: Record<string, unknown>, key: string, what: string): string[] {
+  const value = record[key];
+  assert.ok(
+    Array.isArray(value) && value.every((item) => typeof item === "string"),
+    `${what}.${key} is a list of strings`
+  );
+  return [...(value as string[])];
+}
+
+function modelList(record: Record<string, unknown>, key: string, what: string): unknown[] {
+  const value = record[key];
+  assert.ok(Array.isArray(value), `${what}.${key} is a list`);
+  return value;
+}
+
+function comparedDimension(value: unknown, what: string): ComparedDimension {
+  const record = modelObject(value, ["name", "column", "kind", "grain", "values"], what);
+  const dimension: ComparedDimension = {
+    name: modelString(record, "name", what),
+    column: modelString(record, "column", what),
+    kind: modelString(record, "kind", what),
+  };
+  if ("grain" in record) dimension.grain = modelString(record, "grain", what);
+  if ("values" in record) dimension.values = modelStrings(record, "values", what);
+  return dimension;
+}
+
+function comparedMeasure(value: unknown, what: string): ComparedMeasure {
+  const record = modelObject(value, ["name", "agg", "column", "grain"], what);
+  const measure: ComparedMeasure = {
+    name: modelString(record, "name", what),
+    agg: modelString(record, "agg", what),
+  };
+  if ("column" in record) measure.column = modelString(record, "column", what);
+  if ("grain" in record) measure.grain = modelString(record, "grain", what);
+  return measure;
+}
+
+/** The entities of one side's semantic model in the compared shape, in order. */
+function comparedEntities(entities: unknown, side: string): ComparedEntity[] {
+  assert.ok(Array.isArray(entities), `the ${side} entities are a list`);
+  return entities.map((value: unknown, index) => {
+    const what = `${side} entity ${index}`;
+    const record = modelObject(
+      value,
+      ["name", "table", "synonyms", "dimensions", "measures", "belongsTo", "hasMany", "hasOne"],
+      what
+    );
+    return {
+      name: modelString(record, "name", what),
+      table: modelString(record, "table", what),
+      synonyms: modelStrings(record, "synonyms", what),
+      dimensions: modelList(record, "dimensions", what).map((dimension, position) =>
+        comparedDimension(dimension, `${what} dimension ${position}`)
+      ),
+      measures: modelList(record, "measures", what).map((measure, position) =>
+        comparedMeasure(measure, `${what} measure ${position}`)
+      ),
+      belongsTo: modelStrings(record, "belongsTo", what),
+      hasMany: modelStrings(record, "hasMany", what),
+      hasOne: modelStrings(record, "hasOne", what),
+    };
+  });
+}
+
+/**
+ * The oracle's live semantic model of `dataset`, built from its loaded table names,
+ * its relationships in the Rust order and its profiles, without its timestamp.
+ */
+function oracleModelEntities(dataset: string): ComparedEntity[] {
+  const oracle = oracleDataset(dataset);
+  const relationships = inRustOrder(oracle.relationships.map(oracleRelationship));
+  const model = buildSemanticModel(
+    oracle.loaded.tables.map((table) => table.name),
+    relationships,
+    Date.now(),
+    oracle.profiles
+  );
+  const { generatedAt, entities } = model;
+  assert.equal(typeof generatedAt, "number", `generatedAt of the model of ${dataset}`);
+  hit("model-generated-at");
+  return comparedEntities(entities, "oracle");
+}
+
 for (const dataset of DATASETS) {
   test(`profile: every table of ${dataset} has the same row count, columns and statistics`, () => {
     const rust = rustDocumentField("profile", "tables", dataset);
@@ -521,6 +669,12 @@ for (const dataset of DATASETS) {
   test(`discover: ${dataset} yields the same relationships with the same evidence`, () => {
     const rust = rustDocumentField("discover", "relationships", dataset);
     const oracle = inRustOrder(oracleDataset(dataset).relationships.map(oracleRelationship));
+    assert.deepStrictEqual(rust, oracle);
+  });
+
+  test(`model: ${dataset} yields the same entities, dimensions, measures and associations`, () => {
+    const rust = comparedEntities(rustDocumentField("model", "entities", dataset), "Rust");
+    const oracle = oracleModelEntities(dataset);
     assert.deepStrictEqual(rust, oracle);
   });
 }
