@@ -14,8 +14,9 @@ Every case of both files was reported `pass`, with no `fail` and no `error`.
 
 ## How it was measured
 
-- Commit measured: `e2a08139f2eb60148d4d0dead93beab223404678`, as `git rev-parse HEAD` printed it, with a clean working tree.
-  It is the last commit that changes code in this milestone; the commit that adds this file comes after it and changes documentation and CI comments only.
+- Commit measured: `dad60ec938c64748d4cbd64d169dd5085f0a173a`, the last commit that changes code in this milestone.
+  The runs were made from a clean working tree at `b7a366ea6b86ffbc538fc8aa438c5263792c1463`, as `git rev-parse HEAD` printed it, which comes after it and changes Markdown only (`git diff --name-only dad60ec b7a366e` lists `AGENTS.md` and ADR 0011), so the code built and run is that of the measured commit.
+  The commit that updates this file comes after both and changes documentation only.
 - Date: 2026-12-16.
 - Host: macOS (Darwin, arm64), `rustc 1.94.1`, a debug build.
 - Build: `cargo build -p noetaxis-cli`.
