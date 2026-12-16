@@ -1,12 +1,14 @@
 //! The intelligence engine: column profiling, relationship discovery, the
-//! semantic model and its curation.
+//! semantic model and its curation, term resolution and metric compilation.
 //!
 //! It is a port of the TypeScript implementation's profiling
 //! (`src/engine/duckdb/profile.ts`), relationship discovery
 //! (`src/core/discovery/signals.ts` and `relationships.ts`), semantic model
-//! (`semantic-model.ts`) and curation (`verdicts.ts` and `glossary.ts`), written
-//! against the [`Connection`](crate::Connection) trait and Arrow only, so it runs
-//! on any connector and links no database engine; see ADR 0010.
+//! (`semantic-model.ts`), curation (`verdicts.ts` and `glossary.ts`), term
+//! catalog and resolution (`term-catalog.ts` and `term-search.ts`) and metric
+//! compiler (`compile-metric.ts`), written against the
+//! [`Connection`](crate::Connection) trait and Arrow only, so it runs on any
+//! connector and links no database engine; see ADR 0010.
 //!
 //! - [`profile`](mod@profile): [`profile()`], [`profile_tables`] and
 //!   [`profile_table`] read the row count of each table and, per column, its
@@ -23,12 +25,16 @@
 //!   business terms and [`merge_glossary`] grounds them on the model as
 //!   descriptions and synonyms.
 //! - [`prepare()`]: all of the above on one connection, in the oracle's order.
+//! - [`terms`]: [`build_term_catalog`] flattens the model into searchable terms
+//!   and [`resolve_terms`] ranks them against a user's words.
+//! - [`metric`]: [`compile_metric`] compiles a measure with dimensions and
+//!   filters to one SQL query, or refuses it.
 //! - [`signals`]: the pure scoring functions discovery uses.
 //! - [`kind`]: the [`ColumnKind`] of a column, from its Arrow type.
 //! - [`sql`]: the statements profiling and discovery send.
 //!
-//! The semantic model and its curation are pure: they send no statement and
-//! name tables by their bare name, as
+//! The semantic model, its curation, term resolution and metric compilation are
+//! pure: they send no statement and name tables by their bare name, as
 //! [`TableId::name`](crate::TableId::name) gives it.
 //!
 //! # SQL
@@ -93,10 +99,11 @@
 //!
 //! # Oracle tests not ported
 //!
-//! Every test of `test/semantic.test.ts`, `test/verdicts.test.ts` and
-//! `test/glossary.test.ts` is ported beside the code it covers, its Rust name or
-//! doc comment citing the oracle title, except these, whose features are out of
-//! scope for the engine:
+//! Every test of `test/semantic.test.ts`, `test/verdicts.test.ts`,
+//! `test/glossary.test.ts`, `test/term-search.test.ts` and
+//! `test/compile-metric.test.ts` is ported beside the code it covers, its Rust
+//! name or doc comment citing the oracle title, except these, whose features are
+//! out of scope for the engine:
 //!
 //! - `renderSemanticYaml emits entities with synonyms and associations` and
 //!   `renderSemanticYaml emits dimensions and measures as compact flow maps`:
@@ -121,11 +128,13 @@
 
 pub mod glossary;
 pub mod kind;
+pub mod metric;
 pub mod profile;
 pub mod relationships;
 pub mod semantic;
 pub mod signals;
 pub mod sql;
+pub mod terms;
 pub mod verdicts;
 
 pub use glossary::{
@@ -133,6 +142,7 @@ pub use glossary::{
     GlossaryMapping, MergedGlossary, merge_glossary, parse_glossary, parse_glossary_document,
 };
 pub use kind::ColumnKind;
+pub use metric::{CompileResult, FilterValue, MetricFilter, MetricRequest, compile_metric};
 pub use profile::{
     ColumnProfile, Scalar, TableProfile, TopValue, profile, profile_table, profile_tables,
 };
@@ -144,6 +154,10 @@ pub use semantic::{
     TimeGrain, build_semantic_model, entity_name,
 };
 pub use signals::Signals;
+pub use terms::{
+    ResolveOptions, ResolvedTerm, TermEntry, TermKind, TermTarget, build_term_catalog,
+    format_target, lexical_score, resolve_terms,
+};
 pub use verdicts::{
     CuratedRelationships, CurationSummary, OverrideEndpoint, OverrideRelationship, ParsedVerdicts,
     Verdict, VerdictsDocument, apply_verdicts, parse_verdicts,
