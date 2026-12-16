@@ -172,7 +172,7 @@ use rusqlite::{OpenFlags, Params};
 
 use crate::capability::{Capabilities, Capability};
 use crate::config::{SourceConfig, SourceKind};
-use crate::connector::{CancelHandle, Connection, Connector};
+use crate::connector::{CancelHandle, Connection, Connector, SqlDialect};
 use crate::error::{Error, Result};
 use crate::ident::{SchemaId, SourceId};
 use crate::metadata::{ColumnMetadata, Constraint, SchemaMetadata, SourceMetadata, TableMetadata};
@@ -469,6 +469,11 @@ impl Connection for SqliteConnection {
     fn cancel_handle(&self) -> Result<CancelHandle> {
         let interrupt = self.db.get_interrupt_handle();
         Ok(CancelHandle::new(move || interrupt.interrupt()))
+    }
+
+    /// [`SqlDialect::Sqlite`].
+    fn dialect(&self) -> SqlDialect {
+        SqlDialect::Sqlite
     }
 }
 

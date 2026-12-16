@@ -286,7 +286,7 @@ use ::duckdb::Config;
 
 use crate::capability::{Capabilities, Capability};
 use crate::config::{SourceConfig, SourceKind};
-use crate::connector::{CancelHandle, Connection, Connector};
+use crate::connector::{CancelHandle, Connection, Connector, SqlDialect};
 use crate::error::{BoxError, Error, Result};
 use crate::ident::SourceId;
 use crate::metadata::SourceMetadata;
@@ -936,6 +936,11 @@ impl Connection for DuckDbConnection {
             requested.store(true, Ordering::SeqCst);
             interrupt.interrupt();
         }))
+    }
+
+    /// [`SqlDialect::DuckDb`].
+    fn dialect(&self) -> SqlDialect {
+        SqlDialect::DuckDb
     }
 }
 

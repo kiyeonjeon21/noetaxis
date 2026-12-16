@@ -94,6 +94,33 @@ pub trait Connection {
     fn server_version(&self) -> Option<String> {
         None
     }
+
+    /// The SQL dialect this connection speaks, so code that generates SQL for
+    /// any connection, such as the [`intelligence`](crate::intelligence)
+    /// engine, can write statements the engine accepts.
+    ///
+    /// The default is [`SqlDialect::Generic`].
+    fn dialect(&self) -> SqlDialect {
+        SqlDialect::Generic
+    }
+}
+
+/// The SQL dialect of a connection, as [`Connection::dialect`] reports it.
+///
+/// It names no engine crate: it only tells code that writes SQL which spelling
+/// the connection accepts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum SqlDialect {
+    /// Standard SQL as DuckDB accepts it, for a connection that names no
+    /// dialect.
+    #[default]
+    Generic,
+    /// SQLite.
+    Sqlite,
+    /// DuckDB.
+    DuckDb,
+    /// PostgreSQL.
+    Postgres,
 }
 
 /// A cloneable, thread-safe handle that cancels work on a connection.
@@ -247,6 +274,7 @@ mod tests {
         let mut connection = connector.connect().unwrap();
         assert_eq!(connection.capabilities(), connector.capabilities());
         assert_eq!(connection.server_version(), None);
+        assert_eq!(connection.dialect(), SqlDialect::Generic);
         assert_eq!(connection.discover().unwrap().source.as_str(), "OrderItems");
 
         let options = QueryOptions::with_max_batch_rows(NonZeroUsize::new(4).unwrap());

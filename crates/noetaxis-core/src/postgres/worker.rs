@@ -409,8 +409,9 @@ struct Interrupts<'a> {
 /// [`Error::ReadOnly`] carrying the SQLSTATE and the server's message, and a
 /// statement interrupted with SQLSTATE 57014 (`query_canceled`) is
 /// [`Error::Cancelled`], or [`Error::Timeout`] when the query has a statement
-/// timeout and [`timed_out`] tells that it fired; anything else is
-/// [`Error::Query`].
+/// timeout and [`timed_out`] tells that it fired; a missing privilege (SQLSTATE
+/// 42501, `insufficient_privilege`) is [`Error::PermissionDenied`] carrying the
+/// SQLSTATE and the server's message; anything else is [`Error::Query`].
 fn query_error(cause: tokio_postgres::Error, interrupts: Interrupts<'_>) -> Error {
     if is_cancelled(&cause) {
         let message = cause.as_db_error().map(|db| db.message());
@@ -431,6 +432,12 @@ fn query_error(cause: tokio_postgres::Error, interrupts: Interrupts<'_>) -> Erro
             db.code().code(),
             db.message()
         ));
+    }
+    if cause.code() == Some(&SqlState::INSUFFICIENT_PRIVILEGE) {
+        return Error::PermissionDenied {
+            message: describe(&cause),
+            source: Some(Box::new(cause)),
+        };
     }
     Error::Query {
         message: describe(&cause),

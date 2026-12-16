@@ -244,6 +244,7 @@ fn measure_overlap(
     options: &QueryOptions,
 ) -> Result<f64> {
     let statement = sql::overlap(
+        connection.dialect(),
         &candidate.foreign_table.table,
         &candidate.foreign_column.name,
         &candidate.key_table.table,
@@ -378,7 +379,13 @@ mod tests {
                 .map(|profile| profile.table.clone())
                 .unwrap()
         };
-        sql::overlap(&id(foreign.0), foreign.1, &id(key.0), key.1)
+        sql::overlap(
+            crate::SqlDialect::Generic,
+            &id(foreign.0),
+            foreign.1,
+            &id(key.0),
+            key.1,
+        )
     }
 
     /// A connection that answers each listed overlap statement with

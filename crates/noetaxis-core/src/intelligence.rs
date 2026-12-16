@@ -14,7 +14,7 @@
 //! - [`profile`](mod@profile): [`profile()`], [`profile_tables`] and
 //!   [`profile_table`] read the row count of each table and, per column, its
 //!   kind, null count, null percent, distinct count, minimum, maximum, average
-//!   and top values.
+//!   and top values, and report what they cannot read as observations.
 //! - [`relationships`]: [`discover_relationships`] infers foreign-key edges
 //!   between profiled tables.
 //! - [`semantic`]: [`build_semantic_model`] rolls tables, their profiles and
@@ -36,7 +36,8 @@
 //!   the result.
 //! - [`signals`]: the pure scoring functions discovery uses.
 //! - [`kind`]: the [`ColumnKind`] of a column, from its Arrow type.
-//! - [`sql`]: the statements profiling and discovery send.
+//! - [`sql`]: the statements profiling and discovery send, in the dialect of
+//!   the connection.
 //!
 //! The semantic model, its curation, term resolution, metric compilation and
 //! grading are pure: they send no statement and name tables by their bare name, as
@@ -50,20 +51,49 @@
 //! the caller's [`QueryOptions`](crate::QueryOptions), so every limit applies to
 //! each statement.
 //! Every statement is one SELECT in this subset: `COUNT(*)`, `COUNT(column)`,
-//! `COUNT(DISTINCT ...)`, `MIN`, `MAX`, `AVG`, `CAST(... AS VARCHAR)`,
+//! `COUNT(DISTINCT ...)`, `MIN`, `MAX`, `AVG`, `CAST(... AS ...)`,
 //! `CASE WHEN`, `WHERE ... IS NOT NULL`, `GROUP BY`, `ORDER BY`, `LIMIT`,
-//! `SELECT DISTINCT` and a `LEFT JOIN` of a derived table.
+//! `SELECT DISTINCT`, a `LEFT JOIN` of a derived table and scalar subqueries.
 //! Every identifier is double-quoted with embedded double quotes doubled, and
 //! every table is referenced with its schema, as `"main"."users"`.
 //!
 //! Per table, `SELECT COUNT(*)` gives the row count and the result schema of
-//! `SELECT * FROM <table> LIMIT 0` gives the columns and their Arrow types.
+//! a columns statement gives the columns and their Arrow types.
 //! Per column, one statement gives the null count and the distinct count; then a
 //! numeric column gets `MIN`, `MAX` and `AVG`, a date column gets `MIN` and `MAX`
-//! cast to `VARCHAR` by the engine, and a boolean, text or other column gets its
-//! five most frequent values cast to `VARCHAR`, by count descending and then
-//! value ascending.
-//! Discovery sends one value-overlap statement per candidate pair.
+//! cast to text by the engine, and a boolean, text or other column gets its
+//! five most frequent values cast to text, by count descending and then value
+//! ascending.
+//! Discovery sends one value-overlap statement per candidate pair, with both
+//! sides cast to text.
+//!
+//! ## Dialects
+//!
+//! The connection names the SQL it speaks with
+//! [`Connection::dialect`](crate::Connection::dialect), and [`sql`] writes each
+//! statement for that [`SqlDialect`](crate::SqlDialect); the engine names no
+//! engine crate and no connector.
+//!
+//! - **Generic and DuckDB**: the statements of the TypeScript implementation.
+//!   The columns statement is `SELECT * FROM <table> LIMIT 0`, and text casts are
+//!   `CAST(... AS VARCHAR)`.
+//! - **PostgreSQL**: as Generic, except that the average is
+//!   `CAST(AVG(...) AS DOUBLE PRECISION)`, since PostgreSQL averages as
+//!   `numeric`, which arrives as text; the minimum and maximum of a decimal
+//!   column are cast to text, as the server writes them; and the top values are
+//!   compared with `COLLATE "C"`, byte by byte as the other engines compare them,
+//!   whatever the database's collation is.
+//! - **SQLite**: SQLite types values rather than columns, so the columns
+//!   statement returns one row with the first non-null value of every column
+//!   discovery lists, `SELECT (SELECT "c" FROM <table> WHERE "c" IS NOT NULL
+//!   LIMIT 1) AS "c", ...`, and the connector types each column by that value's
+//!   storage class.
+//!   A column with no non-null value is typed as the connector types an empty
+//!   result: `Float64`, of kind `numeric`, when it is declared with a
+//!   fractional numeric type, and `Null`, of kind `other`, otherwise.
+//!   Text casts are `CAST(... AS TEXT)`, and a BLOB value is written as its
+//!   hexadecimal digits with `hex()`, so no text that is not valid UTF-8 reaches
+//!   the connector.
 //!
 //! # Column kind
 //!
@@ -89,16 +119,38 @@
 //! rounded half away from zero ([`f64::round`]); for these non-negative values
 //! that equals JavaScript's `Math.round`.
 //!
-//! # Errors
+//! # Errors and observations
 //!
-//! Every error of `discover`, of `execute` and of every batch of a result stream
-//! is returned unchanged, so [`Error::Timeout`](crate::Error::Timeout),
-//! [`Error::RowLimit`](crate::Error::RowLimit),
-//! [`Error::Cancelled`](crate::Error::Cancelled) and
-//! [`Error::Query`](crate::Error::Query) reach the caller as the connector
-//! reported them.
+//! Profiling reports what it cannot read as an
+//! [`Observation`] of its [`ProfileReport`] instead of failing the run:
+//!
+//! - [`Error::PermissionDenied`](crate::Error::PermissionDenied) of any statement
+//!   of a table, as PostgreSQL reports a table the role may not read, gives one
+//!   table observation of kind [`ObservationKind::PermissionDenied`] and no
+//!   profile for the table.
+//! - [`Error::Query`](crate::Error::Query) or
+//!   [`Error::Conversion`](crate::Error::Conversion) of a statement of one
+//!   column, such as `COUNT(DISTINCT ...)` on a PostgreSQL `json` column, which
+//!   has no equality operator, gives a column observation of kind
+//!   [`ObservationKind::ColumnSkipped`], and the column is left out of the
+//!   table's `columns`; its `column_count` stays the table's column count.
+//! - When the columns statement itself fails with
+//!   [`Error::Conversion`](crate::Error::Conversion), each column discovery
+//!   lists is read on its own with [`sql::column_probe`], and each one that
+//!   fails with a query or conversion error gives a column observation.
+//!
+//! The reason of an observation is the engine's message, which never holds a
+//! location or a credential.
+//!
+//! Every other error of `discover`, of `execute` and of every batch of a result
+//! stream is returned unchanged, so [`Error::Timeout`](crate::Error::Timeout),
+//! [`Error::RowLimit`](crate::Error::RowLimit) and
+//! [`Error::Cancelled`](crate::Error::Cancelled) end the run as the connector
+//! reported them, as does a query error of the row count or the columns
+//! statement and every error of relationship discovery.
 //! No statistic or overlap is ever replaced by zero or `None` because a
-//! statement failed, unlike in the TypeScript implementation.
+//! statement failed, unlike in the TypeScript implementation: a column is
+//! either profiled whole or left out with an observation.
 //! A result value of an Arrow type that cannot be read as the expected kind of
 //! value is [`Error::Conversion`](crate::Error::Conversion).
 //!
@@ -153,7 +205,8 @@ pub use glossary::{
 pub use kind::ColumnKind;
 pub use metric::{CompileResult, FilterValue, MetricFilter, MetricRequest, compile_metric};
 pub use profile::{
-    ColumnProfile, Scalar, TableProfile, TopValue, profile, profile_table, profile_tables,
+    ColumnProfile, Observation, ObservationKind, ProfileReport, Scalar, TableProfile, TopValue,
+    profile, profile_table, profile_tables,
 };
 pub use relationships::{
     CONFIDENCE_FLOOR, Cardinality, Endpoint, Relationship, discover_relationships, relationship_key,
@@ -187,8 +240,10 @@ pub struct Curation {
 /// Everything [`prepare()`] derives from a source.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Prepared {
-    /// The profile of every table, in the given order.
+    /// The profile of every table that could be read, in the given order.
     pub profiles: Vec<TableProfile>,
+    /// What profiling could not read; see [`ProfileReport::observations`].
+    pub observations: Vec<Observation>,
     /// The inferred relationships after the verdicts are applied.
     pub relationships: Vec<Relationship>,
     /// The semantic model, with the glossary merged.
@@ -205,7 +260,8 @@ pub struct Prepared {
 /// `docs/migration/datactx-format.md` documents under "Order of application":
 ///
 /// 1. [`profile_tables`] profiles every table in the given order.
-/// 2. [`discover_relationships`] infers the relationships between them.
+/// 2. [`discover_relationships`] infers the relationships between the tables
+///    that have a profile.
 /// 3. [`apply_verdicts`] drops the rejected relationships and upserts the
 ///    overrides, so verdicts act before the model is derived.
 /// 4. [`build_semantic_model`] builds the model from the table names in the
@@ -214,7 +270,8 @@ pub struct Prepared {
 ///    [`GLOSSARY_CONFIDENCE_FLOOR`], so the glossary acts after it.
 ///
 /// Every statement runs on `connection` with `options`, and every connector
-/// error is returned unchanged; see the [`intelligence`](self) module.
+/// error that is not an observation is returned unchanged; see the
+/// [`intelligence`](self) module.
 /// The overrides of `curation` are already resolved to tables, so a caller that
 /// reads a verdicts document resolves it against the tables of the source with
 /// [`ParsedVerdicts::resolve`] before it calls this, and can name the document
@@ -226,7 +283,10 @@ pub fn prepare<'a>(
     curation: &Curation,
 ) -> crate::Result<Prepared> {
     let tables: Vec<&crate::TableMetadata> = tables.into_iter().collect();
-    let profiles = profile_tables(connection, tables.iter().copied(), options)?;
+    let ProfileReport {
+        profiles,
+        observations,
+    } = profile_tables(connection, tables.iter().copied(), options)?;
     let inferred = discover_relationships(connection, &profiles, options)?;
     let curated = apply_verdicts(&inferred, curation.verdicts.as_ref());
     let model = build_semantic_model(
@@ -238,6 +298,7 @@ pub fn prepare<'a>(
 
     Ok(Prepared {
         profiles,
+        observations,
         relationships: curated.relationships,
         model: merged.model,
         summary: curated.summary,
@@ -257,7 +318,7 @@ mod stub {
     use arrow_schema::SchemaRef;
 
     use crate::capability::{Capabilities, Capability};
-    use crate::connector::{CancelHandle, Connection};
+    use crate::connector::{CancelHandle, Connection, SqlDialect};
     use crate::error::{Error, Result};
     use crate::ident::{SchemaId, SourceId};
     use crate::metadata::{ColumnMetadata, SchemaMetadata, SourceMetadata, TableMetadata};
@@ -278,6 +339,14 @@ mod stub {
         Timeout,
         Cancelled,
         RowLimit,
+        /// [`Error::PermissionDenied`], as PostgreSQL reports a table the role
+        /// may not read.
+        PermissionDenied,
+        /// [`Error::Query`], as an engine reports a statement it cannot run.
+        Query,
+        /// [`Error::Conversion`], as a connector reports a value it cannot
+        /// read.
+        Conversion,
     }
 
     /// A failure of one statement.
@@ -288,7 +357,8 @@ mod stub {
     }
 
     impl Failure {
-        /// Every combination of where and how a statement fails.
+        /// Every combination of where and how a statement fails with an error
+        /// that ends the run.
         pub(super) const ALL: [Self; 6] = [
             Self::new(FailAt::Execute, FailWith::Timeout),
             Self::new(FailAt::Execute, FailWith::Cancelled),
@@ -298,7 +368,7 @@ mod stub {
             Self::new(FailAt::Stream, FailWith::RowLimit),
         ];
 
-        const fn new(at: FailAt, with: FailWith) -> Self {
+        pub(super) const fn new(at: FailAt, with: FailWith) -> Self {
             Self { at, with }
         }
 
@@ -309,6 +379,15 @@ mod stub {
                 },
                 FailWith::Cancelled => Error::Cancelled,
                 FailWith::RowLimit => Error::RowLimit { max_rows: 3 },
+                FailWith::PermissionDenied => Error::PermissionDenied {
+                    message: DENIED.to_string(),
+                    source: None,
+                },
+                FailWith::Query => Error::Query {
+                    message: UNSUPPORTED.to_string(),
+                    source: None,
+                },
+                FailWith::Conversion => Error::conversion("value", "invalid UTF-8"),
             }
         }
 
@@ -321,14 +400,30 @@ mod stub {
                 ),
                 FailWith::Cancelled => matches!(error, Error::Cancelled),
                 FailWith::RowLimit => matches!(error, Error::RowLimit { max_rows: 3 }),
+                FailWith::PermissionDenied => matches!(
+                    error,
+                    Error::PermissionDenied { message, .. } if message == DENIED
+                ),
+                FailWith::Query => {
+                    matches!(error, Error::Query { message, .. } if message == UNSUPPORTED)
+                }
+                FailWith::Conversion => matches!(error, Error::Conversion { .. }),
             }
         }
     }
 
+    /// The message of [`FailWith::PermissionDenied`].
+    pub(super) const DENIED: &str = "permission denied for table users (SQLSTATE 42501)";
+
+    /// The message of [`FailWith::Query`].
+    pub(super) const UNSUPPORTED: &str =
+        "could not identify an equality operator for type json (SQLSTATE 42883)";
+
     pub(super) struct StubConnection {
         tables: Vec<TableMetadata>,
+        dialect: SqlDialect,
         answers: HashMap<String, RecordBatch>,
-        failing: Option<(String, Failure)>,
+        failing: Vec<(String, Failure)>,
         executed: Vec<String>,
         options_seen: Vec<QueryOptions>,
     }
@@ -339,8 +434,9 @@ mod stub {
         pub(super) fn new(tables: Vec<TableMetadata>) -> Self {
             Self {
                 tables,
+                dialect: SqlDialect::Generic,
                 answers: HashMap::new(),
-                failing: None,
+                failing: Vec::new(),
                 executed: Vec::new(),
                 options_seen: Vec::new(),
             }
@@ -352,6 +448,13 @@ mod stub {
             self
         }
 
+        /// This connection reporting `dialect`, [`SqlDialect::Generic`] by
+        /// default.
+        pub(super) fn with_dialect(mut self, dialect: SqlDialect) -> Self {
+            self.dialect = dialect;
+            self
+        }
+
         /// This connection answering `sql` with `batch`, replacing an earlier
         /// answer.
         pub(super) fn answer(mut self, sql: String, batch: RecordBatch) -> Self {
@@ -359,9 +462,10 @@ mod stub {
             self
         }
 
-        /// This connection failing `sql` with `failure`.
+        /// This connection failing `sql` with `failure`, as well as every
+        /// statement it already fails.
         pub(super) fn failing(mut self, sql: &str, failure: Failure) -> Self {
-            self.failing = Some((sql.to_string(), failure));
+            self.failing.push((sql.to_string(), failure));
             self
         }
 
@@ -429,8 +533,8 @@ mod stub {
             self.options_seen.push(*options);
             let failure = self
                 .failing
-                .as_ref()
-                .filter(|(failing, _)| failing == sql)
+                .iter()
+                .find(|(failing, _)| failing == sql)
                 .map(|(_, failure)| *failure);
             if let Some(
                 failure @ Failure {
@@ -463,6 +567,10 @@ mod stub {
 
         fn cancel_handle(&self) -> Result<CancelHandle> {
             Ok(CancelHandle::new(|| {}))
+        }
+
+        fn dialect(&self) -> SqlDialect {
+            self.dialect
         }
     }
 
@@ -511,11 +619,16 @@ mod tests {
     use arrow_array::{ArrayRef, Float64Array};
     use arrow_schema::{DataType, Field, Schema};
 
-    use super::stub::{Failure, StubConnection, batch, empty, int64, metadata, utf8};
+    use super::stub::{
+        DENIED, FailAt, FailWith, Failure, StubConnection, batch, empty, int64, metadata, utf8,
+    };
     use super::*;
+    use crate::connector::SqlDialect;
     use crate::error::Error;
     use crate::metadata::TableMetadata;
     use crate::stream::QueryOptions;
+
+    const GENERIC: SqlDialect = SqlDialect::Generic;
 
     /// A column of a stub table: its name, declared type, Arrow type, distinct
     /// count and top values.
@@ -566,13 +679,13 @@ mod tests {
         ));
         let mut connection = connection
             .answer(
-                sql::row_count(id),
+                sql::row_count(GENERIC, id),
                 batch(vec![("row_count", int64(&[rows]))]),
             )
-            .answer(sql::columns(id), empty(schema));
+            .answer(sql::columns(GENERIC, &table), empty(schema));
         for column in columns {
             connection = connection.answer(
-                sql::null_and_distinct_counts(id, column.name),
+                sql::null_and_distinct_counts(GENERIC, id, column.name),
                 batch(vec![
                     ("null_count", int64(&[0])),
                     ("distinct_count", int64(&[column.distinct])),
@@ -580,7 +693,7 @@ mod tests {
             );
             connection = if column.data_type == DataType::Int64 {
                 connection.answer(
-                    sql::numeric_stats(id, column.name),
+                    sql::numeric_stats(GENERIC, id, column.name, false),
                     batch(vec![
                         ("min_value", int64(&[1])),
                         ("max_value", int64(&[column.distinct])),
@@ -594,7 +707,7 @@ mod tests {
                 let values: Vec<&str> = column.top.iter().map(|(value, _)| *value).collect();
                 let counts: Vec<i64> = column.top.iter().map(|(_, count)| *count).collect();
                 connection.answer(
-                    sql::top_values(id, column.name),
+                    sql::top_values(GENERIC, id, column.name),
                     batch(vec![
                         ("value", utf8(&values)),
                         ("value_count", int64(&counts)),
@@ -625,7 +738,7 @@ mod tests {
             ],
         );
         let connection = connection.answer(
-            sql::overlap(&accounts.id, "tier", &plans.id, "tier"),
+            sql::overlap(GENERIC, &accounts.id, "tier", &plans.id, "tier"),
             batch(vec![
                 ("distinct_fk", int64(&[2])),
                 ("matched_fk", int64(&[2])),
@@ -924,6 +1037,44 @@ mod tests {
             matches!(error, Error::Config { ref field, .. } if field == "$.overrides[0].from.table"),
             "{error:?}"
         );
+    }
+
+    /// A table the role may not read is an observation of the prepared source,
+    /// and the readable tables are still profiled, related and modelled.
+    #[test]
+    fn prepare_reports_an_unreadable_table_as_an_observation() {
+        let (tables, connection) = plans_and_accounts();
+        let secrets = metadata("secrets", &[("token", "VARCHAR")]);
+        let mut connection = connection.failing(
+            &sql::row_count(GENERIC, &secrets.id),
+            Failure::new(FailAt::Execute, FailWith::PermissionDenied),
+        );
+        let all = [&tables[0], &tables[1], &secrets];
+        let prepared = prepare(
+            &mut connection,
+            all,
+            &QueryOptions::default(),
+            &Curation::default(),
+        )
+        .unwrap();
+
+        let names: Vec<&str> = prepared.profiles.iter().map(|p| p.table.name()).collect();
+        assert_eq!(names, ["plans", "accounts"]);
+        assert_eq!(
+            prepared.observations,
+            [Observation {
+                table: secrets.id.clone(),
+                column: None,
+                kind: ObservationKind::PermissionDenied,
+                reason: DENIED.to_string(),
+            }]
+        );
+        let keys: Vec<String> = prepared
+            .relationships
+            .iter()
+            .map(Relationship::key)
+            .collect();
+        assert_eq!(keys, [TIER_KEY]);
     }
 
     #[test]

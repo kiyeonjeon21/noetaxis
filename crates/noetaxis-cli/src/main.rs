@@ -689,15 +689,15 @@ fn run(command: Command) -> Result<(), Failure> {
         }
         Command::Profile { sources, limits } => {
             let profiles = analyze(&sources, &limits, |connection, tables, options| {
-                profile_tables(connection, tables, options)
+                profile_tables(connection, tables, options).map(|report| report.profiles)
             })?;
             intelligence::write_profile(&mut io::stdout().lock(), &profiles)?;
             Ok(())
         }
         Command::Discover { sources, limits } => {
             let relationships = analyze(&sources, &limits, |connection, tables, options| {
-                let profiles = profile_tables(connection, tables, options)?;
-                discover_relationships(connection, &profiles, options)
+                let report = profile_tables(connection, tables, options)?;
+                discover_relationships(connection, &report.profiles, options)
             })?;
             intelligence::write_relationships(&mut io::stdout().lock(), &relationships)?;
             Ok(())

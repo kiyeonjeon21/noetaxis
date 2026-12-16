@@ -72,7 +72,7 @@ pub use arrow_schema::{ArrowError, DataType, Field, Schema, SchemaRef};
 
 pub use capability::{Capabilities, Capability, Support};
 pub use config::{Secret, SourceConfig, SourceKind};
-pub use connector::{CancelHandle, Connection, Connector};
+pub use connector::{CancelHandle, Connection, Connector, SqlDialect};
 pub use error::{Error, Result};
 pub use ident::{ColumnId, SchemaId, SourceId, TableId};
 pub use metadata::{ColumnMetadata, Constraint, SchemaMetadata, SourceMetadata, TableMetadata};

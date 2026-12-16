@@ -70,6 +70,21 @@ pub enum Error {
         source: Option<BoxError>,
     },
 
+    /// A query was refused because the connection's role lacks a privilege it
+    /// needs, such as `SELECT` on a table.
+    ///
+    /// It reads like [`Error::Query`], so a surface that prints it shows the
+    /// same text; code that can work around a missing privilege, such as
+    /// profiling, which reports the table instead of failing, matches it.
+    #[error("query failed: {message}")]
+    PermissionDenied {
+        /// The engine's message, which names the object and the privilege.
+        message: String,
+        /// The underlying cause, when there is one.
+        #[source]
+        source: Option<BoxError>,
+    },
+
     /// A running query was cancelled through its connection's
     /// [`CancelHandle`](crate::CancelHandle).
     #[error("query cancelled")]
@@ -299,6 +314,17 @@ mod tests {
             source: None,
         };
         assert_eq!(query.to_string(), "query failed: syntax error");
+
+        let denied = Error::PermissionDenied {
+            message: "permission denied for table secrets (SQLSTATE 42501)".into(),
+            source: Some(Box::new(std::io::Error::other("denied"))),
+        };
+        assert_eq!(
+            denied.to_string(),
+            "query failed: permission denied for table secrets (SQLSTATE 42501)"
+        );
+        assert!(denied.source().is_some());
+        assert!(!matches!(denied, Error::Query { .. }));
     }
 
     #[test]

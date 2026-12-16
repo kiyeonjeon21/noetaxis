@@ -431,7 +431,7 @@ use std::fmt;
 
 use crate::capability::{Capabilities, Capability};
 use crate::config::{Secret, SourceConfig, SourceKind};
-use crate::connector::{CancelHandle, Connection, Connector};
+use crate::connector::{CancelHandle, Connection, Connector, SqlDialect};
 use crate::error::{Error, Result};
 use crate::ident::SourceId;
 use crate::metadata::SourceMetadata;
@@ -665,8 +665,10 @@ impl Connection for PostgresConnection {
     ///
     /// The client-side check runs first and refuses with [`Error::ReadOnly`]
     /// before anything is sent; the server's read-only refusal is also
-    /// [`Error::ReadOnly`]; other failures are [`Error::Query`], and a result
-    /// column of an unmapped type is [`Error::Conversion`].
+    /// [`Error::ReadOnly`]; a missing privilege, such as `SELECT` on a table
+    /// the role may not read (SQLSTATE 42501), is [`Error::PermissionDenied`];
+    /// other failures are [`Error::Query`], and a result column of an unmapped
+    /// type is [`Error::Conversion`].
     /// A statement that runs past [`QueryOptions::statement_timeout`] is
     /// [`Error::Timeout`], and a result cut off by [`QueryOptions::max_rows`]
     /// ends with [`Error::RowLimit`]; see the module documentation.
@@ -701,6 +703,11 @@ impl Connection for PostgresConnection {
     /// opened.
     fn server_version(&self) -> Option<String> {
         Some(self.server_version.clone())
+    }
+
+    /// [`SqlDialect::Postgres`].
+    fn dialect(&self) -> SqlDialect {
+        SqlDialect::Postgres
     }
 }
 

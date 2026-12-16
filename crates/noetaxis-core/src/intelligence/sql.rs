@@ -14,9 +14,10 @@ use arrow_array::{Array, RecordBatch};
 use arrow_schema::{DataType, SchemaRef};
 
 use super::profile::Scalar;
-use crate::connector::Connection;
+use crate::connector::{Connection, SqlDialect};
 use crate::error::{Error, Result};
 use crate::ident::TableId;
+use crate::metadata::TableMetadata;
 use crate::stream::QueryOptions;
 
 /// The most top values profiling reads for one column.
@@ -36,20 +37,77 @@ pub fn table_ref(table: &TableId) -> String {
     )
 }
 
+/// `expression` as text in `dialect`.
+///
+/// SQLite writes a BLOB value as its hexadecimal digits with `hex()` and casts
+/// every other value with `CAST(... AS TEXT)`, so no text that is not valid
+/// UTF-8 reaches the connector; every other dialect casts with
+/// `CAST(... AS VARCHAR)`.
+fn as_text(dialect: SqlDialect, expression: &str) -> String {
+    match dialect {
+        SqlDialect::Sqlite => format!(
+            "CASE WHEN typeof({expression}) = 'blob' THEN hex({expression}) \
+             ELSE CAST({expression} AS TEXT) END"
+        ),
+        SqlDialect::Generic | SqlDialect::DuckDb | SqlDialect::Postgres => {
+            format!("CAST({expression} AS VARCHAR)")
+        }
+    }
+}
+
+/// The first non-null value of `column` in `table`, or NULL when it has none,
+/// as a scalar subquery named after the column.
+fn first_value(table: &TableId, column: &str) -> String {
+    let quoted = quote_ident(column);
+    format!(
+        "(SELECT {quoted} FROM {} WHERE {quoted} IS NOT NULL LIMIT 1) AS {quoted}",
+        table_ref(table)
+    )
+}
+
 /// The number of rows of `table`, as the single column `row_count`.
-pub fn row_count(table: &TableId) -> String {
+pub fn row_count(_dialect: SqlDialect, table: &TableId) -> String {
     format!("SELECT COUNT(*) AS row_count FROM {}", table_ref(table))
 }
 
-/// No rows of `table`, whose result schema gives the columns and their Arrow
-/// types.
-pub fn columns(table: &TableId) -> String {
-    format!("SELECT * FROM {} LIMIT 0", table_ref(table))
+/// A statement whose result schema gives the columns of `table` and their
+/// Arrow types.
+///
+/// SQLite types values rather than columns, so its statement returns one row
+/// with the first non-null value of every column `table` lists, and the
+/// connector types each column by that value's storage class; every other
+/// dialect, and a SQLite table that lists no column, reads no rows of
+/// `SELECT *`.
+pub fn columns(dialect: SqlDialect, table: &TableMetadata) -> String {
+    match dialect {
+        SqlDialect::Sqlite if !table.columns.is_empty() => {
+            let values: Vec<String> = table
+                .columns
+                .iter()
+                .map(|column| first_value(&table.id, &column.name))
+                .collect();
+            format!("SELECT {}", values.join(", "))
+        }
+        _ => format!("SELECT * FROM {} LIMIT 0", table_ref(&table.id)),
+    }
+}
+
+/// A statement whose result schema gives the Arrow type of `column` alone, as
+/// [`columns`] does for every column.
+pub fn column_probe(dialect: SqlDialect, table: &TableId, column: &str) -> String {
+    match dialect {
+        SqlDialect::Sqlite => format!("SELECT {}", first_value(table, column)),
+        SqlDialect::Generic | SqlDialect::DuckDb | SqlDialect::Postgres => format!(
+            "SELECT {} FROM {} LIMIT 0",
+            quote_ident(column),
+            table_ref(table)
+        ),
+    }
 }
 
 /// The null count and the distinct count of `column`, as `null_count` and
 /// `distinct_count`.
-pub fn null_and_distinct_counts(table: &TableId, column: &str) -> String {
+pub fn null_and_distinct_counts(_dialect: SqlDialect, table: &TableId, column: &str) -> String {
     let column = quote_ident(column);
     format!(
         "SELECT COUNT(*) - COUNT({column}) AS null_count, \
@@ -60,34 +118,69 @@ pub fn null_and_distinct_counts(table: &TableId, column: &str) -> String {
 
 /// The minimum, maximum and average of a numeric `column`, as `min_value`,
 /// `max_value` and `avg_value`.
-pub fn numeric_stats(table: &TableId, column: &str) -> String {
+///
+/// PostgreSQL averages as `numeric`, which arrives as text, so its average is
+/// cast to `DOUBLE PRECISION`, and the minimum and maximum of a `decimal` column
+/// are cast to text, as the server writes them.
+pub fn numeric_stats(dialect: SqlDialect, table: &TableId, column: &str, decimal: bool) -> String {
     let column = quote_ident(column);
-    format!(
-        "SELECT MIN({column}) AS min_value, MAX({column}) AS max_value, \
-         AVG({column}) AS avg_value FROM {} WHERE {column} IS NOT NULL",
-        table_ref(table)
-    )
+    let table = table_ref(table);
+    match dialect {
+        SqlDialect::Postgres => {
+            let (min, max) = if decimal {
+                (
+                    format!("CAST(MIN({column}) AS TEXT)"),
+                    format!("CAST(MAX({column}) AS TEXT)"),
+                )
+            } else {
+                (format!("MIN({column})"), format!("MAX({column})"))
+            };
+            format!(
+                "SELECT {min} AS min_value, {max} AS max_value, \
+                 CAST(AVG({column}) AS DOUBLE PRECISION) AS avg_value \
+                 FROM {table} WHERE {column} IS NOT NULL"
+            )
+        }
+        SqlDialect::Generic | SqlDialect::DuckDb | SqlDialect::Sqlite => format!(
+            "SELECT MIN({column}) AS min_value, MAX({column}) AS max_value, \
+             AVG({column}) AS avg_value FROM {table} WHERE {column} IS NOT NULL"
+        ),
+    }
 }
 
-/// The minimum and maximum of a date `column`, each cast to `VARCHAR` by the
+/// The minimum and maximum of a date `column`, each cast to text by the
 /// engine, as `min_value` and `max_value`.
-pub fn date_stats(table: &TableId, column: &str) -> String {
-    let column = quote_ident(column);
+pub fn date_stats(dialect: SqlDialect, table: &TableId, column: &str) -> String {
+    let quoted = quote_ident(column);
+    let text = |aggregate: &str| match dialect {
+        SqlDialect::Sqlite => format!("CAST({aggregate}({quoted}) AS TEXT)"),
+        SqlDialect::Generic | SqlDialect::DuckDb | SqlDialect::Postgres => {
+            format!("CAST({aggregate}({quoted}) AS VARCHAR)")
+        }
+    };
     format!(
-        "SELECT CAST(MIN({column}) AS VARCHAR) AS min_value, \
-         CAST(MAX({column}) AS VARCHAR) AS max_value FROM {} WHERE {column} IS NOT NULL",
+        "SELECT {} AS min_value, {} AS max_value FROM {} WHERE {quoted} IS NOT NULL",
+        text("MIN"),
+        text("MAX"),
         table_ref(table)
     )
 }
 
-/// The most frequent non-null values of `column` cast to `VARCHAR`, as `value`
-/// and `value_count`, by count descending and then value ascending, at most
+/// The most frequent non-null values of `column` as text, as `value` and
+/// `value_count`, by count descending and then value ascending, at most
 /// [`TOP_VALUES_LIMIT`] of them.
-pub fn top_values(table: &TableId, column: &str) -> String {
-    let column = quote_ident(column);
+///
+/// PostgreSQL compares the values with the `"C"` collation, byte by byte as the
+/// other engines do, whatever the database's collation is.
+pub fn top_values(dialect: SqlDialect, table: &TableId, column: &str) -> String {
+    let quoted = quote_ident(column);
+    let value = match dialect {
+        SqlDialect::Postgres => format!("{} COLLATE \"C\"", as_text(dialect, &quoted)),
+        SqlDialect::Generic | SqlDialect::DuckDb | SqlDialect::Sqlite => as_text(dialect, &quoted),
+    };
     format!(
-        "SELECT CAST({column} AS VARCHAR) AS value, COUNT(*) AS value_count FROM {} \
-         WHERE {column} IS NOT NULL GROUP BY 1 ORDER BY value_count DESC, value ASC \
+        "SELECT {value} AS value, COUNT(*) AS value_count FROM {} \
+         WHERE {quoted} IS NOT NULL GROUP BY 1 ORDER BY value_count DESC, value ASC \
          LIMIT {TOP_VALUES_LIMIT}",
         table_ref(table)
     )
@@ -95,22 +188,24 @@ pub fn top_values(table: &TableId, column: &str) -> String {
 
 /// The distinct non-null values of `foreign_column`, as `distinct_fk`, and how
 /// many of them are values of `key_column`, as `matched_fk`, with both sides
-/// cast to `VARCHAR` so numeric and text keys still match.
+/// read as text so numeric and text keys still match.
 pub fn overlap(
+    dialect: SqlDialect,
     foreign_table: &TableId,
     foreign_column: &str,
     key_table: &TableId,
     key_column: &str,
 ) -> String {
+    let foreign = as_text(dialect, &format!("f.{}", quote_ident(foreign_column)));
+    let key = as_text(dialect, &quote_ident(key_column));
     let foreign_column = quote_ident(foreign_column);
-    let key_column = quote_ident(key_column);
     format!(
-        "SELECT COUNT(DISTINCT CAST(f.{foreign_column} AS VARCHAR)) AS distinct_fk, \
-         COUNT(DISTINCT CASE WHEN k.key IS NOT NULL THEN CAST(f.{foreign_column} AS VARCHAR) END) \
+        "SELECT COUNT(DISTINCT {foreign}) AS distinct_fk, \
+         COUNT(DISTINCT CASE WHEN k.key IS NOT NULL THEN {foreign} END) \
          AS matched_fk \
          FROM {} f \
-         LEFT JOIN (SELECT DISTINCT CAST({key_column} AS VARCHAR) AS key FROM {}) k \
-         ON CAST(f.{foreign_column} AS VARCHAR) = k.key \
+         LEFT JOIN (SELECT DISTINCT {key} AS key FROM {}) k \
+         ON {foreign} = k.key \
          WHERE f.{foreign_column} IS NOT NULL",
         table_ref(foreign_table),
         table_ref(key_table)
@@ -208,8 +303,10 @@ pub(super) struct Cell<'a> {
 }
 
 impl Cell<'_> {
+    /// Whether the value is NULL, including every value of an array of the
+    /// Arrow type `Null`, which SQLite gives an aggregate of no rows.
     fn is_null(&self) -> bool {
-        self.array.is_null(self.row)
+        self.array.data_type() == &DataType::Null || self.array.is_null(self.row)
     }
 
     fn mismatch(&self, expected: &str) -> Error {
@@ -423,7 +520,7 @@ mod tests {
     use crate::ident::{SchemaId, SourceId};
     use arrow_array::{
         ArrayRef, BinaryArray, Decimal128Array, Float32Array, Float64Array, Int32Array, Int64Array,
-        LargeStringArray, StringArray, StringViewArray, UInt64Array,
+        LargeStringArray, NullArray, StringArray, StringViewArray, UInt64Array,
     };
     use std::sync::Arc;
 
@@ -444,43 +541,170 @@ mod tests {
         );
     }
 
+    /// The `main.users` table with the columns `id` and `name`.
+    fn users_metadata() -> TableMetadata {
+        TableMetadata {
+            id: table("main", "users"),
+            columns: ["id", "name"]
+                .into_iter()
+                .enumerate()
+                .map(|(ordinal, name)| crate::metadata::ColumnMetadata {
+                    name: name.to_string(),
+                    declared_type: None,
+                    nullable: true,
+                    ordinal,
+                })
+                .collect(),
+            constraints: Vec::new(),
+        }
+    }
+
     #[test]
-    fn statements_are_single_selects_of_the_oracle_shape() {
+    fn generic_and_duckdb_statements_are_single_selects_of_the_oracle_shape() {
+        let users = table("main", "users");
+        let payments = table("main", "payments");
+        for dialect in [SqlDialect::Generic, SqlDialect::DuckDb] {
+            assert_eq!(
+                row_count(dialect, &users),
+                "SELECT COUNT(*) AS row_count FROM \"main\".\"users\""
+            );
+            assert_eq!(
+                columns(dialect, &users_metadata()),
+                "SELECT * FROM \"main\".\"users\" LIMIT 0"
+            );
+            assert_eq!(
+                column_probe(dialect, &users, "name"),
+                "SELECT \"name\" FROM \"main\".\"users\" LIMIT 0"
+            );
+            assert_eq!(
+                null_and_distinct_counts(dialect, &users, "id"),
+                "SELECT COUNT(*) - COUNT(\"id\") AS null_count, COUNT(DISTINCT \"id\") AS \
+                 distinct_count FROM \"main\".\"users\""
+            );
+            for decimal in [false, true] {
+                assert_eq!(
+                    numeric_stats(dialect, &users, "id", decimal),
+                    "SELECT MIN(\"id\") AS min_value, MAX(\"id\") AS max_value, AVG(\"id\") AS \
+                     avg_value FROM \"main\".\"users\" WHERE \"id\" IS NOT NULL"
+                );
+            }
+            assert_eq!(
+                date_stats(dialect, &users, "signup"),
+                "SELECT CAST(MIN(\"signup\") AS VARCHAR) AS min_value, CAST(MAX(\"signup\") AS \
+                 VARCHAR) AS max_value FROM \"main\".\"users\" WHERE \"signup\" IS NOT NULL"
+            );
+            assert_eq!(
+                top_values(dialect, &users, "name"),
+                "SELECT CAST(\"name\" AS VARCHAR) AS value, COUNT(*) AS value_count FROM \
+                 \"main\".\"users\" WHERE \"name\" IS NOT NULL GROUP BY 1 ORDER BY value_count \
+                 DESC, value ASC LIMIT 5"
+            );
+            assert_eq!(
+                overlap(dialect, &payments, "user_id", &users, "id"),
+                "SELECT COUNT(DISTINCT CAST(f.\"user_id\" AS VARCHAR)) AS distinct_fk, \
+                 COUNT(DISTINCT CASE WHEN k.key IS NOT NULL THEN CAST(f.\"user_id\" AS VARCHAR) \
+                 END) AS matched_fk FROM \"main\".\"payments\" f LEFT JOIN (SELECT DISTINCT \
+                 CAST(\"id\" AS VARCHAR) AS key FROM \"main\".\"users\") k ON \
+                 CAST(f.\"user_id\" AS VARCHAR) = k.key WHERE f.\"user_id\" IS NOT NULL"
+            );
+        }
+    }
+
+    #[test]
+    fn postgres_statements_average_as_double_and_order_text_byte_wise() {
+        let dialect = SqlDialect::Postgres;
+        let users = table("shop", "users");
+        assert_eq!(
+            columns(
+                dialect,
+                &TableMetadata {
+                    id: users.clone(),
+                    ..users_metadata()
+                }
+            ),
+            "SELECT * FROM \"shop\".\"users\" LIMIT 0"
+        );
+        assert_eq!(
+            numeric_stats(dialect, &users, "id", false),
+            "SELECT MIN(\"id\") AS min_value, MAX(\"id\") AS max_value, \
+             CAST(AVG(\"id\") AS DOUBLE PRECISION) AS avg_value FROM \"shop\".\"users\" \
+             WHERE \"id\" IS NOT NULL"
+        );
+        assert_eq!(
+            numeric_stats(dialect, &users, "price", true),
+            "SELECT CAST(MIN(\"price\") AS TEXT) AS min_value, CAST(MAX(\"price\") AS TEXT) AS \
+             max_value, CAST(AVG(\"price\") AS DOUBLE PRECISION) AS avg_value FROM \
+             \"shop\".\"users\" WHERE \"price\" IS NOT NULL"
+        );
+        assert_eq!(
+            top_values(dialect, &users, "name"),
+            "SELECT CAST(\"name\" AS VARCHAR) COLLATE \"C\" AS value, COUNT(*) AS value_count \
+             FROM \"shop\".\"users\" WHERE \"name\" IS NOT NULL GROUP BY 1 ORDER BY \
+             value_count DESC, value ASC LIMIT 5"
+        );
+        // The statements every dialect shares.
+        assert_eq!(
+            date_stats(dialect, &users, "signup"),
+            date_stats(SqlDialect::Generic, &users, "signup")
+        );
+        assert_eq!(
+            null_and_distinct_counts(dialect, &users, "id"),
+            null_and_distinct_counts(SqlDialect::Generic, &users, "id")
+        );
+    }
+
+    #[test]
+    fn sqlite_statements_type_columns_by_value_and_write_blobs_in_hex() {
+        let dialect = SqlDialect::Sqlite;
         let users = table("main", "users");
         let payments = table("main", "payments");
         assert_eq!(
-            row_count(&users),
-            "SELECT COUNT(*) AS row_count FROM \"main\".\"users\""
-        );
-        assert_eq!(columns(&users), "SELECT * FROM \"main\".\"users\" LIMIT 0");
-        assert_eq!(
-            null_and_distinct_counts(&users, "id"),
-            "SELECT COUNT(*) - COUNT(\"id\") AS null_count, COUNT(DISTINCT \"id\") AS \
-             distinct_count FROM \"main\".\"users\""
+            columns(dialect, &users_metadata()),
+            "SELECT (SELECT \"id\" FROM \"main\".\"users\" WHERE \"id\" IS NOT NULL LIMIT 1) \
+             AS \"id\", (SELECT \"name\" FROM \"main\".\"users\" WHERE \"name\" IS NOT NULL \
+             LIMIT 1) AS \"name\""
         );
         assert_eq!(
-            numeric_stats(&users, "id"),
-            "SELECT MIN(\"id\") AS min_value, MAX(\"id\") AS max_value, AVG(\"id\") AS \
-             avg_value FROM \"main\".\"users\" WHERE \"id\" IS NOT NULL"
+            columns(
+                dialect,
+                &TableMetadata {
+                    columns: Vec::new(),
+                    ..users_metadata()
+                }
+            ),
+            "SELECT * FROM \"main\".\"users\" LIMIT 0"
         );
         assert_eq!(
-            date_stats(&users, "signup"),
-            "SELECT CAST(MIN(\"signup\") AS VARCHAR) AS min_value, CAST(MAX(\"signup\") AS \
-             VARCHAR) AS max_value FROM \"main\".\"users\" WHERE \"signup\" IS NOT NULL"
+            column_probe(dialect, &users, "name"),
+            "SELECT (SELECT \"name\" FROM \"main\".\"users\" WHERE \"name\" IS NOT NULL LIMIT \
+             1) AS \"name\""
         );
         assert_eq!(
-            top_values(&users, "name"),
-            "SELECT CAST(\"name\" AS VARCHAR) AS value, COUNT(*) AS value_count FROM \
-             \"main\".\"users\" WHERE \"name\" IS NOT NULL GROUP BY 1 ORDER BY value_count \
-             DESC, value ASC LIMIT 5"
+            date_stats(dialect, &users, "signup"),
+            "SELECT CAST(MIN(\"signup\") AS TEXT) AS min_value, CAST(MAX(\"signup\") AS TEXT) \
+             AS max_value FROM \"main\".\"users\" WHERE \"signup\" IS NOT NULL"
         );
         assert_eq!(
-            overlap(&payments, "user_id", &users, "id"),
-            "SELECT COUNT(DISTINCT CAST(f.\"user_id\" AS VARCHAR)) AS distinct_fk, \
-             COUNT(DISTINCT CASE WHEN k.key IS NOT NULL THEN CAST(f.\"user_id\" AS VARCHAR) \
-             END) AS matched_fk FROM \"main\".\"payments\" f LEFT JOIN (SELECT DISTINCT \
-             CAST(\"id\" AS VARCHAR) AS key FROM \"main\".\"users\") k ON \
-             CAST(f.\"user_id\" AS VARCHAR) = k.key WHERE f.\"user_id\" IS NOT NULL"
+            top_values(dialect, &users, "name"),
+            "SELECT CASE WHEN typeof(\"name\") = 'blob' THEN hex(\"name\") ELSE CAST(\"name\" \
+             AS TEXT) END AS value, COUNT(*) AS value_count FROM \"main\".\"users\" WHERE \
+             \"name\" IS NOT NULL GROUP BY 1 ORDER BY value_count DESC, value ASC LIMIT 5"
+        );
+        let foreign = "CASE WHEN typeof(f.\"user_id\") = 'blob' THEN hex(f.\"user_id\") ELSE \
+                       CAST(f.\"user_id\" AS TEXT) END";
+        assert_eq!(
+            overlap(dialect, &payments, "user_id", &users, "id"),
+            format!(
+                "SELECT COUNT(DISTINCT {foreign}) AS distinct_fk, COUNT(DISTINCT CASE WHEN \
+                 k.key IS NOT NULL THEN {foreign} END) AS matched_fk FROM \"main\".\"payments\" \
+                 f LEFT JOIN (SELECT DISTINCT CASE WHEN typeof(\"id\") = 'blob' THEN hex(\"id\") \
+                 ELSE CAST(\"id\" AS TEXT) END AS key FROM \"main\".\"users\") k ON {foreign} = \
+                 k.key WHERE f.\"user_id\" IS NOT NULL"
+            )
+        );
+        assert_eq!(
+            numeric_stats(dialect, &users, "id", true),
+            numeric_stats(SqlDialect::Generic, &users, "id", true)
         );
     }
 
@@ -579,6 +803,18 @@ mod tests {
             }
             .cell(10),
             Err(Error::Query { .. })
+        ));
+    }
+
+    #[test]
+    fn every_value_of_a_null_typed_array_is_null() {
+        let batch = cells(vec![("min_value", Arc::new(NullArray::new(1)) as ArrayRef)]);
+        assert_eq!(cell(&batch, 0).scalar().unwrap(), None);
+        assert_eq!(cell(&batch, 0).number().unwrap(), None);
+        assert_eq!(cell(&batch, 0).text().unwrap(), None);
+        assert!(matches!(
+            cell(&batch, 0).count(),
+            Err(Error::Conversion { ref message, .. }) if message.contains("NULL")
         ));
     }
 
