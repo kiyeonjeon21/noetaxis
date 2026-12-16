@@ -14,12 +14,11 @@ Every case of both files was reported `pass`, with no `fail` and no `error`.
 
 ## How it was measured
 
-- Commit measured: `c01645acef4e75f68a69a417fdee8c5bff05d0fc`, the tip of the Phase 3 code.
-  It holds the Data Context Graph work of the fourth and fifth milestones ([ADR 0013](../decisions/0013-data-context-graph-model-and-storage.md), [ADR 0014](../decisions/0014-knowledge-status-and-revision-semantics.md), [ADR 0015](../decisions/0015-datactx-import-and-portable-graph-export.md)) and the tests and documentation of the sixth.
-  Nothing under `crates/*/src` and no manifest or lock file (`Cargo.toml`, `Cargo.lock`, `crates/*/Cargo.toml`) changes after it.
+- Commit measured: `4051aca72269227e97e4425e4e700efa5ad3fa8d`, on `main` after Phase 3 was merged in pull request #32.
+  It holds the Phase 3 code and the build setting of the commit before it, which compiles `libduckdb-sys` with `opt-level = 1` and without debug information in debug builds ([ADR 0007](../decisions/0007-embedded-duckdb.md), "Build time"); the code under `crates/` is that of the previous record, `c01645a`, apart from two test files.
   The runs were made from a clean working tree at that commit, as `git rev-parse HEAD` printed it, with the default `--row-budget`, under which every table of both datasets is read whole.
   The commit that updates this file comes after it and changes only this file.
-- Date: 2026-12-16.
+- Date: 2026-12-17.
 - Host: macOS (`uname -sm` printed `Darwin arm64`), `rustc 1.94.1 (e408947bf 2026-03-25)`, a debug build.
 - Build: `cargo build -p noetaxis-cli`.
 - Commands, run from the repository root:
@@ -37,6 +36,6 @@ The integration tests `the_engine_suite_passes_every_case_on_the_evaluation_data
 
 ## The oracle at the same commit
 
-At the same commit, the oracle's own suites printed the same counts: `npm run eval:engine` printed `engine: 18/18 passed (100.0%)` and `npm run eval:engine:hard` printed `engine: 25/25 passed (100.0%)`, each exiting 0.
+At the same commit, the oracle's own suites reported the same counts: the report files of `npm run eval:engine` and `npm run eval:engine:hard` held 18 of 18 and 25 of 25 cases passed, each run exiting 0.
 Each also wrote its report file under the ignored `.datactx/evals/`, as the oracle does; those files were deleted after the runs.
 The oracle's code and inputs (`src/`, `evals/`) are unchanged from `main`.
