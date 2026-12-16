@@ -14,7 +14,8 @@
 //! - [`profile`](mod@profile): [`profile()`], [`profile_tables`] and
 //!   [`profile_table`] read the row count of each table and, per column, its
 //!   kind, null count, null percent, distinct count, minimum, maximum, average
-//!   and top values, and report what they cannot read as observations.
+//!   and top values, within a row budget and marked with their
+//!   [`Exactness`], and report what they cannot read as observations.
 //! - [`relationships`]: [`discover_relationships`] infers foreign-key edges
 //!   between profiled tables.
 //! - [`semantic`]: [`build_semantic_model`] rolls tables, their profiles and
@@ -53,11 +54,19 @@
 //! Every statement is one SELECT in this subset: `COUNT(*)`, `COUNT(column)`,
 //! `COUNT(DISTINCT ...)`, `MIN`, `MAX`, `AVG`, `CAST(... AS ...)`,
 //! `CASE WHEN`, `WHERE ... IS NOT NULL`, `GROUP BY`, `ORDER BY`, `LIMIT`,
-//! `SELECT DISTINCT`, a `LEFT JOIN` of a derived table and scalar subqueries.
+//! `SELECT DISTINCT`, a `LEFT JOIN` of a derived table, a derived table in
+//! `FROM`, scalar subqueries, and the sampling clause of the dialect:
+//! PostgreSQL's `TABLESAMPLE BERNOULLI(...) REPEATABLE(...)` and DuckDB's
+//! `USING SAMPLE reservoir(... ROWS) REPEATABLE (...)`.
 //! Every identifier is double-quoted with embedded double quotes doubled, and
 //! every table is referenced with its schema, as `"main"."users"`.
+//! The one exception is PostgreSQL's row estimate, which reads
+//! `pg_catalog.pg_class` joined to `pg_catalog.pg_namespace` and names the
+//! schema and the table as string literals, with embedded single quotes
+//! doubled.
 //!
-//! Per table, `SELECT COUNT(*)` gives the row count and the result schema of
+//! Per table, a bounded count gives the row count, up to the row budget plus
+//! one (see [Row budget](#row-budget-and-exactness)), and the result schema of
 //! a columns statement gives the columns and their Arrow types.
 //! Per column, one statement gives the null count and the distinct count; then a
 //! numeric column gets `MIN`, `MAX` and `AVG`, a date column gets `MIN` and `MAX`
@@ -95,6 +104,44 @@
 //!   hexadecimal digits with `hex()`, so no text that is not valid UTF-8 reaches
 //!   the connector.
 //!
+//! # Row budget and exactness
+//!
+//! [`ProfileOptions::row_budget`], [`DEFAULT_ROW_BUDGET`] rows by default, is
+//! the most rows profiling reads from one table.
+//! Per table, the first statement is the bounded count
+//! `SELECT COUNT(*) AS row_count FROM (SELECT 1 AS present FROM <table> LIMIT
+//! <budget + 1>) AS bounded`, which never reads more than one row past the
+//! budget.
+//!
+//! - **At or under the budget**, the table is read whole with the statements
+//!   above: the row count and every statistic are [`Exactness::Exact`], and
+//!   the profile has no sample.
+//! - **Over the budget**, every later statement about the table reads a sample
+//!   of at most the budget's rows, the derived table
+//!   `(SELECT * FROM <table> <clause>) AS sampled` in place of the table, where
+//!   the dialect writes the clause ([`sql::sampling`]):
+//!   - PostgreSQL first reads the server's estimate of the row count,
+//!     `pg_class.reltuples` of an ordinary table or a materialized view, and
+//!     with a positive estimate samples with
+//!     `TABLESAMPLE BERNOULLI(<budget * 100 / estimate, at most 100>)
+//!     REPEATABLE(1) LIMIT <budget>`; without one, as for a table never
+//!     analyzed or a view, it reads `LIMIT <budget>`.
+//!   - DuckDB samples with `USING SAMPLE reservoir(<budget> ROWS) REPEATABLE
+//!     (1)`.
+//!   - SQLite and the generic dialect read `LIMIT <budget>`, the first rows the
+//!     engine returns.
+//!
+//!   The row count is [`Exactness::Estimated`]: the engine's estimate when it is
+//!   above the budget, and otherwise the budget plus one, a lower bound.
+//!   The sample size is counted on the sample with `SELECT COUNT(*)`, every
+//!   column statistic is [`Exactness::Sampled`] and describes the sample
+//!   unscaled, and the null percent divides by the sample size.
+//!
+//! No statement names a table over the budget except its bounded count, its
+//! row estimate and statements that read its sample.
+//! [`TableProfile::scope`] gives the rows a profile describes, the whole table
+//! or its sample, for the statements that read the table after profiling.
+//!
 //! # Column kind
 //!
 //! The kind is a function of the column's Arrow
@@ -111,7 +158,8 @@
 //! # Arithmetic
 //!
 //! Ratios are computed here in the order of the TypeScript implementation:
-//! `null_percent` is `(null_count / row_count) * 100`, and 0 for an empty table;
+//! `null_percent` is `(null_count / row_count) * 100`, and 0 for an empty table,
+//! with the sample size in place of the row count for a sampled table;
 //! the value overlap is `matched / distinct`, and 0 when the foreign column has
 //! no non-null value.
 //! The confidence is `0.55 * value_overlap + 0.25 * name_similarity +
@@ -205,8 +253,9 @@ pub use glossary::{
 pub use kind::ColumnKind;
 pub use metric::{CompileResult, FilterValue, MetricFilter, MetricRequest, compile_metric};
 pub use profile::{
-    ColumnProfile, Observation, ObservationKind, ProfileReport, Scalar, TableProfile, TopValue,
-    profile, profile_table, profile_tables,
+    ColumnExactness, ColumnProfile, DEFAULT_ROW_BUDGET, Exactness, Observation, ObservationKind,
+    ProfileOptions, ProfileReport, Scalar, TableProfile, TopValue, profile, profile_table,
+    profile_tables,
 };
 pub use relationships::{
     CONFIDENCE_FLOOR, Cardinality, Endpoint, Relationship, discover_relationships, relationship_key,
@@ -259,7 +308,8 @@ pub struct Prepared {
 /// in that order, which is the order of the oracle's `prepareDataset` that
 /// `docs/migration/datactx-format.md` documents under "Order of application":
 ///
-/// 1. [`profile_tables`] profiles every table in the given order.
+/// 1. [`profile_tables`] profiles every table in the given order, within the
+///    row budget of `profile_options`.
 /// 2. [`discover_relationships`] infers the relationships between the tables
 ///    that have a profile.
 /// 3. [`apply_verdicts`] drops the rejected relationships and upserts the
@@ -280,13 +330,14 @@ pub fn prepare<'a>(
     connection: &mut (impl crate::Connection + ?Sized),
     tables: impl IntoIterator<Item = &'a crate::TableMetadata>,
     options: &crate::QueryOptions,
+    profile_options: &ProfileOptions,
     curation: &Curation,
 ) -> crate::Result<Prepared> {
     let tables: Vec<&crate::TableMetadata> = tables.into_iter().collect();
     let ProfileReport {
         profiles,
         observations,
-    } = profile_tables(connection, tables.iter().copied(), options)?;
+    } = profile_tables(connection, tables.iter().copied(), options, profile_options)?;
     let inferred = discover_relationships(connection, &profiles, options)?;
     let curated = apply_verdicts(&inferred, curation.verdicts.as_ref());
     let model = build_semantic_model(
@@ -679,10 +730,10 @@ mod tests {
         ));
         let mut connection = connection
             .answer(
-                sql::row_count(GENERIC, id),
+                sql::bounded_row_count(GENERIC, id, DEFAULT_ROW_BUDGET + 1),
                 batch(vec![("row_count", int64(&[rows]))]),
             )
-            .answer(sql::columns(GENERIC, &table), empty(schema));
+            .answer(sql::columns(GENERIC, id, &table.columns), empty(schema));
         for column in columns {
             connection = connection.answer(
                 sql::null_and_distinct_counts(GENERIC, id, column.name),
@@ -800,7 +851,14 @@ mod tests {
     fn prepare_without_curation_builds_the_model_from_the_inferred_relationships() {
         let (tables, mut connection) = plans_and_accounts();
         let options = QueryOptions::default();
-        let prepared = prepare(&mut connection, &tables, &options, &Curation::default()).unwrap();
+        let prepared = prepare(
+            &mut connection,
+            &tables,
+            &options,
+            &ProfileOptions::default(),
+            &Curation::default(),
+        )
+        .unwrap();
 
         let keys: Vec<String> = prepared
             .relationships
@@ -842,6 +900,7 @@ mod tests {
             &mut connection,
             &tables,
             &QueryOptions::default(),
+            &ProfileOptions::default(),
             &curation,
         )
         .unwrap();
@@ -886,6 +945,7 @@ mod tests {
             &mut connection,
             &tables,
             &QueryOptions::default(),
+            &ProfileOptions::default(),
             &curation,
         )
         .unwrap();
@@ -928,6 +988,7 @@ mod tests {
             &mut connection,
             &tables,
             &QueryOptions::default(),
+            &ProfileOptions::default(),
             &curation,
         )
         .unwrap();
@@ -948,6 +1009,7 @@ mod tests {
             &mut connection,
             &tables,
             &QueryOptions::default(),
+            &ProfileOptions::default(),
             &curation,
         )
         .unwrap();
@@ -1002,6 +1064,7 @@ mod tests {
             &mut connection,
             [&table],
             &QueryOptions::default(),
+            &ProfileOptions::default(),
             &curation,
         )
         .unwrap();
@@ -1012,6 +1075,7 @@ mod tests {
             &mut connection,
             [&table],
             &QueryOptions::default(),
+            &ProfileOptions::default(),
             &Curation::default(),
         )
         .unwrap();
@@ -1046,7 +1110,7 @@ mod tests {
         let (tables, connection) = plans_and_accounts();
         let secrets = metadata("secrets", &[("token", "VARCHAR")]);
         let mut connection = connection.failing(
-            &sql::row_count(GENERIC, &secrets.id),
+            &sql::bounded_row_count(GENERIC, &secrets.id, DEFAULT_ROW_BUDGET + 1),
             Failure::new(FailAt::Execute, FailWith::PermissionDenied),
         );
         let all = [&tables[0], &tables[1], &secrets];
@@ -1054,6 +1118,7 @@ mod tests {
             &mut connection,
             all,
             &QueryOptions::default(),
+            &ProfileOptions::default(),
             &Curation::default(),
         )
         .unwrap();
@@ -1084,6 +1149,7 @@ mod tests {
             &mut connection,
             &tables,
             &QueryOptions::default(),
+            &ProfileOptions::default(),
             &Curation::default(),
         )
         .unwrap();
@@ -1099,6 +1165,7 @@ mod tests {
                     &mut connection,
                     &tables,
                     &QueryOptions::default(),
+                    &ProfileOptions::default(),
                     &Curation::default(),
                 )
                 .err()

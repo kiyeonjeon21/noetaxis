@@ -1,7 +1,8 @@
 //! Profiling and relationship discovery run natively on the read-only SQLite
 //! connector: column kinds from the first non-null value of each column, counts
 //! and ranges, BLOB top values in hexadecimal, a column of mixed storage classes,
-//! and a column that cannot be read reported as an observation.
+//! a column that cannot be read reported as an observation, and a table over
+//! the row budget read through a bounded sample.
 //!
 //! These tests read `fixtures/sample.db`; every database they build lives under
 //! `CARGO_TARGET_TMPDIR`.
@@ -11,12 +12,16 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use noetaxis_core::intelligence::sql::Sampling;
 use noetaxis_core::intelligence::{
-    ColumnKind, ColumnProfile, ObservationKind, ProfileReport, Scalar, TableProfile, TopValue,
-    discover_relationships, profile,
+    ColumnExactness, ColumnKind, ColumnProfile, Exactness, ObservationKind, ProfileOptions,
+    ProfileReport, Scalar, TableProfile, TopValue, discover_relationships, profile,
 };
 use noetaxis_core::sqlite::{SqliteConnection, SqliteConnector};
-use noetaxis_core::{Connection, Connector, QueryOptions, SourceConfig, SourceKind, SqlDialect};
+use noetaxis_core::{
+    CancelHandle, Capabilities, Connection, Connector, QueryOptions, RecordBatchStream, Result,
+    SourceConfig, SourceKind, SourceMetadata, SqlDialect,
+};
 
 fn fixture() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/sample.db")
@@ -49,6 +54,39 @@ fn build(name: &str, sql: &str) -> PathBuf {
     db.execute_batch(sql).unwrap();
     db.close().unwrap();
     path
+}
+
+/// A connection that records every statement it runs.
+struct Recording {
+    inner: SqliteConnection,
+    executed: Vec<String>,
+}
+
+impl Connection for Recording {
+    fn capabilities(&self) -> Capabilities {
+        self.inner.capabilities()
+    }
+
+    fn discover(&self) -> Result<SourceMetadata> {
+        self.inner.discover()
+    }
+
+    fn execute(
+        &mut self,
+        sql: &str,
+        options: &QueryOptions,
+    ) -> Result<Box<dyn RecordBatchStream + '_>> {
+        self.executed.push(sql.to_string());
+        self.inner.execute(sql, options)
+    }
+
+    fn cancel_handle(&self) -> Result<CancelHandle> {
+        self.inner.cancel_handle()
+    }
+
+    fn dialect(&self) -> SqlDialect {
+        self.inner.dialect()
+    }
 }
 
 fn table<'a>(report: &'a ProfileReport, name: &str) -> &'a TableProfile {
@@ -85,13 +123,29 @@ fn the_connection_speaks_the_sqlite_dialect() {
 #[test]
 fn sample_db_is_profiled_natively_with_kinds_counts_and_ranges() {
     let mut connection = connect(&fixture());
-    let report = profile(&mut connection, &QueryOptions::default()).unwrap();
+    let report = profile(
+        &mut connection,
+        &QueryOptions::default(),
+        &ProfileOptions::default(),
+    )
+    .unwrap();
     assert!(report.observations.is_empty(), "{report:?}");
     let names: Vec<&str> = report.profiles.iter().map(|p| p.table.name()).collect();
     assert_eq!(
         names,
         ["Customers", "OrderItems", "Orders", "Products", "Shipments"]
     );
+    // Under the default budget, every table is read whole and exactly.
+    for profile in &report.profiles {
+        assert_eq!(profile.row_count_exactness, Exactness::Exact);
+        assert_eq!((profile.sample_size, profile.sampling), (None, None));
+        assert!(
+            profile
+                .columns
+                .iter()
+                .all(|column| column.exactness == ColumnExactness::all(Exactness::Exact))
+        );
+    }
 
     let customers = table(&report, "Customers");
     assert_eq!((customers.row_count, customers.column_count), (4, 6));
@@ -143,7 +197,12 @@ fn sample_db_is_profiled_natively_with_kinds_counts_and_ranges() {
 #[test]
 fn blob_top_values_are_written_in_hexadecimal() {
     let mut connection = connect(&fixture());
-    let report = profile(&mut connection, &QueryOptions::default()).unwrap();
+    let report = profile(
+        &mut connection,
+        &QueryOptions::default(),
+        &ProfileOptions::default(),
+    )
+    .unwrap();
     let products = table(&report, "Products");
     assert_eq!((products.row_count, products.column_count), (3, 4));
     let thumbnail = column(products, "thumbnail");
@@ -161,7 +220,12 @@ fn blob_top_values_are_written_in_hexadecimal() {
 #[test]
 fn a_column_of_mixed_storage_classes_is_profiled_as_text() {
     let mut connection = connect(&fixture());
-    let report = profile(&mut connection, &QueryOptions::default()).unwrap();
+    let report = profile(
+        &mut connection,
+        &QueryOptions::default(),
+        &ProfileOptions::default(),
+    )
+    .unwrap();
     let notes = column(table(&report, "Customers"), "notes");
     assert_eq!(notes.kind, ColumnKind::Text);
     assert_eq!(notes.declared_type, None);
@@ -175,7 +239,12 @@ fn a_column_of_mixed_storage_classes_is_profiled_as_text() {
 #[test]
 fn relationships_are_discovered_natively() {
     let mut connection = connect(&fixture());
-    let report = profile(&mut connection, &QueryOptions::default()).unwrap();
+    let report = profile(
+        &mut connection,
+        &QueryOptions::default(),
+        &ProfileOptions::default(),
+    )
+    .unwrap();
     let relationships =
         discover_relationships(&mut connection, &report.profiles, &QueryOptions::default())
             .unwrap();
@@ -204,7 +273,12 @@ fn a_column_that_cannot_be_read_is_an_observation_and_the_rest_is_profiled() {
          INSERT INTO notes (id, body) VALUES (1, CAST(x'FF00' AS TEXT)), (2, 'ok');",
     );
     let mut connection = connect(&path);
-    let report = profile(&mut connection, &QueryOptions::default()).unwrap();
+    let report = profile(
+        &mut connection,
+        &QueryOptions::default(),
+        &ProfileOptions::default(),
+    )
+    .unwrap();
 
     let empty = table(&report, "empty");
     assert_eq!((empty.row_count, empty.column_count), (0, 2));
@@ -237,4 +311,72 @@ fn a_column_that_cannot_be_read_is_an_observation_and_the_rest_is_profiled() {
         "{}",
         observation.reason
     );
+}
+
+/// AC-4: a table over a lowered budget is read through `LIMIT` alone: its row
+/// count is the lower bound, its sample holds the budget's rows, every
+/// statistic is sampled and describes the sample, and every statement that
+/// reads it is the bounded count or reads the sample; a table within the
+/// budget is still read whole.
+#[test]
+fn a_table_over_the_budget_is_read_through_a_bounded_sample() {
+    let path = build(
+        "over-budget.db",
+        "CREATE TABLE big (id INTEGER PRIMARY KEY, label TEXT, note TEXT);
+         INSERT INTO big (id, label, note)
+           WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 10)
+           SELECT i, 'label ' || (i % 3), CASE WHEN i % 2 = 0 THEN NULL ELSE 'odd' END FROM n;
+         CREATE TABLE small (id INTEGER PRIMARY KEY);
+         INSERT INTO small (id) VALUES (1), (2), (3), (4);",
+    );
+    let mut connection = Recording {
+        inner: connect(&path),
+        executed: Vec::new(),
+    };
+    let report = profile(
+        &mut connection,
+        &QueryOptions::default(),
+        &ProfileOptions { row_budget: 4 },
+    )
+    .unwrap();
+    assert!(report.observations.is_empty(), "{report:?}");
+
+    let big = table(&report, "big");
+    assert_eq!(big.row_count_exactness, Exactness::Estimated);
+    assert_eq!(big.row_count, 5);
+    assert_eq!(big.sample_size, Some(4));
+    assert_eq!(big.sampling, Some(Sampling::Limit { rows: 4 }));
+    assert_eq!((big.column_count, big.columns.len()), (3, 3));
+    for column in &big.columns {
+        assert_eq!(column.exactness, ColumnExactness::all(Exactness::Sampled));
+        assert!(column.distinct_count <= 4, "{column:?}");
+    }
+    let id = column(big, "id");
+    assert_eq!(id.kind, ColumnKind::Numeric);
+    assert_eq!(id.distinct_count, 4);
+    // The null percent divides by the sample size.
+    let note = column(big, "note");
+    assert_eq!(note.null_percent, note.null_count as f64 / 4.0 * 100.0);
+
+    let small = table(&report, "small");
+    assert_eq!(
+        (small.row_count, small.row_count_exactness),
+        (4, Exactness::Exact)
+    );
+    assert_eq!(small.sample_size, None);
+
+    let reference = "\"main\".\"big\"";
+    let mut reads = 0;
+    for statement in &connection.executed {
+        for (at, _) in statement.match_indices(reference) {
+            let rest = &statement[at + reference.len()..];
+            assert!(
+                rest.starts_with(" LIMIT 5) AS bounded")
+                    || rest.starts_with(" LIMIT 4) AS sampled"),
+                "{statement}"
+            );
+            reads += 1;
+        }
+    }
+    assert!(reads > 2, "{:?}", connection.executed);
 }

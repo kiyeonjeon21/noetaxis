@@ -231,7 +231,9 @@ struct SignalsJson {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use noetaxis_core::intelligence::{Cardinality, ColumnKind, Endpoint, Signals};
+    use noetaxis_core::intelligence::{
+        Cardinality, ColumnExactness, ColumnKind, Endpoint, Exactness, Signals,
+    };
     use noetaxis_core::{ColumnMetadata, SchemaId, SchemaMetadata, SourceId, TableId};
 
     fn table_id(name: &str) -> TableId {
@@ -250,6 +252,7 @@ mod tests {
             max: None,
             avg: None,
             top_values: Vec::new(),
+            exactness: ColumnExactness::all(Exactness::Exact),
         }
     }
 
@@ -278,6 +281,9 @@ mod tests {
         let profiles = [TableProfile {
             table: table_id("users"),
             row_count: 3,
+            row_count_exactness: Exactness::Exact,
+            sample_size: None,
+            sampling: None,
             column_count: 2,
             columns: vec![numeric, text],
         }];

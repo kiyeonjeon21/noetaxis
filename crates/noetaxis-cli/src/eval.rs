@@ -29,7 +29,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use noetaxis_core::intelligence::{
-    EngineCase, SuiteReport, grade, parse_cases, prepare, summary_line,
+    EngineCase, ProfileOptions, SuiteReport, grade, parse_cases, prepare, summary_line,
 };
 
 use crate::curation::CurationFiles;
@@ -63,7 +63,13 @@ pub fn run_engine(
     let sources = data_files(dataset)?;
     let prepared = analyze(&sources, limits, |connection, tables, options| {
         let curation = loaded.resolve(&tables)?;
-        Ok::<_, Failure>(prepare(connection, tables, options, &curation)?)
+        Ok::<_, Failure>(prepare(
+            connection,
+            tables,
+            options,
+            &ProfileOptions::default(),
+            &curation,
+        )?)
     })?;
     let report = grade(&cases, &prepared.relationships, &prepared.model);
 

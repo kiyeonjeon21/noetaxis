@@ -16,8 +16,8 @@ use std::path::{Path, PathBuf};
 use noetaxis_core::arrow::array::{Array, Decimal128Array, Float64Array, Int64Array, StringArray};
 use noetaxis_core::duckdb::{DuckDbConnection, DuckDbConnector};
 use noetaxis_core::intelligence::{
-    CompileResult, Curation, FilterValue, MetricFilter, MetricRequest, Prepared, compile_metric,
-    prepare,
+    CompileResult, Curation, FilterValue, MetricFilter, MetricRequest, Prepared, ProfileOptions,
+    compile_metric, prepare,
 };
 use noetaxis_core::{
     Connection, Connector, DataType, Error, QueryOptions, RecordBatch, SourceConfig, SourceKind,
@@ -62,6 +62,7 @@ fn prepared() -> (DuckDbConnection, Prepared) {
         &mut connection,
         metadata.tables(),
         &QueryOptions::default(),
+        &ProfileOptions::default(),
         &Curation::default(),
     )
     .unwrap();

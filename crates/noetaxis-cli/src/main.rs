@@ -32,8 +32,8 @@ use curation::CurationFiles;
 use limits::Limits;
 use noetaxis_core::duckdb::DuckDbConnector;
 use noetaxis_core::intelligence::{
-    CompileResult, MetricRequest, Prepared, ResolveOptions, build_term_catalog, compile_metric,
-    discover_relationships, prepare, profile_tables, resolve_terms,
+    CompileResult, MetricRequest, Prepared, ProfileOptions, ResolveOptions, build_term_catalog,
+    compile_metric, discover_relationships, prepare, profile_tables, resolve_terms,
 };
 use noetaxis_core::postgres::PostgresConnector;
 use noetaxis_core::sqlite::SqliteConnector;
@@ -689,14 +689,16 @@ fn run(command: Command) -> Result<(), Failure> {
         }
         Command::Profile { sources, limits } => {
             let profiles = analyze(&sources, &limits, |connection, tables, options| {
-                profile_tables(connection, tables, options).map(|report| report.profiles)
+                profile_tables(connection, tables, options, &ProfileOptions::default())
+                    .map(|report| report.profiles)
             })?;
             intelligence::write_profile(&mut io::stdout().lock(), &profiles)?;
             Ok(())
         }
         Command::Discover { sources, limits } => {
             let relationships = analyze(&sources, &limits, |connection, tables, options| {
-                let report = profile_tables(connection, tables, options)?;
+                let report =
+                    profile_tables(connection, tables, options, &ProfileOptions::default())?;
                 discover_relationships(connection, &report.profiles, options)
             })?;
             intelligence::write_relationships(&mut io::stdout().lock(), &relationships)?;
@@ -776,7 +778,13 @@ fn prepare_sources(
     let loaded = files.load()?;
     analyze(sources, limits, |connection, tables, options| {
         let curation = loaded.resolve(&tables)?;
-        Ok(prepare(connection, tables, options, &curation)?)
+        Ok(prepare(
+            connection,
+            tables,
+            options,
+            &ProfileOptions::default(),
+            &curation,
+        )?)
     })
 }
 

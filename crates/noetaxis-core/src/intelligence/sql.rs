@@ -3,6 +3,8 @@
 //! Every builder returns one single SELECT statement in the SQL subset documented
 //! on the [`intelligence`](super) module, with every identifier quoted by
 //! [`quote_ident`] and every table referenced with its schema by [`table_ref`].
+//! A statement of a table reads the rows its [`TableScope`] gives: the whole
+//! table, or a sample of it written by the dialect as [`Sampling`] describes.
 
 use arrow_array::cast::AsArray;
 use arrow_array::types::{
@@ -17,15 +19,25 @@ use super::profile::Scalar;
 use crate::connector::{Connection, SqlDialect};
 use crate::error::{Error, Result};
 use crate::ident::TableId;
-use crate::metadata::TableMetadata;
+use crate::metadata::ColumnMetadata;
 use crate::stream::QueryOptions;
 
 /// The most top values profiling reads for one column.
 pub const TOP_VALUES_LIMIT: usize = 5;
 
+/// The seed of every repeatable sample, so the engine draws the same sample of
+/// an unchanged table on every run where it can.
+pub const SAMPLE_SEED: u32 = 1;
+
 /// `identifier` in double quotes, with every embedded double quote doubled.
 pub fn quote_ident(identifier: &str) -> String {
     format!("\"{}\"", identifier.replace('"', "\"\""))
+}
+
+/// `value` as a string literal in single quotes, with every embedded single
+/// quote doubled.
+fn quote_literal(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "''"))
 }
 
 /// The schema-qualified, quoted reference to `table`, such as `"main"."users"`.
@@ -35,6 +47,127 @@ pub fn table_ref(table: &TableId) -> String {
         quote_ident(table.schema().name()),
         quote_ident(table.name())
     )
+}
+
+/// How a statement reads a sample of at most [`rows`](Self::rows) rows of a
+/// table, as [`sampling`] chooses it for a dialect.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Sampling {
+    /// PostgreSQL's `TABLESAMPLE BERNOULLI(percent) REPEATABLE(seed)`, which
+    /// keeps each row with the probability `percent` / 100, then `LIMIT rows`.
+    Bernoulli {
+        /// The percentage of rows kept, from 0 to 100.
+        percent: f64,
+        /// The most rows read.
+        rows: u64,
+    },
+    /// DuckDB's `USING SAMPLE reservoir(rows ROWS) REPEATABLE (seed)`, a
+    /// uniform sample of exactly `rows` rows, or every row of a smaller table.
+    Reservoir {
+        /// The rows of the sample.
+        rows: u64,
+    },
+    /// `LIMIT rows`: the first `rows` rows the engine returns, which is not a
+    /// uniform sample.
+    Limit {
+        /// The most rows read.
+        rows: u64,
+    },
+}
+
+impl Sampling {
+    /// The most rows the sample holds.
+    pub fn rows(self) -> u64 {
+        match self {
+            Self::Bernoulli { rows, .. } | Self::Reservoir { rows } | Self::Limit { rows } => rows,
+        }
+    }
+
+    /// The clause that follows the table reference in the derived table of the
+    /// sample.
+    fn clause(self) -> String {
+        match self {
+            Self::Bernoulli { percent, rows } => {
+                format!("TABLESAMPLE BERNOULLI({percent}) REPEATABLE({SAMPLE_SEED}) LIMIT {rows}")
+            }
+            Self::Reservoir { rows } => {
+                format!("USING SAMPLE reservoir({rows} ROWS) REPEATABLE ({SAMPLE_SEED})")
+            }
+            Self::Limit { rows } => format!("LIMIT {rows}"),
+        }
+    }
+}
+
+/// The sampling `dialect` uses to read at most `rows` rows of a table whose
+/// row count the engine estimates as `estimate`, read by [`row_estimate`].
+///
+/// - PostgreSQL samples with [`Sampling::Bernoulli`] when the estimate is a
+///   positive number, with the percentage `rows * 100 / estimate`, at most 100,
+///   and reads the first rows with [`Sampling::Limit`] otherwise, as for a
+///   table never analyzed or a view.
+/// - DuckDB samples with [`Sampling::Reservoir`].
+/// - SQLite and the generic dialect read the first rows with
+///   [`Sampling::Limit`].
+pub fn sampling(dialect: SqlDialect, rows: u64, estimate: Option<f64>) -> Sampling {
+    match dialect {
+        SqlDialect::Postgres => match estimate.filter(|estimate| *estimate > 0.0) {
+            Some(estimate) => Sampling::Bernoulli {
+                percent: (rows as f64 * 100.0 / estimate).min(100.0),
+                rows,
+            },
+            None => Sampling::Limit { rows },
+        },
+        SqlDialect::DuckDb => Sampling::Reservoir { rows },
+        SqlDialect::Sqlite | SqlDialect::Generic => Sampling::Limit { rows },
+    }
+}
+
+/// The rows of a table a statement reads: the whole table, or a sample of it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TableScope<'a> {
+    /// The table, with its schema.
+    pub table: &'a TableId,
+    /// How the sample is read, or `None` for the whole table.
+    pub sampling: Option<Sampling>,
+}
+
+impl<'a> TableScope<'a> {
+    /// Every row of `table`.
+    pub fn whole(table: &'a TableId) -> Self {
+        Self {
+            table,
+            sampling: None,
+        }
+    }
+
+    /// The sample of `table` that `sampling` reads.
+    pub fn sampled(table: &'a TableId, sampling: Sampling) -> Self {
+        Self {
+            table,
+            sampling: Some(sampling),
+        }
+    }
+
+    /// The relation a statement reads from: the table reference, such as
+    /// `"main"."users"`, or the derived table of the sample, such as
+    /// `(SELECT * FROM "main"."users" LIMIT 1000) AS sampled`.
+    fn relation(&self) -> String {
+        match self.sampling {
+            None => table_ref(self.table),
+            Some(sampling) => format!(
+                "(SELECT * FROM {} {}) AS sampled",
+                table_ref(self.table),
+                sampling.clause()
+            ),
+        }
+    }
+}
+
+impl<'a> From<&'a TableId> for TableScope<'a> {
+    /// Every row of `table`.
+    fn from(table: &'a TableId) -> Self {
+        Self::whole(table)
+    }
 }
 
 /// `expression` as text in `dialect`.
@@ -55,64 +188,111 @@ fn as_text(dialect: SqlDialect, expression: &str) -> String {
     }
 }
 
-/// The first non-null value of `column` in `table`, or NULL when it has none,
+/// The first non-null value of `column` in `scope`, or NULL when it has none,
 /// as a scalar subquery named after the column.
-fn first_value(table: &TableId, column: &str) -> String {
+fn first_value(scope: TableScope<'_>, column: &str) -> String {
     let quoted = quote_ident(column);
     format!(
         "(SELECT {quoted} FROM {} WHERE {quoted} IS NOT NULL LIMIT 1) AS {quoted}",
+        scope.relation()
+    )
+}
+
+/// The number of rows of `table`, up to `limit`, as the single column
+/// `row_count`: the count of a derived table that reads at most `limit` rows,
+/// so the statement never reads more.
+pub fn bounded_row_count(_dialect: SqlDialect, table: &TableId, limit: u64) -> String {
+    format!(
+        "SELECT COUNT(*) AS row_count FROM (SELECT 1 AS present FROM {} LIMIT {limit}) AS bounded",
         table_ref(table)
     )
 }
 
-/// The number of rows of `table`, as the single column `row_count`.
-pub fn row_count(_dialect: SqlDialect, table: &TableId) -> String {
-    format!("SELECT COUNT(*) AS row_count FROM {}", table_ref(table))
+/// A statement that reads the engine's estimate of the row count of `table`,
+/// as the single column `estimate`, or `None` when `dialect` has no estimate
+/// to read.
+///
+/// PostgreSQL reads `pg_catalog.pg_class.reltuples` of an ordinary table or a
+/// materialized view, the relations `TABLESAMPLE` reads; it is -1 for a table
+/// that was never analyzed, and the statement returns no row for any other
+/// relation, such as a view.
+pub fn row_estimate(dialect: SqlDialect, table: &TableId) -> Option<String> {
+    match dialect {
+        SqlDialect::Postgres => Some(format!(
+            "SELECT CAST(c.reltuples AS DOUBLE PRECISION) AS estimate \
+             FROM pg_catalog.pg_class c \
+             JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+             WHERE n.nspname = {} AND c.relname = {} AND c.relkind IN ('r', 'm')",
+            quote_literal(table.schema().name()),
+            quote_literal(table.name())
+        )),
+        SqlDialect::Generic | SqlDialect::Sqlite | SqlDialect::DuckDb => None,
+    }
 }
 
-/// A statement whose result schema gives the columns of `table` and their
-/// Arrow types.
+/// The number of rows of `scope`, as the single column `row_count`.
+pub fn row_count<'a>(_dialect: SqlDialect, scope: impl Into<TableScope<'a>>) -> String {
+    format!(
+        "SELECT COUNT(*) AS row_count FROM {}",
+        scope.into().relation()
+    )
+}
+
+/// A statement whose result schema gives the columns of `scope` and their
+/// Arrow types, where `listed` are the columns discovery lists for the table.
 ///
 /// SQLite types values rather than columns, so its statement returns one row
-/// with the first non-null value of every column `table` lists, and the
-/// connector types each column by that value's storage class; every other
-/// dialect, and a SQLite table that lists no column, reads no rows of
-/// `SELECT *`.
-pub fn columns(dialect: SqlDialect, table: &TableMetadata) -> String {
+/// with the first non-null value of every listed column, and the connector
+/// types each column by that value's storage class; every other dialect, and a
+/// SQLite table that lists no column, reads no rows of `SELECT *`.
+pub fn columns<'a>(
+    dialect: SqlDialect,
+    scope: impl Into<TableScope<'a>>,
+    listed: &[ColumnMetadata],
+) -> String {
+    let scope = scope.into();
     match dialect {
-        SqlDialect::Sqlite if !table.columns.is_empty() => {
-            let values: Vec<String> = table
-                .columns
+        SqlDialect::Sqlite if !listed.is_empty() => {
+            let values: Vec<String> = listed
                 .iter()
-                .map(|column| first_value(&table.id, &column.name))
+                .map(|column| first_value(scope, &column.name))
                 .collect();
             format!("SELECT {}", values.join(", "))
         }
-        _ => format!("SELECT * FROM {} LIMIT 0", table_ref(&table.id)),
+        _ => format!("SELECT * FROM {} LIMIT 0", scope.relation()),
     }
 }
 
 /// A statement whose result schema gives the Arrow type of `column` alone, as
 /// [`columns`] does for every column.
-pub fn column_probe(dialect: SqlDialect, table: &TableId, column: &str) -> String {
+pub fn column_probe<'a>(
+    dialect: SqlDialect,
+    scope: impl Into<TableScope<'a>>,
+    column: &str,
+) -> String {
+    let scope = scope.into();
     match dialect {
-        SqlDialect::Sqlite => format!("SELECT {}", first_value(table, column)),
+        SqlDialect::Sqlite => format!("SELECT {}", first_value(scope, column)),
         SqlDialect::Generic | SqlDialect::DuckDb | SqlDialect::Postgres => format!(
             "SELECT {} FROM {} LIMIT 0",
             quote_ident(column),
-            table_ref(table)
+            scope.relation()
         ),
     }
 }
 
 /// The null count and the distinct count of `column`, as `null_count` and
 /// `distinct_count`.
-pub fn null_and_distinct_counts(_dialect: SqlDialect, table: &TableId, column: &str) -> String {
+pub fn null_and_distinct_counts<'a>(
+    _dialect: SqlDialect,
+    scope: impl Into<TableScope<'a>>,
+    column: &str,
+) -> String {
     let column = quote_ident(column);
     format!(
         "SELECT COUNT(*) - COUNT({column}) AS null_count, \
          COUNT(DISTINCT {column}) AS distinct_count FROM {}",
-        table_ref(table)
+        scope.into().relation()
     )
 }
 
@@ -122,9 +302,14 @@ pub fn null_and_distinct_counts(_dialect: SqlDialect, table: &TableId, column: &
 /// PostgreSQL averages as `numeric`, which arrives as text, so its average is
 /// cast to `DOUBLE PRECISION`, and the minimum and maximum of a `decimal` column
 /// are cast to text, as the server writes them.
-pub fn numeric_stats(dialect: SqlDialect, table: &TableId, column: &str, decimal: bool) -> String {
+pub fn numeric_stats<'a>(
+    dialect: SqlDialect,
+    scope: impl Into<TableScope<'a>>,
+    column: &str,
+    decimal: bool,
+) -> String {
     let column = quote_ident(column);
-    let table = table_ref(table);
+    let table = scope.into().relation();
     match dialect {
         SqlDialect::Postgres => {
             let (min, max) = if decimal {
@@ -150,7 +335,11 @@ pub fn numeric_stats(dialect: SqlDialect, table: &TableId, column: &str, decimal
 
 /// The minimum and maximum of a date `column`, each cast to text by the
 /// engine, as `min_value` and `max_value`.
-pub fn date_stats(dialect: SqlDialect, table: &TableId, column: &str) -> String {
+pub fn date_stats<'a>(
+    dialect: SqlDialect,
+    scope: impl Into<TableScope<'a>>,
+    column: &str,
+) -> String {
     let quoted = quote_ident(column);
     let text = |aggregate: &str| match dialect {
         SqlDialect::Sqlite => format!("CAST({aggregate}({quoted}) AS TEXT)"),
@@ -162,7 +351,7 @@ pub fn date_stats(dialect: SqlDialect, table: &TableId, column: &str) -> String 
         "SELECT {} AS min_value, {} AS max_value FROM {} WHERE {quoted} IS NOT NULL",
         text("MIN"),
         text("MAX"),
-        table_ref(table)
+        scope.into().relation()
     )
 }
 
@@ -172,7 +361,11 @@ pub fn date_stats(dialect: SqlDialect, table: &TableId, column: &str) -> String 
 ///
 /// PostgreSQL compares the values with the `"C"` collation, byte by byte as the
 /// other engines do, whatever the database's collation is.
-pub fn top_values(dialect: SqlDialect, table: &TableId, column: &str) -> String {
+pub fn top_values<'a>(
+    dialect: SqlDialect,
+    scope: impl Into<TableScope<'a>>,
+    column: &str,
+) -> String {
     let quoted = quote_ident(column);
     let value = match dialect {
         SqlDialect::Postgres => format!("{} COLLATE \"C\"", as_text(dialect, &quoted)),
@@ -182,7 +375,7 @@ pub fn top_values(dialect: SqlDialect, table: &TableId, column: &str) -> String 
         "SELECT {value} AS value, COUNT(*) AS value_count FROM {} \
          WHERE {quoted} IS NOT NULL GROUP BY 1 ORDER BY value_count DESC, value ASC \
          LIMIT {TOP_VALUES_LIMIT}",
-        table_ref(table)
+        scope.into().relation()
     )
 }
 
@@ -541,22 +734,18 @@ mod tests {
         );
     }
 
-    /// The `main.users` table with the columns `id` and `name`.
-    fn users_metadata() -> TableMetadata {
-        TableMetadata {
-            id: table("main", "users"),
-            columns: ["id", "name"]
-                .into_iter()
-                .enumerate()
-                .map(|(ordinal, name)| crate::metadata::ColumnMetadata {
-                    name: name.to_string(),
-                    declared_type: None,
-                    nullable: true,
-                    ordinal,
-                })
-                .collect(),
-            constraints: Vec::new(),
-        }
+    /// The columns `id` and `name`, as discovery lists them.
+    fn listed() -> Vec<ColumnMetadata> {
+        ["id", "name"]
+            .into_iter()
+            .enumerate()
+            .map(|(ordinal, name)| ColumnMetadata {
+                name: name.to_string(),
+                declared_type: None,
+                nullable: true,
+                ordinal,
+            })
+            .collect()
     }
 
     #[test]
@@ -569,7 +758,7 @@ mod tests {
                 "SELECT COUNT(*) AS row_count FROM \"main\".\"users\""
             );
             assert_eq!(
-                columns(dialect, &users_metadata()),
+                columns(dialect, &users, &listed()),
                 "SELECT * FROM \"main\".\"users\" LIMIT 0"
             );
             assert_eq!(
@@ -615,13 +804,7 @@ mod tests {
         let dialect = SqlDialect::Postgres;
         let users = table("shop", "users");
         assert_eq!(
-            columns(
-                dialect,
-                &TableMetadata {
-                    id: users.clone(),
-                    ..users_metadata()
-                }
-            ),
+            columns(dialect, &users, &listed()),
             "SELECT * FROM \"shop\".\"users\" LIMIT 0"
         );
         assert_eq!(
@@ -659,19 +842,13 @@ mod tests {
         let users = table("main", "users");
         let payments = table("main", "payments");
         assert_eq!(
-            columns(dialect, &users_metadata()),
+            columns(dialect, &users, &listed()),
             "SELECT (SELECT \"id\" FROM \"main\".\"users\" WHERE \"id\" IS NOT NULL LIMIT 1) \
              AS \"id\", (SELECT \"name\" FROM \"main\".\"users\" WHERE \"name\" IS NOT NULL \
              LIMIT 1) AS \"name\""
         );
         assert_eq!(
-            columns(
-                dialect,
-                &TableMetadata {
-                    columns: Vec::new(),
-                    ..users_metadata()
-                }
-            ),
+            columns(dialect, &users, &[]),
             "SELECT * FROM \"main\".\"users\" LIMIT 0"
         );
         assert_eq!(
@@ -706,6 +883,154 @@ mod tests {
             numeric_stats(dialect, &users, "id", true),
             numeric_stats(SqlDialect::Generic, &users, "id", true)
         );
+    }
+
+    #[test]
+    fn the_bounded_row_count_reads_at_most_its_limit() {
+        for dialect in [
+            SqlDialect::Generic,
+            SqlDialect::Sqlite,
+            SqlDialect::DuckDb,
+            SqlDialect::Postgres,
+        ] {
+            assert_eq!(
+                bounded_row_count(dialect, &table("main", "users"), 1_000_001),
+                "SELECT COUNT(*) AS row_count FROM (SELECT 1 AS present FROM \
+                 \"main\".\"users\" LIMIT 1000001) AS bounded"
+            );
+        }
+    }
+
+    #[test]
+    fn only_postgres_reads_a_row_estimate() {
+        assert_eq!(
+            row_estimate(SqlDialect::Postgres, &table("it's", "Order\"s")).as_deref(),
+            Some(
+                "SELECT CAST(c.reltuples AS DOUBLE PRECISION) AS estimate FROM \
+                 pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = \
+                 c.relnamespace WHERE n.nspname = 'it''s' AND c.relname = 'Order\"s' AND \
+                 c.relkind IN ('r', 'm')"
+            )
+        );
+        for dialect in [SqlDialect::Generic, SqlDialect::Sqlite, SqlDialect::DuckDb] {
+            assert_eq!(row_estimate(dialect, &table("main", "users")), None);
+        }
+    }
+
+    #[test]
+    fn each_dialect_samples_its_own_way() {
+        let postgres = SqlDialect::Postgres;
+        assert_eq!(
+            sampling(postgres, 4, Some(2500.0)),
+            Sampling::Bernoulli {
+                percent: 0.16,
+                rows: 4
+            }
+        );
+        // An estimate below the budget keeps every row the server samples.
+        assert_eq!(
+            sampling(postgres, 4, Some(3.0)),
+            Sampling::Bernoulli {
+                percent: 100.0,
+                rows: 4
+            }
+        );
+        // A table never analyzed, an empty one and a view have no estimate.
+        for estimate in [Some(-1.0), Some(0.0), None] {
+            assert_eq!(sampling(postgres, 4, estimate), Sampling::Limit { rows: 4 });
+        }
+        assert_eq!(
+            sampling(SqlDialect::DuckDb, 4, None),
+            Sampling::Reservoir { rows: 4 }
+        );
+        for dialect in [SqlDialect::Generic, SqlDialect::Sqlite] {
+            assert_eq!(
+                sampling(dialect, 4, Some(2500.0)),
+                Sampling::Limit { rows: 4 }
+            );
+        }
+        for sampling in [
+            Sampling::Bernoulli {
+                percent: 1.0,
+                rows: 4,
+            },
+            Sampling::Reservoir { rows: 4 },
+            Sampling::Limit { rows: 4 },
+        ] {
+            assert_eq!(sampling.rows(), 4);
+        }
+    }
+
+    /// Every statement of a sampled scope reads the derived table of the sample
+    /// in place of the table, and a whole scope reads the table as before.
+    #[test]
+    fn a_sampled_scope_reads_the_derived_table_of_the_sample() {
+        let users = table("main", "users");
+        let whole = TableScope::whole(&users);
+        assert_eq!(TableScope::from(&users), whole);
+        assert_eq!(
+            row_count(SqlDialect::Generic, whole),
+            row_count(SqlDialect::Generic, &users)
+        );
+
+        for (dialect, sampling, relation) in [
+            (
+                SqlDialect::Postgres,
+                Sampling::Bernoulli {
+                    percent: 0.16,
+                    rows: 4,
+                },
+                "(SELECT * FROM \"main\".\"users\" TABLESAMPLE BERNOULLI(0.16) REPEATABLE(1) \
+                 LIMIT 4) AS sampled",
+            ),
+            (
+                SqlDialect::Postgres,
+                Sampling::Limit { rows: 4 },
+                "(SELECT * FROM \"main\".\"users\" LIMIT 4) AS sampled",
+            ),
+            (
+                SqlDialect::DuckDb,
+                Sampling::Reservoir { rows: 4 },
+                "(SELECT * FROM \"main\".\"users\" USING SAMPLE reservoir(4 ROWS) REPEATABLE \
+                 (1)) AS sampled",
+            ),
+            (
+                SqlDialect::Sqlite,
+                Sampling::Limit { rows: 4 },
+                "(SELECT * FROM \"main\".\"users\" LIMIT 4) AS sampled",
+            ),
+            (
+                SqlDialect::Generic,
+                Sampling::Limit { rows: 4 },
+                "(SELECT * FROM \"main\".\"users\" LIMIT 4) AS sampled",
+            ),
+        ] {
+            let scope = TableScope::sampled(&users, sampling);
+            let statements = [
+                row_count(dialect, scope),
+                columns(dialect, scope, &listed()),
+                column_probe(dialect, scope, "id"),
+                null_and_distinct_counts(dialect, scope, "id"),
+                numeric_stats(dialect, scope, "id", false),
+                date_stats(dialect, scope, "id"),
+                top_values(dialect, scope, "id"),
+            ];
+            for (sampled, whole) in statements.iter().zip([
+                row_count(dialect, &users),
+                columns(dialect, &users, &listed()),
+                column_probe(dialect, &users, "id"),
+                null_and_distinct_counts(dialect, &users, "id"),
+                numeric_stats(dialect, &users, "id", false),
+                date_stats(dialect, &users, "id"),
+                top_values(dialect, &users, "id"),
+            ]) {
+                assert_eq!(
+                    *sampled,
+                    whole.replace("\"main\".\"users\"", relation),
+                    "{dialect:?}"
+                );
+            }
+        }
     }
 
     #[test]

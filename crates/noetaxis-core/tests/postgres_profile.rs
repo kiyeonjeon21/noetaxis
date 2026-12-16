@@ -1,7 +1,8 @@
 //! Profiling and relationship discovery run natively on the PostgreSQL
 //! connector against the fixture server: every table of `shop` and `analytics`
-//! is profiled, a column the server cannot compare is an observation, and a
-//! missing privilege is [`Error::PermissionDenied`].
+//! is profiled, exactly under the default budget, a column the server cannot
+//! compare is an observation, a missing privilege is [`Error::PermissionDenied`],
+//! and a table over a lowered budget is read through a native `TABLESAMPLE`.
 //!
 //! `postgres_support` describes the server and when these tests skip or fail.
 
@@ -9,20 +10,87 @@
 
 mod postgres_support;
 
+use noetaxis_core::intelligence::sql::Sampling;
 use noetaxis_core::intelligence::{
-    ColumnKind, ColumnProfile, ObservationKind, ProfileReport, Scalar, TableProfile, TopValue,
-    discover_relationships, profile,
+    ColumnExactness, ColumnKind, ColumnProfile, Exactness, ObservationKind, ProfileOptions,
+    ProfileReport, Scalar, TableProfile, TopValue, discover_relationships, profile,
 };
 use noetaxis_core::postgres::{PostgresConnection, PostgresConnector};
-use noetaxis_core::{Connection, Connector, Error, QueryOptions, SqlDialect};
+use noetaxis_core::{
+    CancelHandle, Capabilities, Connection, Connector, Error, QueryOptions, RecordBatchStream,
+    Result, SourceMetadata, SqlDialect,
+};
+use tokio_postgres::config::SslMode;
+use tokio_postgres::{Config, NoTls};
 
-use postgres_support::{READER_PASSWORD, Url, server};
+use postgres_support::{READER_PASSWORD, Server, Url, server};
 
 fn connect(url: &Url) -> PostgresConnection {
     PostgresConnector::from_url("fixture", &url.build())
         .unwrap()
         .connect()
         .unwrap()
+}
+
+/// A connection that records every statement it runs.
+struct Recording {
+    inner: PostgresConnection,
+    executed: Vec<String>,
+}
+
+impl Connection for Recording {
+    fn capabilities(&self) -> Capabilities {
+        self.inner.capabilities()
+    }
+
+    fn discover(&self) -> Result<SourceMetadata> {
+        self.inner.discover()
+    }
+
+    fn execute(
+        &mut self,
+        sql: &str,
+        options: &QueryOptions,
+    ) -> Result<Box<dyn RecordBatchStream + '_>> {
+        self.executed.push(sql.to_string());
+        self.inner.execute(sql, options)
+    }
+
+    fn cancel_handle(&self) -> Result<CancelHandle> {
+        self.inner.cancel_handle()
+    }
+
+    fn dialect(&self) -> SqlDialect {
+        self.inner.dialect()
+    }
+}
+
+/// Runs `ANALYZE` on `table` as the superuser with a raw driver client, so the
+/// server's row estimate of the table is current whether or not autovacuum
+/// has analyzed it yet; it changes no row.
+fn analyze(server: &Server, table: &str) {
+    let mut config = Config::new();
+    config
+        .host(&server.host)
+        .port(server.port)
+        .user(&server.user)
+        .password(&server.password)
+        .dbname(&server.dbname)
+        .ssl_mode(SslMode::Disable);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let (client, connection) = config.connect(NoTls).await.unwrap();
+        let connection = tokio::spawn(connection);
+        client
+            .batch_execute(&format!("ANALYZE {table}"))
+            .await
+            .unwrap();
+        drop(client);
+        connection.await.unwrap().unwrap();
+    });
 }
 
 /// The profile of `schema`.`name`.
@@ -57,7 +125,23 @@ fn every_table_of_the_fixture_is_profiled_natively() {
     let Some(server) = server() else { return };
     let mut connection = connect(&server.admin());
     assert_eq!(connection.dialect(), SqlDialect::Postgres);
-    let report = profile(&mut connection, &QueryOptions::default()).unwrap();
+    let report = profile(
+        &mut connection,
+        &QueryOptions::default(),
+        &ProfileOptions::default(),
+    )
+    .unwrap();
+
+    for profile in &report.profiles {
+        assert_eq!(profile.row_count_exactness, Exactness::Exact);
+        assert_eq!((profile.sample_size, profile.sampling), (None, None));
+        assert!(
+            profile
+                .columns
+                .iter()
+                .all(|column| column.exactness == ColumnExactness::all(Exactness::Exact))
+        );
+    }
 
     for (schema, name, rows, columns) in [
         ("shop", "customers", 4, 4),
@@ -121,7 +205,12 @@ fn every_table_of_the_fixture_is_profiled_natively() {
 fn a_json_column_is_an_observation_and_the_run_succeeds() {
     let Some(server) = server() else { return };
     let mut connection = connect(&server.admin());
-    let report = profile(&mut connection, &QueryOptions::default()).unwrap();
+    let report = profile(
+        &mut connection,
+        &QueryOptions::default(),
+        &ProfileOptions::default(),
+    )
+    .unwrap();
 
     let samples = table(&report, "analytics", "type_samples");
     assert_eq!(samples.column_count, 25);
@@ -195,4 +284,85 @@ fn a_missing_privilege_is_a_permission_error() {
         .execute("SELECT 1 AS one", &QueryOptions::default())
         .unwrap();
     assert_eq!(rows.next().unwrap().unwrap().num_rows(), 1);
+}
+
+/// AC-4: with a budget of three rows, the analyzed `analytics.events` is read
+/// through `TABLESAMPLE BERNOULLI` with the server's estimate as its row count,
+/// the view `shop.customer_orders`, which has no estimate, through `LIMIT`, and
+/// every statement that reads either is the bounded count or reads the sample.
+#[test]
+fn a_table_over_the_budget_is_profiled_on_a_native_sample() {
+    let Some(server) = server() else { return };
+    analyze(server, "analytics.events");
+    let mut connection = Recording {
+        inner: connect(&server.admin()),
+        executed: Vec::new(),
+    };
+    let report = profile(
+        &mut connection,
+        &QueryOptions::default(),
+        &ProfileOptions { row_budget: 3 },
+    )
+    .unwrap();
+
+    let events = table(&report, "analytics", "events");
+    assert_eq!(events.row_count_exactness, Exactness::Estimated);
+    assert_eq!(events.row_count, 2500);
+    assert!(events.sample_size.unwrap() <= 3, "{events:?}");
+    assert_eq!(
+        events.sampling,
+        Some(Sampling::Bernoulli {
+            percent: 0.12,
+            rows: 3
+        })
+    );
+    let view = table(&report, "shop", "customer_orders");
+    assert_eq!(view.row_count_exactness, Exactness::Estimated);
+    assert_eq!(view.row_count, 4);
+    assert_eq!(view.sample_size, Some(3));
+    assert_eq!(view.sampling, Some(Sampling::Limit { rows: 3 }));
+    for profile in [events, view] {
+        assert_eq!(profile.columns.len(), 4);
+        for column in &profile.columns {
+            assert_eq!(column.exactness, ColumnExactness::all(Exactness::Sampled));
+            assert!(
+                column.null_count <= 3 && column.distinct_count <= 3,
+                "{column:?}"
+            );
+        }
+    }
+    // A table within the budget is still read whole.
+    let products = table(&report, "shop", "products");
+    assert_eq!(
+        (products.row_count, products.row_count_exactness),
+        (3, Exactness::Exact)
+    );
+
+    for (reference, clause) in [
+        (
+            "\"analytics\".\"events\"",
+            "TABLESAMPLE BERNOULLI(0.12) REPEATABLE(1) LIMIT 3",
+        ),
+        ("\"shop\".\"customer_orders\"", "LIMIT 3"),
+    ] {
+        let mut reads = 0;
+        for statement in &connection.executed {
+            for (at, _) in statement.match_indices(reference) {
+                let rest = &statement[at + reference.len()..];
+                assert!(
+                    rest.starts_with(" LIMIT 4) AS bounded")
+                        || rest.starts_with(&format!(" {clause}) AS sampled")),
+                    "{statement}"
+                );
+                reads += 1;
+            }
+        }
+        assert!(reads > 2, "{reference}: {:?}", connection.executed);
+    }
+    assert!(
+        connection
+            .executed
+            .iter()
+            .any(|sql| sql.contains("pg_catalog.pg_class") && sql.contains("'events'"))
+    );
 }

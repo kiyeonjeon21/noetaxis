@@ -7,12 +7,86 @@
 use arrow_schema::DataType;
 
 use super::kind::ColumnKind;
-use super::sql;
+use super::sql::{self, Sampling, TableScope};
 use crate::connector::{Connection, SqlDialect};
 use crate::error::{Error, Result};
 use crate::ident::TableId;
 use crate::metadata::TableMetadata;
 use crate::stream::QueryOptions;
+
+/// The default [`ProfileOptions::row_budget`]: one million rows.
+pub const DEFAULT_ROW_BUDGET: u64 = 1_000_000;
+
+/// How much of each table profiling reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProfileOptions {
+    /// The most rows profiling reads from one table: a table with more rows is
+    /// profiled on a sample of at most this many rows.
+    pub row_budget: u64,
+}
+
+impl Default for ProfileOptions {
+    /// A row budget of [`DEFAULT_ROW_BUDGET`].
+    fn default() -> Self {
+        Self {
+            row_budget: DEFAULT_ROW_BUDGET,
+        }
+    }
+}
+
+/// How a statistic was obtained.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Exactness {
+    /// Read from every row of the table.
+    Exact,
+    /// Read from a sample of the table, and describing the sample unscaled.
+    Sampled,
+    /// Estimated: the engine's estimate of the row count, or a lower bound of
+    /// it.
+    Estimated,
+}
+
+impl Exactness {
+    /// `exact`, `sampled` or `estimated`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Exact => "exact",
+            Self::Sampled => "sampled",
+            Self::Estimated => "estimated",
+        }
+    }
+}
+
+/// How each statistic of a [`ColumnProfile`] was obtained.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ColumnExactness {
+    /// Of [`ColumnProfile::null_count`] and the null percent derived from it.
+    pub null_count: Exactness,
+    /// Of [`ColumnProfile::distinct_count`].
+    pub distinct_count: Exactness,
+    /// Of [`ColumnProfile::min`].
+    pub min: Exactness,
+    /// Of [`ColumnProfile::max`].
+    pub max: Exactness,
+    /// Of [`ColumnProfile::avg`].
+    pub avg: Exactness,
+    /// Of [`ColumnProfile::top_values`].
+    pub top_values: Exactness,
+}
+
+impl ColumnExactness {
+    /// Every statistic obtained as `exactness`.
+    pub const fn all(exactness: Exactness) -> Self {
+        Self {
+            null_count: exactness,
+            distinct_count: exactness,
+            min: exactness,
+            max: exactness,
+            avg: exactness,
+            top_values: exactness,
+        }
+    }
+}
 
 /// What profiling found: the profile of every table it could read, and what it
 /// could not read.
@@ -68,18 +142,46 @@ impl ObservationKind {
 }
 
 /// The profile of one table.
+///
+/// A table of at most [`ProfileOptions::row_budget`] rows is read whole: its
+/// row count and every statistic are [`Exactness::Exact`], and it has no
+/// sample.
+/// A larger table is read through the sample of [`sampling`](Self::sampling):
+/// its row count is [`Exactness::Estimated`], every column statistic is
+/// [`Exactness::Sampled`], and [`sample_size`](Self::sample_size) is the
+/// number of rows of the sample.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TableProfile {
     /// The profiled table, with its schema.
     pub table: TableId,
-    /// The number of rows.
+    /// The number of rows: exact, or for a sampled table the engine's estimate
+    /// when it is above the budget, and otherwise the budget plus one, a lower
+    /// bound.
     pub row_count: u64,
+    /// How the row count was obtained.
+    pub row_count_exactness: Exactness,
+    /// The number of rows of the sample the column statistics describe, or
+    /// `None` when the table was read whole.
+    pub sample_size: Option<u64>,
+    /// How the sample was read, or `None` when the table was read whole.
+    pub sampling: Option<Sampling>,
     /// The number of columns of the table, including any column left out of
     /// `columns` because of an observation.
     pub column_count: usize,
     /// The profile of every column that was read, in the order of the table's
     /// result schema.
     pub columns: Vec<ColumnProfile>,
+}
+
+impl TableProfile {
+    /// The rows of the table the profile describes, which every later
+    /// statement about the table reads: the whole table, or its sample.
+    pub fn scope(&self) -> TableScope<'_> {
+        TableScope {
+            table: &self.table,
+            sampling: self.sampling,
+        }
+    }
 }
 
 /// The profile of one column.
@@ -94,7 +196,9 @@ pub struct ColumnProfile {
     pub kind: ColumnKind,
     /// The number of NULL values.
     pub null_count: u64,
-    /// `(null_count / row_count) * 100`, and 0 for an empty table.
+    /// `(null_count / row_count) * 100`, and 0 for an empty table; for a
+    /// sampled table, `(null_count / sample_size) * 100`, and 0 for an empty
+    /// sample.
     pub null_percent: f64,
     /// The number of distinct non-null values.
     pub distinct_count: u64,
@@ -107,6 +211,8 @@ pub struct ColumnProfile {
     /// The most frequent values of a boolean, text or other column, empty for a
     /// numeric or date column.
     pub top_values: Vec<TopValue>,
+    /// How each statistic was obtained.
+    pub exactness: ColumnExactness,
 }
 
 /// A minimum or maximum value.
@@ -133,19 +239,21 @@ pub struct TopValue {
 }
 
 /// Profiles every table of every schema the connection discovers, in discovery
-/// order.
+/// order, each within the row budget of `profile_options`.
 ///
 /// Every error that is not an observation is returned unchanged; see the
 /// [`intelligence`](super) module.
 pub fn profile(
     connection: &mut (impl Connection + ?Sized),
     options: &QueryOptions,
+    profile_options: &ProfileOptions,
 ) -> Result<ProfileReport> {
     let metadata = connection.discover()?;
-    profile_tables(connection, metadata.tables(), options)
+    profile_tables(connection, metadata.tables(), options, profile_options)
 }
 
-/// Profiles `tables`, in the given order.
+/// Profiles `tables`, in the given order, each within the row budget of
+/// `profile_options`.
 ///
 /// Every error that is not an observation is returned unchanged; see the
 /// [`intelligence`](super) module.
@@ -153,17 +261,23 @@ pub fn profile_tables<'a>(
     connection: &mut (impl Connection + ?Sized),
     tables: impl IntoIterator<Item = &'a TableMetadata>,
     options: &QueryOptions,
+    profile_options: &ProfileOptions,
 ) -> Result<ProfileReport> {
     let mut report = ProfileReport::default();
     for table in tables {
-        report.extend(profile_table(connection, table, options)?);
+        report.extend(profile_table(connection, table, options, profile_options)?);
     }
     Ok(report)
 }
 
-/// Profiles one table: the report holds its profile, or no profile and one
-/// observation when the connection's role may not read it.
+/// Profiles one table within the row budget of `profile_options`: the report
+/// holds its profile, or no profile and one observation when the connection's
+/// role may not read it.
 ///
+/// A bounded count reads at most one row more than the budget.
+/// A table within the budget is profiled whole; a larger one on a sample of at
+/// most the budget's rows, which every later statement about it reads; see
+/// [`TableProfile`].
 /// The columns and their kinds come from the result schema of the table, and
 /// each column's declared type from `table`.
 /// Every error that is not an observation is returned unchanged; see the
@@ -172,9 +286,16 @@ pub fn profile_table(
     connection: &mut (impl Connection + ?Sized),
     table: &TableMetadata,
     options: &QueryOptions,
+    profile_options: &ProfileOptions,
 ) -> Result<ProfileReport> {
     let mut observations = Vec::new();
-    match profile_readable(connection, table, options, &mut observations) {
+    match profile_readable(
+        connection,
+        table,
+        options,
+        profile_options,
+        &mut observations,
+    ) {
         Ok(profile) => Ok(ProfileReport {
             profiles: vec![profile],
             observations,
@@ -200,15 +321,40 @@ fn profile_readable(
     connection: &mut (impl Connection + ?Sized),
     table: &TableMetadata,
     options: &QueryOptions,
+    profile_options: &ProfileOptions,
     observations: &mut Vec<Observation>,
 ) -> Result<TableProfile> {
     let dialect = connection.dialect();
-    let statement = sql::row_count(dialect, &table.id);
-    let row_count = sql::run(connection, &statement, options)?
+    let budget = profile_options.row_budget;
+    let statement = sql::bounded_row_count(dialect, &table.id, budget.saturating_add(1));
+    let counted = sql::run(connection, &statement, options)?
         .single(&statement)?
         .cell(0)?
         .count()?;
-    let (column_count, fields) = column_types(connection, dialect, table, options, observations)?;
+    let extent = if counted <= budget {
+        Extent {
+            row_count: counted,
+            row_count_exactness: Exactness::Exact,
+            sample_size: None,
+            sampling: None,
+        }
+    } else {
+        sample(connection, dialect, &table.id, budget, counted, options)?
+    };
+    let scope = TableScope {
+        table: &table.id,
+        sampling: extent.sampling,
+    };
+    let read = Read {
+        rows: extent.sample_size.unwrap_or(extent.row_count),
+        exactness: ColumnExactness::all(if extent.sampling.is_some() {
+            Exactness::Sampled
+        } else {
+            Exactness::Exact
+        }),
+    };
+    let (column_count, fields) =
+        column_types(connection, dialect, table, scope, options, observations)?;
 
     let mut columns = Vec::with_capacity(fields.len());
     for (name, data_type) in fields {
@@ -220,7 +366,7 @@ fn profile_readable(
             declared_type,
             data_type: &data_type,
         };
-        match profile_column(connection, dialect, &table.id, row_count, column, options) {
+        match profile_column(connection, dialect, scope, read, column, options) {
             Ok(profile) => columns.push(profile),
             Err(error) => observations.push(Observation {
                 table: table.id.clone(),
@@ -233,9 +379,59 @@ fn profile_readable(
 
     Ok(TableProfile {
         table: table.id.clone(),
-        row_count,
+        row_count: extent.row_count,
+        row_count_exactness: extent.row_count_exactness,
+        sample_size: extent.sample_size,
+        sampling: extent.sampling,
         column_count,
         columns,
+    })
+}
+
+/// How much of a table profiling reads, and its row count.
+struct Extent {
+    row_count: u64,
+    row_count_exactness: Exactness,
+    sample_size: Option<u64>,
+    sampling: Option<Sampling>,
+}
+
+/// The sample of at most `budget` rows of `table`, which has at least
+/// `lower_bound` rows, more than the budget.
+///
+/// The row count is the engine's estimate, read by [`sql::row_estimate`], when
+/// it is above the budget, and `lower_bound` otherwise; the sample size is
+/// counted on the sample.
+fn sample(
+    connection: &mut (impl Connection + ?Sized),
+    dialect: SqlDialect,
+    table: &TableId,
+    budget: u64,
+    lower_bound: u64,
+    options: &QueryOptions,
+) -> Result<Extent> {
+    let estimate = match sql::row_estimate(dialect, table) {
+        Some(statement) => match sql::run(connection, &statement, options)?.iter().next() {
+            Some(row) => row.cell(0)?.number()?,
+            None => None,
+        },
+        None => None,
+    };
+    let sampling = sql::sampling(dialect, budget, estimate);
+    let statement = sql::row_count(dialect, TableScope::sampled(table, sampling));
+    let sample_size = sql::run(connection, &statement, options)?
+        .single(&statement)?
+        .cell(0)?
+        .count()?;
+    let row_count = estimate
+        .map(|estimate| estimate.round() as u64)
+        .filter(|estimate| *estimate > budget)
+        .unwrap_or(lower_bound);
+    Ok(Extent {
+        row_count,
+        row_count_exactness: Exactness::Estimated,
+        sample_size: Some(sample_size),
+        sampling: Some(sampling),
     })
 }
 
@@ -260,10 +456,15 @@ fn column_types(
     connection: &mut (impl Connection + ?Sized),
     dialect: SqlDialect,
     table: &TableMetadata,
+    scope: TableScope<'_>,
     options: &QueryOptions,
     observations: &mut Vec<Observation>,
 ) -> Result<(usize, Vec<(String, DataType)>)> {
-    match sql::run(connection, &sql::columns(dialect, table), options) {
+    match sql::run(
+        connection,
+        &sql::columns(dialect, scope, &table.columns),
+        options,
+    ) {
         Ok(rows) => {
             let fields: Vec<(String, DataType)> = rows
                 .schema
@@ -276,7 +477,7 @@ fn column_types(
         Err(Error::Conversion { .. }) => {
             let mut fields = Vec::with_capacity(table.columns.len());
             for column in &table.columns {
-                let statement = sql::column_probe(dialect, &table.id, &column.name);
+                let statement = sql::column_probe(dialect, scope, &column.name);
                 let probed = sql::run(connection, &statement, options).and_then(|rows| {
                     rows.schema
                         .fields()
@@ -310,12 +511,20 @@ struct Column<'a> {
     data_type: &'a DataType,
 }
 
-/// Profiles one column of `table`, which has `row_count` rows.
+/// The rows the column statements of a table read: how many, and the
+/// exactness of the statistics read from them.
+#[derive(Clone, Copy)]
+struct Read {
+    rows: u64,
+    exactness: ColumnExactness,
+}
+
+/// Profiles one column of `table`, reading the rows of `read`.
 fn profile_column(
     connection: &mut (impl Connection + ?Sized),
     dialect: SqlDialect,
-    table: &TableId,
-    row_count: u64,
+    table: TableScope<'_>,
+    read: Read,
     column: Column<'_>,
     options: &QueryOptions,
 ) -> Result<ColumnProfile> {
@@ -375,12 +584,13 @@ fn profile_column(
         declared_type,
         kind,
         null_count,
-        null_percent: null_percent(null_count, row_count),
+        null_percent: null_percent(null_count, read.rows),
         distinct_count,
         min,
         max,
         avg,
         top_values,
+        exactness: read.exactness,
     })
 }
 
@@ -406,6 +616,14 @@ mod tests {
     use arrow_schema::{Field, Schema};
     use std::sync::Arc;
 
+    /// The default profile options.
+    const DEFAULT: ProfileOptions = ProfileOptions {
+        row_budget: DEFAULT_ROW_BUDGET,
+    };
+
+    /// The limit of the bounded count under the default budget.
+    const BOUND: u64 = DEFAULT_ROW_BUDGET + 1;
+
     const DIALECTS: [SqlDialect; 4] = [
         SqlDialect::Generic,
         SqlDialect::Sqlite,
@@ -414,8 +632,25 @@ mod tests {
     ];
 
     /// A four-row `main.users` table with one column of every kind, and the
-    /// answers to every statement profiling sends for it in `dialect`.
+    /// answers to every statement profiling sends for it in `dialect` under the
+    /// default budget.
     fn users_in(dialect: SqlDialect) -> (TableMetadata, StubConnection) {
+        users_read(dialect, DEFAULT_ROW_BUDGET, None)
+    }
+
+    /// The `main.users` table of [`users_in`] and the answers to every
+    /// statement profiling sends for it in `dialect` under `budget`.
+    ///
+    /// With no `sampling`, the bounded count gives its four rows.
+    /// With `sampling`, the bounded count gives one row past the budget, the
+    /// sample that `sampling` reads holds the four rows, and every column
+    /// statement reads the sample; a PostgreSQL estimate is for the test to
+    /// answer.
+    fn users_read(
+        dialect: SqlDialect,
+        budget: u64,
+        sampling: Option<Sampling>,
+    ) -> (TableMetadata, StubConnection) {
         let table = metadata(
             "users",
             &[
@@ -427,6 +662,10 @@ mod tests {
             ],
         );
         let id = &table.id;
+        let scope = TableScope {
+            table: id,
+            sampling,
+        };
         let schema = Arc::new(Schema::new(vec![
             Field::new("id", DataType::Int64, true),
             Field::new("name", DataType::Utf8, true),
@@ -449,58 +688,78 @@ mod tests {
             ])
         };
         let d = dialect;
+        let counted = if sampling.is_some() { budget + 1 } else { 4 };
         let connection = StubConnection::new(vec![table.clone()])
             .with_dialect(dialect)
             .answer(
-                sql::row_count(d, id),
+                sql::bounded_row_count(d, id, budget + 1),
+                batch(vec![("row_count", int64(&[counted.try_into().unwrap()]))]),
+            )
+            .answer(
+                sql::row_count(d, scope),
                 batch(vec![("row_count", int64(&[4]))]),
             )
-            .answer(sql::columns(d, &table), empty(schema))
-            .answer(sql::null_and_distinct_counts(d, id, "id"), counts(0, 4))
+            .answer(sql::columns(d, scope, &table.columns), empty(schema))
+            .answer(sql::null_and_distinct_counts(d, scope, "id"), counts(0, 4))
             .answer(
-                sql::numeric_stats(d, id, "id", false),
+                sql::numeric_stats(d, scope, "id", false),
                 batch(vec![
                     ("min_value", int64(&[1])),
                     ("max_value", int64(&[4])),
                     ("avg_value", Arc::new(Float64Array::from(vec![2.5]))),
                 ]),
             )
-            .answer(sql::null_and_distinct_counts(d, id, "name"), counts(1, 2))
             .answer(
-                sql::top_values(d, id, "name"),
+                sql::null_and_distinct_counts(d, scope, "name"),
+                counts(1, 2),
+            )
+            .answer(
+                sql::top_values(d, scope, "name"),
                 batch(vec![
                     ("value", utf8(&["ann", "bob"])),
                     ("value_count", int64(&[2, 1])),
                 ]),
             )
-            .answer(sql::null_and_distinct_counts(d, id, "price"), counts(0, 3))
             .answer(
-                sql::numeric_stats(d, id, "price", true),
+                sql::null_and_distinct_counts(d, scope, "price"),
+                counts(0, 3),
+            )
+            .answer(
+                sql::numeric_stats(d, scope, "price", true),
                 batch(vec![
                     ("min_value", decimals(vec![Some(325)])),
                     ("max_value", decimals(vec![Some(142_550)])),
                     ("avg_value", Arc::new(Float64Array::from(vec![500.75]))),
                 ]),
             )
-            .answer(sql::null_and_distinct_counts(d, id, "signup"), counts(2, 2))
             .answer(
-                sql::date_stats(d, id, "signup"),
+                sql::null_and_distinct_counts(d, scope, "signup"),
+                counts(2, 2),
+            )
+            .answer(
+                sql::date_stats(d, scope, "signup"),
                 batch(vec![
                     ("min_value", utf8(&["2025-01-10"])),
                     ("max_value", utf8(&["2025-02-01"])),
                 ]),
             )
-            .answer(sql::null_and_distinct_counts(d, id, "active"), counts(0, 2))
             .answer(
-                sql::top_values(d, id, "active"),
+                sql::null_and_distinct_counts(d, scope, "active"),
+                counts(0, 2),
+            )
+            .answer(
+                sql::top_values(d, scope, "active"),
                 batch(vec![
                     ("value", utf8(&["true", "false"])),
                     ("value_count", int64(&[3, 1])),
                 ]),
             )
-            .answer(sql::null_and_distinct_counts(d, id, "extra"), counts(4, 0))
             .answer(
-                sql::top_values(d, id, "extra"),
+                sql::null_and_distinct_counts(d, scope, "extra"),
+                counts(4, 0),
+            )
+            .answer(
+                sql::top_values(d, scope, "extra"),
                 batch(vec![("value", utf8(&[])), ("value_count", int64(&[]))]),
             );
         (table, connection)
@@ -526,11 +785,22 @@ mod tests {
     fn profiling_reads_every_statistic_of_every_kind() {
         let (table, mut connection) = users();
         let options = QueryOptions::default();
-        let profile = only_profile(profile_table(&mut connection, &table, &options).unwrap());
+        let profile =
+            only_profile(profile_table(&mut connection, &table, &options, &DEFAULT).unwrap());
 
         assert_eq!(profile.table, table.id);
         assert_eq!(profile.row_count, 4);
         assert_eq!(profile.column_count, 6);
+        // Under the default budget, the table is read whole and exactly.
+        assert_eq!(profile.row_count_exactness, Exactness::Exact);
+        assert_eq!((profile.sample_size, profile.sampling), (None, None));
+        assert_eq!(profile.scope(), TableScope::whole(&table.id));
+        assert!(
+            profile
+                .columns
+                .iter()
+                .all(|column| column.exactness == ColumnExactness::all(Exactness::Exact))
+        );
         assert_eq!(
             column_names(&profile),
             ["id", "name", "price", "signup", "active", "extra"]
@@ -604,14 +874,16 @@ mod tests {
     #[test]
     fn every_dialect_sends_its_own_statements() {
         let (table, mut generic) = users();
-        let expected =
-            only_profile(profile_table(&mut generic, &table, &QueryOptions::default()).unwrap());
+        let expected = only_profile(
+            profile_table(&mut generic, &table, &QueryOptions::default(), &DEFAULT).unwrap(),
+        );
         let generic = generic.executed();
         assert_eq!(generic.len(), 14);
 
         for dialect in DIALECTS {
             let (table, mut connection) = users_in(dialect);
-            let report = profile_table(&mut connection, &table, &QueryOptions::default()).unwrap();
+            let report =
+                profile_table(&mut connection, &table, &QueryOptions::default(), &DEFAULT).unwrap();
             assert_eq!(only_profile(report), expected, "{dialect:?}");
             let executed = connection.executed();
             assert_eq!(executed.len(), generic.len(), "{dialect:?}");
@@ -658,6 +930,276 @@ mod tests {
         }
     }
 
+    /// The budget of the sampling tests: the four rows of `users` fit a sample
+    /// of this size, and the bounded count reads one row more.
+    const SMALL: ProfileOptions = ProfileOptions { row_budget: 4 };
+
+    /// Asserts that every reference to `main.users` in `statements` is the
+    /// bounded count, which reads one row past the budget of [`SMALL`], or reads
+    /// the sample of `clause`.
+    fn assert_every_read_is_bounded(statements: &[String], clause: &str) {
+        let table = "\"main\".\"users\"";
+        let bounded = " LIMIT 5) AS bounded";
+        let sampled = format!(" {clause}) AS sampled");
+        for statement in statements {
+            for (at, _) in statement.match_indices(table) {
+                let rest = &statement[at + table.len()..];
+                assert!(
+                    rest.starts_with(bounded) || rest.starts_with(&sampled),
+                    "{statement}"
+                );
+            }
+        }
+        assert_eq!(
+            statements
+                .iter()
+                .filter(|statement| statement.contains(bounded))
+                .count(),
+            1
+        );
+    }
+
+    /// The answer to the PostgreSQL row estimate: one row of `estimate`, or no
+    /// row, as for a view.
+    fn estimate(estimate: Option<f64>) -> arrow_array::RecordBatch {
+        match estimate {
+            Some(estimate) => batch(vec![(
+                "estimate",
+                Arc::new(Float64Array::from(vec![estimate])) as ArrayRef,
+            )]),
+            None => empty(Arc::new(Schema::new(vec![Field::new(
+                "estimate",
+                DataType::Float64,
+                true,
+            )]))),
+        }
+    }
+
+    /// A sampling case: the dialect, the PostgreSQL estimate it answers, the
+    /// sampling it expects, its clause, and the row count it reports.
+    struct SampleCase {
+        dialect: SqlDialect,
+        estimate: Option<Option<f64>>,
+        sampling: Sampling,
+        clause: &'static str,
+        row_count: u64,
+    }
+
+    fn sample_cases() -> Vec<SampleCase> {
+        let limit = Sampling::Limit { rows: 4 };
+        let postgres = |estimate, sampling, clause, row_count| SampleCase {
+            dialect: SqlDialect::Postgres,
+            estimate: Some(estimate),
+            sampling,
+            clause,
+            row_count,
+        };
+        vec![
+            SampleCase {
+                dialect: SqlDialect::Generic,
+                estimate: None,
+                sampling: limit,
+                clause: "LIMIT 4",
+                row_count: 5,
+            },
+            SampleCase {
+                dialect: SqlDialect::Sqlite,
+                estimate: None,
+                sampling: limit,
+                clause: "LIMIT 4",
+                row_count: 5,
+            },
+            SampleCase {
+                dialect: SqlDialect::DuckDb,
+                estimate: None,
+                sampling: Sampling::Reservoir { rows: 4 },
+                clause: "USING SAMPLE reservoir(4 ROWS) REPEATABLE (1)",
+                row_count: 5,
+            },
+            // The estimate is above the budget, so it is the row count.
+            postgres(
+                Some(2500.0),
+                Sampling::Bernoulli {
+                    percent: 0.16,
+                    rows: 4,
+                },
+                "TABLESAMPLE BERNOULLI(0.16) REPEATABLE(1) LIMIT 4",
+                2500,
+            ),
+            // A stale estimate under the budget samples every row, and the row
+            // count is the lower bound.
+            postgres(
+                Some(3.0),
+                Sampling::Bernoulli {
+                    percent: 100.0,
+                    rows: 4,
+                },
+                "TABLESAMPLE BERNOULLI(100) REPEATABLE(1) LIMIT 4",
+                5,
+            ),
+            // A table never analyzed, and a view, which has no estimate.
+            postgres(Some(-1.0), limit, "LIMIT 4", 5),
+            postgres(None, limit, "LIMIT 4", 5),
+        ]
+    }
+
+    /// The `users` table of [`users_read`] for `case`, with its estimate
+    /// answered.
+    fn sampled_users(case: &SampleCase) -> (TableMetadata, StubConnection) {
+        let (table, connection) = users_read(case.dialect, 4, Some(case.sampling));
+        let connection = match (case.estimate, sql::row_estimate(case.dialect, &table.id)) {
+            (Some(answer), Some(statement)) => connection.answer(statement, estimate(answer)),
+            _ => connection,
+        };
+        (table, connection)
+    }
+
+    /// AC-4: a table over the budget is profiled on a sample in every dialect:
+    /// its row count is estimated, its statistics are sampled and describe the
+    /// sample, and no statement reads the table beyond the bounded count and
+    /// the sample.
+    #[test]
+    fn a_table_over_the_budget_is_profiled_on_a_sample() {
+        let (table, mut exact) = users();
+        let whole = only_profile(
+            profile_table(&mut exact, &table, &QueryOptions::default(), &DEFAULT).unwrap(),
+        );
+
+        for case in sample_cases() {
+            let dialect = case.dialect;
+            let (table, mut connection) = sampled_users(&case);
+            let profile = only_profile(
+                profile_table(&mut connection, &table, &QueryOptions::default(), &SMALL).unwrap(),
+            );
+
+            assert_eq!(profile.row_count, case.row_count, "{dialect:?}");
+            assert_eq!(profile.row_count_exactness, Exactness::Estimated);
+            assert_eq!(profile.sample_size, Some(4));
+            assert_eq!(profile.sampling, Some(case.sampling));
+            assert_eq!(
+                profile.scope(),
+                TableScope::sampled(&table.id, case.sampling)
+            );
+            assert_eq!(profile.column_count, 6);
+            // The sample holds the four rows, so the statistics are those of the
+            // whole table, each marked as sampled.
+            for (sampled, whole) in profile.columns.iter().zip(&whole.columns) {
+                assert_eq!(sampled.exactness, ColumnExactness::all(Exactness::Sampled));
+                assert_eq!(
+                    ColumnProfile {
+                        exactness: whole.exactness,
+                        ..sampled.clone()
+                    },
+                    *whole,
+                    "{dialect:?}"
+                );
+            }
+
+            let executed = connection.executed();
+            let estimated = usize::from(case.estimate.is_some());
+            // The exact statements, the sample size and the estimate.
+            assert_eq!(executed.len(), 14 + 1 + estimated, "{dialect:?}");
+            assert_eq!(executed[0], sql::bounded_row_count(dialect, &table.id, 5));
+            if case.estimate.is_some() {
+                assert!(
+                    executed[1].contains("pg_catalog.pg_class"),
+                    "{}",
+                    executed[1]
+                );
+                assert!(!executed[1].contains("\"users\""), "{}", executed[1]);
+            }
+            assert_eq!(
+                executed[1 + estimated],
+                format!(
+                    "SELECT COUNT(*) AS row_count FROM (SELECT * FROM \"main\".\"users\" {}) \
+                     AS sampled",
+                    case.clause
+                )
+            );
+            assert_every_read_is_bounded(&executed, case.clause);
+        }
+    }
+
+    /// A sampled table's null percent divides by the sample size, not by the
+    /// estimated row count.
+    #[test]
+    fn a_sampled_null_percent_divides_by_the_sample_size() {
+        let case = sample_cases().swap_remove(3);
+        assert_eq!(case.row_count, 2500);
+        let (table, mut connection) = sampled_users(&case);
+        let profile = only_profile(
+            profile_table(&mut connection, &table, &QueryOptions::default(), &SMALL).unwrap(),
+        );
+        let signup = &profile.columns[3];
+        assert_eq!(signup.null_count, 2);
+        assert_eq!(signup.null_percent, 50.0);
+    }
+
+    /// A table of exactly the budget's rows is read whole.
+    #[test]
+    fn a_table_at_the_budget_is_exact() {
+        let (table, mut exact) = users();
+        let whole = only_profile(
+            profile_table(&mut exact, &table, &QueryOptions::default(), &DEFAULT).unwrap(),
+        );
+        for dialect in DIALECTS {
+            let (table, mut connection) = users_read(dialect, 4, None);
+            let profile = only_profile(
+                profile_table(&mut connection, &table, &QueryOptions::default(), &SMALL).unwrap(),
+            );
+            assert_eq!(profile, whole, "{dialect:?}");
+            let executed = connection.executed();
+            assert_eq!(executed.len(), 14);
+            assert!(!executed.iter().any(|sql| sql.contains("sampled")));
+        }
+    }
+
+    /// Every error of the estimate and of the sample statements ends the run,
+    /// and a permission error of any of them is a table observation.
+    #[test]
+    fn every_failure_of_a_sampled_table_is_handled_as_for_a_whole_one() {
+        for case in sample_cases() {
+            let (table, mut connection) = sampled_users(&case);
+            profile_table(&mut connection, &table, &QueryOptions::default(), &SMALL).unwrap();
+            for statement in &connection.executed() {
+                for failure in Failure::ALL {
+                    let (table, connection) = sampled_users(&case);
+                    let mut connection = connection.failing(statement, failure);
+                    let error =
+                        profile_table(&mut connection, &table, &QueryOptions::default(), &SMALL)
+                            .err()
+                            .unwrap();
+                    assert!(
+                        failure.produced(&error),
+                        "{failure:?} {statement}: {error:?}"
+                    );
+                }
+                let (table, connection) = sampled_users(&case);
+                let mut connection = connection.failing(
+                    statement,
+                    Failure::new(FailAt::Execute, FailWith::PermissionDenied),
+                );
+                let report =
+                    profile_table(&mut connection, &table, &QueryOptions::default(), &SMALL)
+                        .unwrap();
+                assert!(report.profiles.is_empty(), "{statement}");
+                assert_eq!(
+                    report.observations[0].kind,
+                    ObservationKind::PermissionDenied
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn exactness_names_its_markers() {
+        assert_eq!(Exactness::Exact.as_str(), "exact");
+        assert_eq!(Exactness::Sampled.as_str(), "sampled");
+        assert_eq!(Exactness::Estimated.as_str(), "estimated");
+        assert_eq!(ProfileOptions::default(), DEFAULT);
+        assert_eq!(DEFAULT_ROW_BUDGET, 1_000_000);
+    }
+
     #[test]
     fn profile_discovers_every_table_in_order() {
         let (users, connection) = users();
@@ -667,11 +1209,11 @@ mod tests {
         let mut connection = connection
             .with_tables(vec![users.clone(), empty_table.clone()])
             .answer(
-                sql::row_count(generic, id),
+                sql::bounded_row_count(generic, id, BOUND),
                 batch(vec![("row_count", int64(&[0]))]),
             )
             .answer(
-                sql::columns(generic, &empty_table),
+                sql::columns(generic, &empty_table.id, &empty_table.columns),
                 empty(Arc::new(Schema::new(vec![Field::new(
                     "x",
                     DataType::Int64,
@@ -697,7 +1239,7 @@ mod tests {
                 ]),
             );
 
-        let report = profile(&mut connection, &QueryOptions::default()).unwrap();
+        let report = profile(&mut connection, &QueryOptions::default(), &DEFAULT).unwrap();
         assert!(report.observations.is_empty());
         let profiles = report.profiles;
         let tables: Vec<&str> = profiles.iter().map(|p| p.table.name()).collect();
@@ -713,6 +1255,7 @@ mod tests {
             &mut connection,
             [&empty_table, &users],
             &QueryOptions::default(),
+            &DEFAULT,
         )
         .unwrap();
         let tables: Vec<&str> = reversed.profiles.iter().map(|p| p.table.name()).collect();
@@ -751,7 +1294,8 @@ mod tests {
                 ("avg_value", Arc::new(Float64Array::from(vec![2.5]))),
             ]),
         );
-        let report = profile_table(&mut connection, &table, &QueryOptions::default()).unwrap();
+        let report =
+            profile_table(&mut connection, &table, &QueryOptions::default(), &DEFAULT).unwrap();
         let reason = column_observation(&report, "id");
         assert!(
             reason.starts_with("cannot convert column `min_value`: "),
@@ -775,7 +1319,8 @@ mod tests {
                 ("value_count", int64(&[3])),
             ]),
         );
-        let report = profile_table(&mut connection, &table, &QueryOptions::default()).unwrap();
+        let report =
+            profile_table(&mut connection, &table, &QueryOptions::default(), &DEFAULT).unwrap();
         let reason = column_observation(&report, "active");
         assert!(reason.contains("`value`"), "{reason}");
         assert_eq!(report.profiles[0].column_count, 6);
@@ -790,7 +1335,7 @@ mod tests {
     #[test]
     fn a_failing_column_statement_leaves_the_column_out_with_an_observation() {
         let (table, mut connection) = users();
-        profile_table(&mut connection, &table, &QueryOptions::default()).unwrap();
+        profile_table(&mut connection, &table, &QueryOptions::default(), &DEFAULT).unwrap();
         // Every statement after the row count and the columns belongs to one
         // column.
         let statements = connection.executed();
@@ -800,7 +1345,8 @@ mod tests {
                     let (table, connection) = users();
                     let mut connection = connection.failing(statement, Failure::new(at, with));
                     let report =
-                        profile_table(&mut connection, &table, &QueryOptions::default()).unwrap();
+                        profile_table(&mut connection, &table, &QueryOptions::default(), &DEFAULT)
+                            .unwrap();
                     let column = report.observations[0].column.clone().unwrap();
                     let reason = column_observation(&report, &column);
                     assert!(statement.contains(&format!("\"{column}\"")), "{statement}");
@@ -822,7 +1368,7 @@ mod tests {
     #[test]
     fn a_permission_error_of_any_statement_skips_the_table_with_one_observation() {
         let (table, mut connection) = users();
-        profile_table(&mut connection, &table, &QueryOptions::default()).unwrap();
+        profile_table(&mut connection, &table, &QueryOptions::default(), &DEFAULT).unwrap();
         let statements = connection.executed();
         let (other, _) = users();
 
@@ -832,7 +1378,8 @@ mod tests {
                 let mut connection =
                     connection.failing(statement, Failure::new(at, FailWith::PermissionDenied));
                 let report =
-                    profile_table(&mut connection, &table, &QueryOptions::default()).unwrap();
+                    profile_table(&mut connection, &table, &QueryOptions::default(), &DEFAULT)
+                        .unwrap();
                 assert!(report.profiles.is_empty(), "{statement}: {report:?}");
                 assert_eq!(
                     report.observations,
@@ -851,11 +1398,16 @@ mod tests {
         let denied = metadata("secrets", &[("token", "VARCHAR")]);
         let (_, connection) = users();
         let mut connection = connection.failing(
-            &sql::row_count(SqlDialect::Generic, &denied.id),
+            &sql::bounded_row_count(SqlDialect::Generic, &denied.id, BOUND),
             Failure::new(FailAt::Execute, FailWith::PermissionDenied),
         );
-        let report =
-            profile_tables(&mut connection, [&denied, &other], &QueryOptions::default()).unwrap();
+        let report = profile_tables(
+            &mut connection,
+            [&denied, &other],
+            &QueryOptions::default(),
+            &DEFAULT,
+        )
+        .unwrap();
         let names: Vec<&str> = report.profiles.iter().map(|p| p.table.name()).collect();
         assert_eq!(names, ["users"]);
         assert_eq!(report.observations.len(), 1);
@@ -889,11 +1441,11 @@ mod tests {
             let mut connection = StubConnection::new(vec![table.clone()])
                 .with_dialect(dialect)
                 .answer(
-                    sql::row_count(dialect, id),
+                    sql::bounded_row_count(dialect, id, BOUND),
                     batch(vec![("row_count", int64(&[2]))]),
                 )
                 .failing(
-                    &sql::columns(dialect, &table),
+                    &sql::columns(dialect, &table.id, &table.columns),
                     Failure::new(FailAt::Execute, FailWith::Conversion),
                 )
                 .answer(
@@ -938,7 +1490,8 @@ mod tests {
                     ]),
                 );
 
-            let report = profile_table(&mut connection, &table, &QueryOptions::default()).unwrap();
+            let report =
+                profile_table(&mut connection, &table, &QueryOptions::default(), &DEFAULT).unwrap();
             let profile = &report.profiles[0];
             assert_eq!(profile.column_count, 3, "{dialect:?}");
             assert_eq!(column_names(profile), ["id", "name"]);
@@ -958,12 +1511,12 @@ mod tests {
     #[test]
     fn a_query_error_of_a_table_statement_is_returned_unchanged() {
         let (table, mut connection) = users();
-        profile_table(&mut connection, &table, &QueryOptions::default()).unwrap();
+        profile_table(&mut connection, &table, &QueryOptions::default(), &DEFAULT).unwrap();
         for statement in &connection.executed()[..2] {
             let (table, connection) = users();
             let mut connection =
                 connection.failing(statement, Failure::new(FailAt::Execute, FailWith::Query));
-            let error = profile_table(&mut connection, &table, &QueryOptions::default())
+            let error = profile_table(&mut connection, &table, &QueryOptions::default(), &DEFAULT)
                 .err()
                 .unwrap();
             assert!(
@@ -977,7 +1530,7 @@ mod tests {
     fn every_failure_of_every_statement_is_returned_unchanged() {
         for dialect in DIALECTS {
             let (table, mut connection) = users_in(dialect);
-            profile_table(&mut connection, &table, &QueryOptions::default()).unwrap();
+            profile_table(&mut connection, &table, &QueryOptions::default(), &DEFAULT).unwrap();
             let statements = connection.executed();
             assert_eq!(statements.len(), 14);
 
@@ -985,15 +1538,16 @@ mod tests {
                 for failure in Failure::ALL {
                     let (table, connection) = users_in(dialect);
                     let mut connection = connection.failing(statement, failure);
-                    let error = profile_table(&mut connection, &table, &QueryOptions::default())
-                        .err()
-                        .unwrap();
+                    let error =
+                        profile_table(&mut connection, &table, &QueryOptions::default(), &DEFAULT)
+                            .err()
+                            .unwrap();
                     assert!(
                         failure.produced(&error),
                         "{dialect:?} {failure:?} {statement}: {error:?}"
                     );
 
-                    let error = profile(&mut connection, &QueryOptions::default())
+                    let error = profile(&mut connection, &QueryOptions::default(), &DEFAULT)
                         .err()
                         .unwrap();
                     assert!(

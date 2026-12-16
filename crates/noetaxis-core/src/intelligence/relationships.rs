@@ -319,6 +319,7 @@ fn dedupe_mirrored(edges: Vec<Relationship>) -> Vec<Relationship> {
 #[cfg(test)]
 mod tests {
     use super::super::kind::ColumnKind;
+    use super::super::profile::{ColumnExactness, Exactness};
     use super::super::stub::{Failure, StubConnection, batch, int64, metadata};
     use super::*;
 
@@ -341,6 +342,7 @@ mod tests {
             max: None,
             avg: None,
             top_values: Vec::new(),
+            exactness: ColumnExactness::all(Exactness::Exact),
         }
     }
 
@@ -358,6 +360,9 @@ mod tests {
         TableProfile {
             table: metadata(name, &[]).id,
             row_count,
+            row_count_exactness: Exactness::Exact,
+            sample_size: None,
+            sampling: None,
             column_count: columns.len(),
             columns,
         }

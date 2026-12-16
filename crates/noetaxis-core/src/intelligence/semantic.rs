@@ -457,7 +457,7 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::super::profile::TopValue;
+    use super::super::profile::{ColumnExactness, Exactness, TopValue};
     use super::super::signals::Signals;
     use super::super::stub::metadata;
     use super::*;
@@ -512,6 +512,7 @@ mod tests {
                     count: *count,
                 })
                 .collect(),
+            exactness: ColumnExactness::all(Exactness::Exact),
         }
     }
 
@@ -519,6 +520,9 @@ mod tests {
         TableProfile {
             table: metadata(name, &[]).id,
             row_count,
+            row_count_exactness: Exactness::Exact,
+            sample_size: None,
+            sampling: None,
             column_count: columns.len(),
             columns,
         }
