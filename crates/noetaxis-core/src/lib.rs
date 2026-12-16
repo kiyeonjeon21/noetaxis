@@ -11,6 +11,8 @@
 //! - [`stream`]: bounded Arrow [`RecordBatch`] streams, the result type of a query,
 //!   and the [`QueryOptions`] limits on batch size, result rows and statement time.
 //! - [`connector`]: the [`Connector`] and [`Connection`] traits that tie the above together.
+//! - [`intelligence`]: column profiling and relationship discovery, written
+//!   against the [`Connection`] trait and Arrow only.
 //! - [`route`](mod@route): the execution router that picks the [`Engine`] for a set of sources,
 //!   or refuses a target no single engine can run.
 //! - `sqlite`: a read-only SQLite connector, compiled only with the off-by-default
@@ -45,6 +47,7 @@ pub mod connector;
 pub mod duckdb;
 pub mod error;
 pub mod ident;
+pub mod intelligence;
 pub mod metadata;
 #[cfg(feature = "postgres")]
 pub mod postgres;
