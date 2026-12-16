@@ -15,6 +15,7 @@
 mod curation;
 mod eval;
 mod graph;
+mod graph_import;
 mod intelligence;
 mod limits;
 mod query;
@@ -470,8 +471,9 @@ enum Command {
         #[command(subcommand)]
         suite: EvalSuite,
     },
-    /// Show a graph file that `noetaxis discover --graph` records into, and
-    /// accept or reject its relationships.
+    /// Show a graph file that `noetaxis discover --graph` records into, accept
+    /// or reject its relationships, import a .datactx folder into it, and
+    /// export it to or import it from its portable form.
     Graph {
         #[command(subcommand)]
         action: GraphAction,
@@ -571,6 +573,120 @@ enum GraphAction {
         #[command(flatten)]
         graph: GraphFile,
     },
+    /// Import a .datactx folder that the TypeScript oracle's inspect wrote
+    /// into a graph file, as one new revision with its decisions and glossary
+    /// terms.
+    ///
+    /// DIR is the .datactx folder.
+    /// Only five of its files are read: schema.json, relationships.json and
+    /// semantic-model.json, which are required, and verdicts.json and
+    /// glossary.json, read when they exist.
+    /// Every other file or folder in it, such as term-embeddings.json,
+    /// semantic-model.yaml, inspect-summary.md, okf/ and evals/, is derived
+    /// from these and is never opened, and nothing is written into DIR.
+    /// Every file is read, parsed and checked before the graph file is opened
+    /// or created: a required file that is missing, or a file that is not
+    /// valid JSON, has the wrong shape, declares a version (the format has
+    /// none), refers to what another file does not hold or, outside
+    /// verdicts.json, has an item claiming a status, a decision or a verdict,
+    /// is an error naming the file and the JSON path at fault, and nothing is
+    /// created or written.
+    ///
+    /// Tables and columns are recorded observed, relationships and the
+    /// semantic model inferred, and glossary entries as glossary terms with
+    /// status generated, whatever their source.
+    /// Each verdict of verdicts.json becomes a decision, accepted or
+    /// rejected, recorded by import:verdicts.json, and its relationship has
+    /// status approved, even one relationships.json no longer lists; a
+    /// relationship without a verdict stays inferred.
+    /// Every imported item keeps the file it came from and that file's
+    /// generatedAt as importedFrom, which `noetaxis graph export` prints.
+    /// The revision and the decisions take schema.json's generatedAt as their
+    /// time, so the same folder always gives the same graph.
+    /// The graph file is created when it does not exist, and a graph bound to
+    /// another source is an error.
+    /// The import is one transaction, so a failed import leaves the graph
+    /// unchanged.
+    /// No source is opened.
+    ///
+    /// The output is one JSON line followed by one newline:
+    /// {"source","revision","relationships","entities","decisions","glossaryTerms"},
+    /// with the source the graph is bound to, the number of the new revision,
+    /// the number of relationships and entities the revision holds, and the
+    /// number of decisions recorded and glossary terms stored.
+    #[command(after_long_help = GRAPH_IMPORT_DATACTX_EXIT_STATUS_HELP)]
+    ImportDatactx {
+        /// The .datactx folder to import.
+        #[arg(value_name = "DIR")]
+        dir: PathBuf,
+        /// The source the graph is bound to; by default the name of the
+        /// directory that holds DIR once resolved, such as shop for
+        /// data/shop/.datactx.
+        #[arg(
+            long,
+            value_name = "NAME",
+            value_parser = clap::builder::NonEmptyStringValueParser::new()
+        )]
+        source: Option<String>,
+        #[command(flatten)]
+        graph: TargetGraphFile,
+    },
+    /// Print a graph file in its portable form: one versioned JSON document
+    /// that `noetaxis graph import` reads back without loss.
+    ///
+    /// The graph file must exist; a missing file is an error and nothing is
+    /// created.
+    /// No source is opened.
+    ///
+    /// The output is one JSON document, pretty-printed with two-space
+    /// indentation, followed by one newline, with keys in this order:
+    /// {"format","formatVersion","graphSchemaVersion","source","revisions":[{"number","observedAt","nodes","edges","conflicts"}],"decisions":[{"key","relationship","verdict","recordedBy","decidedAt","facts","node"}],"items"}.
+    /// format is noetaxis-graph, formatVersion the version of the document's
+    /// shape and graphSchemaVersion the schema version of the graph file;
+    /// docs/graph-export-format.md describes every field.
+    /// It holds the source the graph is bound to, every revision with its
+    /// nodes, edges and conflicts, the whole decision history with each
+    /// relationship as decided, and the glossary terms and other items, each
+    /// with every property, importedFrom included.
+    /// The same graph always prints the same bytes.
+    #[command(after_long_help = GRAPH_SHOW_EXIT_STATUS_HELP)]
+    Export {
+        #[command(flatten)]
+        graph: GraphFile,
+    },
+    /// Import a document that `noetaxis graph export` printed into an empty
+    /// graph file.
+    ///
+    /// FILE is read and the whole document checked before the graph file is
+    /// opened or created: invalid JSON, a wrong shape, a format,
+    /// formatVersion or graphSchemaVersion other than the ones this build
+    /// writes, and status approved on a node, an edge or an item, outside the
+    /// decision history, are errors naming FILE and the JSON path at fault,
+    /// and for a version the one found and the one supported, and nothing is
+    /// created.
+    /// The graph file is created when it does not exist; a graph file that
+    /// holds a source, a revision, a decision or an item is an error, since a
+    /// document is never merged into another graph.
+    /// The import is one transaction that writes every revision, every
+    /// decision of the history with its recorded-by and time, and every item,
+    /// so a failed import leaves the graph unchanged, and `noetaxis graph
+    /// export` of the new graph prints the same bytes as the export FILE came
+    /// from.
+    /// No source is opened.
+    ///
+    /// The output is one JSON line followed by one newline:
+    /// {"source","revisions","decisions","items"}, with the source the graph
+    /// is bound to, or null, and the number of revisions, decisions and items
+    /// written.
+    #[command(after_long_help = GRAPH_IMPORT_EXIT_STATUS_HELP)]
+    Import {
+        /// The portable document to import, as `noetaxis graph export`
+        /// printed it.
+        #[arg(value_name = "FILE")]
+        file: PathBuf,
+        #[command(flatten)]
+        graph: TargetGraphFile,
+    },
 }
 
 /// The graph file of a `noetaxis graph` command.
@@ -579,6 +695,17 @@ struct GraphFile {
     /// The graph file, one that `noetaxis discover --graph` recorded into.
     ///
     /// It must exist; a path inside a .datactx folder is refused.
+    #[arg(long = "graph", value_name = "FILE")]
+    path: PathBuf,
+}
+
+/// The graph file a `noetaxis graph` import writes into.
+#[derive(Debug, Clone, PartialEq, Eq, clap::Args)]
+struct TargetGraphFile {
+    /// The graph file to import into, created when it does not exist.
+    ///
+    /// Its parent directory must exist; a path inside a .datactx folder is
+    /// refused and nothing is created.
     #[arg(long = "graph", value_name = "FILE")]
     path: PathBuf,
 }
@@ -681,7 +808,8 @@ Exit status:
   4  A statement ran past --statement-timeout-ms and was stopped; nothing is
      printed.";
 
-/// The exit statuses of `noetaxis graph show`, as its long help lists them.
+/// The exit statuses of `noetaxis graph show` and `noetaxis graph export`, as
+/// their long help lists them.
 const GRAPH_SHOW_EXIT_STATUS_HELP: &str = "\
 Exit status:
   0  The document was printed, or the reader closed the output early.
@@ -701,6 +829,33 @@ Exit status:
      of a newer schema version; one error line is written to stderr, nothing to
      stdout, and the graph is unchanged.
   2  A usage error, such as an unknown flag, no KEY or no --graph; nothing is
+     opened.";
+
+/// The exit statuses of `noetaxis graph import-datactx`, as its long help
+/// lists them.
+const GRAPH_IMPORT_DATACTX_EXIT_STATUS_HELP: &str = "\
+Exit status:
+  0  The folder was imported and its line printed, or the reader closed the
+     output early.
+  1  An error, such as a folder missing a required file, a file that is not
+     valid JSON, has the wrong shape, declares a version or claims a decision,
+     a graph file bound to another source, a path inside a .datactx folder or
+     a file of a newer schema version; one error line is written to stderr,
+     naming the file at fault, nothing to stdout, and the graph is unchanged.
+  2  A usage error, such as an unknown flag, no DIR or no --graph; nothing is
+     opened.";
+
+/// The exit statuses of `noetaxis graph import`, as its long help lists them.
+const GRAPH_IMPORT_EXIT_STATUS_HELP: &str = "\
+Exit status:
+  0  The document was imported and its line printed, or the reader closed the
+     output early.
+  1  An error, such as a FILE that cannot be read, is not valid JSON, has the
+     wrong shape or an unsupported formatVersion or graphSchemaVersion, a
+     graph file that is not empty, a path inside a .datactx folder or a file
+     of a newer schema version; one error line is written to stderr, naming
+     the file at fault, nothing to stdout, and the graph is unchanged.
+  2  A usage error, such as an unknown flag, no FILE or no --graph; nothing is
      opened.";
 
 /// The exit statuses of `noetaxis model` and `noetaxis resolve`, as their long
@@ -1003,6 +1158,15 @@ fn run(command: Command) -> Result<(), Failure> {
         Command::Graph {
             action: GraphAction::Reject { key, graph },
         } => decide(&graph, &key, Verdict::Rejected),
+        Command::Graph {
+            action: GraphAction::ImportDatactx { dir, source, graph },
+        } => graph_import::import_datactx(&dir, source.as_deref(), &graph.path),
+        Command::Graph {
+            action: GraphAction::Export { graph },
+        } => graph_import::export(&graph.path),
+        Command::Graph {
+            action: GraphAction::Import { file, graph },
+        } => graph_import::import_portable(&file, &graph.path),
         Command::Model {
             sources,
             limits,
@@ -1474,6 +1638,214 @@ mod tests {
         ] {
             let error = Cli::try_parse_from(args).unwrap_err();
             assert_eq!(error.exit_code(), 2, "{args:?}");
+        }
+    }
+
+    #[test]
+    fn graph_import_and_export_commands_take_their_input_and_a_graph_file() {
+        let target = TargetGraphFile {
+            path: PathBuf::from("work/graph.db"),
+        };
+        for (args, expected_source) in [
+            (
+                &[
+                    "noetaxis",
+                    "graph",
+                    "import-datactx",
+                    "data/shop/.datactx",
+                    "--graph",
+                    "work/graph.db",
+                ][..],
+                None,
+            ),
+            (
+                &[
+                    "noetaxis",
+                    "graph",
+                    "import-datactx",
+                    "--source",
+                    "shop",
+                    "--graph",
+                    "work/graph.db",
+                    "data/shop/.datactx",
+                ],
+                Some("shop"),
+            ),
+        ] {
+            match parse(args) {
+                Command::Graph {
+                    action: GraphAction::ImportDatactx { dir, source, graph },
+                } => {
+                    assert_eq!(dir, PathBuf::from("data/shop/.datactx"));
+                    assert_eq!(source.as_deref(), expected_source);
+                    assert_eq!(graph, target);
+                }
+                other => panic!("parsed as another command: {other:?}"),
+            }
+        }
+        match parse(&["noetaxis", "graph", "export", "--graph", "work/graph.db"]) {
+            Command::Graph {
+                action: GraphAction::Export { graph },
+            } => assert_eq!(graph.path, PathBuf::from("work/graph.db")),
+            other => panic!("parsed as another command: {other:?}"),
+        }
+        match parse(&[
+            "noetaxis",
+            "graph",
+            "import",
+            "export.json",
+            "--graph",
+            "work/graph.db",
+        ]) {
+            Command::Graph {
+                action: GraphAction::Import { file, graph },
+            } => {
+                assert_eq!(file, PathBuf::from("export.json"));
+                assert_eq!(graph, target);
+            }
+            other => panic!("parsed as another command: {other:?}"),
+        }
+        for args in [
+            &["noetaxis", "graph", "import-datactx", "data/.datactx"][..],
+            &["noetaxis", "graph", "import-datactx", "--graph", "graph.db"],
+            &[
+                "noetaxis",
+                "graph",
+                "import-datactx",
+                "data/.datactx",
+                "--graph",
+                "graph.db",
+                "--source",
+                "",
+            ],
+            &[
+                "noetaxis",
+                "graph",
+                "import-datactx",
+                "data/.datactx",
+                "--graph",
+                "graph.db",
+                "--source",
+            ],
+            &[
+                "noetaxis",
+                "graph",
+                "import-datactx",
+                "a/.datactx",
+                "b/.datactx",
+                "--graph",
+                "graph.db",
+            ],
+            &["noetaxis", "graph", "export"],
+            &["noetaxis", "graph", "export", "--graph"],
+            &["noetaxis", "graph", "export", "graph.db"],
+            &[
+                "noetaxis", "graph", "export", "out.json", "--graph", "graph.db",
+            ],
+            &["noetaxis", "graph", "import", "export.json"],
+            &["noetaxis", "graph", "import", "--graph", "graph.db"],
+            &[
+                "noetaxis", "graph", "import", "a.json", "b.json", "--graph", "graph.db",
+            ],
+            &[
+                "noetaxis", "graph", "import", "a.json", "--graph", "graph.db", "--source", "shop",
+            ],
+        ] {
+            let error = Cli::try_parse_from(args).unwrap_err();
+            assert_eq!(error.exit_code(), 2, "{args:?}");
+        }
+    }
+
+    #[test]
+    fn help_documents_the_graph_import_and_export_commands() {
+        let graph_help = Cli::command()
+            .find_subcommand_mut("graph")
+            .unwrap()
+            .render_help()
+            .to_string();
+        for name in ["import-datactx", "export", "import"] {
+            assert!(graph_help.contains(name), "{graph_help}");
+        }
+        let mut command = Cli::command();
+        let mut long_help = |name: &str| {
+            command
+                .find_subcommand_mut("graph")
+                .unwrap()
+                .find_subcommand_mut(name)
+                .unwrap()
+                .render_long_help()
+                .to_string()
+        };
+        let common = [
+            "--graph <FILE>",
+            "No source is opened",
+            "JSON",
+            "Exit status:",
+            "1  An error",
+            "2  A usage error",
+        ];
+
+        let import_datactx = long_help("import-datactx");
+        for text in common.iter().chain(&[
+            "<DIR>",
+            "--source <NAME>",
+            "schema.json, relationships.json and\nsemantic-model.json",
+            "verdicts.json and\nglossary.json",
+            "term-embeddings.json",
+            "semantic-model.yaml",
+            "inspect-summary.md",
+            "nothing is written into DIR",
+            "before the graph file is opened\nor created",
+            "import:verdicts.json",
+            "status generated",
+            "importedFrom",
+            "one transaction",
+            "{\"source\",\"revision\",\"relationships\",\"entities\",\"decisions\",\"glossaryTerms\"}",
+            "0  The folder was imported",
+            "a path inside a .datactx folder",
+            "no DIR or no --graph",
+        ]) {
+            let text = text.replace('\n', " ");
+            let help = import_datactx.replace('\n', " ");
+            assert!(
+                help.contains(&text),
+                "graph import-datactx help lacks {text:?}:\n{import_datactx}"
+            );
+        }
+
+        let export = long_help("export");
+        for text in common.iter().chain(&[
+            "{\"format\",\"formatVersion\",\"graphSchemaVersion\",\"source\",",
+            "\"revisions\":[{\"number\",\"observedAt\",\"nodes\",\"edges\",\"conflicts\"}]",
+            "\"decisions\":[{\"key\",\"relationship\",\"verdict\",\"recordedBy\",\"decidedAt\",\"facts\",\"node\"}],\"items\"}",
+            "docs/graph-export-format.md",
+            "importedFrom",
+            "same bytes",
+            "0  The document was printed",
+        ]) {
+            assert!(
+                export.contains(text),
+                "graph export help lacks {text:?}:\n{export}"
+            );
+        }
+
+        let import = long_help("import");
+        for text in common.iter().chain(&[
+            "<FILE>",
+            "formatVersion",
+            "graphSchemaVersion",
+            "never merged",
+            "one transaction",
+            "{\"source\",\"revisions\",\"decisions\",\"items\"}",
+            "0  The document was imported",
+            "no FILE or no --graph",
+        ]) {
+            let text = text.replace('\n', " ");
+            let help = import.replace('\n', " ");
+            assert!(
+                help.contains(&text),
+                "graph import help lacks {text:?}:\n{import}"
+            );
         }
     }
 
