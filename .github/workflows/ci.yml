@@ -212,11 +212,17 @@ jobs:
   # (test/parity/rust-parity.test.ts); and graph import-datactx on the .datactx
   # folders the oracle's inspect writes for temporary copies of those three
   # datasets, with verdicts and the committed glossary on evals/dataset-hard
-  # (test/parity/datactx-import.test.ts). Both need both toolchains, which neither
-  # the verify job (Node only) nor the rust job (Rust only) has, so they run in a
-  # job of their own, on the one binary the build step compiles. Neither test
-  # skips: a missing binary or a failing oracle run fails it.
-  # It needs no PostgreSQL service: both tests read local CSV files only.
+  # (test/parity/datactx-import.test.ts); and the end-to-end acceptance test on
+  # evals/dataset-hard (test/parity/acceptance.test.ts): profile, discover into a
+  # graph, accept and reject, re-run discover, import the .datactx folder the
+  # oracle's inspect writes for a temporary copy with the same verdicts, and
+  # export and import the graph into an empty one. All three need both
+  # toolchains, which neither the verify job (Node only) nor the rust job (Rust
+  # only) has, so they run in a job of their own, on the one binary that the
+  # "Build the Rust CLI" step, the only cargo invocation of the job, compiles:
+  # each test step only runs node on that binary, so the job still compiles
+  # DuckDB once. No test skips: a missing binary or a failing oracle run fails it.
+  # It needs no PostgreSQL service: the tests read local CSV files only.
   parity:
     runs-on: ubuntu-latest
     # Building the CLI compiles DuckDB from C++ source once, with no cache, and
@@ -254,3 +260,6 @@ jobs:
 
       - name: Run the .datactx import check
         run: node --import tsx --test test/parity/datactx-import.test.ts
+
+      - name: Run the end-to-end acceptance test
+        run: node --import tsx --test test/parity/acceptance.test.ts
