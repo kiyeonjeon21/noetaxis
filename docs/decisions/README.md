@@ -14,3 +14,4 @@ Upstream facts in these records come from [technology-evaluation.md](../architec
 | [0007](0007-embedded-duckdb.md) | Embedded DuckDB for local files | Accepted (2026-12-15) |
 | [0008](0008-execution-routing.md) | Execution routing | Accepted (2026-12-15) |
 | [0009](0009-postgresql-connector.md) | Native PostgreSQL connector | Accepted (2026-12-15) |
+| [0010](0010-intelligence-engine-boundary.md) | Intelligence engine boundary, profiling SQL and the profile and discover commands | Accepted (2026-12-16) |
