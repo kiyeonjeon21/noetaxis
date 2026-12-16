@@ -15,7 +15,7 @@ The full-featured product today is the **QueryPad TypeScript implementation**: t
 The persistent execution host (`noetaxisd`) and the macOS, iOS and iPadOS clients are planned; see [ROADMAP.md](ROADMAP.md) for the phases and [docs/master-prompt.md](docs/master-prompt.md) for the full vision.
 
 The Rust core grows beside it.
-Its foundation (Phase 1) is merged into `main`, and connectivity and execution (Phase 2) are delivered in pull request #31, which passes CI and is not yet merged; see [ROADMAP.md](ROADMAP.md).
+Its foundation (Phase 1) and connectivity and execution (Phase 2, pull request #31, which passes CI) are merged into `main`; see [ROADMAP.md](ROADMAP.md).
 It builds a `noetaxis` binary with two commands:
 
 ```bash

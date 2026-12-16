@@ -63,7 +63,7 @@ Security, verification and an early cross-device prototype are not deferred to t
 |---|---|---|
 | 0 | Repository reconnaissance: factual audit, reproduced baseline | Delivered |
 | 1 | Rust foundation: workspace, core types, connector and Arrow interfaces, CLI, CI | Delivered and merged into `main` (PR #30); the Rust CI job passes on GitHub |
-| 2 | Connectivity and execution: PostgreSQL, DuckDB and local files, execution routing | Delivered in pull request #31, whose CI jobs pass on GitHub; not merged into `main` |
+| 2 | Connectivity and execution: PostgreSQL, DuckDB and local files, execution routing | Delivered and merged into `main` (PR #31); its CI jobs pass on GitHub |
 | 3 | Data intelligence migration: profiling, relationships, Data Context Graph, `.datactx` migration | Planned |
 | 4 | Persistent daemon and session protocol: workspaces, sessions, events, replay | Planned |
 | 5 | Agent and terminal integration: MCP, PTY sessions, structured artifacts, approvals | Planned |
@@ -117,7 +117,7 @@ Not in Phase 1: PostgreSQL, DuckDB and local-file connectors and the execution r
 
 ### Phase 2 - Connectivity and execution
 
-Status: delivered on the branch `areteloop/20261215-075057-d343`, in pull request #31, and not merged into `main`.
+Status: delivered, and merged into `main` in pull request #31 (merge commit e76aafb).
 On GitHub the `verify`, `rust`, `rust-duckdb-only` and `parity` jobs all passed on 2026-12-15, at commit c07fd86.
 Each deliverable exists and is covered by a test; [`docs/capability-matrix.md`](docs/capability-matrix.md) names the tests.
 
