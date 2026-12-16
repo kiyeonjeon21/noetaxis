@@ -334,6 +334,36 @@ fn a_malformed_curation_file_is_one_error_naming_the_file() {
     assert!(!missing.exists());
 }
 
+/// An override that names no table of the sources is one error line that
+/// starts with the verdicts file and the JSON path at fault, for each command
+/// that takes `--verdicts`.
+#[test]
+fn an_override_on_an_unknown_table_is_one_error_naming_the_file() {
+    let files = dataset("evals/dataset");
+    let verdicts = scratch(
+        "unknown-table-verdicts.json",
+        r#"{"overrides": [{"from": {"table": "nope", "column": "customer_id"},
+            "to": {"table": "customers", "column": "id"},
+            "confidence": 80, "cardinality": "many-to-one",
+            "signals": {"valueOverlap": 1, "nameSimilarity": 1, "typeMatch": 1, "cardinalityShape": 1}}]}"#,
+    );
+    let path = verdicts.to_str().unwrap();
+    let expected = format!(
+        "error: {path}: $.overrides[0].from.table: no table of the source is named `nope`\n"
+    );
+    for command in [
+        vec!["model"],
+        vec!["resolve", "--term", "revenue"],
+        vec!["metric", "--metric", "orders_count"],
+    ] {
+        let mut args = command.clone();
+        args.extend(files.iter().map(String::as_str));
+        args.extend_from_slice(&["--verdicts", path]);
+        let stderr = failure(&args, 1);
+        assert_eq!(stderr, expected, "{command:?}");
+    }
+}
+
 #[test]
 fn a_curation_file_is_read_before_any_source_is_opened() {
     let glossary = scratch("unread-glossary.json", "not json");

@@ -55,14 +55,15 @@ pub fn run_engine(
     limits: &Limits,
 ) -> Result<(), Failure> {
     let cases = read_cases(cases_file)?;
-    let curation = CurationFiles {
+    let loaded = CurationFiles {
         verdicts: None,
         glossary: glossary.map(Path::to_path_buf),
     }
     .load()?;
     let sources = data_files(dataset)?;
     let prepared = analyze(&sources, limits, |connection, tables, options| {
-        prepare(connection, tables, options, &curation)
+        let curation = loaded.resolve(&tables)?;
+        Ok::<_, Failure>(prepare(connection, tables, options, &curation)?)
     })?;
     let report = grade(&cases, &prepared.relationships, &prepared.model);
 

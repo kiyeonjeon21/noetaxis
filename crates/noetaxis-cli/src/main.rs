@@ -764,15 +764,20 @@ fn run(command: Command) -> Result<(), Failure> {
 ///
 /// The files are read and parsed before any source is opened, so a file that
 /// cannot be read or parsed fails the run before any statement.
+/// The overrides of the verdicts file are resolved to the tables of the source
+/// once it is open and its tables discovered, before any table is profiled,
+/// and one that names no table of the source fails the run with an error
+/// naming the file.
 fn prepare_sources(
     sources: &[String],
     limits: &Limits,
     files: &CurationFiles,
 ) -> Result<Prepared, Failure> {
-    let curation = files.load()?;
-    Ok(analyze(sources, limits, |connection, tables, options| {
-        prepare(connection, tables, options, &curation)
-    })?)
+    let loaded = files.load()?;
+    analyze(sources, limits, |connection, tables, options| {
+        let curation = loaded.resolve(&tables)?;
+        Ok(prepare(connection, tables, options, &curation)?)
+    })
 }
 
 /// Plans `sources`, builds the connector of the engine they route to, with the
@@ -783,15 +788,12 @@ fn prepare_sources(
 /// sources do not run on embedded DuckDB.
 /// The result of `compute` is returned only once every statement has finished,
 /// so a command that prints it after a failed run writes nothing to stdout.
-fn analyze<T>(
+/// Every error of the core is returned as `E`, the error of `compute`.
+fn analyze<T, E: From<noetaxis_core::Error>>(
     sources: &[String],
     limits: &Limits,
-    compute: impl FnOnce(
-        &mut dyn Connection,
-        Vec<&TableMetadata>,
-        &QueryOptions,
-    ) -> noetaxis_core::Result<T>,
-) -> noetaxis_core::Result<T> {
+    compute: impl FnOnce(&mut dyn Connection, Vec<&TableMetadata>, &QueryOptions) -> Result<T, E>,
+) -> Result<T, E> {
     let (decision, configs) = plan(sources)?;
     let engine = decision.engine();
     if let Some(flag) = limits.duckdb_flag()
@@ -803,7 +805,8 @@ fn analyze<T>(
                 "applies only to sources that run on embedded DuckDB, \
                  and these sources run on {engine}"
             ),
-        ));
+        )
+        .into());
     }
     let stems = intelligence::file_stems(&configs);
     let options = limits.query_options();
@@ -833,16 +836,12 @@ fn analyze<T>(
 /// Runs `compute` through the connector interface alone, in one connection
 /// that holds every source, on every table of the source: the tables of data
 /// files in the order of `stems`, then any other table in discovery order.
-fn analyze_with<C: Connector, T>(
+fn analyze_with<C: Connector, T, E: From<noetaxis_core::Error>>(
     connector: C,
     stems: &[String],
     options: &QueryOptions,
-    compute: impl FnOnce(
-        &mut dyn Connection,
-        Vec<&TableMetadata>,
-        &QueryOptions,
-    ) -> noetaxis_core::Result<T>,
-) -> noetaxis_core::Result<T> {
+    compute: impl FnOnce(&mut dyn Connection, Vec<&TableMetadata>, &QueryOptions) -> Result<T, E>,
+) -> Result<T, E> {
     let mut connection = connector.connect()?;
     let metadata = connection.discover()?;
     let tables = intelligence::ordered_tables(&metadata, stems);

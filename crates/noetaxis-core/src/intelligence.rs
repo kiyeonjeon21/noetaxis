@@ -175,9 +175,10 @@ pub use verdicts::{
 /// The user curation [`prepare()`] applies.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Curation {
-    /// The verdicts document, applied to the inferred relationships before the
-    /// model is built.
-    pub verdicts: Option<ParsedVerdicts>,
+    /// The verdicts document, with its overrides resolved to the tables of the
+    /// source by [`ParsedVerdicts::resolve`], applied to the inferred
+    /// relationships before the model is built.
+    pub verdicts: Option<VerdictsDocument>,
     /// The glossary entries, merged into the model after it is built with
     /// [`GLOSSARY_CONFIDENCE_FLOOR`].
     pub glossary: Vec<GlossaryEntry>,
@@ -214,9 +215,10 @@ pub struct Prepared {
 ///
 /// Every statement runs on `connection` with `options`, and every connector
 /// error is returned unchanged; see the [`intelligence`](self) module.
-/// The overrides are resolved against `tables` by bare name before any
-/// statement runs, and one that names no table of `tables` is an
-/// [`Error::Config`](crate::Error::Config); see [`ParsedVerdicts::resolve`].
+/// The overrides of `curation` are already resolved to tables, so a caller that
+/// reads a verdicts document resolves it against the tables of the source with
+/// [`ParsedVerdicts::resolve`] before it calls this, and can name the document
+/// in the error of an override that names no table of the source.
 pub fn prepare<'a>(
     connection: &mut (impl crate::Connection + ?Sized),
     tables: impl IntoIterator<Item = &'a crate::TableMetadata>,
@@ -224,17 +226,9 @@ pub fn prepare<'a>(
     curation: &Curation,
 ) -> crate::Result<Prepared> {
     let tables: Vec<&crate::TableMetadata> = tables.into_iter().collect();
-    let verdicts = match &curation.verdicts {
-        Some(parsed) => {
-            let ids: Vec<crate::TableId> = tables.iter().map(|table| table.id.clone()).collect();
-            Some(parsed.resolve(&ids)?)
-        }
-        None => None,
-    };
-
     let profiles = profile_tables(connection, tables.iter().copied(), options)?;
     let inferred = discover_relationships(connection, &profiles, options)?;
-    let curated = apply_verdicts(&inferred, verdicts.as_ref());
+    let curated = apply_verdicts(&inferred, curation.verdicts.as_ref());
     let model = build_semantic_model(
         tables.iter().map(|table| table.id.name()),
         &curated.relationships,
@@ -668,11 +662,25 @@ mod tests {
         )
     }
 
-    fn rejecting_tier(overrides: &str) -> ParsedVerdicts {
+    /// The verdicts document that rejects the tier relationship and adds
+    /// `overrides`, unresolved.
+    fn parsed_rejecting_tier(overrides: &str) -> ParsedVerdicts {
         parse_verdicts(&format!(
             r#"{{"verdicts": {{"{TIER_KEY}": "rejected"}}, "overrides": [{overrides}]}}"#
         ))
         .unwrap()
+    }
+
+    /// The table ids of `tables`, in order.
+    fn ids(tables: &[TableMetadata]) -> Vec<crate::TableId> {
+        tables.iter().map(|table| table.id.clone()).collect()
+    }
+
+    /// [`parsed_rejecting_tier`] resolved against `tables`.
+    fn rejecting_tier(tables: &[TableMetadata], overrides: &str) -> VerdictsDocument {
+        parsed_rejecting_tier(overrides)
+            .resolve(&ids(tables))
+            .unwrap()
     }
 
     #[test]
@@ -714,7 +722,7 @@ mod tests {
     fn a_rejected_relationship_is_removed_before_the_model_is_built() {
         let (tables, mut connection) = plans_and_accounts();
         let curation = Curation {
-            verdicts: Some(rejecting_tier("")),
+            verdicts: Some(rejecting_tier(&tables, "")),
             glossary: Vec::new(),
         };
         let prepared = prepare(
@@ -753,6 +761,7 @@ mod tests {
         let (tables, mut connection) = plans_and_accounts();
         let curation = Curation {
             verdicts: Some(rejecting_tier(
+                &tables,
                 r#"{"from": {"table": "accounts", "column": "region"},
                     "to": {"table": "plans", "column": "tier"},
                     "confidence": 80, "cardinality": "many-to-one",
@@ -819,7 +828,7 @@ mod tests {
 
         let (tables, mut connection) = plans_and_accounts();
         let curation = Curation {
-            verdicts: Some(rejecting_tier("")),
+            verdicts: Some(rejecting_tier(&tables, "")),
             glossary: service_level(),
         };
         let prepared = prepare(
@@ -896,31 +905,25 @@ mod tests {
         assert_eq!(amount(&bare), None);
     }
 
+    /// An override that names no table of the source is refused when it is
+    /// resolved against the tables `prepare` would read, which a caller does
+    /// before `prepare` sends any statement.
     #[test]
-    fn an_override_on_an_unknown_table_is_refused_before_any_statement() {
-        let (tables, mut connection) = plans_and_accounts();
-        let curation = Curation {
-            verdicts: Some(rejecting_tier(
-                r#"{"from": {"table": "orders", "column": "tier"},
-                    "to": {"table": "plans", "column": "tier"},
-                    "confidence": 80, "cardinality": "many-to-one",
-                    "signals": {"valueOverlap": 1, "nameSimilarity": 1, "typeMatch": 1, "cardinalityShape": 1}}"#,
-            )),
-            glossary: Vec::new(),
-        };
-        let error = prepare(
-            &mut connection,
-            &tables,
-            &QueryOptions::default(),
-            &curation,
+    fn an_override_on_an_unknown_table_fails_to_resolve_against_the_source() {
+        let (tables, _) = plans_and_accounts();
+        let error = parsed_rejecting_tier(
+            r#"{"from": {"table": "orders", "column": "tier"},
+                "to": {"table": "plans", "column": "tier"},
+                "confidence": 80, "cardinality": "many-to-one",
+                "signals": {"valueOverlap": 1, "nameSimilarity": 1, "typeMatch": 1, "cardinalityShape": 1}}"#,
         )
+        .resolve(&ids(&tables))
         .err()
         .unwrap();
         assert!(
             matches!(error, Error::Config { ref field, .. } if field == "$.overrides[0].from.table"),
             "{error:?}"
         );
-        assert!(connection.executed().is_empty());
     }
 
     #[test]

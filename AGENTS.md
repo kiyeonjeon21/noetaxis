@@ -148,6 +148,7 @@ It holds source detection, argument parsing, output rendering and process concer
     The entries themselves are read with the lenient field rules of the oracle's `parseGlossary`.
 
   A curation file that cannot be read, is not valid JSON or does not have its shape is an error naming the file, and for a parse error the JSON path at fault, as `error: <file>: $.overrides[0].confidence: <reason>`, never an empty curation.
+  An override that names no table of the sources is the same error, as `error: <file>: $.overrides[0].from.table: no table of the source is named <name>`, reported once the sources are open and their tables discovered, before any table is profiled.
   That is stricter than the oracle, which reads `verdicts.json` and `glossary.json` with an unchecked cast of `JSON.parse`.
   `model` and `resolve` each write one JSON document on stdout, followed by one newline, with keys in this order, as `src/semantic.rs` writes them:
 

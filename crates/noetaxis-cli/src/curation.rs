@@ -1,14 +1,18 @@
 //! The curation flags of `noetaxis model`, `resolve` and `metric`: a verdicts
 //! file and a glossary file, read and parsed before any source is opened.
 //!
-//! The core parses the text; this module reads the files and names the file at
-//! fault in the error, so a file that cannot be read or parsed is one error line,
-//! `<file>: <reason>`, and never an empty curation.
+//! The core parses the text and resolves the overrides of a verdicts file to
+//! the tables of the source; this module reads the files and names the file at
+//! fault in the error of either step, so a file that cannot be read, parsed or
+//! resolved is one error line, `<file>: <reason>`, and never an empty curation.
 
 use std::path::PathBuf;
 
 use clap::Args;
-use noetaxis_core::intelligence::{Curation, parse_glossary_document, parse_verdicts};
+use noetaxis_core::TableMetadata;
+use noetaxis_core::intelligence::{
+    Curation, GlossaryEntry, ParsedVerdicts, parse_glossary_document, parse_verdicts,
+};
 
 use crate::{Failure, read_input};
 
@@ -42,12 +46,13 @@ pub struct CurationFiles {
 
 impl CurationFiles {
     /// Reads and parses the given files; without a flag the curation is empty.
-    pub fn load(&self) -> Result<Curation, Failure> {
+    pub fn load(&self) -> Result<LoadedCuration, Failure> {
         let verdicts = match &self.verdicts {
-            Some(path) => Some(
+            Some(path) => Some((
+                path.clone(),
                 parse_verdicts(&read_input(path)?)
                     .map_err(|error| Failure::unparsable(path, error))?,
-            ),
+            )),
             None => None,
         };
         let glossary = match &self.glossary {
@@ -55,7 +60,42 @@ impl CurationFiles {
                 .map_err(|error| Failure::unparsable(path, error))?,
             None => Vec::new(),
         };
-        Ok(Curation { verdicts, glossary })
+        Ok(LoadedCuration { verdicts, glossary })
+    }
+}
+
+/// The parsed curation files of one command, before the overrides of the
+/// verdicts file are resolved to the tables of the source.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct LoadedCuration {
+    /// The verdicts file as given on the command line, and its parsed document.
+    verdicts: Option<(PathBuf, ParsedVerdicts)>,
+    /// The glossary entries.
+    glossary: Vec<GlossaryEntry>,
+}
+
+impl LoadedCuration {
+    /// The curation of the source whose tables are `tables`, with every override
+    /// resolved among them by bare name.
+    ///
+    /// An override that names no table of `tables` is an error naming the
+    /// verdicts file and the JSON path of that table name, as a parse error is.
+    pub fn resolve(self, tables: &[&TableMetadata]) -> Result<Curation, Failure> {
+        let verdicts = match self.verdicts {
+            Some((path, parsed)) => {
+                let ids: Vec<_> = tables.iter().map(|table| table.id.clone()).collect();
+                Some(
+                    parsed
+                        .resolve(&ids)
+                        .map_err(|error| Failure::unparsable(&path, error))?,
+                )
+            }
+            None => None,
+        };
+        Ok(Curation {
+            verdicts,
+            glossary: self.glossary,
+        })
     }
 }
 
@@ -84,6 +124,10 @@ mod tests {
     fn no_flag_is_an_empty_curation() {
         assert_eq!(
             CurationFiles::default().load().unwrap(),
+            LoadedCuration::default()
+        );
+        assert_eq!(
+            LoadedCuration::default().resolve(&[]).unwrap(),
             Curation::default()
         );
     }
@@ -100,7 +144,7 @@ mod tests {
                 r#"{"entries": [{"term": "revenue", "definition": "Money.", "confidence": 0.9}]}"#,
             )),
         };
-        let curation = files.load().unwrap();
+        let curation = files.load().unwrap().resolve(&[]).unwrap();
         assert_eq!(curation.verdicts.unwrap().verdicts.len(), 1);
         assert_eq!(curation.glossary.len(), 1);
         assert_eq!(curation.glossary[0].term, "revenue");
