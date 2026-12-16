@@ -3,7 +3,8 @@
 //! server: the fixture schema, exact query output for every Arrow type the
 //! connector produces, the read-only refusals, the profile and relationship
 //! documents with their exactness, observations and declared and inferred
-//! relationships, and the password, which no output ever holds.
+//! relationships, and the password, which no output ever holds, nor the graph
+//! file `discover --graph` writes and its `graph show` and `graph export`.
 //!
 //! The server and the fixture are those of the core tests, through their shared
 //! support module, which also decides when these tests skip or fail.
@@ -13,6 +14,8 @@
 mod postgres_support;
 
 use std::collections::BTreeSet;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -1159,4 +1162,101 @@ fn a_row_budget_below_the_events_table_profiles_it_on_a_sample() {
     let after = now_millis();
     assert_no_password(&output, READER_PASSWORD, "discover --row-budget 100");
     assert_declared_and_inferred(discovered(&document, before, after));
+}
+
+/// A new, empty directory of its own under `CARGO_TARGET_TMPDIR`.
+fn scratch(name: &str) -> PathBuf {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join("postgres-cli")
+        .join(name);
+    if dir.exists() {
+        fs::remove_dir_all(&dir).unwrap();
+    }
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// Checks that `bytes`, the content of `what`, hold `password` in no form of
+/// [`leaks`], nor the fixture's superuser password, searching the raw bytes.
+fn assert_bytes_hold_no_password(bytes: &[u8], password: &str, what: &str) {
+    for leak in leaks(password)
+        .iter()
+        .map(String::as_str)
+        .chain([SUPERUSER_PASSWORD_FRAGMENT])
+    {
+        let leak = leak.as_bytes();
+        assert!(
+            !bytes.windows(leak.len()).any(|window| window == leak),
+            "{what} holds {:?}",
+            String::from_utf8_lossy(leak)
+        );
+    }
+}
+
+#[test]
+fn graph_artifacts_of_a_postgres_source_never_hold_the_password() {
+    let Some(server) = server() else { return };
+    for source in password_sources(server, READER_PASSWORD) {
+        let url = source.url.as_str();
+        let pgpassword = source.pgpassword.as_deref();
+        let dir = scratch(&format!("graph-artifacts-{}", source.case));
+        let graph = dir.join("g.db");
+        let graph_arg = graph.to_str().unwrap();
+
+        let mut stdouts = Vec::new();
+        for args in [
+            vec!["discover", url, "--graph", graph_arg],
+            vec!["graph", "show", "--graph", graph_arg],
+            vec!["graph", "export", "--graph", graph_arg],
+        ] {
+            let case = format!("{} {:?}", source.case, &args[..2]);
+            let output = noetaxis(&args, pgpassword);
+            assert_eq!(
+                output.status.code(),
+                Some(0),
+                "{case}: {}",
+                text(&output.stderr)
+            );
+            assert_no_password(&output, READER_PASSWORD, &case);
+            stdouts.push(text(&output.stdout));
+        }
+
+        // The graph holds what discovery found, so the checks below are not
+        // made on an empty file.
+        assert!(graph.is_file(), "{}: no graph file", source.case);
+        let shown: Value = serde_json::from_str(&stdouts[1]).unwrap();
+        assert!(
+            !shown["relationships"].as_array().unwrap().is_empty(),
+            "{}: {shown}",
+            source.case
+        );
+        let exported = &stdouts[2];
+        assert!(!exported.trim().is_empty(), "{}: empty export", source.case);
+        assert_bytes_hold_no_password(
+            exported.as_bytes(),
+            READER_PASSWORD,
+            &format!("{}: the export", source.case),
+        );
+
+        let mut stored = Vec::new();
+        for name in ["g.db", "g.db-wal", "g.db-shm"] {
+            let path = dir.join(name);
+            if path.exists() {
+                let bytes = fs::read(&path).unwrap();
+                assert_bytes_hold_no_password(
+                    &bytes,
+                    READER_PASSWORD,
+                    &format!("{}: {name}", source.case),
+                );
+                stored.extend(bytes);
+            }
+        }
+        // The search sees the text the graph stores: a table discovery found.
+        assert!(
+            stored.windows(9).any(|window| window == b"customers"),
+            "{}: the graph files hold no table name",
+            source.case
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
 }
