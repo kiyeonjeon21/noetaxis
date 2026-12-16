@@ -5,10 +5,17 @@
  *
  *   cargo build -p noetaxis-cli && node --import tsx --test test/parity/rust-parity.test.ts
  *
- * Both sides run live on fixtures/data/{users,payments,events}.csv.
- * The oracle side is the code in src/ itself: `loadFolder` for discovery and
- * `db.query` for rows, in memory, writing nothing.
- * The Rust side is the built binary `target/debug/noetaxis`, spawned without a shell.
+ * Schemas and query rows are compared live on fixtures/data/{users,payments,events}.csv.
+ * Column profiles and inferred relationships are compared live on every data file
+ * of fixtures/data, evals/dataset and evals/dataset-hard.
+ * The oracle side is the code in src/ itself, in memory, writing nothing:
+ * `loadFolder` for discovery, `db.query` for rows, `profileTable` for profiles,
+ * and `discoverRelationships` with `relationshipKey` for relationships, each
+ * dataset in its own database.
+ * The Rust side is the built binary `target/debug/noetaxis`, spawned without a
+ * shell: `schema`, `query`, `profile` and `discover`.
+ * `profile` and `discover` get a dataset's files in the order of the oracle's
+ * loaded tables, so both sides iterate candidates, and break ties, alike.
  *
  * Both sides are parsed into the same typed values and compared with
  * `assert.deepStrictEqual`.
@@ -23,12 +30,16 @@
  */
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, readdirSync } from "node:fs";
 import path from "node:path";
 import test, { after, before } from "node:test";
 import { fileURLToPath } from "node:url";
+import { discoverRelationships, relationshipKey } from "../../src/core/discovery/relationships";
+import type { TableProfile } from "../../src/core/types";
+import type { Relationship } from "../../src/core/types/discovery";
 import { createNodeDb, type NodeDb } from "../../src/engine/duckdb/connection";
 import { loadFolder, type LoadFolderResult } from "../../src/engine/duckdb/load";
+import { profileTable } from "../../src/engine/duckdb/profile";
 
 // ---- Intended differences ----------------------------------------------------
 
@@ -92,25 +103,21 @@ const INTENDED_DIFFERENCES = [
     what: `The oracle runs DuckDB ${ORACLE_ENGINE_VERSION} (@duckdb/node-api) and Rust runs DuckDB ${RUST_ENGINE_VERSION} (the bundled duckdb crate); the two values are replaced by one placeholder.`,
     why: "The oracle is frozen with its Node binding, while the Rust core pins its own bundled engine (docs/decisions/0007-embedded-duckdb.md).",
   },
+  {
+    id: "profile-generated-at",
+    where: "table profiles (noetaxis profile)",
+    what: "The oracle's profileTable stamps each table profile with generatedAt, the caller's clock in milliseconds; Rust prints no timestamp. The oracle's generatedAt is checked to be a number, then dropped.",
+    why: "A timestamp differs on every run, so the Rust output leaves it out to stay byte-identical across runs (docs/decisions/0010-intelligence-engine-boundary.md).",
+  },
+  {
+    id: "relationship-order",
+    where: "inferred relationships (noetaxis discover)",
+    what: "Rust orders relationships by confidence descending, then by key ascending; the oracle orders by confidence only and keeps its map insertion order among equal confidences. The oracle's list is put in the Rust order before the ordered comparison.",
+    why: "A documented total order makes the output independent of insertion order inside discovery; the set of relationships and every field of each are unchanged (docs/decisions/0010-intelligence-engine-boundary.md).",
+  },
 ] as const satisfies readonly IntendedDifference[];
 
 type DifferenceId = (typeof INTENDED_DIFFERENCES)[number]["id"];
-
-/** What the oracle reports that has no Rust counterpart yet, so nothing compares it. */
-const NOT_COMPARED = [
-  {
-    what: "row counts",
-    why: "the oracle's loadFolder counts rows of each table; noetaxis schema reports none (Phase 3).",
-  },
-  {
-    what: "profiling statistics",
-    why: "the oracle's profileTable has no Rust counterpart yet (Phase 3).",
-  },
-  {
-    what: "inferred relationships",
-    why: "the oracle's discoverRelationships has no Rust counterpart yet (Phase 3).",
-  },
-] as const;
 
 const hits = new Map<DifferenceId, number>();
 
@@ -398,6 +405,134 @@ test("query: select version() differs only by the recorded engine versions", asy
   assert.deepStrictEqual(rust, oracle);
 });
 
+// ---- Profiles and relationships ------------------------------------------------------------
+
+const DATASETS = ["fixtures/data", "evals/dataset", "evals/dataset-hard"];
+
+/** A table profile without the oracle's timestamp, the shape `noetaxis profile` prints. */
+type ComparedProfile = Omit<TableProfile, "generatedAt">;
+
+/** A relationship with its key, the shape `noetaxis discover` prints. */
+type ComparedRelationship = Relationship & { key: string };
+
+interface OracleDataset {
+  db: NodeDb;
+  loaded: LoadFolderResult;
+  profiles: TableProfile[];
+  relationships: Relationship[];
+}
+
+const oracleDatasets = new Map<string, OracleDataset>();
+
+before(async () => {
+  for (const dataset of DATASETS) {
+    const datasetDb = await createNodeDb();
+    const datasetLoaded = await loadFolder(path.join(ROOT, dataset), datasetDb.runner);
+    const profiles: TableProfile[] = [];
+    for (const table of datasetLoaded.tables) {
+      profiles.push(await profileTable(table, datasetDb.runner, Date.now()));
+    }
+    const relationships = await discoverRelationships(profiles, datasetDb.runner);
+    oracleDatasets.set(dataset, { db: datasetDb, loaded: datasetLoaded, profiles, relationships });
+  }
+});
+
+after(() => {
+  for (const oracle of oracleDatasets.values()) oracle.db.close();
+});
+
+function oracleDataset(dataset: string): OracleDataset {
+  const oracle = oracleDatasets.get(dataset);
+  assert.ok(oracle, `the oracle did not load ${dataset}`);
+  return oracle;
+}
+
+/**
+ * The repository-relative path of each file the oracle loaded from `dataset`, in
+ * the order of its loaded tables: the one file of the folder whose name without
+ * its extension is the table name.
+ */
+function datasetFiles(dataset: string): string[] {
+  const entries = readdirSync(path.join(ROOT, dataset), { withFileTypes: true });
+  return oracleDataset(dataset).loaded.tables.map((table) => {
+    const matches = entries.filter(
+      (entry) => entry.isFile() && path.parse(entry.name).name === table.name
+    );
+    assert.equal(matches.length, 1, `files of ${dataset} named after table ${table.name}`);
+    return `${dataset}/${matches[0].name}`;
+  });
+}
+
+function parseJson(output: string): unknown {
+  assert.ok(output.endsWith("}\n"), "the JSON output ends with one newline");
+  return JSON.parse(output);
+}
+
+function rustProfiles(dataset: string): unknown {
+  const document = parseJson(noetaxis(["profile", ...datasetFiles(dataset)]));
+  assert.ok(document !== null && typeof document === "object" && "tables" in document);
+  return document.tables;
+}
+
+function rustRelationships(dataset: string): unknown {
+  const document = parseJson(noetaxis(["discover", ...datasetFiles(dataset)]));
+  assert.ok(document !== null && typeof document === "object" && "relationships" in document);
+  return document.relationships;
+}
+
+/** The oracle's table profile without its timestamp, which the Rust side does not print. */
+function oracleProfile(profile: TableProfile): ComparedProfile {
+  const { generatedAt, ...compared } = profile;
+  assert.equal(typeof generatedAt, "number", `generatedAt of ${profile.tableName}`);
+  hit("profile-generated-at");
+  return compared;
+}
+
+/**
+ * The oracle's relationships in the documented Rust order, confidence descending
+ * and then key ascending; record a hit when that changed the oracle's order.
+ */
+function inRustOrder(relationships: ComparedRelationship[]): ComparedRelationship[] {
+  const sorted = [...relationships].sort((a, b) =>
+    a.confidence !== b.confidence
+      ? b.confidence - a.confidence
+      : a.key < b.key
+        ? -1
+        : a.key > b.key
+          ? 1
+          : 0
+  );
+  if (sorted.some((relationship, index) => relationship !== relationships[index])) {
+    hit("relationship-order");
+  }
+  return sorted;
+}
+
+function oracleRelationship(relationship: Relationship): ComparedRelationship {
+  return {
+    key: relationshipKey(relationship),
+    from: relationship.from,
+    to: relationship.to,
+    confidence: relationship.confidence,
+    cardinality: relationship.cardinality,
+    signals: relationship.signals,
+  };
+}
+
+for (const dataset of DATASETS) {
+  test(`profile: every table of ${dataset} has the same row count, columns and statistics`, () => {
+    const rust = rustProfiles(dataset);
+    const oracle = oracleDataset(dataset).profiles.map(oracleProfile);
+    assert.deepStrictEqual(rust, oracle);
+  });
+
+  test(`discover: ${dataset} yields the same relationships with the same evidence`, () => {
+    const rust = rustRelationships(dataset);
+    const oracle = inRustOrder(oracleDataset(dataset).relationships.map(oracleRelationship));
+    assert.deepStrictEqual(rust, oracle);
+  });
+}
+
 // ---- Registry ----------------------------------------------------------------------------
 
 test("every intended difference was hit at least once", (t) => {
@@ -407,8 +542,6 @@ test("every intended difference was hit at least once", (t) => {
       `- ${entry.id} [${entry.where}]: ${entry.what}`,
       `  why: ${entry.why}`,
     ]),
-    "Not compared, because the Rust side has no counterpart yet:",
-    ...NOT_COMPARED.map((entry) => `- ${entry.what}: ${entry.why}`),
   ];
   for (const line of lines) t.diagnostic(line);
 
