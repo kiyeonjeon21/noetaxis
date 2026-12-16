@@ -24,3 +24,12 @@ tokio = { version = "1.54.2", default-features = false, features = ["rt", "net",
 tokio-postgres = { version = "0.7.19", default-features = false, features = ["runtime"] }
 tokio-postgres-rustls = { version = "0.14.0", default-features = false, features = ["aws-lc-rs"] }
 webpki-roots = { version = "1.0.12", default-features = false }
+
+# DuckDB's bundled C++ is compiled with some optimization and without debug
+# information in debug and test builds: unoptimized, the CLI tests that run
+# discovery on the evaluation datasets took minutes, and the debug information
+# made the target directory about three times larger without a shorter build.
+# See "Build time" in docs/decisions/0007-embedded-duckdb.md.
+[profile.dev.package.libduckdb-sys]
+opt-level = 1
+debug = false

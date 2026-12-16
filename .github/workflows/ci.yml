@@ -70,6 +70,11 @@ jobs:
     # the postgres-only steps also compile aws-lc-sys (the rustls crypto provider) from
     # C, which took about 13 s on a cold target directory on a 10-core Apple M5
     # (docs/decisions/0009-postgresql-connector.md, "Build time"). No cache is added.
+    # With the Phase 3 tests, the Test step took 11 min 57 s and the job 29 min 10 s
+    # (pull request #32, commit 2786a4e), most of it CLI tests running discovery on
+    # an unoptimized DuckDB. The workspace manifest now builds libduckdb-sys with
+    # opt-level 1 and no debug information in dev and test builds, which made those
+    # tests about seven times faster locally without lengthening the compile.
     timeout-minutes: 30
 
     env:
