@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, writeFile } from "node:fs/promises";
+import { cp, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -115,26 +115,37 @@ test("runEnrich builds the model, applies extracted terms, and writes glossary.j
     ],
   };
 
-  const result = await runEnrich({
-    source: resolveSource({ folder: "fixtures/data" }),
-    glossaryPaths: [doc],
-    apply: true,
-    ai: stub,
-    log: () => {},
-  });
+  // runEnrich writes its artifacts into the folder's .datactx/, so it runs on a
+  // temporary copy of the fixture data and leaves fixtures/ untouched.
+  const folder = await mkdtemp(path.join(tmpdir(), "grain-glossary-data-"));
+  try {
+    for (const file of ["users.csv", "payments.csv", "events.csv"]) {
+      await cp(path.join("fixtures/data", file), path.join(folder, file));
+    }
 
-  const user = result.model.entities.find((e) => e.name === "User")!;
-  assert.equal(user.description, "A registered user.");
-  assert.ok(user.synonyms.includes("member"));
-  assert.equal(user.dimensions.find((d) => d.column === "plan")!.description, "The plan a user is on.");
-  assert.ok(result.applied.length >= 2);
+    const result = await runEnrich({
+      source: resolveSource({ folder }),
+      glossaryPaths: [doc],
+      apply: true,
+      ai: stub,
+      log: () => {},
+    });
 
-  // glossary.json was written (readTermEmbeddings shares the dir; just check the file exists).
-  const { readFile } = await import("node:fs/promises");
-  const glossary = JSON.parse(
-    await readFile("fixtures/data/.datactx/glossary.json", "utf8")
-  ) as { entries: unknown[] };
-  assert.ok(Array.isArray(glossary.entries) && glossary.entries.length === 2);
+    const user = result.model.entities.find((e) => e.name === "User")!;
+    assert.equal(user.description, "A registered user.");
+    assert.ok(user.synonyms.includes("member"));
+    assert.equal(user.dimensions.find((d) => d.column === "plan")!.description, "The plan a user is on.");
+    assert.ok(result.applied.length >= 2);
+
+    // glossary.json was written (readTermEmbeddings shares the dir; just check the file exists).
+    const glossary = JSON.parse(
+      await readFile(path.join(folder, ".datactx", "glossary.json"), "utf8")
+    ) as { entries: unknown[] };
+    assert.ok(Array.isArray(glossary.entries) && glossary.entries.length === 2);
+  } finally {
+    await rm(folder, { recursive: true, force: true });
+    await rm(path.dirname(doc), { recursive: true, force: true });
+  }
 });
 
 // ---- glossary reaches term resolution -----------------------------------------
