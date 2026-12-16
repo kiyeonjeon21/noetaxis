@@ -30,10 +30,10 @@ use std::time::SystemTime;
 
 use clap::{Parser, Subcommand};
 use curation::CurationFiles;
-use limits::Limits;
+use limits::{Limits, RowBudget};
 use noetaxis_core::duckdb::DuckDbConnector;
 use noetaxis_core::intelligence::{
-    CompileResult, MetricRequest, Prepared, ProfileOptions, ResolveOptions, build_term_catalog,
+    CompileResult, Discovery, MetricRequest, Prepared, ResolveOptions, build_term_catalog,
     compile_metric, discover_relationships, prepare, profile_tables, resolve_terms,
 };
 use noetaxis_core::postgres::PostgresConnector;
@@ -179,7 +179,7 @@ enum Command {
     ///
     /// The output is one JSON document followed by one newline, with keys in
     /// this order:
-    /// {"tables":[{"tableName","rowCount","columnCount","columns":[{"name","type","kind","nullCount","nullPercent","distinctCount","min","max","avg","topValues":[{"value","count"}]}]}]}.
+    /// {"tables":[{"tableName","rowCount","columnCount","columns":[{"name","type","kind","nullCount","nullPercent","distinctCount","min","max","avg","topValues":[{"value","count"}],"exactness":{"nullCount","distinctCount","min","max","avg","topValues"}}],"rowCountExactness","sampleSize"}],"observations":[{"schema","table","column","kind","reason"}]}.
     /// Tables of data files are in argument order, and columns in table order.
     /// tableName is the bare table name, type the declared type text, and kind
     /// one of numeric, date, boolean, text and other.
@@ -189,11 +189,29 @@ enum Command {
     /// boolean, text or other column its five most frequent values as text, by
     /// count descending, then value ascending; every other statistic is null or
     /// [].
+    ///
+    /// A table of at most --row-budget rows is read whole: rowCountExactness and
+    /// every exactness of its columns are exact, and sampleSize is null.
+    /// A larger table is profiled on a sample of at most --row-budget rows:
+    /// rowCountExactness is estimated, rowCount is the engine's estimate or else
+    /// the budget plus one, a lower bound, every exactness of its columns is
+    /// sampled, and sampleSize is the number of rows of the sample, which the
+    /// column statistics and nullPercent describe unscaled.
+    ///
+    /// An observation is a table or column that could not be read, reported
+    /// instead of failing the run: permission-denied for a table the connection
+    /// may not read, which then has no profile, and column-skipped for a column
+    /// whose statement failed or returned a value that cannot be read, which is
+    /// left out of columns but still counted in columnCount.
+    /// schema is the schema of the table, table its bare name, column null for
+    /// an observation about the whole table, and reason the engine's message.
+    /// An observation never changes the exit status.
     /// The same sources in the same order always print the same bytes.
     ///
     /// The limits below apply to each statement profiling runs on its own.
-    /// A failed statement or a limit that is hit ends the run with nothing on
-    /// stdout and one error line on stderr, never with a statistic left out.
+    /// Any other failed statement or a limit that is hit ends the run with
+    /// nothing on stdout and one error line on stderr, never with a statistic
+    /// left out.
     #[command(after_long_help = INTELLIGENCE_EXIT_STATUS_HELP)]
     Profile {
         /// Paths of the sources: one SQLite or DuckDB database, one or more
@@ -202,31 +220,56 @@ enum Command {
         sources: Vec<String>,
         #[command(flatten)]
         limits: Limits,
+        #[command(flatten)]
+        budget: RowBudget,
     },
-    /// Infer the relationships between the tables of one or more sources and
-    /// print them as JSON.
+    /// Report the declared foreign keys and infer the relationships between the
+    /// tables of one or more sources, and print them as JSON.
     ///
     /// Each PATH is a source, as for `noetaxis profile`, so a data file is a
     /// table named by its file stem.
-    /// The tables are profiled first, then the value overlap of every candidate
-    /// column pair is measured in the same session.
+    /// The tables are profiled first, within --row-budget, then the value
+    /// overlap of every declared key and every candidate column pair is
+    /// measured in the same session, on the sample of a table profiled on one.
+    /// The sources are one source: a postgres:// URL together with a local
+    /// file is refused, because cross-source discovery is out of scope until
+    /// Phase 8.
     /// Every source is opened read-only and is never modified, and nothing is
     /// stored.
     ///
     /// The output is one JSON document followed by one newline, with keys in
     /// this order:
-    /// {"relationships":[{"key","from":{"table","column"},"to":{"table","column"},"confidence","cardinality","signals":{"valueOverlap","nameSimilarity","typeMatch","cardinalityShape"}}]}.
+    /// {"relationships":[{"key","from":{"table","column"},"to":{"table","column"},"confidence","cardinality","signals":{"valueOverlap","nameSimilarity","typeMatch","cardinalityShape"},"kind","provenance":{"source","constraint"},"observedAt"}],"observations":[{"schema","table","column","kind","reason"}]}.
     /// key is from_table.from_column->to_table.to_column, from the referencing
     /// column to the referenced key; confidence is a JSON integer from 50 to 100,
     /// cardinality is many-to-one or one-to-one, and each signal is a number from
     /// 0 to 1.
+    /// kind is declared for a foreign key of one column the source declares
+    /// between two profiled tables, with confidence 100, provenance source
+    /// constraint and the constraint name, or null, in constraint; its signals
+    /// are evidence only and it is never filtered or scored.
+    /// kind is inferred for an edge inferred from the profiles and the overlap,
+    /// with provenance source inference and constraint null; an inferred edge
+    /// between the two columns of a declared key is not reported.
+    /// observedAt is the time of the run in Unix milliseconds, the same for
+    /// every relationship of a run.
     /// Relationships are ordered by confidence descending, then by key ascending,
     /// and a tie between two targets is broken by the order of the paths.
-    /// The same sources in the same order always print the same bytes.
+    ///
+    /// An observation is what could not be read or reported, instead of failing
+    /// the run: the observations of `noetaxis profile`, then
+    /// composite-foreign-key for a declared key of more than one column,
+    /// foreign-key-unprofiled for a declared key with an endpoint that has no
+    /// profile, and ambiguous-table-name for a table whose bare name another
+    /// profiled table has.
+    /// An observation never changes the exit status.
+    /// The same sources in the same order always print the same bytes, apart
+    /// from observedAt.
     ///
     /// The limits below apply to each statement on its own.
-    /// A failed statement or a limit that is hit ends the run with nothing on
-    /// stdout and one error line on stderr, never with an overlap taken as 0.
+    /// Any other failed statement or a limit that is hit ends the run with
+    /// nothing on stdout and one error line on stderr, never with an overlap
+    /// taken as 0.
     #[command(after_long_help = INTELLIGENCE_EXIT_STATUS_HELP)]
     Discover {
         /// Paths of the sources: one SQLite or DuckDB database, one or more
@@ -235,13 +278,16 @@ enum Command {
         sources: Vec<String>,
         #[command(flatten)]
         limits: Limits,
+        #[command(flatten)]
+        budget: RowBudget,
     },
     /// Build the semantic model of one or more sources and print it as JSON.
     ///
     /// Each PATH is a source, as for `noetaxis profile`, so a data file is a
     /// table named by its file stem.
-    /// In one session the tables are profiled and their relationships inferred,
-    /// as `noetaxis discover` does; then the verdicts of --verdicts are applied
+    /// In one session the tables are profiled within --row-budget and their
+    /// relationships discovered, as `noetaxis discover` does, the declared
+    /// foreign keys among them; then the verdicts of --verdicts are applied
     /// to the relationships, the model is built, and the glossary of --glossary
     /// is merged into it, in that order.
     /// The curation files are read before any source is opened.
@@ -282,6 +328,8 @@ enum Command {
         sources: Vec<String>,
         #[command(flatten)]
         limits: Limits,
+        #[command(flatten)]
+        budget: RowBudget,
         #[command(flatten)]
         curation: CurationFiles,
     },
@@ -327,6 +375,8 @@ enum Command {
         term: String,
         #[command(flatten)]
         limits: Limits,
+        #[command(flatten)]
+        budget: RowBudget,
         #[command(flatten)]
         curation: CurationFiles,
     },
@@ -376,6 +426,8 @@ enum Command {
         #[command(flatten)]
         limits: Limits,
         #[command(flatten)]
+        budget: RowBudget,
+        #[command(flatten)]
         curation: CurationFiles,
     },
     /// Run an evaluation suite and print its report.
@@ -401,8 +453,9 @@ enum EvalSuite {
     /// .json files in any case, are read together in one embedded DuckDB
     /// session in ascending file-name order, each as a table named by its file
     /// stem.
-    /// They are profiled, their relationships inferred, the model built and the
-    /// glossary merged, as `noetaxis model` does without --verdicts.
+    /// They are profiled within --row-budget, their relationships inferred, the
+    /// model built and the glossary merged, as `noetaxis model` does without
+    /// --verdicts.
     /// Every file is opened read-only and is never modified, and nothing is
     /// stored or read from a cache.
     ///
@@ -435,6 +488,8 @@ enum EvalSuite {
         glossary: Option<PathBuf>,
         #[command(flatten)]
         limits: Limits,
+        #[command(flatten)]
+        budget: RowBudget,
     },
 }
 
@@ -688,35 +743,57 @@ fn run(command: Command) -> Result<(), Failure> {
                 ),
             }
         }
-        Command::Profile { sources, limits } => {
-            let profiles = analyze(&sources, &limits, |connection, tables, options| {
-                profile_tables(connection, tables, options, &ProfileOptions::default())
-                    .map(|report| report.profiles)
+        Command::Profile {
+            sources,
+            limits,
+            budget,
+        } => {
+            let profile_options = budget.profile_options();
+            let report = analyze(&sources, &limits, |connection, tables, options| {
+                profile_tables(connection, tables, options, &profile_options)
             })?;
-            intelligence::write_profile(&mut io::stdout().lock(), &profiles)?;
+            intelligence::write_profile(&mut io::stdout().lock(), &report)?;
             Ok(())
         }
-        Command::Discover { sources, limits } => {
+        Command::Discover {
+            sources,
+            limits,
+            budget,
+        } => {
+            let profile_options = budget.profile_options();
+            // One observation time for every relationship of the run.
             let observed_at = SystemTime::now();
-            let relationships = analyze(&sources, &limits, |connection, tables, options| {
+            let discovery = analyze(&sources, &limits, |connection, tables, options| {
                 let report = profile_tables(
                     connection,
                     tables.iter().copied(),
                     options,
-                    &ProfileOptions::default(),
+                    &profile_options,
                 )?;
-                discover_relationships(connection, tables, &report.profiles, options, observed_at)
-                    .map(|discovery| discovery.relationships)
+                let discovery = discover_relationships(
+                    connection,
+                    tables,
+                    &report.profiles,
+                    options,
+                    observed_at,
+                )?;
+                let mut observations = report.observations;
+                observations.extend(discovery.observations);
+                Ok::<_, noetaxis_core::Error>(Discovery {
+                    relationships: discovery.relationships,
+                    observations,
+                })
             })?;
-            intelligence::write_relationships(&mut io::stdout().lock(), &relationships)?;
+            intelligence::write_discovery(&mut io::stdout().lock(), &discovery)?;
             Ok(())
         }
         Command::Model {
             sources,
             limits,
+            budget,
             curation,
         } => {
-            let prepared = prepare_sources(&sources, &limits, &curation)?;
+            let prepared = prepare_sources(&sources, &limits, &budget, &curation)?;
             semantic::write_model(&mut io::stdout().lock(), &prepared.model)?;
             Ok(())
         }
@@ -724,9 +801,10 @@ fn run(command: Command) -> Result<(), Failure> {
             sources,
             term,
             limits,
+            budget,
             curation,
         } => {
-            let prepared = prepare_sources(&sources, &limits, &curation)?;
+            let prepared = prepare_sources(&sources, &limits, &budget, &curation)?;
             let catalog = build_term_catalog(&prepared.model);
             let matches = resolve_terms(&catalog, &term, &ResolveOptions::default());
             semantic::write_matches(&mut io::stdout().lock(), &matches)?;
@@ -737,9 +815,10 @@ fn run(command: Command) -> Result<(), Failure> {
             metric,
             dimensions,
             limits,
+            budget,
             curation,
         } => {
-            let prepared = prepare_sources(&sources, &limits, &curation)?;
+            let prepared = prepare_sources(&sources, &limits, &budget, &curation)?;
             let request = MetricRequest {
                 metric,
                 dimensions,
@@ -762,14 +841,22 @@ fn run(command: Command) -> Result<(), Failure> {
                     cases_file,
                     glossary,
                     limits,
+                    budget,
                 },
-        } => eval::run_engine(&dataset, &cases_file, glossary.as_deref(), &limits),
+        } => eval::run_engine(
+            &dataset,
+            &cases_file,
+            glossary.as_deref(),
+            &limits,
+            &budget.profile_options(),
+        ),
     }
 }
 
-/// Reads the curation `files`, then profiles `sources`, discovers their
-/// relationships, applies the verdicts, builds the semantic model and merges the
-/// glossary in one connection, as [`prepare`] does.
+/// Reads the curation `files`, then profiles `sources` within the row budget of
+/// `budget`, discovers their relationships, applies the verdicts, builds the
+/// semantic model and merges the glossary in one connection, as [`prepare`]
+/// does.
 ///
 /// The files are read and parsed before any source is opened, so a file that
 /// cannot be read or parsed fails the run before any statement.
@@ -777,12 +864,16 @@ fn run(command: Command) -> Result<(), Failure> {
 /// once it is open and its tables discovered, before any table is profiled,
 /// and one that names no table of the source fails the run with an error
 /// naming the file.
+/// Every relationship and override is observed at one time, taken once from
+/// the system clock.
 fn prepare_sources(
     sources: &[String],
     limits: &Limits,
+    budget: &RowBudget,
     files: &CurationFiles,
 ) -> Result<Prepared, Failure> {
     let loaded = files.load()?;
+    let profile_options = budget.profile_options();
     let observed_at = SystemTime::now();
     analyze(sources, limits, |connection, tables, options| {
         let curation = loaded.resolve(&tables, observed_at)?;
@@ -790,7 +881,7 @@ fn prepare_sources(
             connection,
             tables,
             options,
-            &ProfileOptions::default(),
+            &profile_options,
             &curation,
             observed_at,
         )?)
@@ -942,6 +1033,7 @@ fn print_query<C: Connector>(
 mod tests {
     use super::*;
     use clap::CommandFactory;
+    use noetaxis_core::intelligence::ProfileOptions;
 
     #[test]
     fn command_definition_is_valid() {
@@ -964,12 +1056,20 @@ mod tests {
         assert!(help.contains("discover"), "{help}");
     }
 
-    /// The sources and limits of a parsed `profile` or `discover` command.
-    fn intelligence_args(args: &[&str]) -> (Vec<String>, Limits) {
+    /// The sources, limits and row budget of a parsed `profile` or `discover`
+    /// command.
+    fn intelligence_args(args: &[&str]) -> (Vec<String>, Limits, RowBudget) {
         match parse(args) {
-            Command::Profile { sources, limits } | Command::Discover { sources, limits } => {
-                (sources, limits)
+            Command::Profile {
+                sources,
+                limits,
+                budget,
             }
+            | Command::Discover {
+                sources,
+                limits,
+                budget,
+            } => (sources, limits, budget),
             other => panic!("parsed as another command: {other:?}"),
         }
     }
@@ -977,12 +1077,13 @@ mod tests {
     #[test]
     fn profile_and_discover_take_one_or_more_paths_and_the_limit_flags() {
         for command in ["profile", "discover"] {
-            let (sources, limits) = intelligence_args(&["noetaxis", command, "a.csv"]);
+            let (sources, limits, budget) = intelligence_args(&["noetaxis", command, "a.csv"]);
             assert_eq!(sources, ["a.csv"]);
             assert_eq!(limits.query_options(), QueryOptions::default());
             assert_eq!(limits.duckdb_limits(), None);
+            assert_eq!(budget.profile_options(), ProfileOptions::default());
 
-            let (sources, limits) = intelligence_args(&[
+            let (sources, limits, budget) = intelligence_args(&[
                 "noetaxis",
                 command,
                 "--max-batch-rows",
@@ -995,11 +1096,14 @@ mod tests {
                 "512MiB",
                 "--duckdb-threads",
                 "2",
+                "--row-budget",
+                "500",
                 "a.csv",
                 "data/b.csv",
                 "c.parquet",
             ]);
             assert_eq!(sources, ["a.csv", "data/b.csv", "c.parquet"]);
+            assert_eq!(budget.profile_options(), ProfileOptions { row_budget: 500 });
             let options = limits.query_options();
             assert_eq!(options.max_batch_rows.get(), 2);
             assert_eq!(options.max_rows.map(std::num::NonZeroUsize::get), Some(3));
@@ -1019,6 +1123,12 @@ mod tests {
             let error =
                 Cli::try_parse_from(["noetaxis", command, "--max-rows", "0", "a.csv"]).unwrap_err();
             assert_eq!(error.exit_code(), 2, "{command}");
+            for budget in ["0", "many", "1.5"] {
+                let error =
+                    Cli::try_parse_from(["noetaxis", command, "--row-budget", budget, "a.csv"])
+                        .unwrap_err();
+                assert_eq!(error.exit_code(), 2, "{command} --row-budget {budget}");
+            }
         }
         assert!(matches!(
             parse(&["noetaxis", "profile", "a.csv"]),
@@ -1048,6 +1158,11 @@ mod tests {
             "--statement-timeout-ms <MS>",
             "--duckdb-memory-limit <SIZE>",
             "--duckdb-threads <N>",
+            "--row-budget <ROWS>",
+            "[default: 1000000]",
+            "sampleSize is the",
+            "observations",
+            "never changes the exit status",
             "Exit status:",
             "0  Every statement ran",
             "1  An error",
@@ -1070,8 +1185,16 @@ mod tests {
             "\"distinctCount\"",
             "\"min\",\"max\",\"avg\"",
             "\"topValues\":[{\"value\",\"count\"}]",
+            "\"exactness\":{\"nullCount\",\"distinctCount\",\"min\",\"max\",\"avg\",\"topValues\"}",
+            "\"rowCountExactness\",\"sampleSize\"}]",
+            "\"observations\":[{\"schema\",\"table\",\"column\",\"kind\",\"reason\"}]}",
             "numeric, date, boolean, text and other",
             "argument order",
+            "exact",
+            "sampled",
+            "estimated",
+            "permission-denied",
+            "column-skipped",
         ]) {
             assert!(
                 profile.contains(text),
@@ -1092,6 +1215,16 @@ mod tests {
             "from_table.from_column->to_table.to_column",
             "many-to-one or one-to-one",
             "confidence descending, then by key ascending",
+            "\"kind\",\"provenance\":{\"source\",\"constraint\"},\"observedAt\"}]",
+            "\"observations\":[{\"schema\",\"table\",\"column\",\"kind\",\"reason\"}]}",
+            "declared",
+            "inferred",
+            "Unix milliseconds",
+            "apart from observedAt",
+            "cross-source discovery is out of scope until Phase 8",
+            "composite-foreign-key",
+            "foreign-key-unprofiled",
+            "ambiguous-table-name",
         ]) {
             assert!(
                 discover.contains(text),
@@ -1108,27 +1241,30 @@ mod tests {
         }
     }
 
-    /// The sources, limits and curation files of a parsed `model`, `resolve` or
-    /// `metric` command.
-    fn semantic_args(args: &[&str]) -> (Vec<String>, Limits, CurationFiles) {
+    /// The sources, limits, row budget and curation files of a parsed `model`,
+    /// `resolve` or `metric` command.
+    fn semantic_args(args: &[&str]) -> (Vec<String>, Limits, RowBudget, CurationFiles) {
         match parse(args) {
             Command::Model {
                 sources,
                 limits,
+                budget,
                 curation,
             }
             | Command::Resolve {
                 sources,
                 limits,
+                budget,
                 curation,
                 ..
             }
             | Command::Metric {
                 sources,
                 limits,
+                budget,
                 curation,
                 ..
-            } => (sources, limits, curation),
+            } => (sources, limits, budget, curation),
             other => panic!("parsed as another command: {other:?}"),
         }
     }
@@ -1144,10 +1280,11 @@ mod tests {
             let mut args = vec!["noetaxis", command];
             args.extend_from_slice(flags);
             args.push("a.csv");
-            let (sources, limits, curation) = semantic_args(&args);
+            let (sources, limits, budget, curation) = semantic_args(&args);
             assert_eq!(sources, ["a.csv"]);
             assert_eq!(limits.query_options(), QueryOptions::default());
             assert_eq!(limits.duckdb_limits(), None);
+            assert_eq!(budget.profile_options(), ProfileOptions::default());
             assert_eq!(curation, CurationFiles::default());
 
             let mut args = vec![
@@ -1163,6 +1300,8 @@ mod tests {
                 "512MiB",
                 "--duckdb-threads",
                 "2",
+                "--row-budget",
+                "500",
                 "--verdicts",
                 "curation/verdicts.json",
                 "--glossary",
@@ -1170,8 +1309,9 @@ mod tests {
             ];
             args.extend_from_slice(flags);
             args.extend(["a.csv", "data/b.csv", "c.parquet"]);
-            let (sources, limits, curation) = semantic_args(&args);
+            let (sources, limits, budget, curation) = semantic_args(&args);
             assert_eq!(sources, ["a.csv", "data/b.csv", "c.parquet"]);
+            assert_eq!(budget.profile_options(), ProfileOptions { row_budget: 500 });
             let options = limits.query_options();
             assert_eq!(options.max_batch_rows.get(), 2);
             assert_eq!(options.max_rows.map(std::num::NonZeroUsize::get), Some(3));
@@ -1199,6 +1339,7 @@ mod tests {
             usage_errors.push(no_path);
             for extra in [
                 &["--max-rows", "0", "a.csv"][..],
+                &["--row-budget", "0", "a.csv"],
                 &["--no-such-flag", "a.csv"],
                 &["a.csv", "--glossary"],
             ] {
@@ -1295,6 +1436,8 @@ mod tests {
             "--statement-timeout-ms <MS>",
             "--duckdb-memory-limit <SIZE>",
             "--duckdb-threads <N>",
+            "--row-budget <ROWS>",
+            "[default: 1000000]",
             "Exit status:",
             "2  A usage error",
             "3  A statement returned more rows than --max-rows allows",
@@ -1361,9 +1504,9 @@ mod tests {
         }
     }
 
-    /// The dataset, case file, glossary and limits of a parsed `eval engine`
-    /// command.
-    fn eval_engine_args(args: &[&str]) -> (PathBuf, PathBuf, Option<PathBuf>, Limits) {
+    /// The dataset, case file, glossary, limits and row budget of a parsed
+    /// `eval engine` command.
+    fn eval_engine_args(args: &[&str]) -> (PathBuf, PathBuf, Option<PathBuf>, Limits, RowBudget) {
         match parse(args) {
             Command::Eval {
                 suite:
@@ -1372,26 +1515,28 @@ mod tests {
                         cases_file,
                         glossary,
                         limits,
+                        budget,
                     },
-            } => (dataset, cases_file, glossary, limits),
+            } => (dataset, cases_file, glossary, limits, budget),
             other => panic!("parsed as another command: {other:?}"),
         }
     }
 
     #[test]
     fn eval_engine_defaults_to_the_committed_dataset_and_cases_without_a_glossary() {
-        let (dataset, cases_file, glossary, limits) =
+        let (dataset, cases_file, glossary, limits, budget) =
             eval_engine_args(&["noetaxis", "eval", "engine"]);
         assert_eq!(dataset, PathBuf::from("evals/dataset"));
         assert_eq!(cases_file, PathBuf::from("evals/cases/engine.json"));
         assert_eq!(glossary, None);
         assert_eq!(limits.query_options(), QueryOptions::default());
         assert_eq!(limits.duckdb_limits(), None);
+        assert_eq!(budget.profile_options(), ProfileOptions::default());
     }
 
     #[test]
     fn eval_engine_takes_a_dataset_a_case_file_a_glossary_and_the_limit_flags() {
-        let (dataset, cases_file, glossary, limits) = eval_engine_args(&[
+        let (dataset, cases_file, glossary, limits, budget) = eval_engine_args(&[
             "noetaxis",
             "eval",
             "engine",
@@ -1407,7 +1552,10 @@ mod tests {
             "200",
             "--duckdb-threads",
             "2",
+            "--row-budget",
+            "500",
         ]);
+        assert_eq!(budget.profile_options(), ProfileOptions { row_budget: 500 });
         assert_eq!(dataset, PathBuf::from("data/hard"));
         assert_eq!(cases_file, PathBuf::from("cases/hard.json"));
         assert_eq!(glossary, Some(PathBuf::from("curation/glossary.json")));
@@ -1427,6 +1575,7 @@ mod tests {
             &["noetaxis", "eval", "engine", "a.csv"],
             &["noetaxis", "eval", "engine", "--no-such-flag"],
             &["noetaxis", "eval", "engine", "--max-rows", "0"],
+            &["noetaxis", "eval", "engine", "--row-budget", "0"],
             &["noetaxis", "eval", "engine", "--dataset"],
             &["noetaxis", "eval", "engine", "--cases-file"],
             &["noetaxis", "eval", "engine", "--glossary"],
@@ -1457,6 +1606,7 @@ mod tests {
             "--glossary <FILE>",
             "--max-rows <N>",
             "--statement-timeout-ms <MS>",
+            "--row-budget <ROWS>",
             "relationship",
             "entity",
             "metric",

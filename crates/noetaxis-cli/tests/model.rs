@@ -2,7 +2,7 @@
 //! with relative paths, against the committed evaluation datasets: the derived
 //! entities, measures and associations, byte-identical output across runs, the
 //! glossary merged after the model is built, a rejected relationship removed
-//! before it, malformed curation files, and the limit statuses.
+//! before it, malformed curation files, the limit statuses and the row budget.
 //!
 //! The datasets are only ever read; every file these tests write, and every path
 //! that does not exist, lives under `CARGO_TARGET_TMPDIR`.
@@ -439,6 +439,43 @@ fn the_statement_timeout_ends_model_resolve_and_metric_with_status_4() {
             stderr, "error: statement timeout of 1 ms exceeded\n",
             "{command}"
         );
+    }
+}
+
+#[test]
+fn model_resolve_and_metric_take_the_row_budget() {
+    let files = dataset("evals/dataset");
+    for (command, flags) in [
+        ("model", &[][..]),
+        ("resolve", &["--term", "customers"]),
+        ("metric", &["--metric", "customers_count"]),
+    ] {
+        let mut args = vec![command];
+        args.extend_from_slice(flags);
+        args.extend(files.iter().map(String::as_str));
+        let default = success(&args);
+
+        // The default budget, given explicitly, changes nothing.
+        let mut explicit = vec![command, "--row-budget", "1000000"];
+        explicit.extend_from_slice(&args[1..]);
+        assert_eq!(success(&explicit), default, "{command}");
+
+        // An invalid budget is a usage error, before any source is opened.
+        for value in ["0", "many"] {
+            let mut invalid = vec![command, "--row-budget", value];
+            invalid.extend_from_slice(&args[1..]);
+            let output = noetaxis(&invalid);
+            let stderr = text(&output.stderr);
+            assert_eq!(output.status.code(), Some(2), "{command} {value}: {stderr}");
+            assert!(output.stdout.is_empty(), "{command} {value}");
+            assert!(
+                stderr.contains("--row-budget"),
+                "{command} {value}: {stderr}"
+            );
+        }
+
+        let help = success(&[command, "--help"]);
+        assert!(help.contains("--row-budget <ROWS>"), "{command}: {help}");
     }
 }
 

@@ -5,10 +5,14 @@
 //!
 //! The datasets are only ever read; every path that does not exist lives under
 //! `CARGO_TARGET_TMPDIR`.
+//!
+//! `observedAt`, the time of the run, is the one value that differs between two
+//! runs, so outputs are compared after removing it.
 
 use std::fs;
 use std::path::Path;
 use std::process::{Command, Output};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 
@@ -24,19 +28,40 @@ const FIXTURES: [&str; 3] = [
 
 /// The two relationships of the fixtures, the oracle's expectation in the test
 /// "inspect fixtures yields exactly the two true relationships", in the
-/// documented order: confidence descending, then key ascending.
+/// documented order: confidence descending, then key ascending, without their
+/// `observedAt`.
+/// CSV files declare no foreign key, so both are inferred.
 const FIXTURE_RELATIONSHIPS: &str = concat!(
     r#"{"relationships":["#,
     r#"{"key":"events.user_id->users.id","#,
     r#""from":{"table":"events","column":"user_id"},"to":{"table":"users","column":"id"},"#,
     r#""confidence":100,"cardinality":"many-to-one","#,
-    r#""signals":{"valueOverlap":1.0,"nameSimilarity":1.0,"typeMatch":1.0,"cardinalityShape":1.0}},"#,
+    r#""signals":{"valueOverlap":1.0,"nameSimilarity":1.0,"typeMatch":1.0,"cardinalityShape":1.0},"#,
+    r#""kind":"inferred","provenance":{"source":"inference","constraint":null}},"#,
     r#"{"key":"payments.user_id->users.id","#,
     r#""from":{"table":"payments","column":"user_id"},"to":{"table":"users","column":"id"},"#,
     r#""confidence":100,"cardinality":"many-to-one","#,
-    r#""signals":{"valueOverlap":1.0,"nameSimilarity":1.0,"typeMatch":1.0,"cardinalityShape":1.0}}"#,
-    "]}\n"
+    r#""signals":{"valueOverlap":1.0,"nameSimilarity":1.0,"typeMatch":1.0,"cardinalityShape":1.0},"#,
+    r#""kind":"inferred","provenance":{"source":"inference","constraint":null}}"#,
+    r#"],"observations":[]}"#,
+    "\n"
 );
+
+/// Every field of a relationship, in the documented order.
+const RELATIONSHIP_FIELDS: [&str; 9] = [
+    "key",
+    "from",
+    "to",
+    "confidence",
+    "cardinality",
+    "signals",
+    "kind",
+    "provenance",
+    "observedAt",
+];
+
+/// The `observedAt` field as it follows the provenance of a relationship.
+const OBSERVED_AT: &str = ",\"observedAt\":";
 
 /// The four signals, in the documented order.
 const SIGNALS: [&str; 4] = [
@@ -65,6 +90,56 @@ fn success(args: &[&str]) -> String {
     assert_eq!(output.status.code(), Some(0), "{args:?}: {stderr}");
     assert!(stderr.is_empty(), "{args:?}: {stderr}");
     text(&output.stdout)
+}
+
+/// The milliseconds since the Unix epoch now.
+fn now_millis() -> u64 {
+    u64::try_from(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis(),
+    )
+    .unwrap()
+}
+
+/// The stdout of a `discover` run that must succeed, with the `observedAt` of
+/// every relationship removed, after asserting that every relationship has
+/// one, that they are all the same, and that it was taken during the run.
+fn discover(args: &[&str]) -> String {
+    let before = now_millis();
+    let output = success(args);
+    let after = now_millis();
+
+    let mut stamps = Vec::new();
+    let mut stripped = String::with_capacity(output.len());
+    let mut rest = output.as_str();
+    while let Some(start) = rest.find(OBSERVED_AT) {
+        stripped.push_str(&rest[..start]);
+        let value = &rest[start + OBSERVED_AT.len()..];
+        let digits = value
+            .find(|character: char| !character.is_ascii_digit())
+            .unwrap_or(value.len());
+        stamps.push(value[..digits].parse::<u64>().unwrap());
+        rest = &value[digits..];
+    }
+    stripped.push_str(rest);
+
+    let document: Value = serde_json::from_str(&output).unwrap();
+    let relationships = document["relationships"].as_array().unwrap();
+    assert_eq!(stamps.len(), relationships.len(), "{output}");
+    for (relationship, stamp) in relationships.iter().zip(&stamps) {
+        assert_eq!(
+            relationship["observedAt"].as_u64(),
+            Some(*stamp),
+            "{output}"
+        );
+    }
+    if let Some(first) = stamps.first() {
+        assert!(stamps.iter().all(|stamp| stamp == first), "{output}");
+        assert!((before..=after).contains(first), "{before} {first} {after}");
+    }
+    stripped
 }
 
 /// The relationships of `output`, which must be one JSON document and one
@@ -104,11 +179,36 @@ fn hard_dataset() -> Vec<String> {
     files
 }
 
-/// Asserts that every relationship is well formed: its key names its endpoints,
-/// its confidence is an integer from 50 to 100, its cardinality is one of the
-/// two, and it has exactly the four signals, each a number from 0 to 1.
+/// Asserts that the object `value` has exactly the keys `expected`; their
+/// order is asserted on the printed bytes, since a parsed object sorts them.
+fn assert_keys(value: &Value, expected: &[&str]) {
+    let mut keys: Vec<&str> = value
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    let mut expected = expected.to_vec();
+    expected.sort_unstable();
+    assert_eq!(keys, expected, "{value}");
+}
+
+/// Asserts that every relationship is well formed: it has every field in the
+/// documented order, its key names its endpoints, its confidence is an integer
+/// from 50 to 100, its cardinality is one of the two, it has exactly the four
+/// signals, each a number from 0 to 1, and, since data files declare no
+/// foreign key, it is inferred, from inference, without a constraint.
 fn assert_well_formed(relationships: &[Value]) {
     for relationship in relationships {
+        assert_keys(relationship, &RELATIONSHIP_FIELDS);
+        assert_eq!(relationship["kind"], "inferred", "{relationship}");
+        assert_eq!(
+            relationship["provenance"],
+            serde_json::json!({"source": "inference", "constraint": null}),
+            "{relationship}"
+        );
+        assert!(relationship["observedAt"].is_u64(), "{relationship}");
         let endpoint = |side: &str| {
             format!(
                 "{}.{}",
@@ -143,15 +243,16 @@ fn discover_finds_exactly_the_two_fixture_relationships() {
     let output = success(&args);
     let relationships = relationships(&output);
     assert_well_formed(&relationships);
+    let output = discover(&args);
     assert_eq!(output, FIXTURE_RELATIONSHIPS);
-    assert_eq!(success(&args), output, "a second run printed other bytes");
+    assert_eq!(discover(&args), output, "a second run printed other bytes");
 
     // The order of the paths does not change the result.
     let reversed: Vec<&str> = ["discover"]
         .into_iter()
         .chain(FIXTURES.iter().rev().copied())
         .collect();
-    assert_eq!(success(&reversed), output);
+    assert_eq!(discover(&reversed), output);
 }
 
 #[test]
@@ -173,6 +274,8 @@ fn discover_meets_every_relationship_case_of_the_hard_evaluation() {
     let output = success(&args);
     let relationships = relationships(&output);
     assert_well_formed(&relationships);
+    let document: Value = serde_json::from_str(&output).unwrap();
+    assert_eq!(document["observations"], Value::Array(Vec::new()));
 
     let mut expected = 0;
     let mut absent = 0;
@@ -199,7 +302,44 @@ fn discover_meets_every_relationship_case_of_the_hard_evaluation() {
     }
     assert!(expected > 0, "no expected edge among the cases");
     assert!(absent > 0, "no absent edge among the cases");
-    assert_eq!(success(&args), output, "a second run printed other bytes");
+    assert_eq!(
+        discover(&args),
+        discover(&args),
+        "a second run printed other bytes"
+    );
+}
+
+#[test]
+fn a_lowered_row_budget_still_discovers_on_the_samples() {
+    // The fixtures have 5, 8 and 10 rows, so with a budget of 6 payments and
+    // events are read through their samples; discovery still succeeds, every
+    // relationship stays well formed, and the samples are repeatable.
+    let mut args = vec!["discover", "--row-budget", "6"];
+    args.extend(FIXTURES);
+    let output = discover(&args);
+    let document: Value = serde_json::from_str(&output).unwrap();
+    assert_eq!(document["observations"], Value::Array(Vec::new()));
+    assert_well_formed(&relationships(&success(&args)));
+    assert_eq!(discover(&args), output, "a second run printed other bytes");
+}
+
+#[test]
+fn discover_over_a_postgres_url_and_a_local_file_is_refused_as_cross_source() {
+    // The URL names a host that is never connected to: the request is refused
+    // before any source is opened.
+    let output = noetaxis(&[
+        "discover",
+        "postgres://reader@db.invalid:5432/shop",
+        FIXTURES[0],
+    ]);
+    let stderr = text(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(output.stdout.is_empty(), "{}", text(&output.stdout));
+    assert!(stderr.starts_with("error: "), "{stderr}");
+    assert_eq!(stderr.lines().count(), 1, "{stderr}");
+    assert!(stderr.contains("cross-source"), "{stderr}");
+    assert!(stderr.contains("Phase 8"), "{stderr}");
+    assert!(!stderr.contains("panicked at"), "{stderr}");
 }
 
 #[test]
@@ -224,8 +364,21 @@ fn discover_without_a_path_is_a_usage_error() {
 }
 
 #[test]
-fn discover_help_lists_the_statement_timeout() {
+fn discover_help_lists_the_statement_timeout_and_the_row_budget() {
     let help = success(&["discover", "--help"]);
     assert!(help.contains("--statement-timeout-ms <MS>"), "{help}");
     assert!(help.contains("4  A statement ran past"), "{help}");
+    assert!(help.contains("--row-budget <ROWS>"), "{help}");
+    assert!(help.contains("[default: 1000000]"), "{help}");
+}
+
+#[test]
+fn an_invalid_row_budget_is_a_usage_error() {
+    for value in ["0", "many", "1.5"] {
+        let output = noetaxis(&["discover", "--row-budget", value, FIXTURES[0]]);
+        let stderr = text(&output.stderr);
+        assert_eq!(output.status.code(), Some(2), "{value}: {stderr}");
+        assert!(output.stdout.is_empty(), "{value}");
+        assert!(stderr.contains("--row-budget"), "{value}: {stderr}");
+    }
 }

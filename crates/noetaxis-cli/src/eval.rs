@@ -42,8 +42,9 @@ use crate::{Failure, analyze, read_input};
 const DATA_EXTENSIONS: [&str; 3] = ["csv", "parquet", "json"];
 
 /// Runs the engine evaluation of the data files of `dataset` against the cases
-/// of `cases_file`, with the glossary of `glossary` merged into the model, and
-/// writes the report to stdout.
+/// of `cases_file`, with the glossary of `glossary` merged into the model and
+/// every table profiled with `profile_options`, and writes the report to
+/// stdout.
 ///
 /// Returns [`Failure::Unpassed`] once the whole report is written when a case
 /// failed or could not be graded, and any other failure before the report is
@@ -54,6 +55,7 @@ pub fn run_engine(
     cases_file: &Path,
     glossary: Option<&Path>,
     limits: &Limits,
+    profile_options: &ProfileOptions,
 ) -> Result<(), Failure> {
     let cases = read_cases(cases_file)?;
     let loaded = CurationFiles {
@@ -62,6 +64,7 @@ pub fn run_engine(
     }
     .load()?;
     let sources = data_files(dataset)?;
+    // One observation time for every relationship of the run.
     let observed_at = SystemTime::now();
     let prepared = analyze(&sources, limits, |connection, tables, options| {
         let curation = loaded.resolve(&tables, observed_at)?;
@@ -69,7 +72,7 @@ pub fn run_engine(
             connection,
             tables,
             options,
-            &ProfileOptions::default(),
+            profile_options,
             &curation,
             observed_at,
         )?)

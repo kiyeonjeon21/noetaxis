@@ -18,6 +18,10 @@
  * names, those profiles and those relationships for the semantic model.
  * The Rust side is the built binary `target/debug/noetaxis`, spawned without a
  * shell: `schema`, `query`, `profile`, `discover` and `model`.
+ * The keys `profile` and `discover` print beyond the oracle's shape (exactness,
+ * sample size, observations, relationship kind, provenance and observation
+ * time) are checked to hold the values every dataset here must give, all exact,
+ * no sample, no observation and every relationship inferred, then removed.
  * `profile`, `discover` and `model` get a dataset's files in the order of the
  * oracle's loaded tables, so both sides iterate candidates, and break ties, alike.
  *
@@ -125,6 +129,48 @@ const INTENDED_DIFFERENCES = [
     where: "semantic model (noetaxis model)",
     what: "The oracle's buildSemanticModel stamps the model with generatedAt, the caller's clock in milliseconds; Rust prints no timestamp. The oracle's generatedAt is checked to be a number, then dropped.",
     why: "A timestamp differs on every run, so the Rust output leaves it out to stay byte-identical across runs (docs/decisions/0010-intelligence-engine-boundary.md).",
+  },
+  {
+    id: "profile-table-exactness",
+    where: "table profiles (noetaxis profile)",
+    what: "Rust prints rowCountExactness and sampleSize for each table; the oracle has neither. rowCountExactness is checked to be exact and sampleSize null, since every dataset here is under the default row budget, then both are dropped.",
+    why: "Rust profiles a table over its row budget on a sample and marks how the row count was obtained; the oracle always reads the whole table (docs/decisions/0012-profiling-dialect-layer-and-resource-budget.md).",
+  },
+  {
+    id: "profile-column-exactness",
+    where: "column profiles (noetaxis profile)",
+    what: "Rust prints an exactness object for each column, one marker per statistic; the oracle has none. Every marker is checked to be exact, then the object is dropped.",
+    why: "A column of a sampled table has sampled statistics, and the output says so per statistic; the oracle never samples (docs/decisions/0012-profiling-dialect-layer-and-resource-budget.md).",
+  },
+  {
+    id: "profile-observations",
+    where: "profile document (noetaxis profile)",
+    what: "Rust prints a top-level observations list beside the tables; the oracle returns profiles only. The list is checked to be empty, then dropped.",
+    why: "Rust reports a table or column it cannot read, such as one its role may not select, instead of failing the run; the oracle fails on any error, and no data file here has one (docs/decisions/0012-profiling-dialect-layer-and-resource-budget.md).",
+  },
+  {
+    id: "relationship-kind",
+    where: "relationships (noetaxis discover)",
+    what: "Rust prints kind, declared or inferred, for each relationship; the oracle infers only and has no kind. kind is checked to be inferred, since data files declare no foreign key, then dropped.",
+    why: "Rust reports the foreign keys a database declares apart from the inferred edges (docs/decisions/0012-profiling-dialect-layer-and-resource-budget.md).",
+  },
+  {
+    id: "relationship-provenance",
+    where: "relationships (noetaxis discover)",
+    what: "Rust prints provenance, its source and constraint name, for each relationship; the oracle has none. It is checked to be source inference with constraint null, then dropped.",
+    why: "Rust records where a relationship comes from: a constraint, inference or a verdicts override (docs/decisions/0012-profiling-dialect-layer-and-resource-budget.md).",
+  },
+  {
+    id: "relationship-observed-at",
+    where: "relationships (noetaxis discover)",
+    what: "Rust prints observedAt, the time of the run in Unix milliseconds, for each relationship; the oracle's relationships carry no time. It is checked to be one integer for every relationship of the run, then dropped.",
+    why: "A relationship records when it was observed; a timestamp differs on every run, so it cannot be compared (docs/decisions/0012-profiling-dialect-layer-and-resource-budget.md).",
+  },
+  {
+    id: "discover-observations",
+    where: "discover document (noetaxis discover)",
+    what: "Rust prints a top-level observations list beside the relationships; the oracle returns relationships only. The list is checked to be empty, then dropped.",
+    why: "Rust reports what profiling could not read and the declared keys it could not report instead of failing the run; no data file here has one (docs/decisions/0012-profiling-dialect-layer-and-resource-budget.md).",
   },
 ] as const satisfies readonly IntendedDifference[];
 
@@ -474,17 +520,132 @@ function datasetFiles(dataset: string): string[] {
   });
 }
 
+/** The JSON document `noetaxis <command>` prints for the files of `dataset`. */
+function rustDocument(
+  command: "profile" | "discover" | "model",
+  dataset: string
+): Record<string, unknown> {
+  const output = noetaxis([command, ...datasetFiles(dataset)]);
+  assert.ok(output.endsWith("}\n"), "the JSON output ends with one newline");
+  const document: unknown = JSON.parse(output);
+  assert.ok(document !== null && typeof document === "object" && !Array.isArray(document));
+  return document as Record<string, unknown>;
+}
+
 /** The `field` of the JSON document `noetaxis <command>` prints for the files of `dataset`. */
 function rustDocumentField(
   command: "profile" | "discover" | "model",
   field: string,
   dataset: string
 ): unknown {
-  const output = noetaxis([command, ...datasetFiles(dataset)]);
-  assert.ok(output.endsWith("}\n"), "the JSON output ends with one newline");
-  const document: unknown = JSON.parse(output);
-  assert.ok(document !== null && typeof document === "object" && field in document);
-  return (document as Record<string, unknown>)[field];
+  const document = rustDocument(command, dataset);
+  assert.ok(field in document, `the ${command} document has ${field}`);
+  return document[field];
+}
+
+/** `value` as a plain JSON object, for `what`. */
+function jsonObject(value: unknown, what: string): Record<string, unknown> {
+  assert.ok(value !== null && typeof value === "object" && !Array.isArray(value), `${what} is an object`);
+  return value as Record<string, unknown>;
+}
+
+/**
+ * The `field` list of `document`, after checking that its top-level observations
+ * list is empty and dropping it; record a hit for `id` only when it was there.
+ */
+function withoutObservations(
+  document: Record<string, unknown>,
+  field: string,
+  id: "profile-observations" | "discover-observations"
+): unknown[] {
+  const { observations, ...rest } = document;
+  if ("observations" in document) {
+    assert.deepStrictEqual(observations, [], `observations of the ${field} document`);
+    hit(id);
+  }
+  const list = rest[field];
+  assert.ok(Array.isArray(list), `${field} is a list`);
+  return list;
+}
+
+/** Every statistic of a column read whole, as Rust marks it. */
+const ALL_EXACT = {
+  nullCount: "exact",
+  distinctCount: "exact",
+  min: "exact",
+  max: "exact",
+  avg: "exact",
+  topValues: "exact",
+};
+
+/**
+ * The Rust table profiles of `dataset` in the oracle's shape: the exactness
+ * markers and sample size are checked to say the table was read whole, and the
+ * observations to be empty, then dropped.
+ */
+function rustProfiles(dataset: string): unknown[] {
+  const tables = withoutObservations(rustDocument("profile", dataset), "tables", "profile-observations");
+  return tables.map((value, index) => {
+    const table = jsonObject(value, `table ${index} of ${dataset}`);
+    const { rowCountExactness, sampleSize, columns, ...compared } = table;
+    if ("rowCountExactness" in table || "sampleSize" in table) {
+      assert.equal(rowCountExactness, "exact", `rowCountExactness of ${String(table.tableName)}`);
+      assert.equal(sampleSize, null, `sampleSize of ${String(table.tableName)}`);
+      hit("profile-table-exactness");
+    }
+    assert.ok(Array.isArray(columns), `columns of ${String(table.tableName)} are a list`);
+    return {
+      ...compared,
+      columns: columns.map((columnValue: unknown, position) => {
+        const column = jsonObject(columnValue, `column ${position} of ${String(table.tableName)}`);
+        const { exactness, ...comparedColumn } = column;
+        if ("exactness" in column) {
+          assert.deepStrictEqual(
+            exactness,
+            ALL_EXACT,
+            `exactness of ${String(table.tableName)}.${String(column.name)}`
+          );
+          hit("profile-column-exactness");
+        }
+        return comparedColumn;
+      }),
+    };
+  });
+}
+
+/**
+ * The Rust relationships of `dataset` in the oracle's shape: kind, provenance
+ * and observedAt are checked to be those of an inferred relationship of this
+ * run, and the observations to be empty, then dropped.
+ */
+function rustRelationships(dataset: string): unknown[] {
+  const relationships = withoutObservations(
+    rustDocument("discover", dataset),
+    "relationships",
+    "discover-observations"
+  );
+  const stamps = new Set<unknown>();
+  const compared = relationships.map((value, index) => {
+    const relationship = jsonObject(value, `relationship ${index} of ${dataset}`);
+    const { kind, provenance, observedAt, ...rest } = relationship;
+    const what = String(relationship.key);
+    if ("kind" in relationship) {
+      assert.equal(kind, "inferred", `kind of ${what}`);
+      hit("relationship-kind");
+    }
+    if ("provenance" in relationship) {
+      assert.deepStrictEqual(provenance, { source: "inference", constraint: null }, `provenance of ${what}`);
+      hit("relationship-provenance");
+    }
+    if ("observedAt" in relationship) {
+      assert.ok(Number.isSafeInteger(observedAt), `observedAt of ${what} is an integer`);
+      stamps.add(observedAt);
+      hit("relationship-observed-at");
+    }
+    return rest;
+  });
+  assert.ok(stamps.size <= 1, `one observedAt for every relationship of ${dataset}`);
+  return compared;
 }
 
 /** The oracle's table profile without its timestamp, which the Rust side does not print. */
@@ -661,13 +822,13 @@ function oracleModelEntities(dataset: string): ComparedEntity[] {
 
 for (const dataset of DATASETS) {
   test(`profile: every table of ${dataset} has the same row count, columns and statistics`, () => {
-    const rust = rustDocumentField("profile", "tables", dataset);
+    const rust = rustProfiles(dataset);
     const oracle = oracleDataset(dataset).profiles.map(oracleProfile);
     assert.deepStrictEqual(rust, oracle);
   });
 
   test(`discover: ${dataset} yields the same relationships with the same evidence`, () => {
-    const rust = rustDocumentField("discover", "relationships", dataset);
+    const rust = rustRelationships(dataset);
     const oracle = inRustOrder(oracleDataset(dataset).relationships.map(oracleRelationship));
     assert.deepStrictEqual(rust, oracle);
   });

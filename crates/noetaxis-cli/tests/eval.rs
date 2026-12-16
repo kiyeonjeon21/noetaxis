@@ -155,8 +155,29 @@ fn the_engine_suite_passes_every_case_on_the_evaluation_dataset() {
         "{output}"
     );
 
-    let explicit = report(&["--dataset", "evals/dataset", "--cases-file", CASES], 0);
+    let explicit = report(
+        &[
+            "--dataset",
+            "evals/dataset",
+            "--cases-file",
+            CASES,
+            "--row-budget",
+            "1000000",
+        ],
+        0,
+    );
     assert_eq!(explicit, output);
+}
+
+#[test]
+fn an_invalid_row_budget_is_a_usage_error() {
+    for value in ["0", "many"] {
+        let output = noetaxis(&["eval", "engine", "--row-budget", value]);
+        let stderr = text(&output.stderr);
+        assert_eq!(output.status.code(), Some(2), "{value}: {stderr}");
+        assert!(output.stdout.is_empty(), "{value}");
+        assert!(stderr.contains("--row-budget"), "{value}: {stderr}");
+    }
 }
 
 #[test]
