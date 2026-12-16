@@ -10,6 +10,7 @@ The TypeScript one under `src/`, still named QueryPad, is the full-featured prod
 The Rust workspace under `crates/` holds Phases 1 and 2: core types, an engine-agnostic execution router, one read-only SQLite connector, a contained DuckDB connector for local data files and DuckDB database files, a read-only PostgreSQL connector, and a `noetaxis` CLI with `schema` and `query` over SQLite databases, DuckDB database files, CSV, Parquet and JSON files and PostgreSQL databases, with `query --route` and five limit flags; see [Rust workspace](#rust-workspace).
 Phase 3 is in progress: the core holds an engine-agnostic intelligence engine that ports the oracle's column profiling, relationship discovery, semantic model, verdicts and glossary curation, term catalog and lexical term resolution, metric compiler and engine evaluation grading, and the CLI prints its results with `profile`, `discover`, `model`, `resolve` and `metric` and grades it with `eval engine`.
 Profiling and discovery run natively on SQLite, DuckDB and PostgreSQL, each in its own SQL dialect, within a row budget that marks every statistic exact, sampled or estimated; they report what they cannot read as observations, and report the foreign keys a source declares apart from the relationships they infer.
+`noetaxis discover --graph <FILE>` also records each run into a versioned Data Context Graph, a SQLite file of typed nodes and edges with an explicit status, and `noetaxis graph accept` and `graph reject` record a user's decision on one of its relationships ([ADR 0013](docs/decisions/0013-data-context-graph-model-and-storage.md), [ADR 0014](docs/decisions/0014-knowledge-status-and-revision-semantics.md)).
 The Rust engine evaluation passes 18/18 cases on `evals/dataset` and 25/25 on `evals/dataset-hard`, as recorded with its commit and date in [docs/migration/engine-eval.md](docs/migration/engine-eval.md).
 A parity check compares the Rust CLI with the TypeScript oracle on the CSV fixtures and on the two evaluation datasets, `evals/dataset` and `evals/dataset-hard`, the semantic model included; see [Verification](#verification).
 The TypeScript implementation is the **reference implementation and migration oracle** for the Rust core:
@@ -31,7 +32,7 @@ There are no placeholder crates; a crate is split out only when a criterion in [
 
 The engine-independent library.
 Its default build links no database engine.
-It has three features, all off by default, one per connector: `sqlite`, `duckdb` and `postgres`.
+It has four features, all off by default: one per connector, `sqlite`, `duckdb` and `postgres`, and `graph-store` for the persistence of the Data Context Graph.
 
 - `ident` - source-qualified identifiers that keep the original spelling and case.
 - `metadata` - sources, schemas, tables, columns and constraints as declared.
@@ -84,6 +85,20 @@ It has three features, all off by default, one per connector: `sqlite`, `duckdb`
   The semantic layer names every table by its bare name, as `TableId::name` gives it and as the oracle's strings do, and the metric compiler writes tables in its SQL by their bare quoted name, such as `FROM "orders"`; profiling statements keep the schema-qualified form.
   The oracle tests of `test/semantic.test.ts`, `test/verdicts.test.ts`, `test/glossary.test.ts`, `test/term-search.test.ts` and `test/compile-metric.test.ts` are ported as unit tests beside the code they cover, each citing its oracle title; the ones not ported, each for an out-of-scope feature, are listed with their reasons under "Oracle tests not ported" in the module documentation of `src/intelligence.rs`.
   [ADR 0011](docs/decisions/0011-semantic-layer-and-engine-evaluation.md) records the decisions of this second part.
+- `graph` (`src/graph.rs`, `src/graph/`) - the Data Context Graph: what discovery found in one source, as typed nodes and edges with an explicit status, recorded run after run as revisions, with the user's decisions on relationships kept apart from them.
+  Its module documentation is the specification; [ADR 0013](docs/decisions/0013-data-context-graph-model-and-storage.md) records the model and the storage and [ADR 0014](docs/decisions/0014-knowledge-status-and-revision-semantics.md) the statuses, decisions, revisions and conflicts.
+  - `model` - nine node kinds (`source`, `table`, `column`, `relationship`, `entity`, `dimension`, `measure`, `glossary-term`, `observation`), twelve directed edge kinds, and the five statuses `declared`, `observed`, `inferred`, `generated` and `approved`.
+    A `NodeId` is the kind, a colon and the quoted `Display` of the `ident` types, such as `column:"shop.db"."main"."Orders"."customer_id"`, so it is source-qualified, keeps case and is the same on every run; a relationship's `relationshipKey` is its `key` property.
+    `GRAPH_SCHEMA_VERSION` is the schema version of the graph file.
+  - `record` - `observe` runs one recording run through `Connection` in the order of `prepare`: profile, discover, `apply_verdicts` with the graph's decisions as verdicts and no override, `build_semantic_model`; it returns a `RunSnapshot` of every node and edge and the conflict candidates of the decided relationships, measuring the overlap of an accepted pair discovery no longer reports with `intelligence::measure_value_overlap`.
+    `GraphView::semantic_model` rebuilds the model from the latest revision's entity, dimension and measure nodes.
+  - `traverse` - `traverse` returns the `Subgraph` of some tables or terms: its tables, columns, relationships with status and confidence, entities and measures with their grain, each list in a documented total order.
+  - `store` (only with `graph-store`) - `GraphStore`, one SQLite file in WAL mode at a path the caller always gives, with no default location; a path with a `.datactx` component is refused before anything is created.
+    The file's `PRAGMA user_version` is read before anything is written: a newer version is refused with the found and the supported version and the file unchanged, and an older one is migrated by the numbered steps of `MIGRATIONS` in one transaction.
+    Each recording run appends one revision holding the full snapshot; a graph is bound to the `SourceId` of its first run, and a run over another source is refused.
+    `decide` records an accepted or rejected decision by `relationshipKey` in an append-only table and is the only path that writes status `approved`; `record_run`, `record_discovery`, `ingest` and `record_glossary` refuse an item claiming `approved` or a decision with `Error::GraphInput` before anything is written.
+    A run never changes or removes a decided relationship; when it finds an endpoint of a decided relationship gone (`endpoint-missing`) or the overlap of an accepted one under 0.5 (`overlap-below-floor`), it records and returns the conflict, and the relationship stays approved and is marked stale until a run without the conflict.
+    Every logical write is one transaction.
 - `arrow` - the re-exported `arrow-array` and `arrow-schema` crates.
 - `sqlite` (`src/sqlite.rs`, `src/sqlite/`) - the read-only SQLite connector: schema discovery, query execution as a lazily stepped Arrow batch stream, and cancellation through SQLite's interrupt.
   Its module documentation is the specification of the read-only layers, the SQLite-to-Arrow type rule, the mixed-storage-class rule and the limits.
@@ -106,9 +121,9 @@ It has three features, all off by default, one per connector: `sqlite`, `duckdb`
 
 Rules for the core:
 
-- The `sqlite` feature is off by default and is the only thing that pulls in `rusqlite` (with `bundled`, `hooks` for the authorizer that refuses setter pragmas, and `column_decltype` for the declared types that make a `DECIMAL` column `Float64`).
+- The `sqlite` and `graph-store` features are off by default and are the only things that pull in `rusqlite` (with `bundled`, `hooks` for the authorizer that refuses setter pragmas, and `column_decltype` for the declared types that make a `DECIMAL` column `Float64`), one pinned line for both, so the workspace links one SQLite.
   The core must build, lint and test with `--no-default-features`.
-- No `rusqlite` type appears outside the `sqlite` module, so the engine stays behind the feature boundary.
+- In the library, no `rusqlite` type appears outside the `sqlite` module and the `graph::store` module, so SQLite stays behind the two feature boundaries ([ADR 0013](docs/decisions/0013-data-context-graph-model-and-storage.md), "The `graph-store` feature").
 - The `duckdb` feature is off by default and is the only thing that pulls in the `duckdb` crate, pinned `~1.20001` with `default-features = false` and the `parquet` and `json` features, which compile DuckDB from source (`bundled`) with both formats linked in, so nothing is downloaded at build time or at run time.
 - No `duckdb` crate type appears outside the `duckdb` module, so that engine stays behind its feature boundary too.
 - The `postgres` feature is off by default and is the only thing that pulls in the PostgreSQL driver (`tokio-postgres`), the TLS crates (`tokio-postgres-rustls`, `rustls` with the `aws-lc-rs` provider, `webpki-roots`) and the `tokio` runtime.
@@ -131,18 +146,25 @@ Rules for the core:
   A crate is split out of it only when an ADR 0002 criterion holds ([ADR 0010](docs/decisions/0010-intelligence-engine-boundary.md), "The crate boundary").
 - Arrow comes only from `arrow-array` and `arrow-schema`, pinned once in the root manifest; do not add the `arrow` facade.
   Other crates reach Arrow through `noetaxis_core::arrow`, so the workspace has one Arrow major ([ADR 0003](docs/decisions/0003-arrow-data-plane-and-version-pin.md)).
-- SQLite is always opened read-only, and a statement that is not a single read-only statement returning rows is refused with `Error::ReadOnly` before it is stepped.
+- The SQLite connector always opens its database read-only, and a statement that is not a single read-only statement returning rows is refused with `Error::ReadOnly` before it is stepped.
   Do not loosen either layer.
+- In the library, the graph store is the only code that opens a SQLite file for writing, and only its own graph file, through its own connection.
+  It never reuses, shares or loosens the SQLite connector's read-only layers.
+- The `graph` module, apart from `graph::store`, stays engine-free: it runs discovery only through `Connection` and the intelligence engine, and its one `cfg(feature` attribute is the one that compiles `store`.
+- A graph file is never created or opened inside a `.datactx` folder, and it has no default location: every command names it with `--graph <FILE>`.
+- Status `approved` is written only by the private `approve` function behind `GraphStore::decide`; every other write path refuses an item that claims it or carries a decision, before anything is written.
+  A recording run never changes or removes a decision or a decided relationship; a contradiction is a recorded conflict and a stale marker, never an edit ([ADR 0014](docs/decisions/0014-knowledge-status-and-revision-semantics.md)).
+- A change to the graph file's tables is a new numbered step appended to `graph::store::MIGRATIONS`, with `GRAPH_SCHEMA_VERSION` raised to its number; a released step is never edited.
 
 ### `crates/noetaxis-cli`
 
-A binary crate that builds the executable `noetaxis` and enables the core's `sqlite`, `duckdb` and `postgres` features; it has no features of its own.
+A binary crate that builds the executable `noetaxis` and enables the core's `sqlite`, `duckdb`, `postgres` and `graph-store` features; it has no features of its own.
 It holds source detection, argument parsing, output rendering and process concerns, asks `noetaxis_core::route` which engine runs a command, and talks to the connectors only through the `Connector` and `Connection` traits once one is built.
 
 - `noetaxis schema <PATH>` prints every table and view of one source with its columns and constraints.
 - `noetaxis query <PATH>... <SQL>` runs one read-only statement on one SQLite database, one DuckDB database file, one or more CSV, Parquet or JSON files queried together under their file stems, or one PostgreSQL database, and prints a tab-separated header and rows, batch by batch.
   The cell format (bare `NULL`, quoted text, `x'..'` blobs, bare `true` or `false`, bare `YYYY-MM-DD` dates, and for PostgreSQL's types bare decimals with every digit of their scale, `HH:MM:SS[.ffffff]` times, ISO timestamps with a final `Z` for a `timestamptz`, ISO 8601 intervals and `[a, b]` lists) is documented in `src/query.rs`.
-- `noetaxis profile <PATH>...` prints the profile of every table of its sources, and `noetaxis discover <PATH>...` the foreign keys those tables declare and the relationships inferred between them; both compute them with the core's `intelligence` engine, and neither stores anything.
+- `noetaxis profile <PATH>...` prints the profile of every table of its sources, and `noetaxis discover <PATH>...` the foreign keys those tables declare and the relationships inferred between them; both compute them with the core's `intelligence` engine; `profile` stores nothing, and `discover` stores nothing unless `--graph <FILE>` names a graph file to record the run into (see below).
   Each takes one or more paths, detected and routed exactly as for `query`, so a SQLite database, a DuckDB database file, one or more CSV, Parquet or JSON files or a PostgreSQL URL, and opens one session over all of them with `Connector::from_configs`; a data file is the table named by its file stem.
   Each writes one JSON document on stdout, followed by one newline, with the oracle's field names first and the keys of [ADR 0012](docs/decisions/0012-profiling-dialect-layer-and-resource-budget.md) after them, in this order, as [ADR 0010](docs/decisions/0010-intelligence-engine-boundary.md) and ADR 0012 fix and `src/intelligence.rs` writes it:
 
@@ -163,6 +185,29 @@ It holds source detection, argument parsing, output rendering and process concer
   Each takes the five limit flags of `query` below, parsed and refused the same way, and they apply to each statement on its own.
   The document is written only once every statement has finished, so a failed run prints nothing on stdout and one `error:` line on stderr, and exits with the statuses of `query`: 0 on success or an output closed early, 1 on an error, 2 on a usage error, an invalid `--row-budget` included, 3 when a statement returned more rows than `--max-rows` allows and 4 when a statement ran past `--statement-timeout-ms`, with `error: statement timeout of MS ms exceeded`.
   Their long help lists the output form, the budget, the observation kinds and these statuses.
+- `noetaxis discover <PATH>... --graph <FILE>` also records the run into the graph file `FILE` as one new revision ([ADR 0013](docs/decisions/0013-data-context-graph-model-and-storage.md)).
+  The file is created when it does not exist, and is opened and checked before any source is opened: a path inside a `.datactx` folder, a missing parent directory, a file of a newer schema version and a database that is not a graph file are each one `error:` line with exit status 1, and nothing is created.
+  stdout holds the same document as without `--graph`, apart from `observedAt`, and the run is recorded with the same tables, limits, row budget and observation time; the CLI profiles and discovers a second time in the same session to record it.
+  A graph file holds the source of its first recording, and a run over another source, such as the same files under another path, is refused with status 1.
+  For each conflict the run records, a decided relationship whose endpoint table or column is gone or an accepted one whose value overlap fell under 0.5, one line `conflict: <key>: <reason>` is written to stderr, with reason `endpoint-missing` or `overlap-below-floor`, and the exit status stays 0.
+  The exit statuses are those of `discover`; on any error nothing is recorded, though a graph file the run created stays, with no revision.
+  Without `--graph`, `discover` runs exactly as before and creates no file.
+- `noetaxis graph show --graph <FILE>`, `noetaxis graph accept <KEY> --graph <FILE>` and `noetaxis graph reject <KEY> --graph <FILE>` read and decide on a graph file that `discover --graph` recorded into; they open no source, and a missing file is an error with nothing created.
+  Opening a file migrates one of an older schema version and refuses one of a newer version, unchanged, with the version found and the one supported.
+  `graph show` writes one JSON document on stdout, followed by one newline, with keys in this order, as `src/graph.rs` writes them:
+
+  ```text
+  show: {"schemaVersion":..,"source":..,"revision":..,"observedAt":..,"relationships":[{"key":..,"from":{"table":..,"column":..},"to":{"table":..,"column":..},"status":..,"decision":..,"decidedBy":..,"decidedAt":..,"confidence":..,"cardinality":..,"kind":..,"stale":..,"conflicts":[{"reason":..,"revision":..}]}],"entities":[{"name":..,"table":..,"status":..,"confidence":..,"belongsTo":[..],"hasMany":[..],"hasOne":[..]}]}
+  ```
+
+  `source` is the source the graph holds, and `revision` and `observedAt` those of its latest recording run, all three `null` before the first.
+  The relationships are those of the latest run and every decided one, even one the latest run no longer found, by confidence descending, then key ascending; `status` is `declared` or `inferred` as discovery found it, or `approved` once a user decided, and then `decision` (`accepted` or `rejected`), `decidedBy` and `decidedAt` are set and the confidence, cardinality and kind are those it had when decided.
+  `stale` is true when the latest run recorded a conflict for it, and `conflicts` lists every conflict recorded for it, by revision.
+  The entities are those of the semantic model the latest run recorded, so a decision shapes them from the next recording run on, and a rejected relationship then gives no association.
+  The same graph state prints the same bytes.
+  `graph accept` and `graph reject` record the decision by `relationshipKey`, by `cli` at the current time, and write one line `{"key":..,"status":"approved","decision":..}`; a later decision on the same key counts, and both are kept.
+  A key that names no relationship of the graph, or more than one, is one `error:` line naming the key with exit status 1, and the graph is unchanged.
+  The three exit 0 on success or an output closed early, 1 on an error with one `error:` line and nothing on stdout, and 2 on a usage error, such as no `--graph` or no `KEY`; their long help lists the output form and these statuses.
 - `noetaxis model <PATH>...` prints the semantic model of its sources, `noetaxis resolve --term <TERM> <PATH>...` the catalog terms a business term names, and `noetaxis metric --metric <NAME> [--dimension <NAME>]... <PATH>...` the SQL a measure compiles to, grouped by the dimensions in the order given.
   Each takes paths, opens one session and takes the five limit flags and `--row-budget` exactly as `profile` and `discover` do, runs the core's `prepare` in that session, and stores nothing; its output holds no exactness and no observation.
   Each also takes two curation flags, listed under `Curation` in its help, and reads and parses both files before any source is opened:
@@ -193,7 +238,7 @@ It holds source detection, argument parsing, output rendering and process concer
   The report is one line per case in case order, `<id>`, a tab, `pass`, `fail` or `error`, a tab and the first line of the detail; then each detail of several lines in full; then an empty line and the oracle's summary line, `engine: <passed>/<total> passed (<percent>%)`, followed by `, <n> failed` and `, <n> errored` when they are not zero.
   It exits 0 only when every case passed, and 1 after the whole report when a case failed or could not be graded, as the oracle's `runEval` does; it also exits 1 with one `error:` line and nothing on stdout when an input cannot be read or parsed, the dataset directory holds no data file or a statement fails, and 2, 3 and 4 as `profile` does.
   Its long help lists the output form and these statuses.
-- Every command accepts a `postgres://` or `postgresql://` URL, with the password in the URL or, so it never has to be on the command line, in `PGPASSWORD`; no output or message ever holds it.
+- Every command that opens a source accepts a `postgres://` or `postgresql://` URL, with the password in the URL or, so it never has to be on the command line, in `PGPASSWORD`; no output or message ever holds it.
   The Postgres connector is built with `PostgresConnector::from_url` from the URL exactly as given, named by its detected name.
   That is the one engine-specific constructor the CLI calls, because detection keeps only the URL's scheme, host and path, so the detected configuration no longer holds the user, the password, `sslmode` or `sslrootcert` the connector needs.
 - `noetaxis query --route <PATH>... <SQL>` prints the routing decision as `engine:`, `source:` or `sources:`, and `reason:` lines and exits without running the query.
@@ -231,6 +276,7 @@ It checks that every statistic of `evals/dataset` is exact under the default bud
 `tests/resolve.rs` resolves every term case of `evals/cases/engine.json` on `evals/dataset` and of `evals/cases/engine-hard.json` on `evals/dataset-hard` with `evals/glossary-hard.json`, and checks that a business word reaches an opaque measure only with the glossary and that a term sharing no word prints an empty list with status 0.
 `tests/metric.rs` compiles or refuses every metric case of both case files, refusals with nothing on stdout, one `error:` line and status 1, and runs a compiled metric through `noetaxis query`.
 `tests/eval.rs` runs `eval engine` on both datasets and asserts 18/18 and 25/25 with status 0, and, with case files it writes under `CARGO_TARGET_TMPDIR`, a failing case with status 1 while the other cases are still graded, one failure for each grading rule (an absent edge that is inferred, a `minConfidence` of 101, an entity with a missing measure, an `expectRefusal` metric that compiles, a wrong `resolvesTo` and an unknown kind), a case that cannot be graded, and malformed or missing inputs.
+`tests/graph.rs` records `discover --graph` of `evals/dataset-hard` into a graph file under `CARGO_TARGET_TMPDIR`, accepts `inv.acct_id->acct.id`, rejects `inv_staging.acct_id->acct.id`, records again and reads `graph show`: both decided relationships `approved` with their decisions unchanged, every other one `inferred`, `Acct` without `InvStaging` among `hasOne`, the documented key order, the same bytes on two runs and the WAL header bytes; it also covers a removed column reported as `conflict: <key>: endpoint-missing` and shown stale, the `.datactx` refusal with nothing created, an unknown key refused with the graph unchanged, a newer schema version refused with the file unchanged, missing graph files, `discover` without `--graph` creating no file, usage errors and the help.
 The PostgreSQL tests in `tests/postgres.rs` spawn it against the fixture server and follow [the fixture rule](#the-postgresql-fixture) through the core's support module, which they include by `#[path]`; for that module, `tokio` and `tokio-postgres` are dev-dependencies of the CLI only.
 They also run `profile` and `discover` on the fixture, as its `postgres` role and as `noetaxis_reader`: every table exact, the declared foreign keys of the fixture with their constraint names beside the inferred `statements.account_id->accounts.id`, the `permission-denied` observation of `ledger.payroll` for the reader, a lowered `--row-budget` that samples `analytics.events`, and the password, plain or percent-encoded, in no output of a successful run, a run with an observation or a failing run.
 
@@ -314,12 +360,16 @@ cargo clippy -p noetaxis-core --no-default-features --features duckdb --all-targ
 cargo test -p noetaxis-core --no-default-features --features duckdb
 cargo clippy -p noetaxis-core --no-default-features --features postgres --all-targets -- -D warnings
 cargo test -p noetaxis-core --no-default-features --features postgres
+cargo clippy -p noetaxis-core --no-default-features --features graph-store --all-targets -- -D warnings
+cargo test -p noetaxis-core --no-default-features --features graph-store
 ```
 
-`cargo clippy --all-targets` and `cargo test --workspace` build the core with all three features, `sqlite`, `duckdb` and `postgres`, because the CLI enables them, so they prove no connector on its own.
-The fourth and fifth commands prove the core, the router and the intelligence engine included, without any engine: the fifth runs the intelligence unit tests on a stub `Connection`, the statements of every dialect, the row budget and the observations among them, and the build would fail if the intelligence code named a feature-gated engine module.
-The last six prove each connector with only its own feature, and the intelligence engine natively on it: `tests/sqlite_profile.rs` and `tests/sqlite_relationships.rs` with `sqlite`, `tests/duckdb_profile.rs` and `tests/duckdb_metric.rs` with `duckdb`, and `tests/postgres_profile.rs`, `tests/postgres_relationships.rs` and `tests/postgres_redaction.rs` with `postgres`.
-`cargo test --workspace` and the last command test PostgreSQL only with the fixture server's variables set (see [The PostgreSQL fixture](#the-postgresql-fixture)); run them as `bash scripts/postgres-fixture.sh run cargo test --workspace` and `bash scripts/postgres-fixture.sh run cargo test -p noetaxis-core --no-default-features --features postgres`.
+`cargo clippy --all-targets` and `cargo test --workspace` build the core with all four features, `sqlite`, `duckdb`, `postgres` and `graph-store`, because the CLI enables them, so they prove no connector and not the graph store on its own.
+The fourth and fifth commands prove the core, the router, the intelligence engine and the graph model included, without any engine: the fifth runs the intelligence unit tests on a stub `Connection`, the statements of every dialect, the row budget and the observations among them, and the unit tests of `graph::model`, `graph::record` and `graph::traverse`, and the build would fail if the intelligence or graph code named a feature-gated module.
+The `sqlite`, `duckdb` and `postgres` pairs prove each connector with only its own feature, and the intelligence engine natively on it: `tests/sqlite_profile.rs` and `tests/sqlite_relationships.rs` with `sqlite`, `tests/duckdb_profile.rs` and `tests/duckdb_metric.rs` with `duckdb`, and `tests/postgres_profile.rs`, `tests/postgres_relationships.rs` and `tests/postgres_redaction.rs` with `postgres`.
+The last two prove the graph store with only its own feature, no connector and no DuckDB compiled: the unit tests of `graph::store` and `tests/graph_store.rs`, which builds every snapshot by hand and covers the single decision path that writes `approved`, revisions that stay readable, decided relationships kept across runs, conflicts and the stale marker, migration of a version 1 file the test builds, a newer version refused with the file unchanged, a failed and an abandoned write that leave the last committed state, WAL mode, the `.datactx` refusal, unknown and ambiguous decision keys, stable identifiers and the source binding, glossary terms with status `generated`, and a database that is not a graph file.
+The graph tests that also need a connector run only in `cargo test --workspace`: `tests/graph_discovery.rs` (`duckdb` and `graph-store`) records CSV files that change between runs for the `endpoint-missing` and `overlap-below-floor` conflicts and three readable revisions, checks on `evals/dataset-hard` that the model the graph holds after one accepted and one rejected relationship equals what `apply_verdicts` and `build_semantic_model` give, and asserts the traversal of a table and of a glossary term field by field; `tests/graph_sqlite.rs` (`sqlite` and `graph-store`) records the SQLite fixture, read-only with its bytes unchanged, and checks every status.
+`cargo test --workspace` and the `--features postgres` test command test PostgreSQL only with the fixture server's variables set (see [The PostgreSQL fixture](#the-postgresql-fixture)); run them as `bash scripts/postgres-fixture.sh run cargo test --workspace` and `bash scripts/postgres-fixture.sh run cargo test -p noetaxis-core --no-default-features --features postgres`.
 The `rust` job in `.github/workflows/ci.yml` runs these commands except the two duckdb-only ones, after one more step that enables TLS on its PostgreSQL service container.
 The `rust-duckdb-only` job runs the two duckdb-only commands in parallel, and the separate `parity` job runs the parity check below.
 Both Rust jobs set `CARGO_BUILD_TARGET`, so that their test steps reuse the DuckDB C++ build of their lint steps ("Build time" in [ADR 0007](docs/decisions/0007-embedded-duckdb.md)).

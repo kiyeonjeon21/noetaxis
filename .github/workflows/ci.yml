@@ -46,7 +46,7 @@ jobs:
       - name: Run CLI tests (unit + e2e)
         run: npm run test:cli
 
-      # Deterministic engine evals only — the agent suite costs tokens and is run manually.
+      # Deterministic engine evals only - the agent suite costs tokens and is run manually.
       - name: Run engine evals
         run: npm run eval:engine
 
@@ -113,11 +113,14 @@ jobs:
       - name: Format
         run: cargo fmt --check
 
-      # The CLI enables the sqlite, duckdb and postgres features of the core, so these
-      # two steps build all three connectors together, with DuckDB and the PostgreSQL
-      # driver with aws-lc-sys. CI is set on the runner, so the PostgreSQL tests of the
-      # core and of the CLI fail instead of skipping without the fixture variables,
-      # which point at the service container as in the postgres-only test step below.
+      # The CLI enables the sqlite, duckdb, postgres and graph-store features of the
+      # core, so these two steps build all three connectors and the graph store
+      # together, with DuckDB and the PostgreSQL driver with aws-lc-sys. CI is set on
+      # the runner, so the PostgreSQL tests of the core and of the CLI fail instead of
+      # skipping without the fixture variables, which point at the service container
+      # as in the postgres-only test step below. The Test step also runs the graph
+      # tests that need a connector beside the graph store (graph_discovery.rs,
+      # graph_sqlite.rs and the CLI's tests/graph.rs).
       # The Test step also runs the intelligence unit tests, the CLI tests of every
       # command, among them the Rust engine evaluation on evals/dataset (18/18) and
       # evals/dataset-hard (25/25) in crates/noetaxis-cli/tests/eval.rs, and the
@@ -159,6 +162,15 @@ jobs:
           NOETAXIS_TEST_POSTGRES_URL: postgres://postgres:noetaxis-fixture-password@localhost:5432/noetaxis_test
           NOETAXIS_TEST_POSTGRES_CA: ${{ github.workspace }}/target/postgres-fixture/ca.crt
         run: cargo test -p noetaxis-core --no-default-features --features postgres
+
+      # The graph-store feature on its own, which links SQLite through rusqlite
+      # for the graph store and compiles neither a connector nor DuckDB. Its tests
+      # that also need a connector run in the workspace Test step above.
+      - name: Lint core with only the graph-store feature
+        run: cargo clippy -p noetaxis-core --no-default-features --features graph-store --all-targets -- -D warnings
+
+      - name: Test core with only the graph-store feature
+        run: cargo test -p noetaxis-core --no-default-features --features graph-store
 
   # The duckdb feature of the core on its own, without the sqlite and postgres
   # features. It is a job of its own because its build script unit for libduckdb-sys
