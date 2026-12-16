@@ -118,8 +118,10 @@ On embedded DuckDB, the data files are views in the session's default schema, so
 ### What is not ported
 
 - The oracle's compiler ends with `if (!isReadOnlyQuery(sql)) return fail(...)` (`compile-metric.ts`).
-  The SQL it builds is one SELECT of quoted identifiers and escaped literals, so that branch is never taken, and every connector refuses a statement that is not read-only when the SQL is run.
-  The branch is not ported; `crates/noetaxis-core/tests/duckdb_metric.rs` shows that compiled SQL runs through the DuckDB connector's read-only `execute`.
+  `isReadOnlyQuery` (`src/core/discovery/sql-safety.ts`) is a keyword scan: it strips `--` and `/* */` comments and splits the text on every `;`, even inside quotes, and requires each piece to start with a read-only keyword.
+  The SQL the compiler builds is one SELECT of quoted identifiers and escaped literals, yet the check fails it when a quoted identifier or a string literal holds a `;`: run through tsx in this milestone, it returns false for `"a;b"` as a dimension and for a filter on `'a; drop'`, so the oracle refuses those metrics.
+  The branch is not ported, and Rust compiles them, because the scan rejects safe SQL and adds no safety: every connector refuses a statement that is not read-only when the SQL is run, and the DuckDB connector judges it with DuckDB's own parser, for which a `;` inside quotes does not end a statement.
+  `intelligence::metric::tests::a_semicolon_inside_an_identifier_or_a_literal_still_compiles` pins the compiled SQL, and `crates/noetaxis-core/tests/duckdb_metric.rs` shows that compiled SQL runs through the DuckDB connector's read-only `execute`.
 - YAML rendering of the model, the grounding context of `ask`, the LLM-driven `enrich`, embedding computation and the `.datactx/` cache are out of scope; term resolution fuses vectors with Reciprocal Rank Fusion only as a pure function over vectors a caller supplies, and no command supplies any.
 - The oracle tests not ported, each for one of these reasons, are listed in the module documentation of `crates/noetaxis-core/src/intelligence.rs`, under "Oracle tests not ported".
 

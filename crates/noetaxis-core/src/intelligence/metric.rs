@@ -11,8 +11,15 @@
 //!
 //! The query names tables by their bare quoted name, such as `"users"`, as the
 //! oracle does.
-//! The oracle finally runs its read-only check on the SQL it built, a check the
-//! SQL it builds always passes; that branch is not ported.
+//! The oracle finally runs its `isReadOnlyQuery` check on the SQL it built and
+//! refuses the metric when it fails; that branch is not ported.
+//! The check is a keyword scan that splits the text on every `;` and strips
+//! `--` and `/* */` comments even inside quotes, so it fails the SQL of a metric
+//! whose quoted identifier or string literal holds a `;`, such as a filter on
+//! `'a; drop'`, which this compiler compiles.
+//! Every identifier is quoted and every literal escaped, so the compiled SQL is
+//! always one SELECT, and the connector that runs it refuses any statement that
+//! is not read-only with its own engine's judgment.
 //! That the compiled SQL is a read-only query the DuckDB connector accepts and
 //! runs is proven by `crates/noetaxis-core/tests/duckdb_metric.rs`.
 
@@ -686,6 +693,33 @@ mod tests {
         assert_eq!(
             sql(&model, &[], &request("sum_a\"b", &["pl\"an"], Vec::new())),
             r#"SELECT "od""d"."pl""an" AS "pl""an", SUM("od""d"."a""b") AS "sum_a""b" FROM "od""d" GROUP BY "od""d"."pl""an" ORDER BY "od""d"."pl""an""#
+        );
+    }
+
+    /// A `;` inside a quoted identifier or a string literal is part of one
+    /// SELECT, so the metric compiles; the oracle's final `isReadOnlyQuery`,
+    /// which splits on every `;`, refuses both requests.
+    #[test]
+    fn a_semicolon_inside_an_identifier_or_a_literal_still_compiles() {
+        let model = SemanticModel {
+            entities: vec![entity(
+                "Odd",
+                "odd",
+                vec![dimension("a;b")],
+                vec![measure("odd", "odd_count", Aggregation::Count, None)],
+            )],
+        };
+        assert_eq!(
+            sql(&model, &[], &request("odd_count", &["a;b"], Vec::new())),
+            r#"SELECT "odd"."a;b" AS "a;b", COUNT(*) AS "odd_count" FROM "odd" GROUP BY "odd"."a;b" ORDER BY "odd"."a;b""#
+        );
+        assert_eq!(
+            sql(
+                &model,
+                &[],
+                &request("odd_count", &[], vec![filter("a;b", "=", text("a; drop"))])
+            ),
+            r#"SELECT COUNT(*) AS "odd_count" FROM "odd" WHERE "odd"."a;b" = 'a; drop'"#
         );
     }
 
