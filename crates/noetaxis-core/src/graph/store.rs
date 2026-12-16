@@ -527,13 +527,7 @@ impl GraphStore {
     /// The edges of `revision` as its run recorded them, in run order.
     pub fn edges_at(&self, revision: u64) -> Result<Vec<Edge>> {
         let number = self.existing_revision(revision)?;
-        read_edges(
-            &self.connection,
-            &self.path,
-            "SELECT id, kind, from_node, to_node, status, confidence, properties
-             FROM edges WHERE revision = ?1 ORDER BY rowid",
-            [number],
-        )
+        read_revision_edges(&self.connection, &self.path, number)
     }
 
     /// The relationship nodes of `revision` as its run recorded them, with
@@ -575,13 +569,7 @@ impl GraphStore {
                 let number = sql_number(revision.number, path)?;
                 (
                     read_nodes(connection, path, number, None)?,
-                    read_edges(
-                        connection,
-                        path,
-                        "SELECT id, kind, from_node, to_node, status, confidence, properties
-                         FROM edges WHERE revision = ?1 ORDER BY rowid",
-                        [number],
-                    )?,
+                    read_revision_edges(connection, path, number)?,
                     read_conflicts(connection, path, Some(number))?,
                 )
             }
@@ -1056,15 +1044,7 @@ fn read_nodes(
         "SELECT id, kind, status, confidence, properties FROM nodes
          WHERE revision = ?1 AND (?2 IS NULL OR kind = ?2) ORDER BY rowid",
         params![revision, kind.map(NodeKind::as_str)],
-        |row| {
-            Ok((
-                row.get(0)?,
-                row.get(1)?,
-                row.get(2)?,
-                row.get(3)?,
-                row.get(4)?,
-            ))
-        },
+        node_row,
     )?;
     rows.into_iter().map(|row| decode_node(row, path)).collect()
 }
@@ -1076,17 +1056,19 @@ fn read_item_nodes(connection: &Connection, path: &Path) -> Result<Vec<Node>> {
         "SELECT id, kind, status, confidence, properties FROM items
          WHERE element = 'node' ORDER BY rowid",
         [],
-        |row| {
-            Ok((
-                row.get(0)?,
-                row.get(1)?,
-                row.get(2)?,
-                row.get(3)?,
-                row.get(4)?,
-            ))
-        },
+        node_row,
     )?;
     rows.into_iter().map(|row| decode_node(row, path)).collect()
+}
+
+fn node_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<NodeRow> {
+    Ok((
+        row.get(0)?,
+        row.get(1)?,
+        row.get(2)?,
+        row.get(3)?,
+        row.get(4)?,
+    ))
 }
 
 fn decode_node((id, kind, status, confidence, properties): NodeRow, path: &Path) -> Result<Node> {
@@ -1142,6 +1124,18 @@ fn read_edges(
             })
         })
         .collect()
+}
+
+/// The edges the run of the revision numbered `number` recorded, in run
+/// order.
+fn read_revision_edges(connection: &Connection, path: &Path, number: i64) -> Result<Vec<Edge>> {
+    read_edges(
+        connection,
+        path,
+        "SELECT id, kind, from_node, to_node, status, confidence, properties
+         FROM edges WHERE revision = ?1 ORDER BY rowid",
+        [number],
+    )
 }
 
 /// A decision row, in the column order of the decisions table after the

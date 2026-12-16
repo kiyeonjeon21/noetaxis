@@ -5,7 +5,6 @@
 //! Everything here is plain data with no engine and no I/O; the
 //! [`graph`](super) module documentation is the specification.
 
-use std::collections::BTreeSet;
 use std::fmt;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -735,14 +734,6 @@ impl GraphView {
         self.conflicts
             .iter()
             .any(|conflict| &conflict.relationship == id)
-    }
-
-    /// The identifiers of the stale relationships.
-    pub fn stale(&self) -> BTreeSet<&NodeId> {
-        self.conflicts
-            .iter()
-            .map(|conflict| &conflict.relationship)
-            .collect()
     }
 }
 

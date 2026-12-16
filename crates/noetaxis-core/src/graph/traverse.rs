@@ -44,7 +44,7 @@ use std::collections::{BTreeSet, HashSet};
 
 use serde_json::Value;
 
-use super::model::{GraphView, Node, NodeKind, Status};
+use super::model::{GraphView, Node, NodeKind, Status, parse_cardinality};
 use super::record::{optional_text, optional_texts, text};
 use crate::error::{Error, Result};
 use crate::intelligence::{
@@ -310,9 +310,9 @@ fn endpoint(node: &Node, side: &str) -> Result<(TableKey, String)> {
 fn cardinality(node: &Node) -> Result<Option<Cardinality>> {
     match node.properties.get("cardinality") {
         None | Some(Value::Null) => Ok(None),
-        Some(value) => [Cardinality::ManyToOne, Cardinality::OneToOne]
-            .into_iter()
-            .find(|cardinality| value.as_str() == Some(cardinality.as_str()))
+        Some(value) => value
+            .as_str()
+            .and_then(parse_cardinality)
             .map(Some)
             .ok_or_else(|| missing(node, "cardinality")),
     }

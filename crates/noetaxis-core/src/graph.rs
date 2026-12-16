@@ -106,7 +106,6 @@
 //! Every logical write, one recording run, one decision, one ingest or one
 //! glossary, is one transaction, so a write that fails or is abandoned leaves
 //! the last committed state.
-
 //!
 //! # Recording and traversal
 //!
