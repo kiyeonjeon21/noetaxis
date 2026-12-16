@@ -1,10 +1,12 @@
-//! The intelligence engine: column profiling and relationship discovery.
+//! The intelligence engine: column profiling, relationship discovery, the
+//! semantic model and its curation.
 //!
 //! It is a port of the TypeScript implementation's profiling
-//! (`src/engine/duckdb/profile.ts`) and relationship discovery
-//! (`src/core/discovery/signals.ts` and `relationships.ts`), written against the
-//! [`Connection`](crate::Connection) trait and Arrow only, so it runs on any
-//! connector and links no database engine; see ADR 0010.
+//! (`src/engine/duckdb/profile.ts`), relationship discovery
+//! (`src/core/discovery/signals.ts` and `relationships.ts`), semantic model
+//! (`semantic-model.ts`) and curation (`verdicts.ts` and `glossary.ts`), written
+//! against the [`Connection`](crate::Connection) trait and Arrow only, so it runs
+//! on any connector and links no database engine; see ADR 0010.
 //!
 //! - [`profile`](mod@profile): [`profile()`], [`profile_tables`] and
 //!   [`profile_table`] read the row count of each table and, per column, its
@@ -12,9 +14,22 @@
 //!   and top values.
 //! - [`relationships`]: [`discover_relationships`] infers foreign-key edges
 //!   between profiled tables.
+//! - [`semantic`]: [`build_semantic_model`] rolls tables, their profiles and
+//!   their relationships into named entities with dimensions, measures and
+//!   associations.
+//! - [`verdicts`]: [`parse_verdicts`] reads a verdicts document and
+//!   [`apply_verdicts`] drops rejected relationships and upserts overrides.
+//! - [`glossary`]: [`parse_glossary`] and [`parse_glossary_document`] read
+//!   business terms and [`merge_glossary`] grounds them on the model as
+//!   descriptions and synonyms.
+//! - [`prepare()`]: all of the above on one connection, in the oracle's order.
 //! - [`signals`]: the pure scoring functions discovery uses.
 //! - [`kind`]: the [`ColumnKind`] of a column, from its Arrow type.
-//! - [`sql`]: the statements both send.
+//! - [`sql`]: the statements profiling and discovery send.
+//!
+//! The semantic model and its curation are pure: they send no statement and
+//! name tables by their bare name, as
+//! [`TableId::name`](crate::TableId::name) gives it.
 //!
 //! # SQL
 //!
@@ -75,13 +90,48 @@
 //! statement failed, unlike in the TypeScript implementation.
 //! A result value of an Arrow type that cannot be read as the expected kind of
 //! value is [`Error::Conversion`](crate::Error::Conversion).
+//!
+//! # Oracle tests not ported
+//!
+//! Every test of `test/semantic.test.ts`, `test/verdicts.test.ts` and
+//! `test/glossary.test.ts` is ported beside the code it covers, its Rust name or
+//! doc comment citing the oracle title, except these, whose features are out of
+//! scope for the engine:
+//!
+//! - `renderSemanticYaml emits entities with synonyms and associations` and
+//!   `renderSemanticYaml emits dimensions and measures as compact flow maps`:
+//!   rendering `semantic-model.yaml`.
+//! - `buildAskContext surfaces dimensions and measures for grounding`,
+//!   `buildAskContext includes the business entities block` and `the grounding
+//!   context surfaces glossary descriptions and synonyms`: the grounding context
+//!   of `ask` and the agent loop.
+//! - The context half of `measures carry the grain they are valid at, and the
+//!   context warns about it`, for the same reason; its grain half is ported in
+//!   [`semantic`].
+//! - `loadDoc reads text formats`, `loadDoc rejects spreadsheets with a CSV hint`
+//!   and `loadDoc rejects unsupported types`: reading glossary source documents
+//!   for the LLM-driven `enrich` command.
+//! - `runEnrich builds the model, applies extracted terms, and writes
+//!   glossary.json`: the `enrich` command, its LLM extraction and its
+//!   `.datactx/glossary.json` cache file.
+//! - The `.datactx/glossary.json` part of `prepareDataset applies glossary.json
+//!   as curation, like verdicts.json`: reading curation from the `.datactx`
+//!   cache; its assertion that the glossary is applied after the model is built
+//!   is ported as a test of [`prepare()`].
 
+pub mod glossary;
 pub mod kind;
 pub mod profile;
 pub mod relationships;
+pub mod semantic;
 pub mod signals;
 pub mod sql;
+pub mod verdicts;
 
+pub use glossary::{
+    AppliedChange, AppliedField, CONFIDENCE_FLOOR as GLOSSARY_CONFIDENCE_FLOOR, GlossaryEntry,
+    GlossaryMapping, MergedGlossary, merge_glossary, parse_glossary, parse_glossary_document,
+};
 pub use kind::ColumnKind;
 pub use profile::{
     ColumnProfile, Scalar, TableProfile, TopValue, profile, profile_table, profile_tables,
@@ -89,7 +139,94 @@ pub use profile::{
 pub use relationships::{
     CONFIDENCE_FLOOR, Cardinality, Endpoint, Relationship, discover_relationships, relationship_key,
 };
+pub use semantic::{
+    Aggregation, DimensionKind, SemanticDimension, SemanticEntity, SemanticMeasure, SemanticModel,
+    TimeGrain, build_semantic_model, entity_name,
+};
 pub use signals::Signals;
+pub use verdicts::{
+    CuratedRelationships, CurationSummary, OverrideEndpoint, OverrideRelationship, ParsedVerdicts,
+    Verdict, VerdictsDocument, apply_verdicts, parse_verdicts,
+};
+
+/// The user curation [`prepare()`] applies.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Curation {
+    /// The verdicts document, applied to the inferred relationships before the
+    /// model is built.
+    pub verdicts: Option<ParsedVerdicts>,
+    /// The glossary entries, merged into the model after it is built with
+    /// [`GLOSSARY_CONFIDENCE_FLOOR`].
+    pub glossary: Vec<GlossaryEntry>,
+}
+
+/// Everything [`prepare()`] derives from a source.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Prepared {
+    /// The profile of every table, in the given order.
+    pub profiles: Vec<TableProfile>,
+    /// The inferred relationships after the verdicts are applied.
+    pub relationships: Vec<Relationship>,
+    /// The semantic model, with the glossary merged.
+    pub model: SemanticModel,
+    /// What the verdicts changed.
+    pub summary: CurationSummary,
+    /// What the glossary changed.
+    pub applied: Vec<AppliedChange>,
+}
+
+/// Profiles `tables`, discovers their relationships, applies the verdicts of
+/// `curation`, builds the semantic model and merges the glossary of `curation`,
+/// in that order, which is the order of the oracle's `prepareDataset` that
+/// `docs/migration/datactx-format.md` documents under "Order of application":
+///
+/// 1. [`profile_tables`] profiles every table in the given order.
+/// 2. [`discover_relationships`] infers the relationships between them.
+/// 3. [`apply_verdicts`] drops the rejected relationships and upserts the
+///    overrides, so verdicts act before the model is derived.
+/// 4. [`build_semantic_model`] builds the model from the table names in the
+///    given order, the curated relationships and the profiles.
+/// 5. [`merge_glossary`] grounds the glossary on that model with
+///    [`GLOSSARY_CONFIDENCE_FLOOR`], so the glossary acts after it.
+///
+/// Every statement runs on `connection` with `options`, and every connector
+/// error is returned unchanged; see the [`intelligence`](self) module.
+/// The overrides are resolved against `tables` by bare name before any
+/// statement runs, and one that names no table of `tables` is an
+/// [`Error::Config`](crate::Error::Config); see [`ParsedVerdicts::resolve`].
+pub fn prepare<'a>(
+    connection: &mut (impl crate::Connection + ?Sized),
+    tables: impl IntoIterator<Item = &'a crate::TableMetadata>,
+    options: &crate::QueryOptions,
+    curation: &Curation,
+) -> crate::Result<Prepared> {
+    let tables: Vec<&crate::TableMetadata> = tables.into_iter().collect();
+    let verdicts = match &curation.verdicts {
+        Some(parsed) => {
+            let ids: Vec<crate::TableId> = tables.iter().map(|table| table.id.clone()).collect();
+            Some(parsed.resolve(&ids)?)
+        }
+        None => None,
+    };
+
+    let profiles = profile_tables(connection, tables.iter().copied(), options)?;
+    let inferred = discover_relationships(connection, &profiles, options)?;
+    let curated = apply_verdicts(&inferred, verdicts.as_ref());
+    let model = build_semantic_model(
+        tables.iter().map(|table| table.id.name()),
+        &curated.relationships,
+        Some(&profiles),
+    );
+    let merged = merge_glossary(&model, &curation.glossary, GLOSSARY_CONFIDENCE_FLOOR);
+
+    Ok(Prepared {
+        profiles,
+        relationships: curated.relationships,
+        model: merged.model,
+        summary: curated.summary,
+        applied: merged.applied,
+    })
+}
 
 /// An engine-free connection that answers the statements of a test from a table
 /// of exact statement texts, and fails a chosen statement on request.
@@ -347,5 +484,453 @@ mod stub {
 
     pub(super) fn utf8(values: &[&str]) -> ArrayRef {
         Arc::new(StringArray::from(values.to_vec()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use arrow_array::{ArrayRef, Float64Array};
+    use arrow_schema::{DataType, Field, Schema};
+
+    use super::stub::{Failure, StubConnection, batch, empty, int64, metadata, utf8};
+    use super::*;
+    use crate::error::Error;
+    use crate::metadata::TableMetadata;
+    use crate::stream::QueryOptions;
+
+    /// A column of a stub table: its name, declared type, Arrow type, distinct
+    /// count and top values.
+    struct Column {
+        name: &'static str,
+        declared: &'static str,
+        data_type: DataType,
+        distinct: i64,
+        top: &'static [(&'static str, i64)],
+    }
+
+    fn numeric(name: &'static str, distinct: i64) -> Column {
+        Column {
+            name,
+            declared: "BIGINT",
+            data_type: DataType::Int64,
+            distinct,
+            top: &[],
+        }
+    }
+
+    fn text(name: &'static str, distinct: i64, top: &'static [(&'static str, i64)]) -> Column {
+        Column {
+            name,
+            declared: "VARCHAR",
+            data_type: DataType::Utf8,
+            distinct,
+            top,
+        }
+    }
+
+    /// The metadata of `name` and `connection` answering every profiling
+    /// statement of it, with `rows` rows and no NULL.
+    fn profiled(
+        connection: StubConnection,
+        name: &str,
+        rows: i64,
+        columns: &[Column],
+    ) -> (TableMetadata, StubConnection) {
+        let declared: Vec<(&str, &str)> = columns.iter().map(|c| (c.name, c.declared)).collect();
+        let table = metadata(name, &declared);
+        let id = &table.id;
+        let schema = Arc::new(Schema::new(
+            columns
+                .iter()
+                .map(|c| Field::new(c.name, c.data_type.clone(), true))
+                .collect::<Vec<_>>(),
+        ));
+        let mut connection = connection
+            .answer(
+                sql::row_count(id),
+                batch(vec![("row_count", int64(&[rows]))]),
+            )
+            .answer(sql::columns(id), empty(schema));
+        for column in columns {
+            connection = connection.answer(
+                sql::null_and_distinct_counts(id, column.name),
+                batch(vec![
+                    ("null_count", int64(&[0])),
+                    ("distinct_count", int64(&[column.distinct])),
+                ]),
+            );
+            connection = if column.data_type == DataType::Int64 {
+                connection.answer(
+                    sql::numeric_stats(id, column.name),
+                    batch(vec![
+                        ("min_value", int64(&[1])),
+                        ("max_value", int64(&[column.distinct])),
+                        (
+                            "avg_value",
+                            Arc::new(Float64Array::from(vec![1.5])) as ArrayRef,
+                        ),
+                    ]),
+                )
+            } else {
+                let values: Vec<&str> = column.top.iter().map(|(value, _)| *value).collect();
+                let counts: Vec<i64> = column.top.iter().map(|(_, count)| *count).collect();
+                connection.answer(
+                    sql::top_values(id, column.name),
+                    batch(vec![
+                        ("value", utf8(&values)),
+                        ("value_count", int64(&counts)),
+                    ]),
+                )
+            };
+        }
+        (table, connection)
+    }
+
+    /// `accounts.tier` references the natural key `plans.tier`; neither column
+    /// is named like an id, so each is a measure once it is no longer a key.
+    fn plans_and_accounts() -> (Vec<TableMetadata>, StubConnection) {
+        let (plans, connection) = profiled(
+            StubConnection::new(Vec::new()),
+            "plans",
+            3,
+            &[numeric("tier", 3)],
+        );
+        let (accounts, connection) = profiled(
+            connection,
+            "accounts",
+            6,
+            &[
+                numeric("id", 6),
+                numeric("tier", 2),
+                text("region", 2, &[("east", 4), ("west", 2)]),
+            ],
+        );
+        let connection = connection.answer(
+            sql::overlap(&accounts.id, "tier", &plans.id, "tier"),
+            batch(vec![
+                ("distinct_fk", int64(&[2])),
+                ("matched_fk", int64(&[2])),
+            ]),
+        );
+        (vec![plans, accounts], connection)
+    }
+
+    const TIER_KEY: &str = "accounts.tier->plans.tier";
+
+    fn entity<'a>(prepared: &'a Prepared, table: &str) -> &'a SemanticEntity {
+        prepared
+            .model
+            .entities
+            .iter()
+            .find(|entity| entity.table == table)
+            .unwrap()
+    }
+
+    fn measure_names(entity: &SemanticEntity) -> Vec<&str> {
+        entity.measures.iter().map(|m| m.name.as_str()).collect()
+    }
+
+    fn dimension_names(entity: &SemanticEntity) -> Vec<&str> {
+        entity.dimensions.iter().map(|d| d.name.as_str()).collect()
+    }
+
+    /// A glossary entry for the `accounts.tier` column.
+    fn service_level() -> Vec<GlossaryEntry> {
+        parse_glossary(
+            r#"[{"term": "service level", "definition": "The plan tier.",
+                "synonyms": ["service level"], "mapsTo": {"table": "accounts", "column": "tier"},
+                "confidence": 0.9}]"#,
+        )
+    }
+
+    fn rejecting_tier(overrides: &str) -> ParsedVerdicts {
+        parse_verdicts(&format!(
+            r#"{{"verdicts": {{"{TIER_KEY}": "rejected"}}, "overrides": [{overrides}]}}"#
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn prepare_without_curation_builds_the_model_from_the_inferred_relationships() {
+        let (tables, mut connection) = plans_and_accounts();
+        let options = QueryOptions::default();
+        let prepared = prepare(&mut connection, &tables, &options, &Curation::default()).unwrap();
+
+        let keys: Vec<String> = prepared
+            .relationships
+            .iter()
+            .map(Relationship::key)
+            .collect();
+        assert_eq!(keys, [TIER_KEY]);
+        assert_eq!(prepared.summary, CurationSummary::default());
+        assert!(prepared.applied.is_empty());
+        let names: Vec<&str> = prepared.profiles.iter().map(|p| p.table.name()).collect();
+        assert_eq!(names, ["plans", "accounts"]);
+
+        let plan = entity(&prepared, "plans");
+        let account = entity(&prepared, "accounts");
+        assert_eq!(account.belongs_to, ["Plan"]);
+        assert_eq!(plan.has_many, ["Account"]);
+        // Both endpoints are keys, so neither is a measure.
+        assert_eq!(measure_names(plan), ["plans_count"]);
+        assert_eq!(measure_names(account), ["accounts_count"]);
+        assert_eq!(dimension_names(account), ["region"]);
+        assert!(
+            connection
+                .options_seen()
+                .iter()
+                .all(|seen| *seen == options)
+        );
+    }
+
+    /// AC-7: a rejected relationship leaves the model before it is built, so its
+    /// association is gone and its endpoint columns are no longer keys.
+    #[test]
+    fn a_rejected_relationship_is_removed_before_the_model_is_built() {
+        let (tables, mut connection) = plans_and_accounts();
+        let curation = Curation {
+            verdicts: Some(rejecting_tier("")),
+            glossary: Vec::new(),
+        };
+        let prepared = prepare(
+            &mut connection,
+            &tables,
+            &QueryOptions::default(),
+            &curation,
+        )
+        .unwrap();
+
+        assert!(prepared.relationships.is_empty());
+        assert_eq!(
+            prepared.summary,
+            CurationSummary {
+                rejected: 1,
+                overridden: 0,
+                added: 0
+            }
+        );
+        let plan = entity(&prepared, "plans");
+        let account = entity(&prepared, "accounts");
+        assert!(account.belongs_to.is_empty());
+        assert!(plan.has_many.is_empty() && plan.has_one.is_empty());
+        // The former endpoints are measures again, qualified because both
+        // tables now have a `sum_tier`.
+        assert_eq!(measure_names(plan), ["plans_count", "plans_sum_tier"]);
+        assert_eq!(
+            measure_names(account),
+            ["accounts_count", "accounts_sum_tier"]
+        );
+    }
+
+    /// AC-7: an override adds its association, and its endpoints are keys.
+    #[test]
+    fn an_override_adds_its_association() {
+        let (tables, mut connection) = plans_and_accounts();
+        let curation = Curation {
+            verdicts: Some(rejecting_tier(
+                r#"{"from": {"table": "accounts", "column": "region"},
+                    "to": {"table": "plans", "column": "tier"},
+                    "confidence": 80, "cardinality": "many-to-one",
+                    "signals": {"valueOverlap": 1, "nameSimilarity": 0, "typeMatch": 0.4, "cardinalityShape": 1}}"#,
+            )),
+            glossary: Vec::new(),
+        };
+        let prepared = prepare(
+            &mut connection,
+            &tables,
+            &QueryOptions::default(),
+            &curation,
+        )
+        .unwrap();
+
+        let keys: Vec<String> = prepared
+            .relationships
+            .iter()
+            .map(Relationship::key)
+            .collect();
+        assert_eq!(keys, ["accounts.region->plans.tier"]);
+        assert_eq!(prepared.relationships[0].from.table, tables[1].id);
+        assert_eq!(
+            prepared.summary,
+            CurationSummary {
+                rejected: 1,
+                overridden: 0,
+                added: 1
+            }
+        );
+        let plan = entity(&prepared, "plans");
+        let account = entity(&prepared, "accounts");
+        assert_eq!(account.belongs_to, ["Plan"]);
+        assert_eq!(plan.has_many, ["Account"]);
+        assert_eq!(measure_names(plan), ["plans_count"]);
+        assert_eq!(measure_names(account), ["accounts_count", "sum_tier"]);
+        assert!(dimension_names(account).is_empty());
+    }
+
+    /// The glossary is merged after the model is built: an entry on a column
+    /// that is a key has no target and is dropped, and the same entry applies
+    /// once a verdict turns the column into a measure.
+    #[test]
+    fn the_glossary_is_merged_after_the_verdicts_shape_the_model() {
+        let (tables, mut connection) = plans_and_accounts();
+        let curation = Curation {
+            verdicts: None,
+            glossary: service_level(),
+        };
+        let prepared = prepare(
+            &mut connection,
+            &tables,
+            &QueryOptions::default(),
+            &curation,
+        )
+        .unwrap();
+        assert!(prepared.applied.is_empty());
+        assert!(
+            entity(&prepared, "accounts")
+                .measures
+                .iter()
+                .all(|m| m.synonyms.is_none())
+        );
+
+        let (tables, mut connection) = plans_and_accounts();
+        let curation = Curation {
+            verdicts: Some(rejecting_tier("")),
+            glossary: service_level(),
+        };
+        let prepared = prepare(
+            &mut connection,
+            &tables,
+            &QueryOptions::default(),
+            &curation,
+        )
+        .unwrap();
+        let tier = entity(&prepared, "accounts")
+            .measures
+            .iter()
+            .find(|m| m.column.as_deref() == Some("tier"))
+            .unwrap();
+        assert_eq!(tier.name, "accounts_sum_tier");
+        assert_eq!(tier.description.as_deref(), Some("The plan tier."));
+        assert_eq!(tier.synonyms, Some(vec!["service level".to_string()]));
+        let targets: Vec<&str> = prepared.applied.iter().map(|c| c.target.as_str()).collect();
+        assert_eq!(targets, ["accounts.tier", "accounts.tier"]);
+    }
+
+    /// Oracle: the ordering assertion of "prepareDataset applies glossary.json as
+    /// curation, like verdicts.json": the glossary reaches the derived model's
+    /// measure, and without it the measure has no synonym.
+    #[test]
+    fn prepare_applies_the_glossary_as_curation() {
+        let sales = || {
+            profiled(
+                StubConnection::new(Vec::new()),
+                "sales",
+                4,
+                &[
+                    numeric("id", 4),
+                    text("region", 2, &[("east", 2), ("west", 2)]),
+                    numeric("amount", 4),
+                ],
+            )
+        };
+        let entries = parse_glossary(
+            r#"[{"term": "revenue", "definition": "Money billed.", "synonyms": ["net revenue"],
+                "mapsTo": {"table": "sales", "column": "amount"}, "confidence": 0.9}]"#,
+        );
+        let amount = |prepared: &Prepared| {
+            prepared.model.entities[0]
+                .measures
+                .iter()
+                .find(|m| m.column.as_deref() == Some("amount"))
+                .map(|m| m.synonyms.clone())
+                .unwrap()
+        };
+
+        let (table, mut connection) = sales();
+        let curation = Curation {
+            verdicts: None,
+            glossary: entries,
+        };
+        let prepared = prepare(
+            &mut connection,
+            [&table],
+            &QueryOptions::default(),
+            &curation,
+        )
+        .unwrap();
+        assert_eq!(amount(&prepared), Some(vec!["net revenue".to_string()]));
+
+        let (table, mut connection) = sales();
+        let bare = prepare(
+            &mut connection,
+            [&table],
+            &QueryOptions::default(),
+            &Curation::default(),
+        )
+        .unwrap();
+        assert_eq!(amount(&bare), None);
+    }
+
+    #[test]
+    fn an_override_on_an_unknown_table_is_refused_before_any_statement() {
+        let (tables, mut connection) = plans_and_accounts();
+        let curation = Curation {
+            verdicts: Some(rejecting_tier(
+                r#"{"from": {"table": "orders", "column": "tier"},
+                    "to": {"table": "plans", "column": "tier"},
+                    "confidence": 80, "cardinality": "many-to-one",
+                    "signals": {"valueOverlap": 1, "nameSimilarity": 1, "typeMatch": 1, "cardinalityShape": 1}}"#,
+            )),
+            glossary: Vec::new(),
+        };
+        let error = prepare(
+            &mut connection,
+            &tables,
+            &QueryOptions::default(),
+            &curation,
+        )
+        .err()
+        .unwrap();
+        assert!(
+            matches!(error, Error::Config { ref field, .. } if field == "$.overrides[0].from.table"),
+            "{error:?}"
+        );
+        assert!(connection.executed().is_empty());
+    }
+
+    #[test]
+    fn every_connector_error_of_prepare_is_returned_unchanged() {
+        let (tables, mut connection) = plans_and_accounts();
+        prepare(
+            &mut connection,
+            &tables,
+            &QueryOptions::default(),
+            &Curation::default(),
+        )
+        .unwrap();
+        let statements = connection.executed();
+        // Every profiling statement of both tables, then the one overlap.
+        assert_eq!(statements.len(), 13);
+
+        for statement in &statements {
+            for failure in Failure::ALL {
+                let (tables, connection) = plans_and_accounts();
+                let mut connection = connection.failing(statement, failure);
+                let error = prepare(
+                    &mut connection,
+                    &tables,
+                    &QueryOptions::default(),
+                    &Curation::default(),
+                )
+                .err()
+                .unwrap();
+                assert!(
+                    failure.produced(&error),
+                    "{failure:?} {statement}: {error:?}"
+                );
+            }
+        }
     }
 }
