@@ -8,6 +8,7 @@ SET LOCAL client_min_messages = warning;
 
 DROP SCHEMA IF EXISTS shop CASCADE;
 DROP SCHEMA IF EXISTS analytics CASCADE;
+DROP SCHEMA IF EXISTS ledger CASCADE;
 
 -- A login role with only USAGE and SELECT grants.
 -- Its password holds URL-special characters: at sign, slash, colon, percent sign and space.
@@ -27,6 +28,7 @@ $role$;
 
 CREATE SCHEMA shop;
 CREATE SCHEMA analytics;
+CREATE SCHEMA ledger;
 
 CREATE TABLE shop.customers (
   id integer NOT NULL,
@@ -192,5 +194,65 @@ INSERT INTO analytics.type_samples VALUES
   (5, NULL, NULL, NULL, NULL, '-Infinity', '-Infinity', NULL, '-Infinity', NULL, NULL,
    NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL);
 
-GRANT USAGE ON SCHEMA shop, analytics TO noetaxis_reader;
+-- The relationship and permission tests: table names that no other schema uses, since
+-- relationship keys name tables by their bare name, and account ids that no other key holds.
+CREATE TABLE ledger.accounts (
+  id integer NOT NULL,
+  holder text NOT NULL,
+  CONSTRAINT accounts_pkey PRIMARY KEY (id)
+);
+
+INSERT INTO ledger.accounts (id, holder) VALUES
+  (10, 'Ada'),
+  (20, 'Grace'),
+  (30, 'Alan'),
+  (40, 'Edsger');
+
+-- A declared foreign key whose column shares no name token with its target,
+-- so only the declaration can report it.
+CREATE TABLE ledger.transfers (
+  id integer NOT NULL,
+  payer integer NOT NULL,
+  cents bigint NOT NULL,
+  CONSTRAINT transfers_pkey PRIMARY KEY (id),
+  CONSTRAINT transfers_payer_fkey FOREIGN KEY (payer)
+    REFERENCES ledger.accounts (id)
+);
+
+INSERT INTO ledger.transfers (id, payer, cents) VALUES
+  (1, 10, 1500),
+  (2, 20, 250),
+  (3, 10, 9900),
+  (4, 30, 120),
+  (5, 40, 4000);
+
+-- A referencing column with no constraint, named and valued like a key of accounts,
+-- so only inference can report it.
+CREATE TABLE ledger.statements (
+  id integer NOT NULL,
+  account_id integer NOT NULL,
+  period date NOT NULL,
+  CONSTRAINT statements_pkey PRIMARY KEY (id)
+);
+
+INSERT INTO ledger.statements (id, account_id, period) VALUES
+  (1, 10, '2026-01-31'),
+  (2, 20, '2026-01-31'),
+  (3, 10, '2026-02-28'),
+  (4, 30, '2026-02-28');
+
+-- The one table noetaxis_reader may not read: the grants below leave it out.
+CREATE TABLE ledger.payroll (
+  id integer NOT NULL,
+  salary bigint NOT NULL,
+  CONSTRAINT payroll_pkey PRIMARY KEY (id)
+);
+
+INSERT INTO ledger.payroll (id, salary) VALUES
+  (1, 520000),
+  (2, 610000);
+
+GRANT USAGE ON SCHEMA shop, analytics, ledger TO noetaxis_reader;
 GRANT SELECT ON ALL TABLES IN SCHEMA shop, analytics TO noetaxis_reader;
+-- Table by table, and without default privileges, so ledger.payroll stays unreadable.
+GRANT SELECT ON ledger.accounts, ledger.transfers, ledger.statements TO noetaxis_reader;

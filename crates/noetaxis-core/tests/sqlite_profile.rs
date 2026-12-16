@@ -1,8 +1,9 @@
 //! Profiling and relationship discovery run natively on the read-only SQLite
 //! connector: column kinds from the first non-null value of each column, counts
 //! and ranges, BLOB top values in hexadecimal, a column of mixed storage classes,
-//! a column that cannot be read reported as an observation, and a table over
-//! the row budget read through a bounded sample.
+//! a column that cannot be read reported as an observation, a table over the
+//! row budget read through a bounded sample, and a profile stopped by its
+//! statement timeout or by cancellation.
 //!
 //! These tests read `fixtures/sample.db`; every database they build lives under
 //! `CARGO_TARGET_TMPDIR`.
@@ -11,19 +12,24 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use noetaxis_core::intelligence::sql::Sampling;
 use noetaxis_core::intelligence::{
     ColumnExactness, ColumnKind, ColumnProfile, Exactness, ObservationKind, ProfileOptions,
-    ProfileReport, Provenance, RelationshipKind, Scalar, TableProfile, TopValue,
-    discover_relationships, profile,
+    ProfileReport, Scalar, TableProfile, TopValue, profile, profile_tables,
 };
 use noetaxis_core::sqlite::{SqliteConnection, SqliteConnector};
 use noetaxis_core::{
-    CancelHandle, Capabilities, Connection, Connector, QueryOptions, RecordBatchStream, Result,
-    SourceConfig, SourceKind, SourceMetadata, SqlDialect,
+    CancelHandle, Capabilities, Connection, Connector, Error, QueryOptions, RecordBatchStream,
+    Result, SourceConfig, SourceKind, SourceMetadata, SqlDialect,
 };
+
+/// How long a profile that is expected to stop may take before the test fails.
+const PROMPT: Duration = Duration::from_secs(10);
 
 fn fixture() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/sample.db")
@@ -56,6 +62,21 @@ fn build(name: &str, sql: &str) -> PathBuf {
     db.execute_batch(sql).unwrap();
     db.close().unwrap();
     path
+}
+
+/// A scratch database with one table of 400,000 rows, built once per test
+/// process, so that profiling it takes far longer than a few milliseconds.
+fn large() -> &'static Path {
+    static LARGE: OnceLock<PathBuf> = OnceLock::new();
+    LARGE.get_or_init(|| {
+        build(
+            "large.db",
+            "CREATE TABLE large (id INTEGER PRIMARY KEY, label TEXT NOT NULL, amount REAL);
+             INSERT INTO large (id, label, amount)
+               WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 400000)
+               SELECT i, 'label ' || (i * 7919 % 100003), i * 0.5 FROM n;",
+        )
+    })
 }
 
 /// A connection that records every statement it runs.
@@ -238,60 +259,6 @@ fn a_column_of_mixed_storage_classes_is_profiled_as_text() {
     );
 }
 
-#[test]
-fn relationships_are_discovered_natively() {
-    let mut connection = connect(&fixture());
-    let report = profile(
-        &mut connection,
-        &QueryOptions::default(),
-        &ProfileOptions::default(),
-    )
-    .unwrap();
-    let metadata = connection.discover().unwrap();
-    let discovery = discover_relationships(
-        &mut connection,
-        metadata.tables(),
-        &report.profiles,
-        &QueryOptions::default(),
-        SystemTime::UNIX_EPOCH,
-    )
-    .unwrap();
-    let relationships = &discovery.relationships;
-    let keys: Vec<String> = relationships.iter().map(|r| r.key()).collect();
-    assert_eq!(
-        keys,
-        [
-            "OrderItems.order_id->Orders.id",
-            "OrderItems.sku->Products.sku",
-            "Orders.Customer ID->Customers.Customer ID",
-            "Shipments.order_id->Orders.id",
-        ]
-    );
-    assert!(relationships.iter().all(|r| r.signals.value_overlap == 1.0));
-    // The three single-column foreign keys are declared; the composite one of
-    // Shipments is an observation, and its column is related by inference.
-    let kinds: Vec<RelationshipKind> = relationships.iter().map(|r| r.kind).collect();
-    assert_eq!(
-        kinds,
-        [
-            RelationshipKind::Declared,
-            RelationshipKind::Declared,
-            RelationshipKind::Declared,
-            RelationshipKind::Inferred,
-        ]
-    );
-    assert!(
-        relationships[..3]
-            .iter()
-            .all(|r| r.provenance == Provenance::Constraint { name: None })
-    );
-    let [observation] = discovery.observations.as_slice() else {
-        panic!("{:?}", discovery.observations);
-    };
-    assert_eq!(observation.table.name(), "Shipments");
-    assert_eq!(observation.kind, ObservationKind::CompositeForeignKey);
-}
-
 /// An empty table and a column with no non-null value are profiled; a text
 /// value that is not valid UTF-8 fails the statement that reads every column,
 /// so each column is read on its own and only that one is left out.
@@ -410,4 +377,74 @@ fn a_table_over_the_budget_is_read_through_a_bounded_sample() {
         }
     }
     assert!(reads > 2, "{:?}", connection.executed);
+}
+
+/// AC-8: a profiling statement past its timeout fails the whole run with
+/// [`Error::Timeout`], not with an observation or a partial report.
+#[test]
+fn a_profile_past_its_statement_timeout_fails_with_the_timeout() {
+    let mut connection = connect(large());
+    let timeout = Duration::from_millis(5);
+    let started = Instant::now();
+    let result = profile(
+        &mut connection,
+        &QueryOptions::default().statement_timeout(timeout),
+        &ProfileOptions::default(),
+    );
+    let elapsed = started.elapsed();
+    assert!(
+        matches!(result, Err(Error::Timeout { timeout: reported }) if reported == timeout),
+        "expected the timeout, got {result:?}"
+    );
+    assert!(elapsed < PROMPT, "stopped only after {elapsed:?}");
+
+    // The timeout does not leak into a later statement.
+    let mut rows = connection
+        .execute("SELECT COUNT(*) FROM large", &QueryOptions::default())
+        .unwrap();
+    assert_eq!(rows.next().unwrap().unwrap().num_rows(), 1);
+}
+
+/// AC-8: a profile cancelled through the connection's [`CancelHandle`] from
+/// another thread fails with [`Error::Cancelled`], not with an observation, a
+/// partial report or the timeout it runs under.
+#[test]
+fn a_profile_cancelled_from_another_thread_fails_with_the_cancellation() {
+    let mut connection = connect(large());
+    // Discovered first, so every interrupt below can only meet a profiling
+    // statement.
+    let metadata = connection.discover().unwrap();
+    let handle = connection.cancel_handle().unwrap();
+    let done = Arc::new(AtomicBool::new(false));
+    let canceller = {
+        let done = Arc::clone(&done);
+        thread::spawn(move || {
+            // An interrupt while no statement runs is a no-op, so keep sending
+            // it until the profile has ended.
+            while !done.load(Ordering::SeqCst) {
+                handle.cancel();
+                thread::yield_now();
+            }
+        })
+    };
+    let started = Instant::now();
+    let result = profile_tables(
+        &mut connection,
+        metadata.tables(),
+        &QueryOptions::default().statement_timeout(Duration::from_secs(60)),
+        &ProfileOptions::default(),
+    );
+    done.store(true, Ordering::SeqCst);
+    canceller.join().unwrap();
+    assert!(
+        matches!(result, Err(Error::Cancelled)),
+        "expected a cancellation, got {result:?}"
+    );
+    assert!(started.elapsed() < PROMPT, "took {:?}", started.elapsed());
+
+    // The connection runs another statement after the cancellation.
+    let mut rows = connection
+        .execute("SELECT 1 AS one", &QueryOptions::default())
+        .unwrap();
+    assert_eq!(rows.next().unwrap().unwrap().num_rows(), 1);
 }

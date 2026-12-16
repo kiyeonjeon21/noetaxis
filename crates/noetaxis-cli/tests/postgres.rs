@@ -51,6 +51,29 @@ table "analytics"."type_samples"
   25 "tags" text[] NULL
   CONSTRAINT "type_samples_pkey" PRIMARY KEY ("id")
 
+table "ledger"."accounts"
+  1 "id" integer NOT NULL
+  2 "holder" text NOT NULL
+  CONSTRAINT "accounts_pkey" PRIMARY KEY ("id")
+
+table "ledger"."payroll"
+  1 "id" integer NOT NULL
+  2 "salary" bigint NOT NULL
+  CONSTRAINT "payroll_pkey" PRIMARY KEY ("id")
+
+table "ledger"."statements"
+  1 "id" integer NOT NULL
+  2 "account_id" integer NOT NULL
+  3 "period" date NOT NULL
+  CONSTRAINT "statements_pkey" PRIMARY KEY ("id")
+
+table "ledger"."transfers"
+  1 "id" integer NOT NULL
+  2 "payer" integer NOT NULL
+  3 "cents" bigint NOT NULL
+  CONSTRAINT "transfers_pkey" PRIMARY KEY ("id")
+  CONSTRAINT "transfers_payer_fkey" FOREIGN KEY ("payer") REFERENCES "ledger"."accounts" ("id")
+
 table "shop"."OrderItems"
   1 "order_id" bigint NOT NULL
   2 "product_id" integer NOT NULL

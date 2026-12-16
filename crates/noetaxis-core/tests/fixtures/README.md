@@ -118,6 +118,10 @@ Tests never write this file, and they never write the fixture data: every query 
 | `shop.customer_orders` | view | 4 | `customer_id` integer NULL, `customer_name` text NULL, `order_id` bigint NULL, `status` text NULL | none |
 | `analytics.events` | table | 2500 | `id` integer NOT NULL, `customer_id` integer NULL, `kind` text NOT NULL, `payload` text NULL | `events_pkey` primary key (`id`), `events_customer_id_fkey` foreign key (`customer_id`) to `shop.customers` (`id`) |
 | `analytics.type_samples` | table | 5 | `id` integer NOT NULL, `flag` boolean NULL, `small` smallint NULL, `medium` integer NULL, `large` bigint NULL, `ratio` real NULL, `measure` double precision NULL, `price` numeric(10,2) NULL, `amount` numeric NULL, `wide` numeric(50,10) NULL, `label` text NULL, `code` character varying(8) NULL, `fixed` character(4) NULL, `payload` bytea NULL, `day` date NULL, `clock` time without time zone NULL, `moment` timestamp without time zone NULL, `instant` timestamp with time zone NULL, `span` interval NULL, `token` uuid NULL, `doc` json NULL, `docb` jsonb NULL, `status` shop.order_status NULL, `counts` integer[] NULL, `tags` text[] NULL | `type_samples_pkey` primary key (`id`) |
+| `ledger.accounts` | table | 4 | `id` integer NOT NULL, `holder` text NOT NULL | `accounts_pkey` primary key (`id`) |
+| `ledger.payroll` | table | 2 | `id` integer NOT NULL, `salary` bigint NOT NULL | `payroll_pkey` primary key (`id`) |
+| `ledger.statements` | table | 4 | `id` integer NOT NULL, `account_id` integer NOT NULL, `period` date NOT NULL | `statements_pkey` primary key (`id`) |
+| `ledger.transfers` | table | 5 | `id` integer NOT NULL, `payer` integer NOT NULL, `cents` bigint NOT NULL | `transfers_pkey` primary key (`id`), `transfers_payer_fkey` foreign key (`payer`) to `ledger.accounts` (`id`) |
 
 The types are the canonical names PostgreSQL's `format_type` returns, which is how the server stores them.
 PostgreSQL 18 also records each `NOT NULL` as a constraint of type `n` in `pg_constraint`, named such as `customers_id_not_null`; the table lists only primary, foreign and unique constraints.
@@ -133,6 +137,12 @@ Rows 4 and 5 hold `Infinity` and `-Infinity` in `ratio`, `measure` and `amount`,
 Its column `status` has the enum type `shop.order_status`, with the labels `pending`, `shipped` and `cancelled`; an enum is a type, not a relation, so discovery does not list it.
 The domain `shop.positive_price` over `numeric(10,2)` is not used by any table; the type tests cast to it.
 
+The schema `ledger` holds the cases of the relationship and permission tests (`tests/postgres_relationships.rs` and `tests/postgres_profile.rs`).
+Its table names occur in no other schema, since relationship keys name tables by their bare name, and its account ids 10 to 40 are values of no other key column.
+`ledger.transfers.payer` declares a foreign key to `ledger.accounts.id` under a name that shares no token with `accounts` or `id`, so its name similarity is below the floor of inference and only the declaration reports it.
+`ledger.statements.account_id` references `ledger.accounts.id` by name and by value, every value being an account id, but has no constraint, so only inference reports it.
+`ledger.payroll` is the one table of the fixture that `noetaxis_reader` may not read.
+
 Two objects exist for the server-side read-only tests and are not relations.
 `shop.ticket_numbers` is a sequence, so `nextval('shop.ticket_numbers')` writes.
 `shop.record_audit(message text)` is a SQL function that inserts a row into `shop.audit_log` and returns its row count, so `SELECT shop.record_audit('x')` passes as a single SELECT but writes on the server.
@@ -140,7 +150,8 @@ In a read-only transaction both fail with SQLSTATE 25006.
 
 The script also creates or updates the login role `noetaxis_reader`, guarded in a `DO` block because roles belong to the whole server.
 Its password is `reader@noetaxis/pw:42% safe`, a test-only value that holds an at sign, a slash, a colon, a percent sign and a space, so a URL must percent-encode it as `reader%40noetaxis%2Fpw%3A42%25%20safe`.
-It has only `USAGE` on the schemas `shop` and `analytics` and `SELECT` on their tables and view.
+It has only `USAGE` on the schemas `shop`, `analytics` and `ledger`, `SELECT` on every table and view of `shop` and `analytics`, and `SELECT` on `ledger.accounts`, `ledger.statements` and `ledger.transfers`, granted table by table.
+It has no privilege on `ledger.payroll`, and the script sets no default privileges, so reading that table fails with SQLSTATE 42501 while discovery still lists it.
 Its default `TimeZone` is `Asia/Seoul` (`ALTER ROLE ... SET`), so the time zone tests show that the connector's own session time zone, UTC, wins over a role default.
 
 To change the fixture, edit `postgres.sql` and the table above, and update the expected values in the PostgreSQL tests; the next test run reloads it because its content changed.

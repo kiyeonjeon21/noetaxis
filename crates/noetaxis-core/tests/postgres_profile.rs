@@ -1,8 +1,9 @@
 //! Profiling and relationship discovery run natively on the PostgreSQL
-//! connector against the fixture server: every table of `shop` and `analytics`
-//! is profiled, exactly under the default budget, a column the server cannot
-//! compare is an observation, a missing privilege is [`Error::PermissionDenied`],
-//! and a table over a lowered budget is read through a native `TABLESAMPLE`.
+//! connector against the fixture server: every table of the fixture is
+//! profiled, exactly under the default budget, a column the server cannot
+//! compare is an observation, a missing privilege is [`Error::PermissionDenied`]
+//! and a table the role may not read an observation of the run, and a table
+//! over a lowered budget is read through a native `TABLESAMPLE`.
 //!
 //! `postgres_support` describes the server and when these tests skip or fail.
 
@@ -154,6 +155,10 @@ fn every_table_of_the_fixture_is_profiled_natively() {
         ("shop", "customer_orders", 4, 4),
         ("analytics", "events", 2500, 4),
         ("analytics", "type_samples", 5, 25),
+        ("ledger", "accounts", 4, 2),
+        ("ledger", "payroll", 2, 2),
+        ("ledger", "statements", 4, 3),
+        ("ledger", "transfers", 5, 3),
     ] {
         let profile = table(&report, schema, name);
         assert_eq!(
@@ -289,6 +294,109 @@ fn a_missing_privilege_is_a_permission_error() {
     );
     assert!(!text.contains(READER_PASSWORD), "{text}");
 
+    let mut rows = connection
+        .execute("SELECT 1 AS one", &QueryOptions::default())
+        .unwrap();
+    assert_eq!(rows.next().unwrap().unwrap().num_rows(), 1);
+}
+
+/// AC-6: as `noetaxis_reader`, which has no SELECT on `ledger.payroll`, that
+/// table is one observation naming it and the missing permission, every other
+/// table is profiled whole, and the session answers a later statement.
+#[test]
+fn an_unreadable_table_is_an_observation_and_the_rest_is_profiled() {
+    let Some(server) = server() else { return };
+    let mut connection = connect(&server.reader());
+    let report = profile(
+        &mut connection,
+        &QueryOptions::default(),
+        &ProfileOptions::default(),
+    )
+    .unwrap();
+
+    let tables: Vec<_> = report
+        .observations
+        .iter()
+        .filter(|observation| observation.column.is_none())
+        .collect();
+    let [observation] = tables.as_slice() else {
+        panic!("{:?}", report.observations);
+    };
+    assert_eq!(
+        (observation.table.schema().name(), observation.table.name()),
+        ("ledger", "payroll")
+    );
+    assert_eq!(observation.kind, ObservationKind::PermissionDenied);
+    assert!(
+        observation
+            .reason
+            .contains("permission denied for table payroll")
+            && observation.reason.contains("SQLSTATE 42501"),
+        "{}",
+        observation.reason
+    );
+    assert!(
+        !observation.reason.contains(READER_PASSWORD),
+        "{}",
+        observation.reason
+    );
+    assert!(
+        report
+            .profiles
+            .iter()
+            .all(|profile| profile.table != observation.table)
+    );
+
+    // Every other table of the source has a profile, read whole, with every
+    // column but the `json` one, which is a column observation as for any role.
+    let metadata = connection.discover().unwrap();
+    let readable: Vec<_> = metadata
+        .tables()
+        .map(|table| &table.id)
+        .filter(|table| **table != observation.table)
+        .collect();
+    let profiled: Vec<_> = report.profiles.iter().map(|p| &p.table).collect();
+    assert_eq!(profiled, readable);
+    for profile in &report.profiles {
+        assert_eq!(profile.row_count_exactness, Exactness::Exact);
+        assert!(
+            profile
+                .columns
+                .iter()
+                .all(|column| column.exactness == ColumnExactness::all(Exactness::Exact))
+        );
+        let skipped = usize::from(profile.table.name() == "type_samples");
+        assert_eq!(
+            profile.columns.len() + skipped,
+            profile.column_count,
+            "{profile:?}"
+        );
+    }
+    let columns: Vec<_> = report
+        .observations
+        .iter()
+        .filter_map(|observation| {
+            observation
+                .column
+                .as_deref()
+                .map(|column| (observation.table.name(), column, observation.kind))
+        })
+        .collect();
+    assert_eq!(
+        columns,
+        [("type_samples", "doc", ObservationKind::ColumnSkipped)]
+    );
+    for (schema, name, rows) in [
+        ("ledger", "accounts", 4),
+        ("ledger", "transfers", 5),
+        ("ledger", "statements", 4),
+    ] {
+        let profile = table(&report, schema, name);
+        assert_eq!(profile.row_count, rows, "{schema}.{name}");
+        assert_eq!(profile.columns.len(), profile.column_count);
+    }
+
+    // The failed statement left the session usable.
     let mut rows = connection
         .execute("SELECT 1 AS one", &QueryOptions::default())
         .unwrap();
