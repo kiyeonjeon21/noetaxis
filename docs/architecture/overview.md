@@ -4,9 +4,10 @@
 
 The Phase 1 Rust foundation exists under `crates/`: the two crates `noetaxis-core` and `noetaxis-cli`, the core types, the connector and Arrow stream interfaces, one read-only SQLite connector and the `noetaxis` CLI with `schema` and `query`.
 Phase 2 adds to it a contained, read-only DuckDB connector for local data files and DuckDB database files, a read-only PostgreSQL connector, an execution router that the CLI uses to pick the engine, per-query resource limits, and a parity check of the CLI against the TypeScript oracle.
-Phase 3 is in progress: an engine-agnostic intelligence engine in `noetaxis-core` ports column profiling, relationship discovery, the semantic model, verdicts and glossary curation, term resolution, the metric compiler and the grading of the engine evaluation, and the CLI exposes it with `profile`, `discover`, `model`, `resolve`, `metric` and `eval engine`.
+Phase 3, delivered on its development branch, adds an engine-agnostic intelligence engine in `noetaxis-core` that ports column profiling, relationship discovery, the semantic model, verdicts and glossary curation, term resolution, the metric compiler and the grading of the engine evaluation, and the CLI exposes it with `profile`, `discover`, `model`, `resolve`, `metric` and `eval engine`.
 Profiling and relationship discovery run natively on SQLite, DuckDB and PostgreSQL, in the SQL dialect each connection reports, within a row budget, and report unreadable tables and columns as observations and declared foreign keys apart from inferred relationships.
-The core also holds the Data Context Graph, which records discovery run after run in a graph file, imports a `.datactx` folder the oracle wrote, and exports and imports a whole graph as one portable, versioned JSON document.
+The core also holds the Data Context Graph, which records discovery run after run in a graph file, keeps an explicit status for every item and the user's decisions on relationships, imports a `.datactx` folder the oracle wrote, and exports and imports a whole graph as one portable, versioned JSON document.
+An end-to-end acceptance test, `test/parity/acceptance.test.ts`, runs the built `noetaxis` binary on `evals/dataset-hard` through profiling, discovery into a graph, an accepted and a rejected relationship kept across a second run, the import of the `.datactx` folder the oracle's `inspect` writes with the same verdicts and a byte-equal export and import round trip.
 Where this document describes those, it uses the present tense.
 Every other Rust component, crate, binary and interface in it is planned, and is described in the future tense.
 The full-featured implementation is still the TypeScript one under `src/`, named QueryPad.
@@ -16,7 +17,7 @@ What it does today is recorded in [docs/migration/audit.md](../migration/audit.m
 
 The phases table in [ROADMAP.md](../../ROADMAP.md) lists Phase 0 as delivered and Phase 1 as delivered and merged into `main` in pull request #30, with its Rust CI job passing on GitHub.
 It lists Phase 2 as delivered and merged into `main` in pull request #31 (merge commit e76aafb), with its CI jobs passing on GitHub.
-It lists Phase 3 as in progress and Phases 4 to 9 as planned.
+It lists Phase 3 as delivered on its development branch and Phases 4 to 9 as planned.
 This document does not change any of those statuses.
 
 The architecture follows [docs/master-prompt.md](../master-prompt.md) sections 4 (architectural principles), 5 (high-level system architecture) and 23 (repository architecture).
@@ -77,7 +78,7 @@ The daemon also depends on libnoetaxis directly, and the router depends on libno
 
 Responsibility: libnoetaxis will be the embeddable Rust library that every other layer builds on.
 It will own the core types (source-qualified identifiers that preserve original case, metadata types, structured errors, configuration with credential redaction), the connector interface with explicit capability reporting, and the bounded Arrow `RecordBatch` stream result interface.
-From Phase 3 it will also own the data intelligence migrated from the TypeScript implementation: profiling, relationship discovery, the Data Context Graph and `.datactx` migration.
+Since Phase 3 it also owns the data intelligence migrated from the TypeScript implementation: profiling, relationship discovery, the Data Context Graph and the `.datactx` import.
 It will be usable embedded in another application without the daemon, as master-prompt.md section 5 requires.
 
 Must not own: any concrete database driver, any LLM provider binding, any daemon, session or network concern, any UI or terminal emulator, and any platform-specific application code.
@@ -222,12 +223,13 @@ Forbidden edges:
 
 ## Crates
 
-The Cargo workspace contains exactly two crates, beside the TypeScript implementation, and neither Phase 2 nor Phase 3 so far added one:
+The Cargo workspace contains exactly two crates, beside the TypeScript implementation, and neither Phase 2 nor Phase 3 added one:
 
 - `crates/noetaxis-core`, the library.
   Its default build links no database engine.
   Each connector sits behind an off-by-default feature that is the only thing pulling in its engine or driver: `sqlite` (`rusqlite` with `bundled`), `duckdb` (the `duckdb` crate with DuckDB compiled from source) and `postgres` (`tokio-postgres` with rustls and a `tokio` runtime).
-  The core types, the execution router and the intelligence engine (profiling, relationship discovery, the semantic model, curation, term resolution, metric compilation and evaluation grading) need no feature; [ADR 0010](../decisions/0010-intelligence-engine-boundary.md) records why the intelligence engine is a module of the core and not a crate.
+  The store of the Data Context Graph sits behind a fourth off-by-default feature, `graph-store`, which pulls in the same `rusqlite` line for the graph file ([ADR 0013](../decisions/0013-data-context-graph-model-and-storage.md)).
+  The core types, the execution router, the intelligence engine (profiling, relationship discovery, the semantic model, curation, term resolution, metric compilation and evaluation grading) and the graph model, recording, traversal, `.datactx` mapping and portable form need no feature; [ADR 0010](../decisions/0010-intelligence-engine-boundary.md) records why the intelligence engine is a module of the core and not a crate.
 - `crates/noetaxis-cli`, the `noetaxis` binary.
   It enables the core's `sqlite`, `duckdb`, `postgres` and `graph-store` features and has none of its own, and its commands are `schema`, `query`, `profile`, `discover`, `model`, `resolve`, `metric`, `eval engine` and `graph` with `show`, `accept`, `reject`, `import-datactx`, `export` and `import`.
 

@@ -169,6 +169,11 @@ So both Rust jobs set `CARGO_BUILD_TARGET`, and the two duckdb-only steps run in
 On the next run, at commit c07fd86 on 2026-12-15, every job passed: in the `rust` job the `Lint` step took 14 min 26 s and the `Test` step 2 min 56 s, reusing the C++ build, and the whole job 18 min 41 s; `rust-duckdb-only` took 13 min 32 s, with its test step 50 s; `parity` took 14 min 14 s.
 No cache is added: a cache helps only warm runs, the cold run after a lockfile change still has to fit the timeout, and a cache action would be a new third-party dependency of the workflow.
 
+Note of 2026-12-16, for the last milestone of Phase 3: the `parity` job gained a step, "Run the end-to-end acceptance test", which runs `node --import tsx --test test/parity/acceptance.test.ts` after the `.datactx` import check.
+Like the two steps before it, it only runs `node` on the binary that the job's one `cargo build -p noetaxis-cli` step produced, and adds no cargo invocation, so the job still compiles DuckDB once; no other job changed.
+Its wall clock was about 51 s (50.6 s as `node --test` reports it), measured locally on the Apple M5 with 10 cores above, against a debug build; it is a local measurement, not a CI one, and the workflow has not been run with this step.
+No timeout changed: every job keeps its limit, and the `parity` job its 30 minutes, against the 14 min 14 s it took on the run above, before this step and the `.datactx` import check were added.
+
 ## Trade-offs
 
 Compiling DuckDB from source makes the first build with the feature take minutes instead of seconds, locally and in CI, about 14 minutes per cold compile on the GitHub runner, and CI compiles it in three parallel jobs (`rust`, `rust-duckdb-only` and `parity`).

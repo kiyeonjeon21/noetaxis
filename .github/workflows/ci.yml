@@ -130,6 +130,12 @@ jobs:
       - name: Lint
         run: cargo clippy --all-targets -- -D warnings
 
+      # Among the PostgreSQL tests of the CLI, this step runs the credential test of
+      # the graph artifacts, graph_artifacts_of_a_postgres_source_never_hold_the_password
+      # in crates/noetaxis-cli/tests/postgres.rs: discover --graph, graph show and
+      # graph export on the service container, with no password in their output, in
+      # the graph file and its sidecars, or in the export. With CARGO_BUILD_TARGET
+      # set on the job, this step reuses the DuckDB C++ build of the Lint step.
       - name: Test
         env:
           NOETAXIS_TEST_POSTGRES_URL: postgres://postgres:noetaxis-fixture-password@localhost:5432/noetaxis_test

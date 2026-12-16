@@ -46,6 +46,10 @@ Everything below is built in the TypeScript implementation and is the baseline t
 | MCP server over stdio | `src/adapters/mcp` | Built, tested |
 | Eval harness: two trap datasets, engine suite, agent suite, grounding A/B | `src/evals`, `evals/` | Built; engine suites gate CI |
 
+Phase 3 ported per-column profiling, relationship inference, the semantic model, both curation layers, the metric compiler, lexical term resolution and the engine suites to the Rust core; [`docs/capability-matrix.md`](docs/capability-matrix.md) names the Rust tests of each.
+Phase 2 replaced the attach path with native PostgreSQL and SQLite connectors.
+The folder scan (the Rust commands take data files as arguments), embeddings for vector term resolution, MySQL, the agent toolkit and loop, the agent suite and the MCP server are not ported.
+
 The central claim, that grounding makes an agent more accurate on hard data, was last measured on 2026-07-26: grounded 55/60 runs (91.7%) versus raw-SQL 35/60 (58.3%), **+33.3 points**.
 Configuration: hard dataset, 12 cases, repeat 5, verify on, maxSteps 12, Sonnet at default temperature, accuracy-only grading in both arms (`npm run eval:ab:hard`).
 On the original, easier dataset the same comparison was a null result (+2.8, inside the noise floor).
@@ -64,7 +68,7 @@ Security, verification and an early cross-device prototype are not deferred to t
 | 0 | Repository reconnaissance: factual audit, reproduced baseline | Delivered |
 | 1 | Rust foundation: workspace, core types, connector and Arrow interfaces, CLI, CI | Delivered and merged into `main` (PR #30); the Rust CI job passes on GitHub |
 | 2 | Connectivity and execution: PostgreSQL, DuckDB and local files, execution routing | Delivered and merged into `main` (PR #31); its CI jobs pass on GitHub |
-| 3 | Data intelligence migration: profiling, relationships, Data Context Graph, `.datactx` migration | In progress: profiling, relationship discovery, the semantic model, curation, term resolution, the metric compiler and the engine evaluation are ported, and profiling and discovery run natively on SQLite, DuckDB and PostgreSQL within a row budget, with declared foreign keys; the Data Context Graph and `.datactx` migration are not |
+| 3 | Data intelligence migration: profiling, relationships, Data Context Graph, `.datactx` migration | Delivered on its development branch: profiling, relationship discovery, the semantic model, curation, term resolution, the metric compiler and the engine evaluation are ported, and profiling and discovery run natively on SQLite, DuckDB and PostgreSQL within a row budget; a versioned Data Context Graph keeps statuses, revisions and decisions; `.datactx` folders import into it, and a graph exports and imports as one portable document |
 | 4 | Persistent daemon and session protocol: workspaces, sessions, events, replay | Planned |
 | 5 | Agent and terminal integration: MCP, PTY sessions, structured artifacts, approvals | Planned |
 | 6 | Native macOS workspace | Planned |
@@ -141,8 +145,10 @@ Not in Phase 2: cross-source execution, such as a join of a PostgreSQL table wit
 
 ### Phase 3 - Data intelligence migration
 
-Status: in progress.
-Its milestones port the oracle's deterministic intelligence into the engine-agnostic module `intelligence` of `noetaxis-core`, which compiles with no feature and links no engine ([ADR 0010](docs/decisions/0010-intelligence-engine-boundary.md), [ADR 0011](docs/decisions/0011-semantic-layer-and-engine-evaluation.md), [ADR 0012](docs/decisions/0012-profiling-dialect-layer-and-resource-budget.md)); [`docs/capability-matrix.md`](docs/capability-matrix.md) names the tests.
+Status: delivered on its development branch.
+Its milestones port the oracle's deterministic intelligence into the engine-agnostic module `intelligence` of `noetaxis-core`, which compiles with no feature and links no engine, and add the Data Context Graph in the module `graph`, whose SQLite store sits behind the `graph-store` feature.
+Its decisions are recorded in [ADR 0010](docs/decisions/0010-intelligence-engine-boundary.md) (the crate boundary, following [ADR 0002](docs/decisions/0002-initial-crate-boundaries.md)), [ADR 0011](docs/decisions/0011-semantic-layer-and-engine-evaluation.md) (the semantic layer and the engine evaluation), [ADR 0012](docs/decisions/0012-profiling-dialect-layer-and-resource-budget.md) (the profiling dialect and the row budget), [ADR 0013](docs/decisions/0013-data-context-graph-model-and-storage.md) (the graph model and its storage), [ADR 0014](docs/decisions/0014-knowledge-status-and-revision-semantics.md) (knowledge status and revisions) and [ADR 0015](docs/decisions/0015-datactx-import-and-portable-graph-export.md) (the `.datactx` import mapping and the portable form).
+[`docs/capability-matrix.md`](docs/capability-matrix.md) names the tests of each deliverable.
 
 - Column profiling and relationship discovery.
   Delivered as `noetaxis profile` and `noetaxis discover`, each printing one JSON document, compared with the oracle by the parity check on `fixtures/data`, `evals/dataset` and `evals/dataset-hard`.
@@ -155,9 +161,24 @@ Its milestones port the oracle's deterministic intelligence into the engine-agno
   A row budget, 1,000,000 rows by default and set with `--row-budget`, bounds what is read from each table, a larger table is profiled on a sample, and every statistic is marked exact, sampled or estimated with the sample size.
   A table the role may not read and a column that cannot be read are reported as observations while the rest is profiled; declared foreign keys are reported as relationships of kind `declared` with their constraint, apart from inferred ones, each with provenance and an observation time; discovery over more than one source is refused until Phase 8.
   Both engine evaluations still pass 18/18 and 25/25, and the parity check compares the same profiles and relationships with the oracle, with the added keys recorded as intended differences ([ADR 0012](docs/decisions/0012-profiling-dialect-layer-and-resource-budget.md)).
+- A versioned Data Context Graph.
+  Delivered as the module `graph` of `noetaxis-core` and `noetaxis discover --graph <FILE>`: each run is recorded into one SQLite file in WAL mode, at a path the user names and never inside a `.datactx` folder, as a new revision of typed nodes and edges, and earlier revisions stay readable ([ADR 0013](docs/decisions/0013-data-context-graph-model-and-storage.md)).
+  The file carries its schema version: an older file is migrated, and a newer one is refused unchanged.
+- Knowledge status, decisions and conflicts.
+  Delivered: every node and edge has an explicit status, `declared`, `observed`, `inferred`, `generated` or `approved`, and only a decision writes `approved`, through one approval path, whether a user made it with `noetaxis graph accept` or `graph reject` or it comes from an imported verdicts.json or export ([ADR 0014](docs/decisions/0014-knowledge-status-and-revision-semantics.md)).
+  `noetaxis graph accept` and `graph reject` record a decision on a relationship, which later runs keep unchanged; a run that contradicts a decided relationship records a conflict and marks it stale, and `noetaxis graph show` prints the statuses, decisions and conflicts.
+- The `.datactx` import.
+  Delivered as `noetaxis graph import-datactx`, which reads schema.json, relationships.json, semantic-model.json, verdicts.json and glossary.json of a `.datactx` folder the oracle's `inspect` wrote and records them in one transaction, its verdicts as decisions and its glossary as generated terms, each item with the file it came from ([ADR 0015](docs/decisions/0015-datactx-import-and-portable-graph-export.md)).
+  `test/parity/datactx-import.test.ts` imports the folders the oracle itself writes for the three datasets.
+- A portable export and import.
+  Delivered as `noetaxis graph export`, one versioned JSON document with every revision and the whole decision history ([`docs/graph-export-format.md`](docs/graph-export-format.md)), and `noetaxis graph import`, which reads it into an empty graph file that then exports the same bytes ([ADR 0015](docs/decisions/0015-datactx-import-and-portable-graph-export.md)).
+- An end-to-end acceptance test.
+  Delivered as `test/parity/acceptance.test.ts`, which runs the built binary on `evals/dataset-hard` through profiling, discovery into a graph, one accepted and one rejected relationship kept across a second run, the import of the `.datactx` folder the oracle's `inspect` writes with the same verdicts, which gives the same keys, statuses and decisions, and an export and import that give the same bytes; the command is in [`AGENTS.md`](AGENTS.md).
+- CI.
+  The `parity` job in `.github/workflows/ci.yml` also runs the `.datactx` import check and the acceptance test on the binary it builds, and the `rust` job also lints and tests the `graph-store` feature on its own; the workspace `Test` step runs the graph tests that need a connector and the PostgreSQL test that keeps the password out of graph files and exports.
 
-Not yet in Phase 3: the Data Context Graph, knowledge status, revisions and persistence, `.datactx` import and export, YAML rendering of the model, embeddings, `enrich` and the agent suites.
-No command stores anything yet.
+Not delivered in Phase 3: YAML rendering of the semantic model, `explain`, the OKF export, embeddings, `enrich` and the agent suites.
+`noetaxisd`, the session protocol, MCP in Rust and cross-source discovery belong to later phases.
 
 ### Phase 4 and later
 
