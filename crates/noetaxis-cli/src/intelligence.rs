@@ -69,7 +69,7 @@ pub fn write_relationships(out: &mut impl Write, relationships: &[Relationship])
 }
 
 /// Writes `document` as compact JSON and one newline, then flushes `out`.
-fn write_document(out: &mut impl Write, document: &impl Serialize) -> io::Result<()> {
+pub fn write_document(out: &mut impl Write, document: &impl Serialize) -> io::Result<()> {
     serde_json::to_writer(&mut *out, document)?;
     out.write_all(b"\n")?;
     out.flush()

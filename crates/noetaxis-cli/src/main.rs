@@ -12,10 +12,12 @@
     )
 )]
 
+mod curation;
 mod intelligence;
 mod limits;
 mod query;
 mod render;
+mod semantic;
 mod source;
 
 use std::fmt;
@@ -23,15 +25,18 @@ use std::io::{self, Write};
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
+use curation::{CurationError, CurationFiles};
 use limits::Limits;
 use noetaxis_core::duckdb::DuckDbConnector;
 use noetaxis_core::intelligence::{
-    Relationship, TableProfile, discover_relationships, profile_tables,
+    CompileResult, MetricRequest, Prepared, ResolveOptions, build_term_catalog, compile_metric,
+    discover_relationships, prepare, profile_tables, resolve_terms,
 };
 use noetaxis_core::postgres::PostgresConnector;
 use noetaxis_core::sqlite::SqliteConnector;
 use noetaxis_core::{
     Connection, Connector, Engine, QueryOptions, RouteDecision, SourceConfig, SourceMetadata,
+    TableMetadata,
 };
 
 /// Understand a dataset before querying it.
@@ -227,6 +232,148 @@ enum Command {
         #[command(flatten)]
         limits: Limits,
     },
+    /// Build the semantic model of one or more sources and print it as JSON.
+    ///
+    /// Each PATH is a source, as for `noetaxis profile`, so a data file is a
+    /// table named by its file stem.
+    /// In one session the tables are profiled and their relationships inferred,
+    /// as `noetaxis discover` does; then the verdicts of --verdicts are applied
+    /// to the relationships, the model is built, and the glossary of --glossary
+    /// is merged into it, in that order.
+    /// The curation files are read before any source is opened.
+    /// Every source and file is opened read-only and is never modified, and
+    /// nothing is stored.
+    ///
+    /// The model has one entity per table, named by the singular PascalCase of
+    /// the table name, such as OrderItem for order_items.
+    /// Its measures are <table>_count and a sum_<column> per numeric column that
+    /// is neither a relationship key nor named like an id, prefixed with
+    /// <table>_ when another table has a measure of the same name.
+    /// Its dimensions are its date columns, its boolean columns and its text
+    /// columns with few distinct values.
+    /// A relationship from table A to table B makes A belong to B, and B have
+    /// many A, or have one A when it is one-to-one.
+    ///
+    /// The output is one JSON document followed by one newline, with keys in
+    /// this order:
+    /// {"entities":[{"name","table","description","synonyms","dimensions":[{"name","column","kind","grain","values","description","synonyms"}],"measures":[{"name","agg","column","grain","description","synonyms"}],"belongsTo","hasMany","hasOne"}]}.
+    /// A description or the synonyms of a dimension or measure come from the
+    /// glossary, and each optional key is written only when it is set: the
+    /// description of an entity, the grain, values, description and synonyms of
+    /// a dimension, and the column, description and synonyms of a measure.
+    /// Entities are in table order, the tables of data files in argument order.
+    /// kind is categorical or time, the grain of a time dimension is day, agg is
+    /// count or sum, and the grain of a measure is the table it counts once per
+    /// row of.
+    /// The same sources and files in the same order always print the same bytes.
+    ///
+    /// The limits below apply to each statement on its own.
+    /// A failed statement or a limit that is hit ends the run with nothing on
+    /// stdout and one error line on stderr.
+    #[command(after_long_help = SEMANTIC_EXIT_STATUS_HELP)]
+    Model {
+        /// Paths of the sources: one SQLite or DuckDB database, one or more
+        /// CSV, Parquet or JSON files, or one postgres:// or postgresql:// URL.
+        #[arg(value_name = "PATH", num_args = 1.., required = true)]
+        sources: Vec<String>,
+        #[command(flatten)]
+        limits: Limits,
+        #[command(flatten)]
+        curation: CurationFiles,
+    },
+    /// Resolve a business term to the entities, columns and measures of the
+    /// semantic model it names, and print the matches as JSON.
+    ///
+    /// Each PATH is a source, as for `noetaxis profile`, so a data file is a
+    /// table named by its file stem.
+    /// The model is built as `noetaxis model` builds it, with the same
+    /// --verdicts and --glossary.
+    /// Every source and file is opened read-only and is never modified, and
+    /// nothing is stored.
+    /// Every entity name, entity synonym, dimension name, measure name and
+    /// glossary synonym is a term of the catalog.
+    /// A catalog term scores 1 when it equals TERM, ignoring case and the
+    /// surrounding blanks, and otherwise the share of the singular lowercase
+    /// words the two have in common (their Jaccard index).
+    /// Matches are ranked by that score with Reciprocal Rank Fusion, so a match
+    /// scores 1 / (60 + rank); terms that share no word are left out, ties keep
+    /// catalog order, and at most five matches are printed.
+    ///
+    /// The output is one JSON document followed by one newline, with keys in
+    /// this order:
+    /// {"matches":[{"term","kind","target":{"entity","table","column","metric"},"resolvesTo","score"}]}.
+    /// kind is entity, synonym, dimension or measure; column is written only
+    /// for a dimension and metric only for a measure.
+    /// resolvesTo is the metric when there is one, else table.column when there
+    /// is a column, else the table, such as sum_amount, users.plan or users.
+    /// A term that matches nothing prints {"matches":[]} and exits 0.
+    /// The same sources, files and term always print the same bytes.
+    ///
+    /// The limits below apply to each statement on its own.
+    /// A failed statement or a limit that is hit ends the run with nothing on
+    /// stdout and one error line on stderr.
+    #[command(after_long_help = SEMANTIC_EXIT_STATUS_HELP)]
+    Resolve {
+        /// Paths of the sources: one SQLite or DuckDB database, one or more
+        /// CSV, Parquet or JSON files, or one postgres:// or postgresql:// URL.
+        #[arg(value_name = "PATH", num_args = 1.., required = true)]
+        sources: Vec<String>,
+        /// The business term to resolve, such as "order items" or revenue.
+        #[arg(long, value_name = "TERM")]
+        term: String,
+        #[command(flatten)]
+        limits: Limits,
+        #[command(flatten)]
+        curation: CurationFiles,
+    },
+    /// Compile a measure of the semantic model, grouped by dimensions, to one
+    /// SQL query and print it.
+    ///
+    /// Each PATH is a source, as for `noetaxis profile`, so a data file is a
+    /// table named by its file stem.
+    /// The model is built as `noetaxis model` builds it, with the same
+    /// --verdicts and --glossary.
+    /// Every source and file is opened read-only and is never modified, and
+    /// nothing is stored.
+    /// The table of the measure is the fact table; a dimension of another table
+    /// is joined only when exactly one relationship goes from the fact table to
+    /// it.
+    /// A request that would fan the measure out, such as a dimension on the many
+    /// side of the fact table, that could join a table through more than one
+    /// key, or that names an unknown metric or dimension, is refused, never
+    /// compiled.
+    ///
+    /// The output is the SQL on one line followed by one newline:
+    /// SELECT "<table>"."<column>" AS "<dimension>", ..., COUNT(*) or
+    /// SUM("<table>"."<column>") AS "<metric>" FROM "<table>" [JOIN "<table>" ON
+    /// ...] [GROUP BY <dimensions> ORDER BY <dimensions>].
+    /// It is a read-only query that `noetaxis query` runs on the same sources.
+    /// A refusal prints nothing on stdout and its reason as one error line on
+    /// stderr, and exits with status 1.
+    ///
+    /// The limits below apply to each statement on its own; the SQL itself is
+    /// not run.
+    /// A failed statement or a limit that is hit ends the run with nothing on
+    /// stdout and one error line on stderr.
+    #[command(after_long_help = METRIC_EXIT_STATUS_HELP)]
+    Metric {
+        /// Paths of the sources: one SQLite or DuckDB database, one or more
+        /// CSV, Parquet or JSON files, or one postgres:// or postgresql:// URL.
+        #[arg(value_name = "PATH", num_args = 1.., required = true)]
+        sources: Vec<String>,
+        /// The measure name, as `noetaxis model` prints it, such as
+        /// customers_count.
+        #[arg(long, value_name = "NAME")]
+        metric: String,
+        /// A dimension name to group by, as `noetaxis model` prints it; repeat
+        /// the flag to group by several, in that order.
+        #[arg(long = "dimension", value_name = "NAME")]
+        dimensions: Vec<String>,
+        #[command(flatten)]
+        limits: Limits,
+        #[command(flatten)]
+        curation: CurationFiles,
+    },
 }
 
 /// The exit statuses of `noetaxis profile` and `noetaxis discover`, as their
@@ -239,6 +386,37 @@ Exit status:
      error line is written to stderr and nothing to stdout.
   2  A usage error, such as an unknown flag, an invalid flag value or no PATH;
      nothing is opened.
+  3  A statement returned more rows than --max-rows allows; nothing is printed.
+  4  A statement ran past --statement-timeout-ms and was stopped; nothing is
+     printed.";
+
+/// The exit statuses of `noetaxis model` and `noetaxis resolve`, as their long
+/// help lists them.
+const SEMANTIC_EXIT_STATUS_HELP: &str = "\
+Exit status:
+  0  Every statement ran and the document was printed, or the reader closed the
+     output early.
+  1  An error, such as a source that cannot be read, a verdicts or glossary file
+     that cannot be read or parsed, or a failed statement; one error line is
+     written to stderr and nothing to stdout.
+  2  A usage error, such as an unknown flag, an invalid flag value or no PATH;
+     nothing is opened.
+  3  A statement returned more rows than --max-rows allows; nothing is printed.
+  4  A statement ran past --statement-timeout-ms and was stopped; nothing is
+     printed.";
+
+/// The exit statuses of `noetaxis metric`, as its long help lists them.
+const METRIC_EXIT_STATUS_HELP: &str = "\
+Exit status:
+  0  Every statement ran and the SQL was printed, or the reader closed the
+     output early.
+  1  The metric was refused, such as for a fan-out, an ambiguous join or an
+     unknown metric or dimension, or another error, such as a source that
+     cannot be read, a verdicts or glossary file that cannot be read or parsed,
+     or a failed statement; one error line is written to stderr and nothing to
+     stdout.
+  2  A usage error, such as an unknown flag, an invalid flag value, no PATH or
+     no --metric; nothing is opened.
   3  A statement returned more rows than --max-rows allows; nothing is printed.
   4  A statement ran past --statement-timeout-ms and was stopped; nothing is
      printed.";
@@ -270,6 +448,10 @@ enum Failure {
     Core(noetaxis_core::Error),
     /// The output could not be written, such as a closed pipe.
     Output(io::Error),
+    /// A verdicts or glossary file could not be read or parsed.
+    Curation(CurationError),
+    /// The metric compiler refused the request, for the reason given.
+    Refused(String),
 }
 
 impl fmt::Display for Failure {
@@ -277,7 +459,15 @@ impl fmt::Display for Failure {
         match self {
             Self::Core(error) => write!(f, "{error}"),
             Self::Output(error) => write!(f, "cannot write to stdout: {error}"),
+            Self::Curation(error) => write!(f, "{error}"),
+            Self::Refused(reason) => write!(f, "{reason}"),
         }
+    }
+}
+
+impl From<CurationError> for Failure {
+    fn from(error: CurationError) -> Self {
+        Self::Curation(error)
     }
 }
 
@@ -390,52 +580,102 @@ fn run(command: Command) -> Result<(), Failure> {
                 ),
             }
         }
-        Command::Profile { sources, limits } => print_analysis(&sources, &limits, Report::Profiles),
+        Command::Profile { sources, limits } => {
+            let profiles = analyze(&sources, &limits, |connection, tables, options| {
+                profile_tables(connection, tables, options)
+            })?;
+            intelligence::write_profile(&mut io::stdout().lock(), &profiles)?;
+            Ok(())
+        }
         Command::Discover { sources, limits } => {
-            print_analysis(&sources, &limits, Report::Relationships)
+            let relationships = analyze(&sources, &limits, |connection, tables, options| {
+                let profiles = profile_tables(connection, tables, options)?;
+                discover_relationships(connection, &profiles, options)
+            })?;
+            intelligence::write_relationships(&mut io::stdout().lock(), &relationships)?;
+            Ok(())
+        }
+        Command::Model {
+            sources,
+            limits,
+            curation,
+        } => {
+            let prepared = prepare_sources(&sources, &limits, &curation)?;
+            semantic::write_model(&mut io::stdout().lock(), &prepared.model)?;
+            Ok(())
+        }
+        Command::Resolve {
+            sources,
+            term,
+            limits,
+            curation,
+        } => {
+            let prepared = prepare_sources(&sources, &limits, &curation)?;
+            let catalog = build_term_catalog(&prepared.model);
+            let matches = resolve_terms(&catalog, &term, &ResolveOptions::default());
+            semantic::write_matches(&mut io::stdout().lock(), &matches)?;
+            Ok(())
+        }
+        Command::Metric {
+            sources,
+            metric,
+            dimensions,
+            limits,
+            curation,
+        } => {
+            let prepared = prepare_sources(&sources, &limits, &curation)?;
+            let request = MetricRequest {
+                metric,
+                dimensions,
+                filters: Vec::new(),
+            };
+            match compile_metric(&prepared.model, &prepared.relationships, &request) {
+                CompileResult::Compiled { sql } => {
+                    let mut stdout = io::stdout().lock();
+                    writeln!(stdout, "{sql}")?;
+                    stdout.flush()?;
+                    Ok(())
+                }
+                CompileResult::Refused { reason } => Err(Failure::Refused(reason)),
+            }
         }
     }
 }
 
-/// Computes `report` on `sources` with `limits` and writes its JSON document to
-/// stdout.
+/// Reads the curation `files`, then profiles `sources`, discovers their
+/// relationships, applies the verdicts, builds the semantic model and merges the
+/// glossary in one connection, as [`prepare`] does.
 ///
-/// The document is written only once every statement has finished, so a failed
-/// run writes nothing to stdout.
-fn print_analysis(sources: &[String], limits: &Limits, report: Report) -> Result<(), Failure> {
-    let analysis = analyze(sources, limits, report)?;
-    let mut stdout = io::stdout().lock();
-    match analysis {
-        Analysis::Profiles(profiles) => intelligence::write_profile(&mut stdout, &profiles)?,
-        Analysis::Relationships(relationships) => {
-            intelligence::write_relationships(&mut stdout, &relationships)?;
-        }
-    }
-    Ok(())
-}
-
-/// What `noetaxis profile` and `noetaxis discover` compute.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Report {
-    /// The profile of every table.
-    Profiles,
-    /// The relationships inferred between the profiled tables.
-    Relationships,
-}
-
-/// The result of a [`Report`].
-enum Analysis {
-    Profiles(Vec<TableProfile>),
-    Relationships(Vec<Relationship>),
+/// The files are read and parsed before any source is opened, so a file that
+/// cannot be read or parsed fails the run before any statement.
+fn prepare_sources(
+    sources: &[String],
+    limits: &Limits,
+    files: &CurationFiles,
+) -> Result<Prepared, Failure> {
+    let curation = files.load()?;
+    Ok(analyze(sources, limits, |connection, tables, options| {
+        prepare(connection, tables, options, &curation)
+    })?)
 }
 
 /// Plans `sources`, builds the connector of the engine they route to, with the
-/// DuckDB limits of `limits`, and computes `report` in one connection with the
+/// DuckDB limits of `limits`, and runs `compute` in one connection with the
 /// query options of `limits`.
 ///
 /// A `--duckdb-*` flag is refused before any connector is built when the
 /// sources do not run on embedded DuckDB.
-fn analyze(sources: &[String], limits: &Limits, report: Report) -> noetaxis_core::Result<Analysis> {
+/// The result of `compute` is returned only once every statement has finished,
+/// so a command that prints it after a failed run writes nothing to stdout.
+fn analyze<T>(
+    sources: &[String],
+    limits: &Limits,
+    compute: impl FnOnce(
+        &mut dyn Connection,
+        Vec<&TableMetadata>,
+        &QueryOptions,
+    ) -> noetaxis_core::Result<T>,
+) -> noetaxis_core::Result<T> {
     let (decision, configs) = plan(sources)?;
     let engine = decision.engine();
     if let Some(flag) = limits.duckdb_flag()
@@ -456,49 +696,41 @@ fn analyze(sources: &[String], limits: &Limits, report: Report) -> noetaxis_core
             SqliteConnector::from_configs(configs)?,
             &stems,
             &options,
-            report,
+            compute,
         ),
         Engine::DuckDb => analyze_with(
             DuckDbConnector::from_configs(configs)?
                 .with_limits(limits.duckdb_limits().unwrap_or_default()),
             &stems,
             &options,
-            report,
+            compute,
         ),
         Engine::Postgres => analyze_with(
             postgres_connector(sources, &configs)?,
             &stems,
             &options,
-            report,
+            compute,
         ),
     }
 }
 
-/// Computes `report` through the connector interface alone, in one connection
-/// that holds every source.
-///
-/// Every table is profiled, the tables of data files in the order of `stems`
-/// and any other table after them in discovery order; for
-/// [`Report::Relationships`] discovery then runs on those profiles in the same
-/// connection.
-fn analyze_with<C: Connector>(
+/// Runs `compute` through the connector interface alone, in one connection
+/// that holds every source, on every table of the source: the tables of data
+/// files in the order of `stems`, then any other table in discovery order.
+fn analyze_with<C: Connector, T>(
     connector: C,
     stems: &[String],
     options: &QueryOptions,
-    report: Report,
-) -> noetaxis_core::Result<Analysis> {
+    compute: impl FnOnce(
+        &mut dyn Connection,
+        Vec<&TableMetadata>,
+        &QueryOptions,
+    ) -> noetaxis_core::Result<T>,
+) -> noetaxis_core::Result<T> {
     let mut connection = connector.connect()?;
     let metadata = connection.discover()?;
     let tables = intelligence::ordered_tables(&metadata, stems);
-    let profiles = profile_tables(&mut connection, tables, options)?;
-    match report {
-        Report::Profiles => Ok(Analysis::Profiles(profiles)),
-        Report::Relationships => Ok(Analysis::Relationships(discover_relationships(
-            &mut connection,
-            &profiles,
-            options,
-        )?)),
-    }
+    compute(&mut connection, tables, options)
 }
 
 /// Detects the kind of every source and decides which engine reads them.
@@ -732,6 +964,267 @@ mod tests {
             assert!(
                 discover.contains(text),
                 "discover help lacks {text:?}:\n{discover}"
+            );
+        }
+    }
+
+    #[test]
+    fn help_lists_model_resolve_and_metric() {
+        let help = Cli::command().render_help().to_string();
+        for command in ["model", "resolve", "metric"] {
+            assert!(help.contains(command), "{command}: {help}");
+        }
+    }
+
+    /// The sources, limits and curation files of a parsed `model`, `resolve` or
+    /// `metric` command.
+    fn semantic_args(args: &[&str]) -> (Vec<String>, Limits, CurationFiles) {
+        match parse(args) {
+            Command::Model {
+                sources,
+                limits,
+                curation,
+            }
+            | Command::Resolve {
+                sources,
+                limits,
+                curation,
+                ..
+            }
+            | Command::Metric {
+                sources,
+                limits,
+                curation,
+                ..
+            } => (sources, limits, curation),
+            other => panic!("parsed as another command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn model_resolve_and_metric_take_paths_limits_and_curation_files() {
+        let required: [(&str, &[&str]); 3] = [
+            ("model", &[]),
+            ("resolve", &["--term", "order items"]),
+            ("metric", &["--metric", "customers_count"]),
+        ];
+        for (command, flags) in required {
+            let mut args = vec!["noetaxis", command];
+            args.extend_from_slice(flags);
+            args.push("a.csv");
+            let (sources, limits, curation) = semantic_args(&args);
+            assert_eq!(sources, ["a.csv"]);
+            assert_eq!(limits.query_options(), QueryOptions::default());
+            assert_eq!(limits.duckdb_limits(), None);
+            assert_eq!(curation, CurationFiles::default());
+
+            let mut args = vec![
+                "noetaxis",
+                command,
+                "--max-batch-rows",
+                "2",
+                "--max-rows",
+                "3",
+                "--statement-timeout-ms",
+                "200",
+                "--duckdb-memory-limit",
+                "512MiB",
+                "--duckdb-threads",
+                "2",
+                "--verdicts",
+                "curation/verdicts.json",
+                "--glossary",
+                "curation/glossary.json",
+            ];
+            args.extend_from_slice(flags);
+            args.extend(["a.csv", "data/b.csv", "c.parquet"]);
+            let (sources, limits, curation) = semantic_args(&args);
+            assert_eq!(sources, ["a.csv", "data/b.csv", "c.parquet"]);
+            let options = limits.query_options();
+            assert_eq!(options.max_batch_rows.get(), 2);
+            assert_eq!(options.max_rows.map(std::num::NonZeroUsize::get), Some(3));
+            assert_eq!(
+                options.statement_timeout,
+                Some(std::time::Duration::from_millis(200))
+            );
+            let duckdb = limits.duckdb_limits().unwrap();
+            assert_eq!(duckdb.memory_limit_bytes.get(), 512 << 20);
+            assert_eq!(duckdb.threads.get(), 2);
+            assert_eq!(
+                curation.verdicts.as_deref(),
+                Some(std::path::Path::new("curation/verdicts.json"))
+            );
+            assert_eq!(
+                curation.glossary.as_deref(),
+                Some(std::path::Path::new("curation/glossary.json"))
+            );
+
+            // No PATH, an unknown flag, an invalid limit or a flag without its
+            // value is a usage error.
+            let mut usage_errors = vec![vec!["noetaxis", command]];
+            let mut no_path = vec!["noetaxis", command];
+            no_path.extend_from_slice(flags);
+            usage_errors.push(no_path);
+            for extra in [
+                &["--max-rows", "0", "a.csv"][..],
+                &["--no-such-flag", "a.csv"],
+                &["a.csv", "--glossary"],
+            ] {
+                let mut args = vec!["noetaxis", command];
+                args.extend_from_slice(flags);
+                args.extend_from_slice(extra);
+                usage_errors.push(args);
+            }
+            for args in usage_errors {
+                let error = Cli::try_parse_from(&args).unwrap_err();
+                assert_eq!(error.exit_code(), 2, "{args:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn resolve_takes_one_term() {
+        match parse(&[
+            "noetaxis",
+            "resolve",
+            "a.csv",
+            "b.csv",
+            "--term",
+            "order items",
+        ]) {
+            Command::Resolve { sources, term, .. } => {
+                assert_eq!(sources, ["a.csv", "b.csv"]);
+                assert_eq!(term, "order items");
+            }
+            other => panic!("parsed as another command: {other:?}"),
+        }
+        let error = Cli::try_parse_from(["noetaxis", "resolve", "a.csv"]).unwrap_err();
+        assert_eq!(error.exit_code(), 2);
+        let error =
+            Cli::try_parse_from(["noetaxis", "resolve", "--term", "a", "--term", "b", "a.csv"])
+                .unwrap_err();
+        assert_eq!(error.exit_code(), 2);
+    }
+
+    #[test]
+    fn metric_takes_one_metric_and_dimensions_in_order() {
+        match parse(&[
+            "noetaxis",
+            "metric",
+            "a.csv",
+            "--metric",
+            "sum_quantity",
+            "--dimension",
+            "plan",
+            "--dimension",
+            "region",
+        ]) {
+            Command::Metric {
+                sources,
+                metric,
+                dimensions,
+                ..
+            } => {
+                assert_eq!(sources, ["a.csv"]);
+                assert_eq!(metric, "sum_quantity");
+                assert_eq!(dimensions, ["plan", "region"]);
+            }
+            other => panic!("parsed as another command: {other:?}"),
+        }
+        match parse(&["noetaxis", "metric", "--metric", "customers_count", "a.csv"]) {
+            Command::Metric { dimensions, .. } => assert!(dimensions.is_empty()),
+            other => panic!("parsed as another command: {other:?}"),
+        }
+        let error = Cli::try_parse_from(["noetaxis", "metric", "a.csv"]).unwrap_err();
+        assert_eq!(error.exit_code(), 2);
+        let error = Cli::try_parse_from([
+            "noetaxis",
+            "metric",
+            "--metric",
+            "m",
+            "a.csv",
+            "--dimension",
+        ])
+        .unwrap_err();
+        assert_eq!(error.exit_code(), 2);
+    }
+
+    #[test]
+    fn help_documents_model_resolve_and_metric() {
+        let mut command = Cli::command();
+        let common = [
+            "<PATH>",
+            "read-only",
+            "file stem",
+            "--verdicts <FILE>",
+            "--glossary <FILE>",
+            "--max-batch-rows <N>",
+            "--max-rows <N>",
+            "--statement-timeout-ms <MS>",
+            "--duckdb-memory-limit <SIZE>",
+            "--duckdb-threads <N>",
+            "Exit status:",
+            "2  A usage error",
+            "3  A statement returned more rows than --max-rows allows",
+            "4  A statement ran past --statement-timeout-ms",
+        ];
+        let mut long_help = |name: &str| {
+            command
+                .find_subcommand_mut(name)
+                .unwrap()
+                .render_long_help()
+                .to_string()
+        };
+
+        let model = long_help("model");
+        for text in common.iter().chain(&[
+            "JSON document",
+            "same bytes",
+            "verdicts of --verdicts are applied",
+            "glossary of --glossary",
+            "{\"entities\":[{\"name\",\"table\",\"description\",\"synonyms\",",
+            "\"dimensions\":[{\"name\",\"column\",\"kind\",\"grain\",\"values\",\"description\",\"synonyms\"}]",
+            "\"measures\":[{\"name\",\"agg\",\"column\",\"grain\",\"description\",\"synonyms\"}]",
+            "\"belongsTo\",\"hasMany\",\"hasOne\"}]}",
+            "written only when it is set",
+            "0  Every statement ran and the document was printed",
+            "1  An error",
+            "a verdicts or glossary file",
+        ]) {
+            assert!(model.contains(text), "model help lacks {text:?}:\n{model}");
+        }
+
+        let resolve = long_help("resolve");
+        for text in common.iter().chain(&[
+            "--term <TERM>",
+            "JSON document",
+            "{\"matches\":[{\"term\",\"kind\",\"target\":{\"entity\",\"table\",\"column\",\"metric\"},\"resolvesTo\",\"score\"}]}",
+            "entity, synonym, dimension or measure",
+            "prints {\"matches\":[]} and exits 0",
+            "0  Every statement ran and the document was printed",
+            "1  An error",
+        ]) {
+            assert!(
+                resolve.contains(text),
+                "resolve help lacks {text:?}:\n{resolve}"
+            );
+        }
+
+        let metric = long_help("metric");
+        for text in common.iter().chain(&[
+            "--metric <NAME>",
+            "--dimension <NAME>",
+            "SQL on one line followed by one newline",
+            "fan the measure out",
+            "more than one key",
+            "refused, never compiled",
+            "0  Every statement ran and the SQL was printed",
+            "1  The metric was refused",
+            "one error line is written to stderr and nothing to\n     stdout",
+        ]) {
+            assert!(
+                metric.contains(text),
+                "metric help lacks {text:?}:\n{metric}"
             );
         }
     }
