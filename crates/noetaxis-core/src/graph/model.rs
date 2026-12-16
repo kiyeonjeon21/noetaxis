@@ -619,6 +619,16 @@ pub struct DecisionFacts {
     pub signals: Signals,
 }
 
+impl From<&RelationshipFacts> for DecisionFacts {
+    fn from(facts: &RelationshipFacts) -> Self {
+        Self {
+            confidence: facts.confidence,
+            cardinality: facts.cardinality,
+            signals: facts.signals,
+        }
+    }
+}
+
 /// A stored decision: the relationship it is about and the decision.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DecisionRecord {

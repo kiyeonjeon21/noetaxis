@@ -189,6 +189,7 @@
 //! same bytes.
 
 pub mod datactx;
+mod json_fields;
 pub mod model;
 pub mod portable;
 pub mod record;

@@ -512,11 +512,7 @@ impl GraphStore {
             verdict,
             recorded_by: recorded_by.to_owned(),
             decided_at,
-            facts: Some(DecisionFacts {
-                confidence: facts.confidence,
-                cardinality: facts.cardinality,
-                signals: facts.signals,
-            }),
+            facts: Some(DecisionFacts::from(&facts)),
         };
         approve(&transaction, path, &node, &facts.key, &decision)?;
         commit(transaction, path)?;
@@ -597,11 +593,9 @@ impl GraphStore {
                 verdict: *verdict,
                 recorded_by: RECORDED_BY.to_owned(),
                 decided_at,
-                facts: node.relationship_facts().map(|facts| DecisionFacts {
-                    confidence: facts.confidence,
-                    cardinality: facts.cardinality,
-                    signals: facts.signals,
-                }),
+                facts: node
+                    .relationship_facts()
+                    .map(|facts| DecisionFacts::from(&facts)),
             };
             approve(&transaction, path, &node, key, &decision)?;
             decisions.push(DecisionRecord {

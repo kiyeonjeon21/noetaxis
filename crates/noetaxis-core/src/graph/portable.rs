@@ -46,8 +46,9 @@ use std::collections::HashSet;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
-use serde_json::{Map, Value};
+use serde_json::Value;
 
+use super::json_fields::{Fields, array, describe, document, expected, number, required, string};
 use super::model::{
     Conflict, ConflictReason, Decision, DecisionFacts, DecisionRecord, Edge, EdgeId, EdgeKind,
     GRAPH_SCHEMA_VERSION, IngestItem, Node, NodeId, NodeKind, Revision, Status, parse_cardinality,
@@ -133,8 +134,7 @@ pub fn to_json(graph: &PortableGraph) -> Result<String> {
 /// Reads a portable document from `text` and checks it with [`check`]; see
 /// the module documentation for what it refuses.
 pub fn parse(text: &str) -> Result<PortableGraph> {
-    let value: Value = serde_json::from_str(text)
-        .map_err(|error| Error::config("$", format!("invalid JSON: {error}")))?;
+    let value = document(text)?;
     let Value::Object(fields) = &value else {
         return Err(expected("$", "an object", &value));
     };
@@ -508,8 +508,6 @@ fn item_json(item: &IngestItem) -> ItemJson<'_> {
 }
 
 // Reading.
-
-type Fields = Map<String, Value>;
 
 const DOCUMENT_KEYS: [&str; 7] = [
     "format",
@@ -921,47 +919,6 @@ fn object<'a>(value: &'a Value, path: &str, allowed: &[&str]) -> Result<&'a Fiel
         ));
     }
     Ok(fields)
-}
-
-fn required<'a>(fields: &'a Fields, path: &str, name: &str) -> Result<&'a Value> {
-    fields
-        .get(name)
-        .ok_or_else(|| Error::config(path, format!("missing required key \"{name}\"")))
-}
-
-fn array<'a>(fields: &'a Fields, path: &str, name: &str) -> Result<&'a [Value]> {
-    let value = required(fields, path, name)?;
-    value
-        .as_array()
-        .map(Vec::as_slice)
-        .ok_or_else(|| expected(&format!("{path}.{name}"), "an array", value))
-}
-
-fn string(fields: &Fields, path: &str, name: &str) -> Result<String> {
-    let value = required(fields, path, name)?;
-    value
-        .as_str()
-        .map(str::to_owned)
-        .ok_or_else(|| expected(&format!("{path}.{name}"), "a string", value))
-}
-
-fn number(fields: &Fields, path: &str, name: &str) -> Result<f64> {
-    let value = required(fields, path, name)?;
-    value
-        .as_f64()
-        .ok_or_else(|| expected(&format!("{path}.{name}"), "a number", value))
-}
-
-fn expected(path: &str, what: &str, found: &Value) -> Error {
-    Error::config(path, format!("expected {what}, found {}", describe(found)))
-}
-
-fn describe(value: &Value) -> String {
-    match value {
-        Value::Array(_) => "an array".to_owned(),
-        Value::Object(_) => "an object".to_owned(),
-        scalar => scalar.to_string(),
-    }
 }
 
 #[cfg(test)]

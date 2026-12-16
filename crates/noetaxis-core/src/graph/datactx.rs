@@ -104,8 +104,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 
+use super::json_fields::{Fields, array, document, expected, number, required, string};
 use super::model::{EdgeKind, Node, NodeId, RunSnapshot, Status};
 use super::record::{Builder, column_node, dimension_node, entity_node, measure_node, table_node};
 use crate::error::{Error, Result};
@@ -128,12 +129,6 @@ pub const SEMANTIC_MODEL: &str = "semantic-model.json";
 pub const VERDICTS: &str = "verdicts.json";
 /// The glossary, optional.
 pub const GLOSSARY: &str = "glossary.json";
-
-/// The files an import requires, in the order they are validated.
-pub const REQUIRED_FILES: [&str; 3] = [SCHEMA, RELATIONSHIPS, SEMANTIC_MODEL];
-/// The files an import reads when they exist, validated after the required
-/// ones, in this order.
-pub const OPTIONAL_FILES: [&str; 2] = [VERDICTS, GLOSSARY];
 
 /// The schema every imported table belongs to, as for every file source.
 pub const IMPORT_SCHEMA: &str = "main";
@@ -270,7 +265,8 @@ pub struct DatactxImport {
 /// [`Error::Config`], the JSON path at fault in it.
 #[derive(Debug)]
 pub struct FileError {
-    /// The file name, one of [`REQUIRED_FILES`] and [`OPTIONAL_FILES`].
+    /// The file name, one of [`SCHEMA`], [`RELATIONSHIPS`],
+    /// [`SEMANTIC_MODEL`], [`VERDICTS`] and [`GLOSSARY`].
     pub file: &'static str,
     /// What is wrong.
     pub error: Error,
@@ -298,8 +294,8 @@ impl std::error::Error for FileError {
 }
 
 /// Parses every file of `texts`, the required ones and then the optional
-/// ones in the order of [`REQUIRED_FILES`] and [`OPTIONAL_FILES`], and
-/// returns the first error with its file.
+/// ones, in the order of the fields of [`DatactxTexts`], and returns the
+/// first error with its file.
 pub fn parse_files(texts: &DatactxTexts<'_>) -> Result<DatactxFiles, FileError> {
     let schema = parse_schema_file(texts.schema).map_err(|error| FileError::new(SCHEMA, error))?;
     let relationships = parse_relationships_file(texts.relationships)
@@ -1078,12 +1074,6 @@ fn time(millis: u64) -> SystemTime {
     UNIX_EPOCH + Duration::from_millis(millis)
 }
 
-type Fields = Map<String, Value>;
-
-fn document(text: &str) -> Result<Value> {
-    serde_json::from_str(text).map_err(|error| Error::config("$", format!("invalid JSON: {error}")))
-}
-
 /// The fields of the top-level object, refused when it declares a version.
 fn top_level(value: &Value) -> Result<&Fields> {
     let fields = object(value, "$")?;
@@ -1127,28 +1117,6 @@ fn object<'a>(value: &'a Value, path: &str) -> Result<&'a Fields> {
         .ok_or_else(|| expected(path, "an object", value))
 }
 
-fn required<'a>(fields: &'a Fields, path: &str, name: &str) -> Result<&'a Value> {
-    fields
-        .get(name)
-        .ok_or_else(|| Error::config(path, format!("missing required key \"{name}\"")))
-}
-
-fn array<'a>(fields: &'a Fields, path: &str, name: &str) -> Result<&'a [Value]> {
-    let value = required(fields, path, name)?;
-    value
-        .as_array()
-        .map(Vec::as_slice)
-        .ok_or_else(|| expected(&format!("{path}.{name}"), "an array", value))
-}
-
-fn string(fields: &Fields, path: &str, name: &str) -> Result<String> {
-    let value = required(fields, path, name)?;
-    value
-        .as_str()
-        .map(str::to_owned)
-        .ok_or_else(|| expected(&format!("{path}.{name}"), "a string", value))
-}
-
 fn optional_string(fields: &Fields, path: &str, name: &str) -> Result<Option<String>> {
     match fields.get(name) {
         None => Ok(None),
@@ -1183,13 +1151,6 @@ fn count(fields: &Fields, path: &str, name: &str) -> Result<u64> {
         .ok_or_else(|| expected(&format!("{path}.{name}"), "a non-negative integer", value))
 }
 
-fn number(fields: &Fields, path: &str, name: &str) -> Result<f64> {
-    let value = required(fields, path, name)?;
-    value
-        .as_f64()
-        .ok_or_else(|| expected(&format!("{path}.{name}"), "a number", value))
-}
-
 /// A `generatedAt`: a non-negative integer of Unix milliseconds that a graph
 /// file can hold.
 fn timestamp(fields: &Fields, path: &str, name: &str) -> Result<u64> {
@@ -1204,18 +1165,6 @@ fn timestamp(fields: &Fields, path: &str, name: &str) -> Result<u64> {
                 value,
             )
         })
-}
-
-fn expected(path: &str, what: &str, found: &Value) -> Error {
-    Error::config(path, format!("expected {what}, found {}", describe(found)))
-}
-
-fn describe(value: &Value) -> String {
-    match value {
-        Value::Array(_) => "an array".to_owned(),
-        Value::Object(_) => "an object".to_owned(),
-        scalar => scalar.to_string(),
-    }
 }
 
 #[cfg(test)]

@@ -29,7 +29,7 @@ use std::io::{self, Write};
 use std::path::Path;
 
 use noetaxis_core::SourceId;
-use noetaxis_core::graph::datactx::{self, DatactxTexts, FileError};
+use noetaxis_core::graph::datactx::{self, DatactxTexts};
 use noetaxis_core::graph::store::GraphStore;
 use noetaxis_core::graph::{NodeKind, portable};
 use serde::Serialize;
@@ -68,7 +68,7 @@ pub fn import_datactx(dir: &Path, source: Option<&str>, graph: &Path) -> Result<
     };
     let import = datactx::parse_files(&texts)
         .and_then(|files| datactx::build_import(&source, &files))
-        .map_err(|error| file_failure(dir, error))?;
+        .map_err(|error| Failure::unparsable(&dir.join(error.file), error.error))?;
 
     let mut store = GraphStore::create_or_open(graph)?;
     let outcome = store.import_datactx(&import)?;
@@ -204,9 +204,4 @@ fn is_missing(path: &Path) -> bool {
         fs::symlink_metadata(path),
         Err(error) if error.kind() == io::ErrorKind::NotFound
     )
-}
-
-/// The failure of the file of `error` in the folder `dir`.
-fn file_failure(dir: &Path, error: FileError) -> Failure {
-    Failure::unparsable(&dir.join(error.file), error.error)
 }
