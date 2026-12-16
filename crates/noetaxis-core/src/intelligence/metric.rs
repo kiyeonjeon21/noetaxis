@@ -184,7 +184,7 @@ fn literal(value: &FilterValue) -> String {
 /// `number` as JavaScript's `String(number)` writes it: the shortest digits
 /// that read back as `number`, in plain notation when the decimal exponent is
 /// from -7 to 20 and in exponent notation such as `1e+21` otherwise.
-fn js_number(number: f64) -> String {
+pub(super) fn js_number(number: f64) -> String {
     if number.is_nan() {
         return "NaN".to_string();
     }

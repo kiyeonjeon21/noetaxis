@@ -1,5 +1,6 @@
 //! The intelligence engine: column profiling, relationship discovery, the
-//! semantic model and its curation, term resolution and metric compilation.
+//! semantic model and its curation, term resolution, metric compilation and the
+//! engine evaluation.
 //!
 //! It is a port of the TypeScript implementation's profiling
 //! (`src/engine/duckdb/profile.ts`), relationship discovery
@@ -29,12 +30,16 @@
 //!   and [`resolve_terms`] ranks them against a user's words.
 //! - [`metric`]: [`compile_metric`] compiles a measure with dimensions and
 //!   filters to one SQL query, or refuses it.
+//! - [`eval`]: [`parse_cases`] reads an engine evaluation case file,
+//!   [`grade`] grades its cases against the relationships and the model as the
+//!   oracle's `src/evals/run-engine.ts` does, and [`summary_line`] summarizes
+//!   the result.
 //! - [`signals`]: the pure scoring functions discovery uses.
 //! - [`kind`]: the [`ColumnKind`] of a column, from its Arrow type.
 //! - [`sql`]: the statements profiling and discovery send.
 //!
-//! The semantic model, its curation, term resolution and metric compilation are
-//! pure: they send no statement and name tables by their bare name, as
+//! The semantic model, its curation, term resolution, metric compilation and
+//! grading are pure: they send no statement and name tables by their bare name, as
 //! [`TableId::name`](crate::TableId::name) gives it.
 //!
 //! # SQL
@@ -126,6 +131,7 @@
 //!   cache; its assertion that the glossary is applied after the model is built
 //!   is ported as a test of [`prepare()`].
 
+pub mod eval;
 pub mod glossary;
 pub mod kind;
 pub mod metric;
@@ -137,6 +143,9 @@ pub mod sql;
 pub mod terms;
 pub mod verdicts;
 
+pub use eval::{
+    CaseResult, EngineCase, MetricCase, Outcome, SuiteReport, grade, parse_cases, summary_line,
+};
 pub use glossary::{
     AppliedChange, AppliedField, CONFIDENCE_FLOOR as GLOSSARY_CONFIDENCE_FLOOR, GlossaryEntry,
     GlossaryMapping, MergedGlossary, merge_glossary, parse_glossary, parse_glossary_document,
