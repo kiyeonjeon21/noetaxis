@@ -12,7 +12,8 @@
 //!   as it was when decided and its confidence, cardinality and signals, all
 //!   three or none;
 //! - `conflicts`: keyed by relationship and revision;
-//! - `items`: the ingested items and glossary terms, outside the revisions.
+//! - `items`: the ingested items and glossary terms, outside the revisions,
+//!   the imported glossary terms included.
 //!
 //! Only `decisions.status` may hold `approved`: a `CHECK` constraint on every
 //! other status column refuses it, and triggers refuse an update or a delete
@@ -28,6 +29,9 @@ use rusqlite::{
 };
 use serde_json::{Value, json};
 
+use super::datactx::{
+    DatactxImport, GLOSSARY, RECORDED_BY, imported_from, keyed_relationship, with_import,
+};
 use super::model::{
     Conflict, ConflictReason, Decision, DecisionFacts, DecisionRecord, Edge, EdgeId, EdgeKind,
     GRAPH_SCHEMA_VERSION, GraphView, IngestItem, Node, NodeId, NodeKind, Revision, RunSnapshot,
@@ -201,6 +205,17 @@ pub struct RecordOutcome {
     pub revision: Revision,
     /// The conflicts of decided relationships the run found.
     pub conflicts: Vec<Conflict>,
+}
+
+/// What [`GraphStore::import_datactx`] recorded.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ImportOutcome {
+    /// The revision the import appended.
+    pub revision: Revision,
+    /// The decisions of its verdicts, in key order.
+    pub decisions: Vec<DecisionRecord>,
+    /// The glossary terms it stored, in entry order.
+    pub terms: Vec<NodeId>,
 }
 
 /// A graph file, open for reading and writing.
@@ -484,37 +499,8 @@ impl GraphStore {
         let path = &self.path;
         let transaction = begin(&mut self.connection, path)?;
 
-        let mut matches: Vec<Node> = Vec::new();
-        if let Some(latest) = latest_number(&transaction, path)? {
-            matches.extend(
-                read_nodes(&transaction, path, latest, Some(NodeKind::Relationship))?
-                    .into_iter()
-                    .filter(|node| node.relationship_key() == Some(key)),
-            );
-        }
-        for stored in latest_decisions(&transaction, path)? {
-            if stored.record.key == key && !matches.iter().any(|node| node.id == stored.node.id) {
-                matches.push(stored.node);
-            }
-        }
-        let node = match <[Node; 1]>::try_from(matches) {
-            Ok([node]) => node,
-            Err(matches) if matches.is_empty() => {
-                return Err(Error::graph_input(
-                    key,
-                    "no relationship of the graph has this key",
-                ));
-            }
-            Err(matches) => {
-                return Err(Error::graph_input(
-                    key,
-                    format!(
-                        "{} relationships of the graph have this key, so it names none of them",
-                        matches.len()
-                    ),
-                ));
-            }
-        };
+        let node = relationship_with_key(&transaction, path, key)?
+            .ok_or_else(|| Error::graph_input(key, "no relationship of the graph has this key"))?;
         let facts = node.relationship_facts().ok_or_else(|| {
             Error::graph_input(
                 key,
@@ -537,6 +523,100 @@ impl GraphStore {
             relationship: node.id,
             key: facts.key,
             decision,
+        })
+    }
+
+    /// Records the import of a `.datactx` folder, built by
+    /// [`build_import`](super::datactx::build_import), in one transaction, and
+    /// returns the revision, the decisions and the glossary terms it wrote.
+    ///
+    /// The snapshot is checked as [`record_run`](Self::record_run) checks it,
+    /// and the glossary terms as [`record_glossary`](Self::record_glossary)
+    /// builds them, before anything is written.
+    /// Then, in one transaction:
+    ///
+    /// 1. the snapshot is recorded as a new revision, binding the graph to
+    ///    its source or refused when the graph holds another;
+    /// 2. each verdict, in key order, is appended as a decision recorded by
+    ///    `import:verdicts.json` at the snapshot's observation time, on the
+    ///    relationship of that key among the new revision and the decided
+    ///    relationships, with its confidence, cardinality and signals when it
+    ///    has them; a key that names none gets the relationship node
+    ///    [`keyed_relationship`] builds, without facts, and a key that names
+    ///    more than one, or cannot be split into its endpoints, is refused;
+    /// 3. each glossary entry is stored as a glossary term, generated, with
+    ///    its `source` as its provenance, glossary.json as its
+    ///    `importedFrom`, and glossary.json's `generatedAt` as its
+    ///    `recordedAt`, or the snapshot's observation time when the file has
+    ///    none.
+    ///
+    /// Any failure leaves the graph as it was: no revision, decision or term
+    /// of the import is written.
+    pub fn import_datactx(&mut self, import: &DatactxImport) -> Result<ImportOutcome> {
+        refuse_promoted(&import.snapshot)?;
+        let observed_at = unix_millis(import.snapshot.observed_at)?;
+        let decided_at = from_millis(observed_at, &self.path)?;
+        let source = &import.snapshot.source;
+        let terms: Vec<Node> = match &import.glossary {
+            Some(glossary) => {
+                let recorded_at = match glossary.generated_at {
+                    Some(millis) => i64::try_from(millis).map_err(|_| {
+                        Error::graph_input("time", "the time is too far in the future to record")
+                    })?,
+                    None => observed_at,
+                };
+                let from = imported_from(GLOSSARY, glossary.generated_at);
+                glossary
+                    .entries
+                    .iter()
+                    .map(|entry| with_import(glossary_node(source, entry, recorded_at), &from))
+                    .collect()
+            }
+            None => Vec::new(),
+        };
+        for node in &terms {
+            refuse_promoted_node(node)?;
+        }
+
+        let path = &self.path;
+        let transaction = begin(&mut self.connection, path)?;
+        let outcome = record_in(&transaction, path, &import.snapshot)?;
+        let mut decisions = Vec::new();
+        for (key, verdict) in &import.verdicts {
+            let node = match relationship_with_key(&transaction, path, key)? {
+                Some(node) => node,
+                None => keyed_relationship(source, key).ok_or_else(|| {
+                    Error::graph_input(
+                        key.as_str(),
+                        "the key is not of the form from_table.from_column->to_table.to_column",
+                    )
+                })?,
+            };
+            let decision = Decision {
+                verdict: *verdict,
+                recorded_by: RECORDED_BY.to_owned(),
+                decided_at,
+                facts: node.relationship_facts().map(|facts| DecisionFacts {
+                    confidence: facts.confidence,
+                    cardinality: facts.cardinality,
+                    signals: facts.signals,
+                }),
+            };
+            approve(&transaction, path, &node, key, &decision)?;
+            decisions.push(DecisionRecord {
+                relationship: node.id,
+                key: key.clone(),
+                decision,
+            });
+        }
+        for node in &terms {
+            write_item_node(&transaction, path, node)?;
+        }
+        commit(transaction, path)?;
+        Ok(ImportOutcome {
+            revision: outcome.revision,
+            decisions,
+            terms: terms.into_iter().map(|node| node.id).collect(),
         })
     }
 
@@ -818,12 +898,45 @@ fn record_in(
     })
 }
 
+/// The relationship whose `relationshipKey` is `key` among the relationships
+/// of the latest revision and the relationships already decided, as the
+/// latest revision holds it or, when it does not, as last decided; `None`
+/// when no relationship has the key, and refused when more than one has it.
+fn relationship_with_key(connection: &Connection, path: &Path, key: &str) -> Result<Option<Node>> {
+    let mut matches: Vec<Node> = Vec::new();
+    if let Some(latest) = latest_number(connection, path)? {
+        matches.extend(
+            read_nodes(connection, path, latest, Some(NodeKind::Relationship))?
+                .into_iter()
+                .filter(|node| node.relationship_key() == Some(key)),
+        );
+    }
+    for stored in latest_decisions(connection, path)? {
+        if stored.record.key == key && !matches.iter().any(|node| node.id == stored.node.id) {
+            matches.push(stored.node);
+        }
+    }
+    match <[Node; 1]>::try_from(matches) {
+        Ok([node]) => Ok(Some(node)),
+        Err(matches) if matches.is_empty() => Ok(None),
+        Err(matches) => Err(Error::graph_input(
+            key,
+            format!(
+                "{} relationships of the graph have this key, so it names none of them",
+                matches.len()
+            ),
+        )),
+    }
+}
+
 /// The one function that writes status approved: it appends `decision` on
 /// the relationship `node`, kept as it is now, inside `transaction`, with
 /// its confidence, cardinality and signals, or none of them when the
 /// decision has no facts.
 ///
-/// Only [`GraphStore::decide`] calls it.
+/// Only [`GraphStore::decide`], a user's decision, and
+/// [`GraphStore::import_datactx`], the decisions a user wrote in the
+/// verdicts.json of the folder that the user asked to import, call it.
 fn approve(
     transaction: &Transaction<'_>,
     path: &Path,

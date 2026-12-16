@@ -298,15 +298,15 @@ pub fn conflict_candidates(
 /// The nodes and edges of a snapshot, where a later item with the identifier
 /// of an earlier one replaces it in place.
 #[derive(Default)]
-struct Builder {
-    nodes: Vec<Node>,
+pub(crate) struct Builder {
+    pub(crate) nodes: Vec<Node>,
     node_positions: HashMap<NodeId, usize>,
-    edges: Vec<Edge>,
+    pub(crate) edges: Vec<Edge>,
     edge_positions: HashMap<String, usize>,
 }
 
 impl Builder {
-    fn node(&mut self, node: Node) {
+    pub(crate) fn node(&mut self, node: Node) {
         match self
             .node_positions
             .get(&node.id)
@@ -321,7 +321,7 @@ impl Builder {
         }
     }
 
-    fn edge(&mut self, kind: EdgeKind, from: &NodeId, to: &NodeId, status: Status) {
+    pub(crate) fn edge(&mut self, kind: EdgeKind, from: &NodeId, to: &NodeId, status: Status) {
         let edge = Edge::new(kind, from.clone(), to.clone(), status);
         match self
             .edge_positions
@@ -519,7 +519,7 @@ fn grouped_observations(
 }
 
 /// The node of `table`: observed with its profile, declared without one.
-fn table_node(table: &TableId, profile: Option<&TableProfile>) -> Node {
+pub(crate) fn table_node(table: &TableId, profile: Option<&TableProfile>) -> Node {
     let facts = profile.map(|profile| {
         json!({
             "rowCount": profile.row_count,
@@ -543,7 +543,7 @@ fn table_node(table: &TableId, profile: Option<&TableProfile>) -> Node {
 /// The node of the column `name` of `table`: observed with its profile,
 /// declared without one; `declared` is its nullability and ordinal when the
 /// metadata lists it.
-fn column_node(
+pub(crate) fn column_node(
     table: &TableId,
     name: &str,
     declared_type: Option<&str>,
@@ -608,7 +608,7 @@ fn exactness_json(exactness: ColumnExactness) -> Value {
     })
 }
 
-fn entity_node(id: NodeId, entity: &SemanticEntity) -> Node {
+pub(crate) fn entity_node(id: NodeId, entity: &SemanticEntity) -> Node {
     Node::new(id, Status::Inferred).with_properties(json!({
         "name": entity.name,
         "table": entity.table,
@@ -630,7 +630,7 @@ fn entity_node(id: NodeId, entity: &SemanticEntity) -> Node {
     }))
 }
 
-fn dimension_node(id: NodeId, entity: &str, dimension: &SemanticDimension) -> Node {
+pub(crate) fn dimension_node(id: NodeId, entity: &str, dimension: &SemanticDimension) -> Node {
     Node::new(id, Status::Inferred).with_properties(json!({
         "entity": entity,
         "name": dimension.name,
@@ -643,7 +643,7 @@ fn dimension_node(id: NodeId, entity: &str, dimension: &SemanticDimension) -> No
     }))
 }
 
-fn measure_node(id: NodeId, entity: &str, measure: &SemanticMeasure) -> Node {
+pub(crate) fn measure_node(id: NodeId, entity: &str, measure: &SemanticMeasure) -> Node {
     Node::new(id, Status::Inferred).with_properties(json!({
         "entity": entity,
         "name": measure.name,

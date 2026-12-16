@@ -45,11 +45,14 @@
 //! - `approved`: a user decided on it.
 //!
 //! Approved is produced only by a decision on a relationship: one private
-//! function of the store writes it, reached only from `GraphStore::decide`.
-//! Every other write path refuses an item that claims status approved or
-//! carries a [`Decision`], with [`Error::GraphInput`](crate::Error::GraphInput),
-//! before anything is written; the graph file's tables also refuse status
-//! approved anywhere but in the decisions table.
+//! function of the store writes it, reached only from `GraphStore::decide`,
+//! a user's decision, and from `GraphStore::import_datactx`, for the
+//! verdicts of the verdicts.json of a `.datactx` folder a user imports.
+//! Every other write path, and every other part of an import, refuses an item
+//! that claims status approved or carries a [`Decision`], with
+//! [`Error::GraphInput`](crate::Error::GraphInput), before anything is
+//! written; the graph file's tables also refuse status approved anywhere but
+//! in the decisions table.
 //! Both an accepted and a rejected relationship are approved: the status says
 //! that a user decided, and the [`Decision`] says what.
 //!
@@ -111,9 +114,9 @@
 //! confidence, cardinality and signals may be null, all three together.
 //! A database that holds tables but no schema version is not a graph file and
 //! is refused unchanged.
-//! Every logical write, one recording run, one decision, one ingest or one
-//! glossary, is one transaction, so a write that fails or is abandoned leaves
-//! the last committed state.
+//! Every logical write, one recording run, one decision, one ingest, one
+//! glossary or one import, is one transaction, so a write that fails or is
+//! abandoned leaves the last committed state.
 //!
 //! # Recording and traversal
 //!
@@ -124,7 +127,35 @@
 //! transaction.
 //! [`traverse`](mod@traverse) returns the part of a graph relevant to some
 //! terms or tables.
+//!
+//! # Importing a `.datactx` folder
+//!
+//! [`datactx`] parses the files the TypeScript oracle's `inspect` writes,
+//! each from its JSON text, and [`datactx::build_import`] turns them into
+//! one import for a source, every table in the schema `main`: a
+//! [`RunSnapshot`] of schema.json (the source declared, tables and columns
+//! observed with the oracle's profile facts), relationships.json and the
+//! overrides of verdicts.json (relationships inferred) and
+//! semantic-model.json (entities, dimensions and measures inferred), with the
+//! identifiers, edge kinds and property shapes a recording run writes; the
+//! verdicts of verdicts.json; and the entries of glossary.json.
+//! Every imported node and edge carries `importedFrom`, the file it came from
+//! and that file's `generatedAt`.
+//! A file with invalid JSON, a wrong shape, a version field or, outside
+//! verdicts.json, an item claiming a status, a decision or a verdict, and a
+//! reference to what another file does not hold, are refused before anything
+//! is written, naming the file and the JSON path at fault.
+//!
+//! `GraphStore::import_datactx` writes one import in one transaction: the
+//! snapshot as a new revision, observed at schema.json's `generatedAt`; each
+//! verdict as a decision recorded by `import:verdicts.json` at that time, on
+//! the relationship of its key or, for a key no relationship of the graph
+//! has, such as a rejected relationship `inspect` no longer lists, on a
+//! relationship node built from the key, without facts; and each glossary
+//! entry as a glossary term, generated.
+//! Any failure leaves the graph as it was.
 
+pub mod datactx;
 pub mod model;
 pub mod record;
 #[cfg(feature = "graph-store")]
