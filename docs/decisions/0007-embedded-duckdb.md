@@ -189,7 +189,9 @@ Measured on the Apple M5 above on 2026-12-17, each row on a new empty target dir
 The five test files are `metric.rs`, `resolve.rs`, `model.rs`, `graph_import.rs` and `eval.rs` of `noetaxis-cli`, run together with `cargo test -p noetaxis-cli --test ...`.
 Level 1 is chosen: its compile is the shortest of the three and its tests are as fast as at level 2 within the noise of a loaded machine.
 With it, locally, the workspace tests outside PostgreSQL, the duckdb-only lint and tests, the parity check, the `.datactx` import check, the acceptance test and both engine evaluations (18/18 and 25/25) passed.
-The PostgreSQL tests could not run locally that day, because the Docker disk the fixture writes to was full; the CI run of the pull request that made this change runs them.
+The PostgreSQL tests could not run locally that day, because the Docker disk the fixture writes to was full; the CI run of pull request #33, which made this change, ran them.
+On that run, at commit f56b433, every job passed, and the `rust` job took 16 min 34 s instead of 29 min 10 s: its `Lint` step took 11 min 43 s and its `Test` step 2 min 58 s.
+The `rust-duckdb-only` job took 10 min 26 s and the `parity` job 10 min 33 s, of which 9 min 16 s was the build of the CLI.
 The cost is that a debugger stepping into DuckDB's C++ in a debug build sees optimized code without its debug information; to get it back, remove the two settings locally.
 
 ## Trade-offs
