@@ -1,6 +1,7 @@
 //! The password of the read-only role never appears in an error, a `Debug`
-//! output or a log record, whether it comes from the URL, from an injected
-//! environment lookup, or from the process's `PGPASSWORD`.
+//! output, a log record, or the observations, relationships and provenance of
+//! profiling and relationship discovery, whether it comes from the URL, from an
+//! injected environment lookup, or from the process's `PGPASSWORD`.
 //!
 //! The password, `reader@noetaxis/pw:42% safe`, is distinctive and holds URL
 //! characters that must be percent-encoded, so both its plain and its encoded
@@ -19,10 +20,15 @@ mod postgres_support;
 use std::error::Error as _;
 use std::process::Command;
 use std::sync::{Mutex, Once};
+use std::time::SystemTime;
 
 use noetaxis_core::arrow::array::{Array, StringArray};
-use noetaxis_core::postgres::PostgresConnector;
-use noetaxis_core::{Connection, Connector, Error, QueryOptions, Result};
+use noetaxis_core::intelligence::{
+    ObservationKind, ProfileOptions, Provenance, RelationshipKind, discover_relationships, profile,
+    profile_table,
+};
+use noetaxis_core::postgres::{PostgresConnection, PostgresConnector};
+use noetaxis_core::{Connection, Connector, Error, QueryOptions, Result, TableMetadata};
 
 use postgres_support::{READER, READER_PASSWORD, Server, Url, server};
 
@@ -101,6 +107,100 @@ fn assert_logs_clean() {
     }
 }
 
+/// Profiles the fixture as the reader and discovers its relationships, checks
+/// that the unreadable `ledger.payroll` is a permission observation and that
+/// no observation, relationship or provenance holds the password, then fails a
+/// profile of a missing table and checks its error.
+fn profile_and_discover(connection: &mut PostgresConnection) {
+    let report = profile(
+        &mut *connection,
+        &QueryOptions::default(),
+        &ProfileOptions::default(),
+    )
+    .unwrap();
+    assert!(
+        report.observations.iter().any(|observation| {
+            observation.kind == ObservationKind::PermissionDenied
+                && observation.table.name() == "payroll"
+                && observation.reason.contains("permission denied")
+        }),
+        "{:?}",
+        report.observations
+    );
+    for observation in &report.observations {
+        assert_clean("an observation's reason", &observation.reason);
+        assert_clean(
+            "an observation's Debug",
+            &format!("{observation:?} {observation:#?}"),
+        );
+    }
+    assert_clean("the profile report's Debug", &format!("{report:?}"));
+
+    let metadata = connection.discover().unwrap();
+    let discovery = discover_relationships(
+        &mut *connection,
+        metadata.tables(),
+        &report.profiles,
+        &QueryOptions::default(),
+        SystemTime::now(),
+    )
+    .unwrap();
+    let payer = discovery
+        .relationships
+        .iter()
+        .find(|relationship| relationship.key() == "transfers.payer->accounts.id")
+        .unwrap();
+    assert_eq!(payer.kind, RelationshipKind::Declared);
+    assert_eq!(
+        payer.provenance,
+        Provenance::Constraint {
+            name: Some("transfers_payer_fkey".into())
+        }
+    );
+    for relationship in &discovery.relationships {
+        assert_clean("a relationship's key", &relationship.key());
+        assert_clean(
+            "a provenance",
+            &format!(
+                "{} {:?}",
+                relationship.provenance.as_str(),
+                relationship.provenance
+            ),
+        );
+        assert_clean(
+            "a relationship's Debug",
+            &format!("{relationship:?} {relationship:#?}"),
+        );
+    }
+    for observation in &discovery.observations {
+        assert_clean("a discovery observation's reason", &observation.reason);
+    }
+    assert_clean("the discovery's Debug", &format!("{discovery:?}"));
+
+    // A failing profile: the table does not exist, so the bounded count fails
+    // and the run ends with the server's error.
+    let accounts = metadata
+        .tables()
+        .find(|table| table.id.name() == "accounts")
+        .unwrap();
+    let missing = TableMetadata {
+        id: accounts.id.schema().table("no_such_table"),
+        ..accounts.clone()
+    };
+    let error = profile_table(
+        &mut *connection,
+        &missing,
+        &QueryOptions::default(),
+        &ProfileOptions::default(),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(error, Error::Query { ref message, .. } if message.contains("no_such_table")),
+        "{error:?}"
+    );
+    assert_error_clean(&error);
+}
+
 /// A local port nothing listens on.
 fn closed_port() -> u16 {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -176,6 +276,10 @@ fn exercise(
         "{error:?}"
     );
     assert_error_clean(&error);
+
+    // Profiling and discovery, with a permission observation, and a failing
+    // profile.
+    profile_and_discover(&mut connection);
 
     // A wrong password: the reader's password for the superuser.
     let wrong = Url {
