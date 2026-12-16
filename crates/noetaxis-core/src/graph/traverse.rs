@@ -34,7 +34,9 @@
 //!   `confidence`, `cardinality`, `stale`), by key, then node identifier;
 //!   `from` and `to` are `table.column` with the bare table name, `decision`
 //!   the latest verdict of a decided relationship, `confidence` from 0 to
-//!   100, and `stale` whether the latest revision recorded a conflict for it;
+//!   100, `confidence` and `cardinality` of a decided relationship those of
+//!   its decision (`None` for a decision without facts), and `stale` whether
+//!   the latest revision recorded a conflict for it;
 //! - [`SubgraphEntity`] (`name`, `table`, `belongs_to`, `has_many`,
 //!   `has_one`), by name, then table;
 //! - [`SubgraphMeasure`] (`name`, `agg`, `column`, `grain`), by grain, then
@@ -118,9 +120,10 @@ pub struct SubgraphRelationship {
     /// The latest verdict of a decided relationship.
     pub decision: Option<Verdict>,
     /// The confidence from 0 to 100; for a decided relationship, the one it
-    /// had when decided.
+    /// had when decided, `None` when its decision has no facts.
     pub confidence: Option<f64>,
-    /// The cardinality.
+    /// The cardinality; for a decided relationship, the one it had when
+    /// decided, `None` when its decision has no facts.
     pub cardinality: Option<Cardinality>,
     /// Whether the latest revision recorded a conflict for it.
     pub stale: bool,
@@ -215,7 +218,10 @@ pub fn traverse(view: &GraphView, selector: &Selector) -> Result<Subgraph> {
                 status: node.status,
                 decision: node.decision.as_ref().map(|decision| decision.verdict),
                 confidence: node.confidence,
-                cardinality: cardinality(node)?,
+                cardinality: match &node.decision {
+                    Some(decision) => decision.facts.map(|facts| facts.cardinality),
+                    None => cardinality(node)?,
+                },
                 stale: view.is_stale(&node.id),
             },
         ));
@@ -377,8 +383,9 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::graph::model::{Edge, EdgeKind, NodeId};
+    use crate::graph::model::{Decision, DecisionFacts, Edge, EdgeKind, NodeId};
     use crate::ident::{SchemaId, SourceId};
+    use crate::intelligence::Signals;
 
     fn table(schema: &SchemaId, name: &str) -> Node {
         Node::new(NodeId::table(&schema.table(name)), Status::Observed)
@@ -536,5 +543,74 @@ mod tests {
             .collect();
         assert_eq!(keys, ["b.id->a.id", "c.id->b.id"]);
         assert_eq!(forward, backward);
+    }
+
+    #[test]
+    fn a_decided_relationship_shows_the_facts_of_its_decision_or_none() {
+        let signals = Signals {
+            value_overlap: 1.0,
+            name_similarity: 1.0,
+            type_match: 1.0,
+            cardinality_shape: 1.0,
+        };
+        let decide = |node: &mut Node, verdict, facts: Option<DecisionFacts>| {
+            node.status = Status::Approved;
+            node.confidence = facts.map(|facts| f64::from(facts.confidence));
+            node.decision = Some(Decision {
+                verdict,
+                recorded_by: "cli".into(),
+                decided_at: std::time::UNIX_EPOCH,
+                facts,
+            });
+        };
+        let mut graph = view();
+        for node in &mut graph.nodes {
+            match node.relationship_key() {
+                Some("c.id->b.id") => decide(
+                    node,
+                    Verdict::Accepted,
+                    Some(DecisionFacts {
+                        confidence: 75,
+                        cardinality: Cardinality::OneToOne,
+                        signals,
+                    }),
+                ),
+                Some("b.id->a.id") => decide(node, Verdict::Rejected, None),
+                _ => {}
+            }
+        }
+        let subgraph = traverse(&graph, &Selector::Tables(vec!["b".into()])).unwrap();
+        let facts: Vec<_> = subgraph
+            .relationships
+            .iter()
+            .map(|relationship| {
+                (
+                    relationship.key.as_str(),
+                    relationship.status,
+                    relationship.decision,
+                    relationship.confidence,
+                    relationship.cardinality,
+                )
+            })
+            .collect();
+        assert_eq!(
+            facts,
+            [
+                (
+                    "b.id->a.id",
+                    Status::Approved,
+                    Some(Verdict::Rejected),
+                    None,
+                    None
+                ),
+                (
+                    "c.id->b.id",
+                    Status::Approved,
+                    Some(Verdict::Accepted),
+                    Some(75.0),
+                    Some(Cardinality::OneToOne)
+                ),
+            ]
+        );
     }
 }

@@ -66,14 +66,18 @@
 //! up among the relationships of the latest revision and those already
 //! decided; a key that names none, or more than one, is refused.
 //! Decisions are appended beside the revisions, never rewritten, each with
-//! its verdict, who recorded it, when, and the confidence, cardinality and
-//! signals the relationship had at that time.
+//! its verdict, who recorded it, when, and its [`DecisionFacts`]: the
+//! confidence, cardinality and signals the relationship had at that time.
+//! The facts are all present or all absent; a decision on a relationship
+//! known only by its key has none, and `GraphStore::decide` still refuses a
+//! relationship without them.
 //! A later decision on the same key is kept in the history and the latest one
 //! counts.
 //! A run never changes or removes a decided relationship: the latest state,
 //! [`GraphView`], shows it as approved with its decision and the facts it had
 //! when decided, whatever the run found, and keeps it when the latest
-//! revision no longer holds it.
+//! revision no longer holds it; a decided relationship without facts has no
+//! confidence there.
 //!
 //! A run passes the contradictions it measured as
 //! [`ConflictCandidate`]s; the store records, as a [`Conflict`] of the new
@@ -101,6 +105,10 @@
 //! unchanged, and a file of an older version is migrated by the explicit,
 //! numbered migration steps in order, inside one transaction that also sets
 //! the new version.
+//! Version 1 holds the source, the revisions and the decisions, version 2
+//! adds the conflicts and the items kept outside the revisions, and version 3
+//! rebuilds the decisions table, keeping every row, so that a decision's
+//! confidence, cardinality and signals may be null, all three together.
 //! A database that holds tables but no schema version is not a graph file and
 //! is refused unchanged.
 //! Every logical write, one recording run, one decision, one ingest or one
@@ -124,9 +132,9 @@ pub mod store;
 pub mod traverse;
 
 pub use model::{
-    Conflict, ConflictCandidate, ConflictReason, Decision, DecisionRecord, Edge, EdgeId, EdgeKind,
-    GRAPH_SCHEMA_VERSION, GraphView, IngestItem, Node, NodeId, NodeKind, RelationshipFacts,
-    Revision, RunSnapshot, Status,
+    Conflict, ConflictCandidate, ConflictReason, Decision, DecisionFacts, DecisionRecord, Edge,
+    EdgeId, EdgeKind, GRAPH_SCHEMA_VERSION, GraphView, IngestItem, Node, NodeId, NodeKind,
+    RelationshipFacts, Revision, RunSnapshot, Status,
 };
 pub use record::{DecidedRelationship, conflict_candidates, observe};
 pub use traverse::{

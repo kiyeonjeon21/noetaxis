@@ -9,7 +9,8 @@
 //! - `revisions`, `nodes` and `edges`: one full snapshot per revision, keyed by
 //!   revision number;
 //! - `decisions`: the append-only decisions, each with the relationship node
-//!   as it was when decided;
+//!   as it was when decided and its confidence, cardinality and signals, all
+//!   three or none;
 //! - `conflicts`: keyed by relationship and revision;
 //! - `items`: the ingested items and glossary terms, outside the revisions.
 //!
@@ -28,7 +29,7 @@ use rusqlite::{
 use serde_json::{Value, json};
 
 use super::model::{
-    Conflict, ConflictReason, Decision, DecisionRecord, Edge, EdgeId, EdgeKind,
+    Conflict, ConflictReason, Decision, DecisionFacts, DecisionRecord, Edge, EdgeId, EdgeKind,
     GRAPH_SCHEMA_VERSION, GraphView, IngestItem, Node, NodeId, NodeKind, Revision, RunSnapshot,
     Status, parse_cardinality, parse_signals, signals_json, unix_millis,
 };
@@ -62,6 +63,10 @@ pub const MIGRATIONS: &[Migration] = &[
     Migration {
         version: 2,
         sql: MIGRATION_2,
+    },
+    Migration {
+        version: 3,
+        sql: MIGRATION_3,
     },
 ];
 
@@ -143,6 +148,50 @@ CREATE TABLE items (
     confidence REAL,
     properties TEXT NOT NULL
 ) STRICT;
+";
+
+/// Version 3: the decisions table rebuilt so that a decision on a
+/// relationship known only by its key holds no confidence, cardinality or
+/// signals; the three are null together or not at all.
+///
+/// Every row is copied with its sequence, and the index and both append-only
+/// triggers, dropped with the old table, are created again.
+const MIGRATION_3: &str = "
+CREATE TABLE decisions_v3 (
+    sequence INTEGER PRIMARY KEY,
+    relationship TEXT NOT NULL,
+    key TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status = 'approved'),
+    verdict TEXT NOT NULL CHECK (verdict IN ('accepted', 'rejected')),
+    recorded_by TEXT NOT NULL,
+    decided_at INTEGER NOT NULL,
+    confidence INTEGER,
+    cardinality TEXT,
+    signals TEXT,
+    node_status TEXT NOT NULL CHECK (node_status IN ('declared', 'observed', 'inferred', 'generated')),
+    node_confidence REAL,
+    node_properties TEXT NOT NULL,
+    CHECK (
+        (confidence IS NULL AND cardinality IS NULL AND signals IS NULL)
+        OR (confidence IS NOT NULL AND cardinality IS NOT NULL AND signals IS NOT NULL)
+    )
+) STRICT;
+INSERT INTO decisions_v3 (sequence, relationship, key, status, verdict, recorded_by, decided_at,
+    confidence, cardinality, signals, node_status, node_confidence, node_properties)
+SELECT sequence, relationship, key, status, verdict, recorded_by, decided_at,
+    confidence, cardinality, signals, node_status, node_confidence, node_properties
+FROM decisions ORDER BY sequence;
+DROP TABLE decisions;
+ALTER TABLE decisions_v3 RENAME TO decisions;
+CREATE INDEX decisions_by_relationship ON decisions (relationship, sequence);
+CREATE TRIGGER decisions_are_not_updated BEFORE UPDATE ON decisions
+BEGIN
+    SELECT RAISE(ABORT, 'decisions are append-only');
+END;
+CREATE TRIGGER decisions_are_not_deleted BEFORE DELETE ON decisions
+BEGIN
+    SELECT RAISE(ABORT, 'decisions are append-only');
+END;
 ";
 
 /// What [`GraphStore::record_run`] recorded.
@@ -476,9 +525,11 @@ impl GraphStore {
             verdict,
             recorded_by: recorded_by.to_owned(),
             decided_at,
-            confidence: facts.confidence,
-            cardinality: facts.cardinality,
-            signals: facts.signals,
+            facts: Some(DecisionFacts {
+                confidence: facts.confidence,
+                cardinality: facts.cardinality,
+                signals: facts.signals,
+            }),
         };
         approve(&transaction, path, &node, &facts.key, &decision)?;
         commit(transaction, path)?;
@@ -560,6 +611,9 @@ impl GraphStore {
     /// decided relationship shown as approved, with its latest decision and
     /// the node as it was when decided, appended when the latest revision no
     /// longer holds it, and the conflicts of the latest revision.
+    ///
+    /// A decided relationship has the confidence of its decision, `None` for
+    /// a decision without facts.
     pub fn view(&self) -> Result<GraphView> {
         let connection = &self.connection;
         let path = &self.path;
@@ -588,7 +642,11 @@ impl GraphStore {
                 id: stored.node.id,
                 kind: stored.node.kind,
                 status: stored.status,
-                confidence: Some(f64::from(stored.record.decision.confidence)),
+                confidence: stored
+                    .record
+                    .decision
+                    .facts
+                    .map(|facts| f64::from(facts.confidence)),
                 properties: stored.node.properties,
                 decision: Some(stored.record.decision),
             };
@@ -761,7 +819,9 @@ fn record_in(
 }
 
 /// The one function that writes status approved: it appends `decision` on
-/// the relationship `node`, kept as it is now, inside `transaction`.
+/// the relationship `node`, kept as it is now, inside `transaction`, with
+/// its confidence, cardinality and signals, or none of them when the
+/// decision has no facts.
 ///
 /// Only [`GraphStore::decide`] calls it.
 fn approve(
@@ -771,6 +831,10 @@ fn approve(
     key: &str,
     decision: &Decision,
 ) -> Result<()> {
+    let facts = decision.facts.as_ref();
+    let signals = facts
+        .map(|facts| json_text(&signals_json(&facts.signals), path))
+        .transpose()?;
     transaction
         .execute(
             "INSERT INTO decisions (relationship, key, status, verdict, recorded_by, decided_at,
@@ -783,9 +847,9 @@ fn approve(
                 decision.verdict.as_str(),
                 decision.recorded_by,
                 unix_millis(decision.decided_at)?,
-                decision.confidence,
-                decision.cardinality.as_str(),
-                json_text(&signals_json(&decision.signals), path)?,
+                facts.map(|facts| facts.confidence),
+                facts.map(|facts| facts.cardinality.as_str()),
+                signals,
                 node.status.as_str(),
                 node.confidence,
                 json_text(&node.properties, path)?,
@@ -1147,9 +1211,9 @@ type DecisionRow = (
     String,
     String,
     i64,
-    u32,
-    String,
-    String,
+    Option<u32>,
+    Option<String>,
+    Option<String>,
     String,
     Option<f64>,
     String,
@@ -1229,15 +1293,28 @@ fn decode_decision(
         .into_iter()
         .find(|known| known.as_str() == verdict)
         .ok_or_else(|| invalid(path, "verdict", &verdict))?;
+    let facts = match (confidence, cardinality, signals) {
+        (Some(confidence), Some(cardinality), Some(signals)) => Some(DecisionFacts {
+            confidence,
+            cardinality: parse_cardinality(&cardinality)
+                .ok_or_else(|| invalid(path, "cardinality", &cardinality))?,
+            signals: parse_signals(&decode_json(&signals, path)?)
+                .ok_or_else(|| invalid(path, "signals", &signals))?,
+        }),
+        (None, None, None) => None,
+        _ => {
+            return Err(invalid(
+                path,
+                "decision",
+                "it holds some but not all of confidence, cardinality and signals",
+            ));
+        }
+    };
     let decision = Decision {
         verdict,
         recorded_by,
         decided_at: from_millis(decided_at, path)?,
-        confidence,
-        cardinality: parse_cardinality(&cardinality)
-            .ok_or_else(|| invalid(path, "cardinality", &cardinality))?,
-        signals: parse_signals(&decode_json(&signals, path)?)
-            .ok_or_else(|| invalid(path, "signals", &signals))?,
+        facts,
     };
     Ok(StoredDecision {
         record: DecisionRecord {
@@ -1392,7 +1469,7 @@ mod tests {
         for (index, step) in MIGRATIONS.iter().enumerate() {
             assert_eq!(step.version as usize, index + 1);
         }
-        assert!(MIGRATIONS.len() >= 2);
+        assert!(MIGRATIONS.len() >= 3);
         assert_eq!(
             MIGRATIONS.last().map(|step| step.version),
             Some(GRAPH_SCHEMA_VERSION)
@@ -1416,14 +1493,16 @@ mod tests {
                     verdict,
                     recorded_by: "someone".into(),
                     decided_at: UNIX_EPOCH,
-                    confidence: 80,
-                    cardinality: Cardinality::ManyToOne,
-                    signals: Signals {
-                        value_overlap: 1.0,
-                        name_similarity: 1.0,
-                        type_match: 1.0,
-                        cardinality_shape: 1.0,
-                    },
+                    facts: Some(DecisionFacts {
+                        confidence: 80,
+                        cardinality: Cardinality::ManyToOne,
+                        signals: Signals {
+                            value_overlap: 1.0,
+                            name_similarity: 1.0,
+                            type_match: 1.0,
+                            cardinality_shape: 1.0,
+                        },
+                    }),
                 }),
                 ..node.clone()
             };

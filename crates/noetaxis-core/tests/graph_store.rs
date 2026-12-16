@@ -12,8 +12,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use noetaxis_core::graph::store::{GraphStore, MIGRATIONS};
 use noetaxis_core::graph::{
-    ConflictCandidate, ConflictReason, Decision, Edge, EdgeKind, GRAPH_SCHEMA_VERSION, GraphView,
-    IngestItem, Node, NodeId, NodeKind, RunSnapshot, Status,
+    Conflict, ConflictCandidate, ConflictReason, Decision, DecisionFacts, DecisionRecord, Edge,
+    EdgeKind, GRAPH_SCHEMA_VERSION, GraphView, IngestItem, Node, NodeId, NodeKind, RunSnapshot,
+    Status,
 };
 use noetaxis_core::intelligence::{
     Cardinality, Endpoint, GlossaryEntry, GlossaryMapping, Provenance, Relationship,
@@ -189,15 +190,22 @@ fn decision(verdict: Verdict) -> Decision {
         verdict,
         recorded_by: "intruder".into(),
         decided_at: at(0),
-        confidence: 90,
-        cardinality: Cardinality::ManyToOne,
-        signals: Signals {
-            value_overlap: 1.0,
-            name_similarity: 1.0,
-            type_match: 1.0,
-            cardinality_shape: 1.0,
-        },
+        facts: Some(DecisionFacts {
+            confidence: 90,
+            cardinality: Cardinality::ManyToOne,
+            signals: Signals {
+                value_overlap: 1.0,
+                name_similarity: 1.0,
+                type_match: 1.0,
+                cardinality_shape: 1.0,
+            },
+        }),
     }
+}
+
+/// The confidence a decision recorded, `None` when it has no facts.
+fn confidence(decision: &Decision) -> Option<u32> {
+    decision.facts.map(|facts| facts.confidence)
 }
 
 /// How many rows of the graph file hold status approved, per table.
@@ -434,10 +442,10 @@ fn approved_item_survives_a_rerun_unchanged() {
             at(2),
         )
         .unwrap();
-    assert_eq!(accepted.decision.confidence, 90);
+    assert_eq!(confidence(&accepted.decision), Some(90));
     assert_eq!(accepted.decision.recorded_by, "cli");
     assert_eq!(accepted.decision.decided_at, at(1));
-    assert_eq!(rejected.decision.confidence, 70);
+    assert_eq!(confidence(&rejected.decision), Some(70));
 
     let accepted_id = relationship_id("inv.acct_id", "acct.id");
     let rejected_id = relationship_id("inv_staging.acct_id", "acct.id");
@@ -510,7 +518,7 @@ fn approved_item_survives_a_rerun_unchanged() {
         )
         .unwrap();
     assert_eq!(again.relationship, rejected_id);
-    assert_eq!(again.decision.confidence, 70);
+    assert_eq!(confidence(&again.decision), Some(70));
     assert_eq!(store.decisions().unwrap().len(), 3);
     assert_eq!(
         store
@@ -722,6 +730,226 @@ fn migrates_an_older_version_and_keeps_content() {
     let reopened = GraphStore::open_existing(&path).unwrap();
     assert_eq!(reopened.schema_version().unwrap(), GRAPH_SCHEMA_VERSION);
     assert_eq!(reopened.relationships_at(1).unwrap(), [relationship]);
+}
+
+/// The names of the tables, indexes and triggers of the graph file at `path`.
+fn schema_objects(path: &Path) -> Vec<(String, String)> {
+    let db = rusqlite::Connection::open(path).unwrap();
+    let mut statement = db
+        .prepare("SELECT type, name FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name")
+        .unwrap();
+    statement
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap()
+}
+
+#[test]
+fn migrates_a_version_2_file_and_keeps_content() {
+    let path = scratch("migrate-2").join("graph.db");
+    let accepted = Node::relationship(&inferred("inv.acct_id", "acct.id", 90)).unwrap();
+    let staging = Node::relationship(&inferred("inv_staging.acct_id", "acct.id", 70)).unwrap();
+    let term = Node::new(
+        NodeId::glossary_term(&source(), "Revenue"),
+        Status::Generated,
+    )
+    .with_confidence(0.8)
+    .with_properties(json!({"term": "Revenue", "provenance": {"source": "llm"}}));
+    {
+        // A version 2 file: the first two steps, and rows written as a
+        // version 2 build writes them, a decision with a sequence that is
+        // not 1 among them.
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute_batch(MIGRATIONS[0].sql).unwrap();
+        db.execute_batch(MIGRATIONS[1].sql).unwrap();
+        db.pragma_update(None, "user_version", 2).unwrap();
+        db.execute(
+            "INSERT INTO meta (key, value) VALUES ('source', ?1)",
+            [SOURCE],
+        )
+        .unwrap();
+        db.execute_batch(
+            "INSERT INTO revisions (number, observed_at) VALUES (1, 1765000000000);
+             INSERT INTO revisions (number, observed_at) VALUES (2, 1765000000010);",
+        )
+        .unwrap();
+        for (revision, node) in [(1, &accepted), (2, &accepted), (2, &staging)] {
+            db.execute(
+                "INSERT INTO nodes (revision, id, kind, status, confidence, properties)
+                 VALUES (?1, ?2, 'relationship', 'inferred', ?3, ?4)",
+                rusqlite::params![
+                    revision,
+                    node.id.as_str(),
+                    node.confidence,
+                    serde_json::to_string(&node.properties).unwrap(),
+                ],
+            )
+            .unwrap();
+        }
+        db.execute(
+            "INSERT INTO decisions (sequence, relationship, key, status, verdict, recorded_by,
+                 decided_at, confidence, cardinality, signals, node_status, node_confidence,
+                 node_properties)
+             VALUES (7, ?1, 'inv.acct_id->acct.id', 'approved', 'accepted', 'cli', 1765000000005,
+                 90, 'many-to-one', ?2, 'inferred', 90.0, ?3)",
+            [
+                accepted.id.as_str(),
+                &serde_json::to_string(&accepted.properties["signals"]).unwrap(),
+                &serde_json::to_string(&accepted.properties).unwrap(),
+            ],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO conflicts (relationship, revision, key, reason, overlap)
+             VALUES (?1, 2, 'inv.acct_id->acct.id', 'overlap-below-floor', 0.25)",
+            [accepted.id.as_str()],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO items (id, element, kind, from_node, to_node, status, confidence, properties)
+             VALUES (?1, 'node', 'glossary-term', NULL, NULL, 'generated', 0.8, ?2)",
+            [
+                term.id.as_str(),
+                &serde_json::to_string(&term.properties).unwrap(),
+            ],
+        )
+        .unwrap();
+        db.close().unwrap();
+    }
+    let objects = schema_objects(&path);
+
+    let mut store = GraphStore::open_existing(&path).unwrap();
+    assert_eq!(store.schema_version().unwrap(), GRAPH_SCHEMA_VERSION);
+    assert_eq!(store.source().unwrap(), Some(source()));
+    assert_eq!(
+        store
+            .revisions()
+            .unwrap()
+            .iter()
+            .map(|revision| (revision.number, revision.observed_at))
+            .collect::<Vec<_>>(),
+        [(1, at(0)), (2, at(10))]
+    );
+    assert_eq!(
+        store.relationships_at(1).unwrap(),
+        std::slice::from_ref(&accepted)
+    );
+    assert_eq!(
+        store.relationships_at(2).unwrap(),
+        [accepted.clone(), staging.clone()]
+    );
+    let decided = DecisionRecord {
+        relationship: accepted.id.clone(),
+        key: "inv.acct_id->acct.id".into(),
+        decision: Decision {
+            verdict: Verdict::Accepted,
+            recorded_by: "cli".into(),
+            decided_at: at(5),
+            facts: Some(DecisionFacts {
+                confidence: 90,
+                cardinality: Cardinality::ManyToOne,
+                signals: inferred("inv.acct_id", "acct.id", 90).signals,
+            }),
+        },
+    };
+    assert_eq!(store.decisions().unwrap(), std::slice::from_ref(&decided));
+    let conflict = Conflict {
+        relationship: accepted.id.clone(),
+        key: "inv.acct_id->acct.id".into(),
+        reason: ConflictReason::OverlapBelowFloor { overlap: 0.25 },
+        revision: 2,
+    };
+    assert_eq!(store.conflicts().unwrap(), std::slice::from_ref(&conflict));
+    let view = store.view().unwrap();
+    let node = view.node(&accepted.id).unwrap();
+    assert_eq!(node.status, Status::Approved);
+    assert_eq!(node.confidence, Some(90.0));
+    assert_eq!(node.decision, Some(decided.decision.clone()));
+    assert!(view.is_stale(&accepted.id));
+    assert_eq!(view.node(&term.id), Some(&term));
+
+    // The rebuilt decisions table kept the sequence, its index and both
+    // append-only triggers, and left no other table behind.
+    assert_eq!(schema_objects(&path), objects);
+    {
+        let db = rusqlite::Connection::open(&path).unwrap();
+        let sequences: i64 = db
+            .query_row("SELECT sequence FROM decisions", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(sequences, 7);
+        for statement in [
+            "UPDATE decisions SET verdict = 'rejected'",
+            "DELETE FROM decisions",
+        ] {
+            let error = db.execute(statement, []).unwrap_err();
+            assert!(error.to_string().contains("append-only"), "{error}");
+        }
+    }
+
+    // The file takes writes at version 3: a decision, a run, and a decision
+    // without facts, which the table accepts only with all three facts
+    // absent.
+    let rejected = store
+        .decide(
+            "inv_staging.acct_id->acct.id",
+            Verdict::Rejected,
+            "cli",
+            at(20),
+        )
+        .unwrap();
+    assert_eq!(confidence(&rejected.decision), Some(70));
+    assert_eq!(store.record_run(&first_run(30)).unwrap().revision.number, 3);
+    let keyed = relationship_id("inv.id", "acct.id");
+    {
+        let db = rusqlite::Connection::open(&path).unwrap();
+        let insert = |confidence: Option<u32>, cardinality: Option<&str>| {
+            db.execute(
+                "INSERT INTO decisions (relationship, key, status, verdict, recorded_by,
+                     decided_at, confidence, cardinality, signals, node_status,
+                     node_confidence, node_properties)
+                 VALUES (?1, 'inv.id->acct.id', 'approved', 'rejected', 'import:verdicts.json',
+                     1765000000040, ?2, ?3, NULL, 'inferred', NULL, ?4)",
+                rusqlite::params![
+                    keyed.as_str(),
+                    confidence,
+                    cardinality,
+                    json!({"key": "inv.id->acct.id"}).to_string(),
+                ],
+            )
+        };
+        for (confidence, cardinality) in [(Some(60), None), (None, Some("many-to-one"))] {
+            let error = insert(confidence, cardinality).unwrap_err();
+            assert!(error.to_string().contains("CHECK"), "{error}");
+        }
+        insert(None, None).unwrap();
+    }
+    let view = store.view().unwrap();
+    let node = view.node(&keyed).unwrap();
+    assert_eq!(node.status, Status::Approved);
+    assert_eq!(node.confidence, None);
+    let decision = node.decision.as_ref().unwrap();
+    assert_eq!(decision.verdict, Verdict::Rejected);
+    assert_eq!(decision.facts, None);
+    assert_eq!(decision.recorded_by, "import:verdicts.json");
+    let decisions = store.decisions().unwrap();
+    assert_eq!(decisions.len(), 3);
+    assert_eq!(decisions[0], decided);
+    assert_eq!(decisions[1], rejected);
+    assert_eq!(decisions[2].decision.facts, None);
+    // A key whose relationship has no facts is still refused by the decision
+    // call, and nothing is written.
+    let error = store
+        .decide("inv.id->acct.id", Verdict::Accepted, "cli", at(50))
+        .unwrap_err();
+    assert!(matches!(error, Error::GraphInput { .. }), "{error}");
+    assert_eq!(store.decisions().unwrap(), decisions);
+    drop(store);
+
+    let reopened = GraphStore::open_existing(&path).unwrap();
+    assert_eq!(reopened.schema_version().unwrap(), GRAPH_SCHEMA_VERSION);
+    assert_eq!(reopened.decisions().unwrap(), decisions);
+    assert_eq!(reopened.conflicts().unwrap(), [conflict]);
 }
 
 #[test]

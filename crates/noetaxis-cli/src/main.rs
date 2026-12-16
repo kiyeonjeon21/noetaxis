@@ -506,6 +506,9 @@ enum GraphAction {
     /// decidedBy and decidedAt, in Unix milliseconds, are null unless it is
     /// approved, and an approved relationship shows the confidence,
     /// cardinality and kind it had when decided.
+    /// confidence and cardinality are null for an approved relationship
+    /// whose decision holds no facts, one known only by its key; it sorts
+    /// after every scored relationship, then by key.
     /// stale is true when the latest run contradicted a decided relationship,
     /// and conflicts lists every conflict recorded for it, by revision, with
     /// reason endpoint-missing or overlap-below-floor.
@@ -1505,6 +1508,7 @@ mod tests {
             "\"conflicts\":[{\"reason\",\"revision\"}]}]",
             "\"entities\":[{\"name\",\"table\",\"status\",\"confidence\",\"belongsTo\",\"hasMany\",\"hasOne\"}]}",
             "confidence descending, then by key ascending",
+            "confidence and cardinality are null for an approved relationship",
             "endpoint-missing or overlap-below-floor",
             "same bytes",
             "0  The document was printed",

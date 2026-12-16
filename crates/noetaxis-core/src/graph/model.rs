@@ -17,7 +17,7 @@ use crate::intelligence::{Signals, Verdict};
 
 /// The schema version of the graph file this build writes and the highest it
 /// opens, stored in the file as `PRAGMA user_version`.
-pub const GRAPH_SCHEMA_VERSION: u32 = 2;
+pub const GRAPH_SCHEMA_VERSION: u32 = 3;
 
 /// The kind of a node.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -601,11 +601,21 @@ pub struct Decision {
     pub recorded_by: String,
     /// When it was recorded, to the millisecond.
     pub decided_at: SystemTime,
-    /// The relationship's confidence when the user decided.
+    /// The relationship's confidence, cardinality and signals when the user
+    /// decided, or `None` for a relationship known only by its key, which has
+    /// none of them.
+    pub facts: Option<DecisionFacts>,
+}
+
+/// The confidence, cardinality and signals a relationship had when a user
+/// decided on it; a decision has all three or none.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DecisionFacts {
+    /// The confidence from 0 to 100.
     pub confidence: u32,
-    /// The relationship's cardinality when the user decided.
+    /// The cardinality.
     pub cardinality: Cardinality,
-    /// The relationship's signals when the user decided.
+    /// The four signals.
     pub signals: Signals,
 }
 

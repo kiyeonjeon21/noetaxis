@@ -21,6 +21,9 @@
 //! `rejected`), `decidedBy` and `decidedAt` (Unix milliseconds) are `null`
 //! unless it is approved, and an approved relationship shows the confidence,
 //! cardinality and kind it had when decided.
+//! `confidence` and `cardinality` are `null` for an approved relationship
+//! whose decision holds no facts, a relationship known only by its key; such
+//! a relationship sorts after every scored one, then by key.
 //! `stale` is true when the latest revision recorded a conflict for it, and
 //! `conflicts` lists every conflict recorded for it, by revision, with its
 //! reason, `endpoint-missing` or `overlap-below-floor`.
@@ -57,8 +60,7 @@ pub fn write_show(out: &mut impl Write, store: &GraphStore) -> std::result::Resu
         .relationships()
         .map(|node| relationship_json(node, view.is_stale(&node.id), &history))
         .collect::<Result<Vec<_>>>()?;
-    relationships
-        .sort_by(|a, b| (Reverse(a.confidence), a.key).cmp(&(Reverse(b.confidence), b.key)));
+    sort_relationships(&mut relationships);
     let entities = view
         .nodes
         .iter()
@@ -112,8 +114,8 @@ struct RelationshipJson<'a> {
     decision: Option<&'static str>,
     decided_by: Option<&'a str>,
     decided_at: Option<i64>,
-    confidence: u32,
-    cardinality: &'static str,
+    confidence: Option<u32>,
+    cardinality: Option<&'static str>,
     kind: &'a str,
     stale: bool,
     conflicts: Vec<ConflictJson>,
@@ -150,20 +152,40 @@ struct DecisionJson<'a> {
     decision: &'static str,
 }
 
+/// Orders `relationships` by confidence descending, those without one last,
+/// then by key ascending.
+fn sort_relationships(relationships: &mut [RelationshipJson<'_>]) {
+    relationships
+        .sort_by(|a, b| (Reverse(a.confidence), a.key).cmp(&(Reverse(b.confidence), b.key)));
+}
+
 /// The show form of the relationship `node`, with its conflicts among
 /// `history`.
+///
+/// A decided relationship shows the confidence and cardinality of its
+/// decision, none for a decision without facts; any other relationship must
+/// have both.
 fn relationship_json<'a>(
     node: &'a Node,
     stale: bool,
     history: &[Conflict],
 ) -> Result<RelationshipJson<'a>> {
-    let facts = node.relationship_facts().ok_or_else(|| {
-        malformed(
-            node,
-            "the relationship has no key, confidence, cardinality or signals",
-        )
-    })?;
     let decision = node.decision.as_ref();
+    let (confidence, cardinality) = match decision {
+        Some(decision) => decision
+            .facts
+            .map(|facts| (facts.confidence, facts.cardinality))
+            .unzip(),
+        None => {
+            let facts = node.relationship_facts().ok_or_else(|| {
+                malformed(
+                    node,
+                    "the relationship has no key, confidence, cardinality or signals",
+                )
+            })?;
+            (Some(facts.confidence), Some(facts.cardinality))
+        }
+    };
     Ok(RelationshipJson {
         key: text(node, &node.properties, "key")?,
         from: endpoint(node, "from")?,
@@ -172,8 +194,8 @@ fn relationship_json<'a>(
         decision: decision.map(|decision| decision.verdict.as_str()),
         decided_by: decision.map(|decision| decision.recorded_by.as_str()),
         decided_at: decision.map(|decision| unix_millis(decision.decided_at)),
-        confidence: facts.confidence,
-        cardinality: facts.cardinality.as_str(),
+        confidence,
+        cardinality: cardinality.map(|cardinality| cardinality.as_str()),
         kind: text(node, &node.properties, "kind")?,
         stale,
         conflicts: history
@@ -231,4 +253,136 @@ fn texts<'a>(node: &'a Node, name: &str) -> Result<Vec<&'a str>> {
 
 fn malformed(node: &Node, message: impl Into<String>) -> Error {
     Error::graph_input(node.id.as_str(), message)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::UNIX_EPOCH;
+
+    use noetaxis_core::graph::{Decision, DecisionFacts, NodeId, Status};
+    use noetaxis_core::intelligence::{Cardinality, Signals, Verdict};
+    use noetaxis_core::{SchemaId, SourceId};
+    use serde_json::json;
+
+    use super::*;
+
+    /// An inferred relationship node from `from` to `to`, each
+    /// `(table, column)`, with `confidence`, or without facts when it is
+    /// `None`.
+    fn relationship(from: (&str, &str), to: (&str, &str), confidence: Option<u32>) -> Node {
+        let schema = SchemaId::new(SourceId::new("shop.db"), "main");
+        let mut properties = json!({
+            "key": format!("{}.{}->{}.{}", from.0, from.1, to.0, to.1),
+            "from": {"schema": "main", "table": from.0, "column": from.1},
+            "to": {"schema": "main", "table": to.0, "column": to.1},
+            "kind": "inferred",
+        });
+        let mut node = Node::new(
+            NodeId::relationship(
+                &schema.table(from.0).column(from.1),
+                &schema.table(to.0).column(to.1),
+            ),
+            Status::Inferred,
+        );
+        if let Some(confidence) = confidence {
+            properties["cardinality"] = json!("many-to-one");
+            properties["signals"] = json!({
+                "valueOverlap": 1.0,
+                "nameSimilarity": 1.0,
+                "typeMatch": 1.0,
+                "cardinalityShape": 1.0,
+            });
+            node = node.with_confidence(f64::from(confidence));
+        }
+        node.with_properties(properties)
+    }
+
+    /// `node` as the latest state shows it once decided with `facts`.
+    fn decided(node: Node, verdict: Verdict, facts: Option<DecisionFacts>) -> Node {
+        Node {
+            status: Status::Approved,
+            confidence: facts.map(|facts| f64::from(facts.confidence)),
+            decision: Some(Decision {
+                verdict,
+                recorded_by: "import:verdicts.json".into(),
+                decided_at: UNIX_EPOCH,
+                facts,
+            }),
+            ..node
+        }
+    }
+
+    #[test]
+    fn a_decided_relationship_without_facts_has_null_confidence_and_sorts_last() {
+        let facts = DecisionFacts {
+            confidence: 40,
+            cardinality: Cardinality::OneToOne,
+            signals: Signals {
+                value_overlap: 1.0,
+                name_similarity: 1.0,
+                type_match: 1.0,
+                cardinality_shape: 1.0,
+            },
+        };
+        let nodes = [
+            decided(
+                relationship(("b", "a_id"), ("a", "id"), None),
+                Verdict::Rejected,
+                None,
+            ),
+            relationship(("c", "b_id"), ("b", "id"), Some(10)),
+            decided(
+                relationship(("a", "x_id"), ("x", "id"), None),
+                Verdict::Accepted,
+                None,
+            ),
+            decided(
+                relationship(("d", "a_id"), ("a", "id"), Some(90)),
+                Verdict::Accepted,
+                Some(facts),
+            ),
+        ];
+        let mut relationships = nodes
+            .iter()
+            .map(|node| relationship_json(node, false, &[]))
+            .collect::<Result<Vec<_>>>()
+            .unwrap();
+        sort_relationships(&mut relationships);
+        let shown: Vec<Value> = relationships
+            .iter()
+            .map(|relationship| serde_json::to_value(relationship).unwrap())
+            .map(|value| {
+                json!([
+                    value["key"],
+                    value["status"],
+                    value["decision"],
+                    value["confidence"],
+                    value["cardinality"],
+                ])
+            })
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                json!(["d.a_id->a.id", "approved", "accepted", 40, "one-to-one"]),
+                json!(["c.b_id->b.id", "inferred", null, 10, "many-to-one"]),
+                json!(["a.x_id->x.id", "approved", "accepted", null, null]),
+                json!(["b.a_id->a.id", "approved", "rejected", null, null]),
+            ]
+        );
+        // The keys keep their place and order, with null values.
+        let text = serde_json::to_string(&relationships[2]).unwrap();
+        assert!(
+            text.contains(
+                r#""decidedAt":0,"confidence":null,"cardinality":null,"kind":"inferred""#
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn an_undecided_relationship_without_facts_is_malformed() {
+        let node = relationship(("b", "a_id"), ("a", "id"), None);
+        assert!(relationship_json(&node, false, &[]).is_err());
+    }
 }
