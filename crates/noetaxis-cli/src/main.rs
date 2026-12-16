@@ -14,6 +14,7 @@
 
 mod curation;
 mod eval;
+mod graph;
 mod intelligence;
 mod limits;
 mod query;
@@ -32,9 +33,11 @@ use clap::{Parser, Subcommand};
 use curation::CurationFiles;
 use limits::{Limits, RowBudget};
 use noetaxis_core::duckdb::DuckDbConnector;
+use noetaxis_core::graph::store::GraphStore;
 use noetaxis_core::intelligence::{
-    CompileResult, Discovery, MetricRequest, Prepared, ResolveOptions, build_term_catalog,
-    compile_metric, discover_relationships, prepare, profile_tables, resolve_terms,
+    CompileResult, Discovery, MetricRequest, Prepared, ProfileOptions, ResolveOptions, Verdict,
+    build_term_catalog, compile_metric, discover_relationships, prepare, profile_tables,
+    resolve_terms,
 };
 use noetaxis_core::postgres::PostgresConnector;
 use noetaxis_core::sqlite::SqliteConnector;
@@ -238,7 +241,7 @@ enum Command {
     /// file is refused, because cross-source discovery is out of scope until
     /// Phase 8.
     /// Every source is opened read-only and is never modified, and nothing is
-    /// stored.
+    /// stored unless --graph names a graph file to record the run into.
     ///
     /// The output is one JSON document followed by one newline, with keys in
     /// this order:
@@ -274,7 +277,7 @@ enum Command {
     /// limit and a resource the database server runs out of included, ends the
     /// run with nothing on stdout and one error line on stderr, never with an
     /// overlap taken as 0.
-    #[command(after_long_help = INTELLIGENCE_EXIT_STATUS_HELP)]
+    #[command(after_long_help = DISCOVER_EXIT_STATUS_HELP)]
     Discover {
         /// Paths of the sources: one SQLite or DuckDB database, one or more
         /// CSV, Parquet or JSON files, or one postgres:// or postgresql:// URL.
@@ -284,6 +287,34 @@ enum Command {
         limits: Limits,
         #[command(flatten)]
         budget: RowBudget,
+        /// A graph file to record this run into, as one new revision.
+        ///
+        /// The file is created when it does not exist, and is opened and
+        /// checked before any source is opened: a path inside a .datactx
+        /// folder, a missing parent directory, a file of a newer schema
+        /// version or a database that is not a graph file is an error, and
+        /// nothing is created.
+        /// The run is recorded with the same tables, limits, row budget and
+        /// observation time as the document, which is printed on stdout with
+        /// the same bytes as without --graph, apart from observedAt.
+        /// A graph file holds one source, the one of its first recording, and
+        /// a run over another source is refused.
+        /// A relationship decided with `noetaxis graph accept` or
+        /// `noetaxis graph reject` stays as decided, and its verdict shapes the
+        /// entities the run records.
+        /// For each decided relationship the run contradicts, one line
+        /// conflict: <key>: <reason> is written to stderr and the relationship
+        /// is marked stale; reason is endpoint-missing when an endpoint table
+        /// or column is gone, and overlap-below-floor when the value overlap of
+        /// an accepted relationship fell under 0.5.
+        ///
+        /// The exit statuses are those listed below: 0 once the document is
+        /// printed and the run recorded, whatever its conflicts; 1 on an
+        /// error, an error of the graph file included, with nothing recorded;
+        /// 2 on a usage error; 3 and 4 when a limit is hit, with nothing
+        /// recorded.
+        #[arg(long, value_name = "FILE", help_heading = "Graph")]
+        graph: Option<PathBuf>,
     },
     /// Build the semantic model of one or more sources and print it as JSON.
     ///
@@ -439,6 +470,114 @@ enum Command {
         #[command(subcommand)]
         suite: EvalSuite,
     },
+    /// Show a graph file that `noetaxis discover --graph` records into, and
+    /// accept or reject its relationships.
+    Graph {
+        #[command(subcommand)]
+        action: GraphAction,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum GraphAction {
+    /// Print the relationships and entities of a graph file, with their status
+    /// and confidence, as JSON.
+    ///
+    /// The graph file is one that `noetaxis discover --graph` recorded into; a
+    /// missing file is an error and nothing is created.
+    /// A file of an older schema version is migrated to the current one, and
+    /// a file of a newer version is refused with the version found and the
+    /// one supported.
+    /// No source is opened.
+    ///
+    /// The output is one JSON document followed by one newline, with keys in
+    /// this order:
+    /// {"schemaVersion","source","revision","observedAt","relationships":[{"key","from":{"table","column"},"to":{"table","column"},"status","decision","decidedBy","decidedAt","confidence","cardinality","kind","stale","conflicts":[{"reason","revision"}]}],"entities":[{"name","table","status","confidence","belongsTo","hasMany","hasOne"}]}.
+    /// source is the source the graph holds, and revision and observedAt, in
+    /// Unix milliseconds, those of the latest recording run; all three are
+    /// null before the first one.
+    /// The relationships are those of the latest run, and every relationship
+    /// a user decided on, even one the latest run no longer found, ordered by
+    /// confidence descending, then by key ascending.
+    /// key is from_table.from_column->to_table.to_column, as `noetaxis
+    /// discover` prints it.
+    /// status is declared or inferred as discovery found it, or approved once
+    /// a user accepted or rejected it; decision (accepted or rejected),
+    /// decidedBy and decidedAt, in Unix milliseconds, are null unless it is
+    /// approved, and an approved relationship shows the confidence,
+    /// cardinality and kind it had when decided.
+    /// stale is true when the latest run contradicted a decided relationship,
+    /// and conflicts lists every conflict recorded for it, by revision, with
+    /// reason endpoint-missing or overlap-below-floor.
+    /// The entities are those of the semantic model the latest run recorded,
+    /// in model order, with status inferred, confidence null and their
+    /// associations, which a rejected relationship no longer gives.
+    /// The same graph always prints the same bytes.
+    #[command(after_long_help = GRAPH_SHOW_EXIT_STATUS_HELP)]
+    Show {
+        #[command(flatten)]
+        graph: GraphFile,
+    },
+    /// Accept a relationship of a graph file by its key: it is real.
+    ///
+    /// The decision is recorded in the graph file, beside the recording runs,
+    /// by cli and at the current time, with the confidence, cardinality and
+    /// signals the relationship has now; a later decision on the same key
+    /// replaces it and both are kept.
+    /// The relationship then has status approved, and no later run of
+    /// `noetaxis discover --graph` changes or removes it.
+    /// No source is opened.
+    ///
+    /// The output is one JSON line followed by one newline:
+    /// {"key","status","decision"}, with status approved and decision
+    /// accepted.
+    /// A KEY that names no relationship of the graph, or more than one, is an
+    /// error naming the key, and the graph is unchanged.
+    #[command(after_long_help = GRAPH_DECIDE_EXIT_STATUS_HELP)]
+    Accept {
+        /// The key of the relationship, from_table.from_column->to_table.to_column,
+        /// as `noetaxis discover` and `noetaxis graph show` print it.
+        #[arg(value_name = "KEY")]
+        key: String,
+        #[command(flatten)]
+        graph: GraphFile,
+    },
+    /// Reject a relationship of a graph file by its key: it is wrong.
+    ///
+    /// The decision is recorded in the graph file, beside the recording runs,
+    /// by cli and at the current time, with the confidence, cardinality and
+    /// signals the relationship has now; a later decision on the same key
+    /// replaces it and both are kept.
+    /// The relationship then has status approved, and no later run of
+    /// `noetaxis discover --graph` changes or removes it.
+    /// From the next run on it gives no association to the recorded entities,
+    /// and its columns are no longer keys.
+    /// No source is opened.
+    ///
+    /// The output is one JSON line followed by one newline:
+    /// {"key","status","decision"}, with status approved and decision
+    /// rejected.
+    /// A KEY that names no relationship of the graph, or more than one, is an
+    /// error naming the key, and the graph is unchanged.
+    #[command(after_long_help = GRAPH_DECIDE_EXIT_STATUS_HELP)]
+    Reject {
+        /// The key of the relationship, from_table.from_column->to_table.to_column,
+        /// as `noetaxis discover` and `noetaxis graph show` print it.
+        #[arg(value_name = "KEY")]
+        key: String,
+        #[command(flatten)]
+        graph: GraphFile,
+    },
+}
+
+/// The graph file of a `noetaxis graph` command.
+#[derive(Debug, Clone, PartialEq, Eq, clap::Args)]
+struct GraphFile {
+    /// The graph file, one that `noetaxis discover --graph` recorded into.
+    ///
+    /// It must exist; a path inside a .datactx folder is refused.
+    #[arg(long = "graph", value_name = "FILE")]
+    path: PathBuf,
 }
 
 #[derive(Debug, Subcommand)]
@@ -511,8 +650,7 @@ Exit status:
   4  A statement ran past --statement-timeout-ms and was stopped; nothing is
      printed.";
 
-/// The exit statuses of `noetaxis profile` and `noetaxis discover`, as their
-/// long help lists them.
+/// The exit statuses of `noetaxis profile`, as its long help lists them.
 const INTELLIGENCE_EXIT_STATUS_HELP: &str = "\
 Exit status:
   0  Every statement ran and the document was printed, or the reader closed the
@@ -524,6 +662,43 @@ Exit status:
   3  A statement returned more rows than --max-rows allows; nothing is printed.
   4  A statement ran past --statement-timeout-ms and was stopped; nothing is
      printed.";
+
+/// The exit statuses of `noetaxis discover`, as its long help lists them.
+const DISCOVER_EXIT_STATUS_HELP: &str = "\
+Exit status:
+  0  Every statement ran and the document was printed, or the reader closed the
+     output early; with --graph the run was also recorded, whatever its
+     conflicts.
+  1  An error, such as a source that cannot be read, a failed statement, or a
+     graph file that cannot be created, opened or written; one error line is
+     written to stderr, nothing to stdout, and nothing is recorded.
+  2  A usage error, such as an unknown flag, an invalid flag value or no PATH;
+     nothing is opened.
+  3  A statement returned more rows than --max-rows allows; nothing is printed.
+  4  A statement ran past --statement-timeout-ms and was stopped; nothing is
+     printed.";
+
+/// The exit statuses of `noetaxis graph show`, as its long help lists them.
+const GRAPH_SHOW_EXIT_STATUS_HELP: &str = "\
+Exit status:
+  0  The document was printed, or the reader closed the output early.
+  1  An error, such as a missing graph file, a path inside a .datactx folder or
+     a file of a newer schema version; one error line is written to stderr and
+     nothing to stdout.
+  2  A usage error, such as an unknown flag or no --graph; nothing is opened.";
+
+/// The exit statuses of `noetaxis graph accept` and `noetaxis graph reject`,
+/// as their long help lists them.
+const GRAPH_DECIDE_EXIT_STATUS_HELP: &str = "\
+Exit status:
+  0  The decision was recorded and printed, or the reader closed the output
+     early.
+  1  An error, such as a KEY that names no relationship of the graph or more
+     than one, a missing graph file, a path inside a .datactx folder or a file
+     of a newer schema version; one error line is written to stderr, nothing to
+     stdout, and the graph is unchanged.
+  2  A usage error, such as an unknown flag, no KEY or no --graph; nothing is
+     opened.";
 
 /// The exit statuses of `noetaxis model` and `noetaxis resolve`, as their long
 /// help lists them.
@@ -763,34 +938,68 @@ fn run(command: Command) -> Result<(), Failure> {
             sources,
             limits,
             budget,
+            graph: None,
         } => {
             let profile_options = budget.profile_options();
             // One observation time for every relationship of the run.
             let observed_at = SystemTime::now();
             let discovery = analyze(&sources, &limits, |connection, tables, options| {
-                let report = profile_tables(
-                    connection,
-                    tables.iter().copied(),
-                    options,
-                    &profile_options,
-                )?;
-                let discovery = discover_relationships(
-                    connection,
-                    tables,
-                    &report.profiles,
-                    options,
-                    observed_at,
-                )?;
-                let mut observations = report.observations;
-                observations.extend(discovery.observations);
-                Ok::<_, noetaxis_core::Error>(Discovery {
-                    relationships: discovery.relationships,
-                    observations,
-                })
+                discover_tables(connection, &tables, options, &profile_options, observed_at)
             })?;
             intelligence::write_discovery(&mut io::stdout().lock(), &discovery)?;
             Ok(())
         }
+        Command::Discover {
+            sources,
+            limits,
+            budget,
+            graph: Some(graph),
+        } => {
+            // The graph file is checked, and created, before any source is
+            // opened.
+            let mut store = GraphStore::create_or_open(&graph)?;
+            let profile_options = budget.profile_options();
+            // One observation time for every relationship of the run, printed
+            // and recorded.
+            let observed_at = SystemTime::now();
+            let (discovery, recorded) =
+                analyze(&sources, &limits, |connection, tables, options| {
+                    let discovery = discover_tables(
+                        connection,
+                        &tables,
+                        options,
+                        &profile_options,
+                        observed_at,
+                    )?;
+                    let recorded = store.record_discovery(
+                        connection,
+                        tables,
+                        options,
+                        &profile_options,
+                        observed_at,
+                    )?;
+                    Ok::<_, noetaxis_core::Error>((discovery, recorded))
+                })?;
+            intelligence::write_discovery(&mut io::stdout().lock(), &discovery)?;
+            let mut stderr = io::stderr().lock();
+            for conflict in &recorded.conflicts {
+                writeln!(stderr, "conflict: {}: {}", conflict.key, conflict.reason)?;
+            }
+            stderr.flush()?;
+            Ok(())
+        }
+        Command::Graph {
+            action: GraphAction::Show { graph },
+        } => {
+            let store = GraphStore::open_existing(&graph.path)?;
+            graph::write_show(&mut io::stdout().lock(), &store)
+        }
+        Command::Graph {
+            action: GraphAction::Accept { key, graph },
+        } => decide(&graph, &key, Verdict::Accepted),
+        Command::Graph {
+            action: GraphAction::Reject { key, graph },
+        } => decide(&graph, &key, Verdict::Rejected),
         Command::Model {
             sources,
             limits,
@@ -855,6 +1064,41 @@ fn run(command: Command) -> Result<(), Failure> {
             &budget.profile_options(),
         ),
     }
+}
+
+/// Profiles `tables` with `profile_options` and discovers the relationships
+/// between them, observed at `observed_at`, as `noetaxis discover` prints them:
+/// the observations of profiling, then those of discovery.
+fn discover_tables(
+    connection: &mut dyn Connection,
+    tables: &[&TableMetadata],
+    options: &QueryOptions,
+    profile_options: &ProfileOptions,
+    observed_at: SystemTime,
+) -> noetaxis_core::Result<Discovery> {
+    let report = profile_tables(connection, tables.iter().copied(), options, profile_options)?;
+    let discovery = discover_relationships(
+        connection,
+        tables.iter().copied(),
+        &report.profiles,
+        options,
+        observed_at,
+    )?;
+    let mut observations = report.observations;
+    observations.extend(discovery.observations);
+    Ok(Discovery {
+        relationships: discovery.relationships,
+        observations,
+    })
+}
+
+/// Records `verdict` on the relationship `key` of the existing graph file
+/// `graph`, by `cli` at the current time, and prints the decision.
+fn decide(graph: &GraphFile, key: &str, verdict: Verdict) -> Result<(), Failure> {
+    let mut store = GraphStore::open_existing(&graph.path)?;
+    let record = store.decide(key, verdict, "cli", SystemTime::now())?;
+    graph::write_decision(&mut io::stdout().lock(), &record)?;
+    Ok(())
 }
 
 /// Reads the curation `files`, then profiles `sources` within the row budget of
@@ -1073,6 +1317,7 @@ mod tests {
                 sources,
                 limits,
                 budget,
+                ..
             } => (sources, limits, budget),
             other => panic!("parsed as another command: {other:?}"),
         }
@@ -1140,8 +1385,170 @@ mod tests {
         ));
         assert!(matches!(
             parse(&["noetaxis", "discover", "a.csv"]),
-            Command::Discover { .. }
+            Command::Discover { graph: None, .. }
         ));
+    }
+
+    #[test]
+    fn discover_takes_an_optional_graph_file() {
+        match parse(&[
+            "noetaxis",
+            "discover",
+            "a.csv",
+            "b.csv",
+            "--graph",
+            "work/graph.db",
+            "--row-budget",
+            "500",
+        ]) {
+            Command::Discover {
+                sources,
+                budget,
+                graph,
+                ..
+            } => {
+                assert_eq!(sources, ["a.csv", "b.csv"]);
+                assert_eq!(budget.profile_options(), ProfileOptions { row_budget: 500 });
+                assert_eq!(graph, Some(PathBuf::from("work/graph.db")));
+            }
+            other => panic!("parsed as another command: {other:?}"),
+        }
+        for args in [
+            &["noetaxis", "discover", "a.csv", "--graph"][..],
+            &["noetaxis", "discover", "--graph", "graph.db"],
+            &[
+                "noetaxis", "discover", "a.csv", "--graph", "a.db", "--graph", "b.db",
+            ],
+            &["noetaxis", "profile", "a.csv", "--graph", "graph.db"],
+        ] {
+            let error = Cli::try_parse_from(args).unwrap_err();
+            assert_eq!(error.exit_code(), 2, "{args:?}");
+        }
+    }
+
+    #[test]
+    fn graph_commands_take_a_graph_file_and_a_key() {
+        let graph = GraphFile {
+            path: PathBuf::from("work/graph.db"),
+        };
+        match parse(&["noetaxis", "graph", "show", "--graph", "work/graph.db"]) {
+            Command::Graph {
+                action: GraphAction::Show { graph: parsed },
+            } => assert_eq!(parsed, graph),
+            other => panic!("parsed as another command: {other:?}"),
+        }
+        for (command, verdict) in [("accept", Verdict::Accepted), ("reject", Verdict::Rejected)] {
+            let (key, parsed, parsed_verdict) = match parse(&[
+                "noetaxis",
+                "graph",
+                command,
+                "inv.acct_id->acct.id",
+                "--graph",
+                "work/graph.db",
+            ]) {
+                Command::Graph {
+                    action: GraphAction::Accept { key, graph },
+                } => (key, graph, Verdict::Accepted),
+                Command::Graph {
+                    action: GraphAction::Reject { key, graph },
+                } => (key, graph, Verdict::Rejected),
+                other => panic!("parsed as another command: {other:?}"),
+            };
+            assert_eq!(key, "inv.acct_id->acct.id");
+            assert_eq!(parsed, graph);
+            assert_eq!(parsed_verdict, verdict);
+        }
+        for args in [
+            &["noetaxis", "graph"][..],
+            &["noetaxis", "graph", "show"],
+            &["noetaxis", "graph", "show", "a.csv", "--graph", "graph.db"],
+            &["noetaxis", "graph", "accept", "a.b->c.d"],
+            &["noetaxis", "graph", "accept", "--graph", "graph.db"],
+            &[
+                "noetaxis", "graph", "reject", "a.b->c.d", "e.f->g.h", "--graph", "graph.db",
+            ],
+            &["noetaxis", "graph", "drop", "--graph", "graph.db"],
+        ] {
+            let error = Cli::try_parse_from(args).unwrap_err();
+            assert_eq!(error.exit_code(), 2, "{args:?}");
+        }
+    }
+
+    #[test]
+    fn help_documents_the_graph_commands() {
+        let help = Cli::command().render_help().to_string();
+        assert!(help.contains("graph"), "{help}");
+        let mut command = Cli::command();
+        let common = [
+            "--graph <FILE>",
+            "No source is opened",
+            "JSON",
+            "Exit status:",
+            "1  An error",
+            "2  A usage error",
+        ];
+        let mut long_help = |name: &str| {
+            command
+                .find_subcommand_mut("graph")
+                .unwrap()
+                .find_subcommand_mut(name)
+                .unwrap()
+                .render_long_help()
+                .to_string()
+        };
+
+        let show = long_help("show");
+        for text in common.iter().chain(&[
+            "{\"schemaVersion\",\"source\",\"revision\",\"observedAt\",",
+            "\"relationships\":[{\"key\",\"from\":{\"table\",\"column\"},\"to\":{\"table\",\"column\"},",
+            "\"status\",\"decision\",\"decidedBy\",\"decidedAt\",\"confidence\",\"cardinality\",\"kind\",\"stale\",",
+            "\"conflicts\":[{\"reason\",\"revision\"}]}]",
+            "\"entities\":[{\"name\",\"table\",\"status\",\"confidence\",\"belongsTo\",\"hasMany\",\"hasOne\"}]}",
+            "confidence descending, then by key ascending",
+            "endpoint-missing or overlap-below-floor",
+            "same bytes",
+            "0  The document was printed",
+        ]) {
+            assert!(show.contains(text), "graph show help lacks {text:?}:\n{show}");
+        }
+        for (name, decision) in [("accept", "accepted"), ("reject", "rejected")] {
+            let help = long_help(name);
+            for text in common.iter().chain(&[
+                "<KEY>",
+                "from_table.from_column->to_table.to_column",
+                "{\"key\",\"status\",\"decision\"}",
+                "status approved",
+                decision,
+                "the graph is unchanged",
+                "0  The decision was recorded",
+            ]) {
+                assert!(
+                    help.contains(text),
+                    "graph {name} help lacks {text:?}:\n{help}"
+                );
+            }
+        }
+
+        let discover = Cli::command()
+            .find_subcommand_mut("discover")
+            .unwrap()
+            .render_long_help()
+            .to_string();
+        for text in [
+            "--graph <FILE>",
+            "one new revision",
+            ".datactx",
+            "same bytes as without --graph",
+            "conflict: <key>: <reason>",
+            "endpoint-missing",
+            "overlap-below-floor",
+            "graph file that cannot be created, opened or written",
+        ] {
+            assert!(
+                discover.contains(text),
+                "discover help lacks {text:?}:\n{discover}"
+            );
+        }
     }
 
     #[test]

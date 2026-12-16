@@ -1,5 +1,6 @@
 //! The JSON output of `noetaxis profile` and `noetaxis discover`, and the order
-//! of the tables they read.
+//! of the tables they read; `noetaxis graph` writes its times and documents
+//! with the same functions.
 //!
 //! Each command writes one JSON document, followed by one newline, as ADR 0010
 //! fixes it, with the keys of M3 added after the existing ones:
@@ -116,7 +117,7 @@ fn finite(value: f64) -> Option<f64> {
 
 /// `time` in milliseconds since the Unix epoch, negative before it, and
 /// saturated at the bounds of an `i64`.
-fn unix_millis(time: SystemTime) -> i64 {
+pub fn unix_millis(time: SystemTime) -> i64 {
     match time.duration_since(UNIX_EPOCH) {
         Ok(after) => i64::try_from(after.as_millis()).unwrap_or(i64::MAX),
         Err(before) => i64::try_from(before.duration().as_millis())
