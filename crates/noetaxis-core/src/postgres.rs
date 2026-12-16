@@ -667,6 +667,8 @@ impl Connection for PostgresConnection {
     /// before anything is sent; the server's read-only refusal is also
     /// [`Error::ReadOnly`]; a missing privilege, such as `SELECT` on a table
     /// the role may not read (SQLSTATE 42501), is [`Error::PermissionDenied`];
+    /// an operation that does not apply to a type, such as `COUNT(DISTINCT ...)`
+    /// on `json` (SQLSTATE 42883, 42804 or 42846), is [`Error::TypeMismatch`];
     /// other failures are [`Error::Query`], and a result column of an unmapped
     /// type is [`Error::Conversion`].
     /// A statement that runs past [`QueryOptions::statement_timeout`] is

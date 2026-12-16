@@ -85,6 +85,24 @@ pub enum Error {
         source: Option<BoxError>,
     },
 
+    /// A query was refused because an operation does not apply to the type of
+    /// a value, such as `COUNT(DISTINCT ...)` on a type that has no equality
+    /// operator.
+    ///
+    /// It reads like [`Error::Query`], so a surface that prints it shows the
+    /// same text; code that can work around a column it cannot aggregate, such
+    /// as profiling, which leaves the column out instead of failing, matches it.
+    /// A failure for want of a resource, such as running out of memory, is
+    /// never this variant.
+    #[error("query failed: {message}")]
+    TypeMismatch {
+        /// The engine's message, which names the operation and the type.
+        message: String,
+        /// The underlying cause, when there is one.
+        #[source]
+        source: Option<BoxError>,
+    },
+
     /// A running query was cancelled through its connection's
     /// [`CancelHandle`](crate::CancelHandle).
     #[error("query cancelled")]
@@ -325,6 +343,18 @@ mod tests {
         );
         assert!(denied.source().is_some());
         assert!(!matches!(denied, Error::Query { .. }));
+
+        let mismatch = Error::TypeMismatch {
+            message: "could not identify an equality operator for type json (SQLSTATE 42883)"
+                .into(),
+            source: Some(Box::new(std::io::Error::other("mismatch"))),
+        };
+        assert_eq!(
+            mismatch.to_string(),
+            "query failed: could not identify an equality operator for type json (SQLSTATE 42883)"
+        );
+        assert!(mismatch.source().is_some());
+        assert!(!matches!(mismatch, Error::Query { .. }));
     }
 
     #[test]

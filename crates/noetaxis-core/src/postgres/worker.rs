@@ -411,7 +411,10 @@ struct Interrupts<'a> {
 /// [`Error::Cancelled`], or [`Error::Timeout`] when the query has a statement
 /// timeout and [`timed_out`] tells that it fired; a missing privilege (SQLSTATE
 /// 42501, `insufficient_privilege`) is [`Error::PermissionDenied`] carrying the
-/// SQLSTATE and the server's message; anything else is [`Error::Query`].
+/// SQLSTATE and the server's message; an operation that does not apply to a
+/// type (see [`is_type_mismatch`]) is [`Error::TypeMismatch`], likewise; anything
+/// else is [`Error::Query`], including a failure for want of a resource
+/// (classes 53 and 54).
 fn query_error(cause: tokio_postgres::Error, interrupts: Interrupts<'_>) -> Error {
     if is_cancelled(&cause) {
         let message = cause.as_db_error().map(|db| db.message());
@@ -439,10 +442,30 @@ fn query_error(cause: tokio_postgres::Error, interrupts: Interrupts<'_>) -> Erro
             source: Some(Box::new(cause)),
         };
     }
+    if cause.code().is_some_and(is_type_mismatch) {
+        return Error::TypeMismatch {
+            message: describe(&cause),
+            source: Some(Box::new(cause)),
+        };
+    }
     Error::Query {
         message: describe(&cause),
         source: Some(Box::new(cause)),
     }
+}
+
+/// Whether `code` reports an operation that does not apply to the type of a
+/// value: no function or operator for the argument types (SQLSTATE 42883,
+/// `undefined_function`), such as `COUNT(DISTINCT ...)` on `json`, a value of
+/// the wrong type (42804, `datatype_mismatch`), or a cast that does not exist
+/// (42846, `cannot_coerce`).
+fn is_type_mismatch(code: &SqlState) -> bool {
+    [
+        SqlState::UNDEFINED_FUNCTION,
+        SqlState::DATATYPE_MISMATCH,
+        SqlState::CANNOT_COERCE,
+    ]
+    .contains(code)
 }
 
 /// Whether `cause` is the server's report that a cancel request or the
@@ -882,6 +905,21 @@ mod tests {
             max_rows: None,
         };
         assert_eq!(huge_batch.next(0), i32::MAX);
+    }
+
+    #[test]
+    fn only_a_type_error_is_a_type_mismatch() {
+        for code in ["42883", "42804", "42846"] {
+            assert!(is_type_mismatch(&SqlState::from_code(code)), "{code}");
+        }
+        // Insufficient resources (class 53), a program limit (class 54), a
+        // missing privilege, a syntax error and a cancellation are not.
+        for code in [
+            "53000", "53100", "53200", "53300", "53400", "54000", "54001", "54011", "42501",
+            "42601", "57014", "XX000",
+        ] {
+            assert!(!is_type_mismatch(&SqlState::from_code(code)), "{code}");
+        }
     }
 
     #[test]

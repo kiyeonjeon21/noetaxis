@@ -193,8 +193,8 @@ These become observations, and the run goes on:
 | Kind | When | Effect |
 | --- | --- | --- |
 | `permission-denied` | any statement of a table fails with `Error::PermissionDenied` | the table has no profile |
-| `column-skipped` | a statement of one column fails with `Error::Query` or `Error::Conversion`, such as `COUNT(DISTINCT ...)` on a PostgreSQL `json` column (SQLSTATE 42883) or a SQLite text value that is not valid UTF-8 | the column is left out of `columns`; `columnCount` still counts it |
-| `column-skipped` | the columns statement fails with `Error::Conversion`, and then the probe of one column (`sql::column_probe`) fails with a query or conversion error | as above, for that column; every other column is read on its own |
+| `column-skipped` | a statement of one column fails with `Error::TypeMismatch` or `Error::Conversion`, such as `COUNT(DISTINCT ...)` on a PostgreSQL `json` column (SQLSTATE 42883) or a SQLite text value that is not valid UTF-8 | the column is left out of `columns`; `columnCount` still counts it |
+| `column-skipped` | the columns statement fails with `Error::Conversion`, and then the probe of one column (`sql::column_probe`) fails with `Error::TypeMismatch` or `Error::Conversion` | as above, for that column; every other column is read on its own |
 | `composite-foreign-key` | a declared foreign key has more than one column | it is not reported as a relationship |
 | `foreign-key-unprofiled` | a declared foreign key has a table or column, on either side, with no profile | it is not reported as a relationship |
 | `ambiguous-table-name` | a profiled table has the bare name of an earlier profiled table | both are still profiled and related, under keys that cannot tell them apart |
@@ -204,7 +204,13 @@ It reads `query failed: <message>`, exactly as `Error::Query` does, so the outpu
 The PostgreSQL worker maps SQLSTATE 42501 (`insufficient_privilege`) to it; no other connector returns it.
 The PostgreSQL connector runs every statement in its own read-only transaction, which it rolls back, so a refused statement leaves the session usable for the next table.
 
-Everything else still ends the run, unchanged: `Error::Timeout`, `Error::RowLimit` and `Error::Cancelled`, a query error of the bounded count, of the row estimate, of the sample count or of the columns statement, and every error of relationship discovery, the overlap statements included.
+`Error::TypeMismatch` is a second new variant, for an operation that does not apply to the type of a value, and it also reads `query failed: <message>`.
+The PostgreSQL worker maps SQLSTATE 42883 (`undefined_function`), 42804 (`datatype_mismatch`) and 42846 (`cannot_coerce`) to it, by code and never by message text.
+No other connector returns it: SQLite has no such refusal, since its values are dynamically typed and a value it cannot read is `Error::Conversion`, and the DuckDB connector does not reclassify engine errors by their text.
+Only these two variants mean "this column cannot be aggregated or read", so only they become a column observation.
+A plain `Error::Query` of a column's statement may report a resource the session ran out of, such as DuckDB running out of `--duckdb-memory-limit`, which DuckDB reports as `Out of Memory Error: ...`, or PostgreSQL's insufficient resources (SQLSTATE class 53, such as `out_of_memory` or `temp_file_limit` exceeded) and program limits (class 54); it ends the run, so a limit the user set is never turned into a successful, partial profile.
+
+Everything else still ends the run, unchanged: `Error::Timeout`, `Error::RowLimit` and `Error::Cancelled`, `Error::Query` of any statement, a column's own statements and the column probes included, a type mismatch of the bounded count, of the row estimate, of the sample count or of the columns statement, and every error of relationship discovery, the overlap statements included.
 No statistic or overlap is ever replaced by zero or `null` because a statement failed: a column is profiled whole or left out with an observation.
 The CLI writes observations in the document and never changes its exit status for one.
 
@@ -302,17 +308,18 @@ Moving the statements behind a connector interface later would replace the build
 The default budget is one constant, which the CLI default follows and `limits::tests::the_row_budget_defaults_to_the_core_default_and_takes_a_positive_count` pins; changing it changes no statement for a table within the new budget.
 A sampling clause is one match arm of `Sampling::clause`; replacing one changes only the statements of tables over the budget.
 The new JSON keys are additive; renaming or removing one changes the CLI tests and the parity registry, and becomes a breaking change once another consumer reads the output.
-`Error::PermissionDenied` displays as `Error::Query` does, so another connector can map its own privilege error to it without changing any printed text.
+`Error::PermissionDenied` and `Error::TypeMismatch` display as `Error::Query` does, so another connector can map its own privilege or type error to them without changing any printed text.
 
 ## Evidence
 
 - [master-prompt.md](../master-prompt.md) section 6.1 (partial metadata and insufficient permissions), section 6.2 (row counts and estimates, sampling, resource budgets, no automatic full-table scans), section 6.3 (declared constraints, provenance and observation timestamps, declared versus inferred, cross-source matching as a controlled operation) and section 27, "Phase 3 - Data intelligence migration".
-- `crates/noetaxis-core/src/connector.rs` (`SqlDialect`, `Connection::dialect`), `src/error.rs` (`Error::PermissionDenied`), `src/postgres/worker.rs` (`query_error`, SQLSTATE 42501), `src/intelligence.rs` (module documentation), `src/intelligence/sql.rs`, `src/intelligence/profile.rs` and `src/intelligence/relationships.rs`; `crates/noetaxis-cli/src/intelligence.rs` and `src/limits.rs`.
+- `crates/noetaxis-core/src/connector.rs` (`SqlDialect`, `Connection::dialect`), `src/error.rs` (`Error::PermissionDenied`, `Error::TypeMismatch`), `src/postgres/worker.rs` (`query_error`, SQLSTATE 42501, and `is_type_mismatch`, SQLSTATE 42883, 42804 and 42846), `src/intelligence.rs` (module documentation), `src/intelligence/sql.rs`, `src/intelligence/profile.rs` and `src/intelligence/relationships.rs`; `crates/noetaxis-cli/src/intelligence.rs` and `src/limits.rs`.
 - Each engine claim of this record comes from an executed test of this milestone or a command executed against the fixture while writing it:
   - The SQLite cast failure: `target/debug/noetaxis query crates/noetaxis-core/tests/fixtures/sample.db 'SELECT CAST("thumbnail" AS VARCHAR) AS v FROM "main"."Products"'` exits 1 with `found TEXT that is not valid UTF-8`; `tests/sqlite_profile.rs` `blob_top_values_are_written_in_hexadecimal` shows the `hex()` values.
   - SQLite typing by storage class and the empty-result rule: `tests/sqlite_profile.rs` `sample_db_is_profiled_natively_with_kinds_counts_and_ranges`, `a_column_of_mixed_storage_classes_is_profiled_as_text` and `a_column_that_cannot_be_read_is_an_observation_and_the_rest_is_profiled`.
   - PostgreSQL's average type: `SELECT AVG("id"), pg_typeof(AVG("id"))::text FROM "shop"."customers"` on the fixture prints `2.5000000000000000` and `'numeric'`, and the connector's type table maps an unconstrained `numeric` to `Utf8`; `tests/postgres_profile.rs` `every_table_of_the_fixture_is_profiled_natively` reads the cast average 2.5, the decimal text `"19.50"` and `"189.00"`, and byte-ordered top values.
   - PostgreSQL `json`: `COUNT(DISTINCT "doc")` fails with SQLSTATE 42883, and `tests/postgres_profile.rs` `a_json_column_is_an_observation_and_the_run_succeeds` turns it into a column observation.
+  - DuckDB's memory limit: on a CSV file of 20,000 distinct labels, `noetaxis profile --duckdb-threads 1 --duckdb-memory-limit 3MiB` reads the catalog and then fails a column's statement with `Out of Memory Error: ...`, which is `Error::Query`; `crates/noetaxis-cli/tests/profile.rs` `the_duckdb_memory_limit_ends_profile_and_discover_with_status_1` asserts status 1 and nothing on stdout for both commands, and `intelligence::profile::tests::a_query_error_of_a_column_statement_ends_the_run` asserts the same on the stub for every column statement and probe.
   - PostgreSQL sampling: `TABLESAMPLE SYSTEM_ROWS(3)` fails with `tablesample method system_rows does not exist (SQLSTATE 42704)`; `pg_class.reltuples` is 2500 for the analyzed `analytics.events` and -1 for every other table of the fixture, and the view `shop.customer_orders` has `relkind` `v`; `tests/postgres_profile.rs` `a_table_over_the_budget_is_profiled_on_a_native_sample` runs `TABLESAMPLE BERNOULLI(0.12) REPEATABLE(1) LIMIT 3` on `analytics.events` with the estimate 2500 as its row count, and `LIMIT 3` on the view.
   - DuckDB sampling: `tests/duckdb_profile.rs` `a_table_over_the_budget_is_profiled_on_a_native_sample` runs `USING SAMPLE reservoir(3 ROWS) REPEATABLE (1)` on the bundled engine and gets samples of exactly 3 rows.
   - The PostgreSQL permission error: `tests/postgres_profile.rs` `a_missing_privilege_is_a_permission_error` and `an_unreadable_table_is_an_observation_and_the_rest_is_profiled`, as `noetaxis_reader`, which `crates/noetaxis-core/tests/fixtures/postgres.sql` grants no privilege on `ledger.payroll`.

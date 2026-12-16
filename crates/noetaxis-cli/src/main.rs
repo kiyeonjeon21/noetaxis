@@ -201,17 +201,20 @@ enum Command {
     /// An observation is a table or column that could not be read, reported
     /// instead of failing the run: permission-denied for a table the connection
     /// may not read, which then has no profile, and column-skipped for a column
-    /// whose statement failed or returned a value that cannot be read, which is
-    /// left out of columns but still counted in columnCount.
+    /// whose statement the engine refused for the column's type, such as
+    /// COUNT(DISTINCT ...) on a PostgreSQL json column, or returned a value
+    /// that cannot be read, which is left out of columns but still counted in
+    /// columnCount.
     /// schema is the schema of the table, table its bare name, column null for
     /// an observation about the whole table, and reason the engine's message.
     /// An observation never changes the exit status.
     /// The same sources in the same order always print the same bytes.
     ///
     /// The limits below apply to each statement profiling runs on its own.
-    /// Any other failed statement or a limit that is hit ends the run with
-    /// nothing on stdout and one error line on stderr, never with a statistic
-    /// left out.
+    /// Any other failed statement or a limit that is hit, the DuckDB memory
+    /// limit and a resource the database server runs out of included, ends the
+    /// run with nothing on stdout and one error line on stderr, never with a
+    /// statistic left out.
     #[command(after_long_help = INTELLIGENCE_EXIT_STATUS_HELP)]
     Profile {
         /// Paths of the sources: one SQLite or DuckDB database, one or more
@@ -267,9 +270,10 @@ enum Command {
     /// from observedAt.
     ///
     /// The limits below apply to each statement on its own.
-    /// Any other failed statement or a limit that is hit ends the run with
-    /// nothing on stdout and one error line on stderr, never with an overlap
-    /// taken as 0.
+    /// Any other failed statement or a limit that is hit, the DuckDB memory
+    /// limit and a resource the database server runs out of included, ends the
+    /// run with nothing on stdout and one error line on stderr, never with an
+    /// overlap taken as 0.
     #[command(after_long_help = INTELLIGENCE_EXIT_STATUS_HELP)]
     Discover {
         /// Paths of the sources: one SQLite or DuckDB database, one or more

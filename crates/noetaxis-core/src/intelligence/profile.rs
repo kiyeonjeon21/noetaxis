@@ -127,8 +127,9 @@ pub struct Observation {
 pub enum ObservationKind {
     /// The connection's role may not read the table, so it has no profile.
     PermissionDenied,
-    /// A statement of the column failed or returned a value that cannot be
-    /// read, so the column is left out of its table's profile.
+    /// A statement of the column was refused for the column's type or
+    /// returned a value that cannot be read, so the column is left out of its
+    /// table's profile.
     ColumnSkipped,
     /// A declared foreign key of the table has more than one column, so it is
     /// not reported as a relationship.
@@ -451,11 +452,13 @@ fn sample(
 }
 
 /// The reason a column is left out for `error`: the message of
-/// [`Error::Query`] or the text of [`Error::Conversion`]; any other error is
-/// returned.
+/// [`Error::TypeMismatch`] or the text of [`Error::Conversion`], which mean
+/// the column cannot be aggregated or read; any other error is returned,
+/// [`Error::Query`] included, since it may report a resource the session ran
+/// out of, such as DuckDB's memory limit.
 fn skipped(error: Error) -> Result<String> {
     match error {
-        Error::Query { message, .. } => Ok(message),
+        Error::TypeMismatch { message, .. } => Ok(message),
         error @ Error::Conversion { .. } => Ok(error.to_string()),
         error => Err(error),
     }
@@ -466,7 +469,8 @@ fn skipped(error: Error) -> Result<String> {
 ///
 /// When the statement that reads every column fails with
 /// [`Error::Conversion`], each column `table` lists is read on its own, and
-/// one that fails is left out with an observation.
+/// one that fails with [`Error::TypeMismatch`] or [`Error::Conversion`] is left
+/// out with an observation.
 fn column_types(
     connection: &mut (impl Connection + ?Sized),
     dialect: SqlDialect,
@@ -1345,8 +1349,9 @@ mod tests {
         );
     }
 
-    /// A query or conversion error of any statement of a column leaves only that
-    /// column out, with an observation carrying the engine's message.
+    /// A type mismatch or a conversion error of any statement of a column
+    /// leaves only that column out, with an observation carrying the engine's
+    /// message.
     #[test]
     fn a_failing_column_statement_leaves_the_column_out_with_an_observation() {
         let (table, mut connection) = users();
@@ -1355,7 +1360,7 @@ mod tests {
         // column.
         let statements = connection.executed();
         for statement in &statements[2..] {
-            for with in [FailWith::Query, FailWith::Conversion] {
+            for with in [FailWith::TypeMismatch, FailWith::Conversion] {
                 for at in [FailAt::Execute, FailAt::Stream] {
                     let (table, connection) = users();
                     let mut connection = connection.failing(statement, Failure::new(at, with));
@@ -1366,7 +1371,7 @@ mod tests {
                     let reason = column_observation(&report, &column);
                     assert!(statement.contains(&format!("\"{column}\"")), "{statement}");
                     match with {
-                        FailWith::Query => assert_eq!(reason, UNSUPPORTED),
+                        FailWith::TypeMismatch => assert_eq!(reason, UNSUPPORTED),
                         _ => assert!(reason.starts_with("cannot convert column `value`")),
                     }
                     let profile = &report.profiles[0];
@@ -1517,6 +1522,73 @@ mod tests {
             };
             assert_eq!(observation.column.as_deref(), Some("notes"));
             assert_eq!(observation.kind, ObservationKind::ColumnSkipped);
+        }
+    }
+
+    /// An [`Error::Query`] of any statement of a column, such as DuckDB running
+    /// out of its memory limit, ends the run unchanged with no observation and
+    /// no partial profile, and so does one of a column probe.
+    #[test]
+    fn a_query_error_of_a_column_statement_ends_the_run() {
+        let query = |at| Failure::new(at, FailWith::Query);
+        for dialect in DIALECTS {
+            let (table, mut connection) = users_in(dialect);
+            profile_table(&mut connection, &table, &QueryOptions::default(), &DEFAULT).unwrap();
+            // Every statement after the row count and the columns belongs to
+            // one column.
+            for statement in &connection.executed()[2..] {
+                for at in [FailAt::Execute, FailAt::Stream] {
+                    let (table, connection) = users_in(dialect);
+                    let mut connection = connection.failing(statement, query(at));
+                    let error =
+                        profile_table(&mut connection, &table, &QueryOptions::default(), &DEFAULT)
+                            .err()
+                            .unwrap();
+                    assert!(
+                        query(at).produced(&error),
+                        "{dialect:?} {statement}: {error:?}"
+                    );
+                    let error = profile(&mut connection, &QueryOptions::default(), &DEFAULT)
+                        .err()
+                        .unwrap();
+                    assert!(
+                        query(at).produced(&error),
+                        "{dialect:?} {statement}: {error:?}"
+                    );
+                }
+            }
+
+            let table = metadata("users", &[("id", "BIGINT"), ("notes", "")]);
+            let id = &table.id;
+            let mut connection = StubConnection::new(vec![table.clone()])
+                .with_dialect(dialect)
+                .answer(
+                    sql::bounded_row_count(dialect, id, BOUND),
+                    batch(vec![("row_count", int64(&[2]))]),
+                )
+                .failing(
+                    &sql::columns(dialect, id, &table.columns),
+                    Failure::new(FailAt::Execute, FailWith::Conversion),
+                )
+                .answer(
+                    sql::column_probe(dialect, id, "id"),
+                    empty(Arc::new(Schema::new(vec![Field::new(
+                        "id",
+                        DataType::Int64,
+                        true,
+                    )]))),
+                )
+                .failing(
+                    &sql::column_probe(dialect, id, "notes"),
+                    query(FailAt::Execute),
+                );
+            let error = profile_table(&mut connection, &table, &QueryOptions::default(), &DEFAULT)
+                .err()
+                .unwrap();
+            assert!(
+                query(FailAt::Execute).produced(&error),
+                "{dialect:?}: {error:?}"
+            );
         }
     }
 

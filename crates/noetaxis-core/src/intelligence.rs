@@ -202,16 +202,24 @@
 //!   of a table, as PostgreSQL reports a table the role may not read, gives one
 //!   table observation of kind [`ObservationKind::PermissionDenied`] and no
 //!   profile for the table.
-//! - [`Error::Query`](crate::Error::Query) or
+//! - [`Error::TypeMismatch`](crate::Error::TypeMismatch) or
 //!   [`Error::Conversion`](crate::Error::Conversion) of a statement of one
 //!   column, such as `COUNT(DISTINCT ...)` on a PostgreSQL `json` column, which
-//!   has no equality operator, gives a column observation of kind
-//!   [`ObservationKind::ColumnSkipped`], and the column is left out of the
-//!   table's `columns`; its `column_count` stays the table's column count.
+//!   has no equality operator, or a SQLite text value that is not valid UTF-8,
+//!   gives a column observation of kind [`ObservationKind::ColumnSkipped`], and
+//!   the column is left out of the table's `columns`; its `column_count` stays
+//!   the table's column count.
 //! - When the columns statement itself fails with
 //!   [`Error::Conversion`](crate::Error::Conversion), each column discovery
 //!   lists is read on its own with [`sql::column_probe`], and each one that
-//!   fails with a query or conversion error gives a column observation.
+//!   fails with a type mismatch or a conversion error gives a column
+//!   observation.
+//!
+//! Any other error ends the run, of a column's statement too: an
+//! [`Error::Query`](crate::Error::Query) may report a resource the session ran
+//! out of, such as DuckDB's memory limit or PostgreSQL's insufficient
+//! resources (SQLSTATE class 53) and program limits (class 54), and a limit the
+//! user set is never turned into a partial profile.
 //!
 //! The reason of an observation is the engine's message, which never holds a
 //! location or a credential.
@@ -443,7 +451,11 @@ mod stub {
         /// [`Error::PermissionDenied`], as PostgreSQL reports a table the role
         /// may not read.
         PermissionDenied,
-        /// [`Error::Query`], as an engine reports a statement it cannot run.
+        /// [`Error::TypeMismatch`], as PostgreSQL reports an aggregate a
+        /// column's type has no operator for.
+        TypeMismatch,
+        /// [`Error::Query`], as DuckDB reports a statement that ran out of its
+        /// memory limit.
         Query,
         /// [`Error::Conversion`], as a connector reports a value it cannot
         /// read.
@@ -460,13 +472,15 @@ mod stub {
     impl Failure {
         /// Every combination of where and how a statement fails with an error
         /// that ends the run.
-        pub(super) const ALL: [Self; 6] = [
+        pub(super) const ALL: [Self; 8] = [
             Self::new(FailAt::Execute, FailWith::Timeout),
             Self::new(FailAt::Execute, FailWith::Cancelled),
             Self::new(FailAt::Execute, FailWith::RowLimit),
+            Self::new(FailAt::Execute, FailWith::Query),
             Self::new(FailAt::Stream, FailWith::Timeout),
             Self::new(FailAt::Stream, FailWith::Cancelled),
             Self::new(FailAt::Stream, FailWith::RowLimit),
+            Self::new(FailAt::Stream, FailWith::Query),
         ];
 
         pub(super) const fn new(at: FailAt, with: FailWith) -> Self {
@@ -484,8 +498,12 @@ mod stub {
                     message: DENIED.to_string(),
                     source: None,
                 },
-                FailWith::Query => Error::Query {
+                FailWith::TypeMismatch => Error::TypeMismatch {
                     message: UNSUPPORTED.to_string(),
+                    source: None,
+                },
+                FailWith::Query => Error::Query {
+                    message: OUT_OF_MEMORY.to_string(),
                     source: None,
                 },
                 FailWith::Conversion => Error::conversion("value", "invalid UTF-8"),
@@ -505,8 +523,11 @@ mod stub {
                     error,
                     Error::PermissionDenied { message, .. } if message == DENIED
                 ),
+                FailWith::TypeMismatch => {
+                    matches!(error, Error::TypeMismatch { message, .. } if message == UNSUPPORTED)
+                }
                 FailWith::Query => {
-                    matches!(error, Error::Query { message, .. } if message == UNSUPPORTED)
+                    matches!(error, Error::Query { message, .. } if message == OUT_OF_MEMORY)
                 }
                 FailWith::Conversion => matches!(error, Error::Conversion { .. }),
             }
@@ -516,9 +537,13 @@ mod stub {
     /// The message of [`FailWith::PermissionDenied`].
     pub(super) const DENIED: &str = "permission denied for table users (SQLSTATE 42501)";
 
-    /// The message of [`FailWith::Query`].
+    /// The message of [`FailWith::TypeMismatch`].
     pub(super) const UNSUPPORTED: &str =
         "could not identify an equality operator for type json (SQLSTATE 42883)";
+
+    /// The message of [`FailWith::Query`].
+    pub(super) const OUT_OF_MEMORY: &str =
+        "Out of Memory Error: could not allocate block of size 256.0 KiB (3.0 MiB/3.0 MiB used)";
 
     pub(super) struct StubConnection {
         tables: Vec<TableMetadata>,

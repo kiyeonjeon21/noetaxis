@@ -2,8 +2,9 @@
 //! with relative paths, against the committed CSV fixtures and the hard
 //! evaluation dataset.
 //!
-//! The datasets are only ever read; the large CSV file of the timeout test and
-//! every path that does not exist live under `CARGO_TARGET_TMPDIR`.
+//! The datasets are only ever read; the CSV files of the timeout and memory
+//! limit tests and every path that does not exist live under
+//! `CARGO_TARGET_TMPDIR`.
 
 use std::fs;
 use std::io::{BufWriter, Write};
@@ -439,5 +440,50 @@ fn statement_timeout_stops_profile_and_discover_with_status_4() {
             stderr, "error: statement timeout of 1 ms exceeded\n",
             "{command}"
         );
+    }
+}
+
+/// A CSV file of 20,000 rows of distinct labels under `CARGO_TARGET_TMPDIR`,
+/// written once and kept: DuckDB reads its catalog within a 3 MiB memory limit
+/// on one thread, and runs out of that limit counting its distinct values.
+fn labels_csv() -> PathBuf {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("noetaxis-cli-profile");
+    let path = dir.join("labels.csv");
+    if path.exists() {
+        return path;
+    }
+    fs::create_dir_all(&dir).unwrap();
+    let partial = dir.join(format!("labels.{}.partial", std::process::id()));
+    let mut out = BufWriter::new(fs::File::create(&partial).unwrap());
+    writeln!(out, "id,label").unwrap();
+    for id in 0..20_000u32 {
+        writeln!(out, "{id},label-{id}-xxxxxxxxxxxxxxxxxxxxxxxx").unwrap();
+    }
+    out.into_inner().unwrap().sync_all().unwrap();
+    fs::rename(&partial, &path).unwrap();
+    path
+}
+
+/// Running out of the DuckDB memory limit in a column's statement ends the
+/// run with status 1 and the engine's message, never with the column left out
+/// as an observation of a successful run.
+#[test]
+fn the_duckdb_memory_limit_ends_profile_and_discover_with_status_1() {
+    let labels = labels_csv();
+    for command in ["profile", "discover"] {
+        let output = noetaxis(&[
+            command,
+            "--duckdb-threads",
+            "1",
+            "--duckdb-memory-limit",
+            "3MiB",
+            labels.to_str().unwrap(),
+        ]);
+        let stderr = assert_clean_failure(&output, 1);
+        assert!(
+            stderr.starts_with("error: query failed: Out of Memory Error"),
+            "{command}: {stderr}"
+        );
+        assert!(!stderr.contains("column-skipped"), "{command}: {stderr}");
     }
 }
