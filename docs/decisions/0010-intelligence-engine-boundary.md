@@ -3,6 +3,7 @@
 Status: Accepted (2026-12-16)
 
 The second milestone of Phase 3 extends the same module with the semantic model, curation, term resolution, metric compilation and the engine evaluation, and adds the `model`, `resolve`, `metric` and `eval engine` commands; [ADR 0011](0011-semantic-layer-and-engine-evaluation.md) records those decisions, and the boundary of this record holds for them unchanged.
+The third milestone runs the same engine natively on SQLite and PostgreSQL through a dialect each connection names, bounds what profiling reads with a row budget, reports what it cannot read as observations instead of failing, and reports declared foreign keys apart from inferred relationships; [ADR 0012](0012-profiling-dialect-layer-and-resource-budget.md) records those decisions, which change "The profiling SQL layer" and "Errors" below and lift the limitations marked under "Limitations", while the crate boundary and the kind mapping of this record hold unchanged.
 
 ## Context
 
@@ -222,12 +223,15 @@ One JSON document per run is simple to parse and to compare, but it is held in m
 
 - Only embedded DuckDB over CSV, Parquet and JSON files is a tested target.
   The commands route a SQLite database, a DuckDB database file or a PostgreSQL URL as `query` does, but whether those engines accept every statement and give the same statistics is not tested in this milestone.
+  Lifted by [ADR 0012](0012-profiling-dialect-layer-and-resource-budget.md): SQLite and PostgreSQL get statements in their own dialect, and profiling and discovery are tested on a SQLite database, a DuckDB database file, CSV, Parquet and JSON files and the PostgreSQL fixture.
 - Table names are bare, without schema, so two tables of the same name in different schemas of one source cannot be told apart in the output; the tested sources have the one schema `main`.
+  Since [ADR 0012](0012-profiling-dialect-layer-and-resource-budget.md) such a table is reported with an `ambiguous-table-name` observation, but its names and keys are still bare.
 - The kind of an `INTERVAL` column differs from the oracle's (`date` here, `numeric` there).
 - The Arrow types DuckDB v2.0.1 gives for `HUGEINT`, `UUID`, `JSON` and `ENUM` columns are not verified in this run, so their kind and their `min` and `max` form may differ from the oracle's; no dataset of this milestone has such a column.
 - An integer above 2^53 is printed exactly, while the oracle converts it to a JavaScript number and loses precision; no dataset of this milestone has such a value.
 - Ties broken by table order depend on the order of the paths, as the oracle's depend on the order in which its folder is read.
 - No sampling budget, no exact, sampled or estimated markers, no declared foreign keys and no persistence; these belong to later milestones.
+  Lifted by [ADR 0012](0012-profiling-dialect-layer-and-resource-budget.md) except persistence: a row budget with sampling, exactness markers with the sample size, and declared foreign keys reported as relationships of kind `declared`.
 - A directory argument, TSV, JSONL and NDJSON files and the oracle's sanitized table names are not supported; a file stem must be a plain identifier ([ADR 0007](0007-embedded-duckdb.md)).
 - Ctrl-C is not wired to cancellation in the CLI, as for `query` ([ADR 0008](0008-execution-routing.md)).
 

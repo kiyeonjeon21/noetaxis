@@ -64,7 +64,7 @@ Security, verification and an early cross-device prototype are not deferred to t
 | 0 | Repository reconnaissance: factual audit, reproduced baseline | Delivered |
 | 1 | Rust foundation: workspace, core types, connector and Arrow interfaces, CLI, CI | Delivered and merged into `main` (PR #30); the Rust CI job passes on GitHub |
 | 2 | Connectivity and execution: PostgreSQL, DuckDB and local files, execution routing | Delivered and merged into `main` (PR #31); its CI jobs pass on GitHub |
-| 3 | Data intelligence migration: profiling, relationships, Data Context Graph, `.datactx` migration | In progress: profiling, relationship discovery, the semantic model, curation, term resolution, the metric compiler and the engine evaluation are ported; the Data Context Graph and `.datactx` migration are not |
+| 3 | Data intelligence migration: profiling, relationships, Data Context Graph, `.datactx` migration | In progress: profiling, relationship discovery, the semantic model, curation, term resolution, the metric compiler and the engine evaluation are ported, and profiling and discovery run natively on SQLite, DuckDB and PostgreSQL within a row budget, with declared foreign keys; the Data Context Graph and `.datactx` migration are not |
 | 4 | Persistent daemon and session protocol: workspaces, sessions, events, replay | Planned |
 | 5 | Agent and terminal integration: MCP, PTY sessions, structured artifacts, approvals | Planned |
 | 6 | Native macOS workspace | Planned |
@@ -142,7 +142,7 @@ Not in Phase 2: cross-source execution, such as a join of a PostgreSQL table wit
 ### Phase 3 - Data intelligence migration
 
 Status: in progress.
-Its milestones port the oracle's deterministic intelligence into the engine-agnostic module `intelligence` of `noetaxis-core`, which compiles with no feature and links no engine ([ADR 0010](docs/decisions/0010-intelligence-engine-boundary.md), [ADR 0011](docs/decisions/0011-semantic-layer-and-engine-evaluation.md)); [`docs/capability-matrix.md`](docs/capability-matrix.md) names the tests.
+Its milestones port the oracle's deterministic intelligence into the engine-agnostic module `intelligence` of `noetaxis-core`, which compiles with no feature and links no engine ([ADR 0010](docs/decisions/0010-intelligence-engine-boundary.md), [ADR 0011](docs/decisions/0011-semantic-layer-and-engine-evaluation.md), [ADR 0012](docs/decisions/0012-profiling-dialect-layer-and-resource-budget.md)); [`docs/capability-matrix.md`](docs/capability-matrix.md) names the tests.
 
 - Column profiling and relationship discovery.
   Delivered as `noetaxis profile` and `noetaxis discover`, each printing one JSON document, compared with the oracle by the parity check on `fixtures/data`, `evals/dataset` and `evals/dataset-hard`.
@@ -150,6 +150,11 @@ Its milestones port the oracle's deterministic intelligence into the engine-agno
   Delivered as `noetaxis model`, `noetaxis resolve` and `noetaxis metric`, which take a verdicts file and a glossary file and apply them in the oracle's order; the parity check also compares the semantic model on the three datasets.
 - The deterministic engine evaluation.
   Delivered as `noetaxis eval engine`, which passes 18/18 cases on `evals/dataset` and 25/25 on `evals/dataset-hard` with `evals/glossary-hard.json`, graded as the oracle grades them; [`docs/migration/engine-eval.md`](docs/migration/engine-eval.md) records the commit measured and the date.
+- Native profiling and relationship discovery on every connector, within a resource budget.
+  Delivered: each connection names its SQL dialect and the engine writes its statements for it, so `noetaxis profile` and `noetaxis discover` run on a SQLite database, a DuckDB database file, data files and a PostgreSQL URL.
+  A row budget, 1,000,000 rows by default and set with `--row-budget`, bounds what is read from each table, a larger table is profiled on a sample, and every statistic is marked exact, sampled or estimated with the sample size.
+  A table the role may not read and a column that cannot be read are reported as observations while the rest is profiled; declared foreign keys are reported as relationships of kind `declared` with their constraint, apart from inferred ones, each with provenance and an observation time; discovery over more than one source is refused until Phase 8.
+  Both engine evaluations still pass 18/18 and 25/25, and the parity check compares the same profiles and relationships with the oracle, with the added keys recorded as intended differences ([ADR 0012](docs/decisions/0012-profiling-dialect-layer-and-resource-budget.md)).
 
 Not yet in Phase 3: the Data Context Graph, knowledge status, revisions and persistence, `.datactx` import and export, YAML rendering of the model, embeddings, `enrich` and the agent suites.
 No command stores anything yet.

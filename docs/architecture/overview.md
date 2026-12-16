@@ -5,6 +5,7 @@
 The Phase 1 Rust foundation exists under `crates/`: the two crates `noetaxis-core` and `noetaxis-cli`, the core types, the connector and Arrow stream interfaces, one read-only SQLite connector and the `noetaxis` CLI with `schema` and `query`.
 Phase 2 adds to it a contained, read-only DuckDB connector for local data files and DuckDB database files, a read-only PostgreSQL connector, an execution router that the CLI uses to pick the engine, per-query resource limits, and a parity check of the CLI against the TypeScript oracle.
 Phase 3 is in progress: an engine-agnostic intelligence engine in `noetaxis-core` ports column profiling, relationship discovery, the semantic model, verdicts and glossary curation, term resolution, the metric compiler and the grading of the engine evaluation, and the CLI exposes it with `profile`, `discover`, `model`, `resolve`, `metric` and `eval engine`.
+Profiling and relationship discovery run natively on SQLite, DuckDB and PostgreSQL, in the SQL dialect each connection reports, within a row budget, and report unreadable tables and columns as observations and declared foreign keys apart from inferred relationships.
 Where this document describes those, it uses the present tense.
 Every other Rust component, crate, binary and interface in it is planned, and is described in the future tense.
 The full-featured implementation is still the TypeScript one under `src/`, named QueryPad.
@@ -85,6 +86,9 @@ The TypeScript core already works this way: its discovery algorithms are pure or
 Phase: core types plus the connector and Arrow interfaces are Phase 1 and are delivered; the data intelligence migration into the core is Phase 3.
 It exists as the module `intelligence` of `crates/noetaxis-core` ([ADR 0010](../decisions/0010-intelligence-engine-boundary.md)): column profiling and relationship discovery, ported from the TypeScript implementation and written against the `Connection` trait and Arrow only, so it compiles with no feature and links no engine.
 The same module holds pure ports of the semantic model, the verdicts and glossary curation applied in the oracle's order, the term catalog and lexical term resolution, the metric compiler and the grading of the engine evaluation, which send no statement and name tables by their bare name ([ADR 0011](../decisions/0011-semantic-layer-and-engine-evaluation.md)).
+The connector interface tells the module which SQL a connection speaks, through `Connection::dialect` and the engine-neutral `SqlDialect`, and the module writes every profiling and overlap statement for that dialect itself, so it still names no engine ([ADR 0012](../decisions/0012-profiling-dialect-layer-and-resource-budget.md)).
+It reads at most a row budget from each table, profiles a larger table on a sample with the engine's own sampling where it has one, and marks every statistic exact, sampled or estimated; it reports a table its role may not read and a column it cannot read as observations instead of failing, and reports the foreign keys a source declares as relationships of their own kind, with provenance and an observation time, apart from the inferred ones.
+It refuses discovery over more than one source, which is cross-source work and belongs to Phase 8.
 The Data Context Graph and `.datactx` migration are still to come.
 Layers are not crates.
 In Phase 1 the libnoetaxis layer is the default-feature build of `crates/noetaxis-core`.
@@ -131,6 +135,7 @@ It reads one or more CSV, Parquet or JSON files together, each as a view named b
 It discovers tables and views with their DuckDB types, streams bounded Arrow batches, cancels through DuckDB's interrupt, and refuses writes before a statement is prepared; `crates/noetaxis-core/tests/duckdb.rs` and `tests/duckdb_containment.rs` cover it, among them `discover_lists_database_tables_and_views`, `cancel_interrupts_a_long_query` and `capabilities_match_behavior`.
 The PostgreSQL connector exists behind the off-by-default `postgres` feature of `noetaxis-core` ([ADR 0009](../decisions/0009-postgresql-connector.md)), and the CLI enables it.
 It connects to one PostgreSQL database over TLS by default, refuses writes in a client-side check and in a read-only transaction, discovers schemas, tables, views and constraints from `pg_catalog`, streams bounded Arrow batches with each listed type mapped exactly or refused, and cancels a running query through the server's cancel token; `crates/noetaxis-core/tests/postgres_*.rs` cover it against a real server, among them `discovery_matches_the_fixture_exactly`, `every_mapped_type_has_its_arrow_type_metadata_and_exact_values` and `a_running_query_is_cancelled_on_the_server_and_the_connection_stays_usable`.
+Each of the three connections reports its SQL dialect through `Connection::dialect`, which names no engine crate, and the PostgreSQL connector reports a missing privilege (SQLSTATE 42501) as its own error, `Error::PermissionDenied`, so the intelligence engine can report the table instead of failing ([ADR 0012](../decisions/0012-profiling-dialect-layer-and-resource-budget.md)).
 ADBC is deferred, and the connector interface will be shaped so an ADBC-backed connector can implement it later ([ADR 0004](../decisions/0004-connector-strategy-adbc-deferred.md)).
 
 ### Daemon (noetaxisd)
@@ -176,6 +181,7 @@ The `noetaxis` CLI is a Phase 1 surface: `noetaxis schema` discovers a SQLite sc
 In Phase 2 it detects whether each argument is a SQLite database, a DuckDB database file, a CSV, Parquet or JSON file or a PostgreSQL URL, asks the execution router which engine runs the command, and prints that decision without running the query under `query --route`.
 Its `query` command sets the per-query limits from five flags and exits with status 3 when the row limit cut the result off and 4 when the statement timeout stopped the query.
 In Phase 3 it prints what the intelligence engine derives, with `profile`, `discover`, `model`, `resolve` and `metric`, and grades it with `eval engine`; it stores nothing.
+`profile` and `discover` work on every source the router accepts, take the row budget from `--row-budget`, and print the exactness of every statistic, the observations of the run, and the kind, provenance and observation time of every relationship.
 It reaches the connectors only through the `Connector` and `Connection` traits.
 The MCP server is a Phase 5 surface.
 The initial vertical slice routes an agent's MCP queries through the daemon (master-prompt.md section 28); the exact shape of the Rust MCP server is decided in Phase 5.

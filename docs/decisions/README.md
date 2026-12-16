@@ -16,3 +16,4 @@ Upstream facts in these records come from [technology-evaluation.md](../architec
 | [0009](0009-postgresql-connector.md) | Native PostgreSQL connector | Accepted (2026-12-15) |
 | [0010](0010-intelligence-engine-boundary.md) | Intelligence engine boundary, profiling SQL and the profile and discover commands | Accepted (2026-12-16) |
 | [0011](0011-semantic-layer-and-engine-evaluation.md) | Semantic layer, curation, term resolution, metric compilation and the engine evaluation commands | Accepted (2026-12-16) |
+| [0012](0012-profiling-dialect-layer-and-resource-budget.md) | Profiling dialect layer, row budget, observations and declared relationships | Accepted (2026-12-16) |
