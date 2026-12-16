@@ -118,6 +118,10 @@ jobs:
       # driver with aws-lc-sys. CI is set on the runner, so the PostgreSQL tests of the
       # core and of the CLI fail instead of skipping without the fixture variables,
       # which point at the service container as in the postgres-only test step below.
+      # The Test step also runs the intelligence unit tests, the CLI tests of every
+      # command, among them the Rust engine evaluation on evals/dataset (18/18) and
+      # evals/dataset-hard (25/25) in crates/noetaxis-cli/tests/eval.rs, and the
+      # compiled metrics run on DuckDB in crates/noetaxis-core/tests/duckdb_metric.rs.
       - name: Lint
         run: cargo clippy --all-targets -- -D warnings
 
@@ -187,11 +191,11 @@ jobs:
         run: cargo test -p noetaxis-core --no-default-features --features duckdb
 
   # The Rust noetaxis binary against the TypeScript oracle: schema and query on the
-  # CSV fixtures, and profile and discover on fixtures/data, evals/dataset and
-  # evals/dataset-hard (test/parity/rust-parity.test.ts). It needs both toolchains,
-  # which neither the verify job (Node only) nor the rust job (Rust only) has, so it
-  # is a job of its own. It needs no PostgreSQL service: the parity check reads local
-  # CSV files only.
+  # CSV fixtures, and profile, discover and the semantic model of model on
+  # fixtures/data, evals/dataset and evals/dataset-hard
+  # (test/parity/rust-parity.test.ts). It needs both toolchains, which neither the
+  # verify job (Node only) nor the rust job (Rust only) has, so it is a job of its own.
+  # It needs no PostgreSQL service: the parity check reads local CSV files only.
   parity:
     runs-on: ubuntu-latest
     # Building the CLI compiles DuckDB from C++ source once, with no cache, and

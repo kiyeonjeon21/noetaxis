@@ -8,8 +8,9 @@ The vision is `docs/master-prompt.md`; the plan and its status are `ROADMAP.md`.
 There are two implementations side by side.
 The TypeScript one under `src/`, still named QueryPad, is the full-featured product: discovery, the semantic model, curation, the agent, MCP and the evals.
 The Rust workspace under `crates/` holds Phases 1 and 2: core types, an engine-agnostic execution router, one read-only SQLite connector, a contained DuckDB connector for local data files and DuckDB database files, a read-only PostgreSQL connector, and a `noetaxis` CLI with `schema` and `query` over SQLite databases, DuckDB database files, CSV, Parquet and JSON files and PostgreSQL databases, with `query --route` and five limit flags; see [Rust workspace](#rust-workspace).
-Phase 3 has started: the core holds an engine-agnostic intelligence engine that ports the oracle's column profiling and relationship discovery, and the CLI prints its results with `profile` and `discover`.
-A parity check compares the Rust CLI with the TypeScript oracle on the CSV fixtures and on the two evaluation datasets, `evals/dataset` and `evals/dataset-hard`; see [Verification](#verification).
+Phase 3 is in progress: the core holds an engine-agnostic intelligence engine that ports the oracle's column profiling, relationship discovery, semantic model, verdicts and glossary curation, term catalog and lexical term resolution, metric compiler and engine evaluation grading, and the CLI prints its results with `profile`, `discover`, `model`, `resolve` and `metric` and grades it with `eval engine`.
+The Rust engine evaluation passes 18/18 cases on `evals/dataset` and 25/25 on `evals/dataset-hard`, as recorded with its commit and date in [docs/migration/engine-eval.md](docs/migration/engine-eval.md).
+A parity check compares the Rust CLI with the TypeScript oracle on the CSV fixtures and on the two evaluation datasets, `evals/dataset` and `evals/dataset-hard`, the semantic model included; see [Verification](#verification).
 The TypeScript implementation is the **reference implementation and migration oracle** for the Rust core:
 
 - Do not change its observable behavior, its artifact formats or its eval inputs to make Rust parity easier.
@@ -54,6 +55,20 @@ It has three features, all off by default, one per connector: `sqlite`, `duckdb`
   A column's kind (`numeric`, `date`, `boolean`, `text` or `other`) is a function of its Arrow `DataType`, read from the result schema of `SELECT * FROM <table> LIMIT 0`, never of the declared type text; `ColumnKind::from_data_type` in `src/intelligence/kind.rs` is the mapping.
   Every error of `discover`, `execute` or a result batch is returned unchanged, so `Error::Timeout`, `Error::RowLimit` and `Error::Cancelled` reach the caller and no statistic or overlap is ever zeroed because a statement failed, unlike in the oracle.
   Its module documentation is the specification of the statements, the kind mapping, the arithmetic and the errors, and its unit tests run on a stub `Connection` with no engine; [ADR 0010](docs/decisions/0010-intelligence-engine-boundary.md) records the decision.
+  Its pure submodules, which send no statement, port the rest of the oracle's deterministic intelligence:
+  - `semantic` - `build_semantic_model`, a port of `src/core/discovery/semantic-model.ts` without YAML rendering and without `generatedAt`: one entity per table with its synonyms, its dimensions (name, column, kind `categorical` or `time`, grain, values), its measures (name, agg `count` or `sum`, column, grain) and its `belongsTo`, `hasMany` and `hasOne` associations.
+  - `verdicts` - `parse_verdicts` and `apply_verdicts`, a port of `verdicts.ts`: rejected relationships are dropped and overrides upserted by `relationshipKey`.
+  - `glossary` - `parse_glossary`, `parse_glossary_document` and `merge_glossary`, a port of `glossary.ts`: entries of confidence 0.5 or more add descriptions and synonyms to the entity, dimension or measure they map to, and entries that name no table or column of the model are dropped.
+  - `terms` - `build_term_catalog`, `format_target`, `lexical_score` and `resolve_terms`, a port of `term-catalog.ts` and `term-search.ts`: the lexical score and its Reciprocal Rank Fusion ranking, fused with the cosine of vectors only when the caller supplies them; nothing computes an embedding.
+  - `metric` - `compile_metric`, a port of `compile-metric.ts`: a measure with dimensions and filters compiled to one SQL query over one fact table and one-hop many-to-one joins, or refused with the oracle's reason for a fan-out, an ambiguous join, a table not joinable in one hop, an unknown metric, dimension or filter column and an unsupported operator.
+    The oracle's final read-only check of the SQL it built is not ported, because that SQL always passes it.
+  - `eval` - `parse_cases`, `grade` and `summary_line`, a port of the grading of `src/evals/run-engine.ts`, the `EngineCase` shape of `src/evals/types.ts` and the summary line of `src/evals/report.ts` for the four case kinds `relationship`, `entity`, `metric` and `term`; any other kind fails, and a case of a known kind without the field its grading needs is an `error` for that case only.
+
+  The function `prepare`, in `src/intelligence.rs`, runs the oracle's order of `prepareDataset` on one connection: profile the tables, discover their relationships, apply the verdicts, build the model, merge the glossary.
+  Verdicts act before the model is built and the glossary after it, and an override that names a table the connection does not have is an `Error::Config` before any statement runs.
+  The semantic layer names every table by its bare name, as `TableId::name` gives it and as the oracle's strings do, and the metric compiler writes tables in its SQL by their bare quoted name, such as `FROM "orders"`; profiling statements keep the schema-qualified form.
+  The oracle tests of `test/semantic.test.ts`, `test/verdicts.test.ts`, `test/glossary.test.ts`, `test/term-search.test.ts` and `test/compile-metric.test.ts` are ported as unit tests beside the code they cover, each citing its oracle title; the ones not ported, each for an out-of-scope feature, are listed with their reasons under "Oracle tests not ported" in the module documentation of `src/intelligence.rs`.
+  [ADR 0011](docs/decisions/0011-semantic-layer-and-engine-evaluation.md) records the decisions of this second part.
 - `arrow` - the re-exported `arrow-array` and `arrow-schema` crates.
 - `sqlite` (`src/sqlite.rs`, `src/sqlite/`) - the read-only SQLite connector: schema discovery, query execution as a lazily stepped Arrow batch stream, and cancellation through SQLite's interrupt.
   Its module documentation is the specification of the read-only layers, the SQLite-to-Arrow type rule, the mixed-storage-class rule and the limits.
@@ -94,6 +109,8 @@ Rules for the core:
   A caller maps its `Engine` to a connector, and a session over several sources is opened only through `Connector::from_configs`, never through an engine-specific constructor.
 - The intelligence engine stays engine-agnostic: it uses only `Connection`, `QueryOptions`, the metadata types, `Error` and Arrow, names no `duckdb`, `rusqlite` or `tokio_postgres` item and no item of the `sqlite`, `duckdb` or `postgres` modules, and holds no `cfg(feature` attribute, so the build with `--no-default-features` would fail on such a reference.
   It decides a column's kind from the Arrow `DataType`, never from engine type names, and never turns a failed statement into a zero, `null` or empty statistic.
+  Its parsers of verdicts, glossary and case files are pure functions over the JSON text, on `serde` and `serde_json`, which are already pinned in `[workspace.dependencies]`; reading a file stays in the CLI.
+  It holds no embedding, LLM or HTTP client dependency.
   A crate is split out of it only when an ADR 0002 criterion holds ([ADR 0010](docs/decisions/0010-intelligence-engine-boundary.md), "The crate boundary").
 - Arrow comes only from `arrow-array` and `arrow-schema`, pinned once in the root manifest; do not add the `arrow` facade.
   Other crates reach Arrow through `noetaxis_core::arrow`, so the workspace has one Arrow major ([ADR 0003](docs/decisions/0003-arrow-data-plane-and-version-pin.md)).
@@ -122,6 +139,35 @@ It holds source detection, argument parsing, output rendering and process concer
   Each takes the five limit flags of `query` below, parsed and refused the same way, and they apply to each statement on its own.
   The document is written only once every statement has finished, so a failed run prints nothing on stdout and one `error:` line on stderr, and exits with the statuses of `query`: 0 on success or an output closed early, 1 on an error, 2 on a usage error, 3 when a statement returned more rows than `--max-rows` allows and 4 when a statement ran past `--statement-timeout-ms`, with `error: statement timeout of MS ms exceeded`.
   Their long help lists the output form and these statuses.
+- `noetaxis model <PATH>...` prints the semantic model of its sources, `noetaxis resolve --term <TERM> <PATH>...` the catalog terms a business term names, and `noetaxis metric --metric <NAME> [--dimension <NAME>]... <PATH>...` the SQL a measure compiles to, grouped by the dimensions in the order given.
+  Each takes paths, opens one session and takes the five limit flags exactly as `profile` and `discover` do, runs the core's `prepare` in that session, and stores nothing.
+  Each also takes two curation flags, listed under `Curation` in its help, and reads and parses both files before any source is opened:
+  - `--verdicts <FILE>` - a JSON object with an optional `verdicts` object mapping relationship keys, as `discover` prints them, to `"accepted"` or `"rejected"`, and an optional `overrides` array of relationships in the form `discover` prints them (`from`, `to`, `confidence`, `cardinality`, `signals` and an optional `key`, which must then be the relationship's own key).
+    A rejected relationship gives no association, and its columns are no longer keys; an override adds the relationship or replaces the inferred one with the same key.
+  - `--glossary <FILE>` - a JSON object whose `entries` is an array of glossary entries, other keys ignored, or a bare array of them; each entry has a `term`, a `definition`, `synonyms`, a `mapsTo` of a `table` and an optional `column`, a `confidence` from 0 to 1 and an optional `source`.
+    The entries themselves are read with the lenient field rules of the oracle's `parseGlossary`.
+
+  A curation file that cannot be read, is not valid JSON or does not have its shape is an error naming the file, and for a parse error the JSON path at fault, as `error: <file>: $.overrides[0].confidence: <reason>`, never an empty curation.
+  That is stricter than the oracle, which reads `verdicts.json` and `glossary.json` with an unchecked cast of `JSON.parse`.
+  `model` and `resolve` each write one JSON document on stdout, followed by one newline, with keys in this order, as `src/semantic.rs` writes them:
+
+  ```text
+  model:   {"entities":[{"name":..,"table":..,"description":..,"synonyms":[..],"dimensions":[{"name":..,"column":..,"kind":..,"grain":..,"values":[..],"description":..,"synonyms":[..]}],"measures":[{"name":..,"agg":..,"column":..,"grain":..,"description":..,"synonyms":[..]}],"belongsTo":[..],"hasMany":[..],"hasOne":[..]}]}
+  resolve: {"matches":[{"term":..,"kind":..,"target":{"entity":..,"table":..,"column":..,"metric":..},"resolvesTo":..,"score":..}]}
+  ```
+
+  An optional key is written only when it is set: an entity's `description`, a dimension's `grain`, `values`, `description` and `synonyms`, a measure's `column`, `description` and `synonyms`, and a target's `column` and `metric`.
+  Entities are in table order, the tables of data files in argument order, and the oracle's `generatedAt` is not printed, so the same inputs print the same bytes.
+  `resolvesTo` is the oracle's `formatTarget` (the metric, else `table.column`, else the table); `resolve` prints at most five matches, and a term that shares no word with the catalog prints `{"matches":[]}` and exits 0.
+  `metric` writes the SQL on one line followed by one newline, a read-only query that `noetaxis query` runs on the same sources; a refusal, such as a fan-out, an ambiguous join, a table not joinable in one hop or an unknown metric or dimension, writes nothing on stdout and the compiler's reason as one `error:` line on stderr.
+  The three exit with the statuses of `profile` and `discover`: 0 on success or an output closed early, 1 on an error, a curation file that cannot be read or parsed included, and for `metric` also on a refusal, 2 on a usage error, 3 for `--max-rows` and 4 for `--statement-timeout-ms`; on any error stdout is empty and stderr holds one `error:` line.
+  Their long help lists the output form and these statuses.
+- `noetaxis eval engine [--dataset <DIR>] [--cases-file <FILE>] [--glossary <FILE>]` grades what the engine derives from a dataset directory against a case file, as the oracle's `npm run eval:engine` does, with the same defaults, `evals/dataset` and `evals/cases/engine.json`, and no glossary by default; it also takes the five limit flags.
+  The case file is a JSON array of case objects, each with a string `id` and `kind` and the oracle's camelCase fields, unknown fields such as `describe` ignored; it and the glossary are read and parsed before anything else is opened, and a file that cannot be read or parsed is one `error: <file>: ...` line, never an empty suite.
+  The dataset's top-level `.csv`, `.parquet` and `.json` files, in any case, are read in one embedded DuckDB session in ascending file-name order, compared as bytes, not in the order the file system lists them, and prepared as `model` prepares them without `--verdicts`; no cached artifact is read and nothing is written, no report file included.
+  The report is one line per case in case order, `<id>`, a tab, `pass`, `fail` or `error`, a tab and the first line of the detail; then each detail of several lines in full; then an empty line and the oracle's summary line, `engine: <passed>/<total> passed (<percent>%)`, followed by `, <n> failed` and `, <n> errored` when they are not zero.
+  It exits 0 only when every case passed, and 1 after the whole report when a case failed or could not be graded, as the oracle's `runEval` does; it also exits 1 with one `error:` line and nothing on stdout when an input cannot be read or parsed, the dataset directory holds no data file or a statement fails, and 2, 3 and 4 as `profile` does.
+  Its long help lists the output form and these statuses.
 - Every command accepts a `postgres://` or `postgresql://` URL, with the password in the URL or, so it never has to be on the command line, in `PGPASSWORD`; no output or message ever holds it.
   The Postgres connector is built with `PostgresConnector::from_url` from the URL exactly as given, named by its detected name.
   That is the one engine-specific constructor the CLI calls, because detection keeps only the URL's scheme, host and path, so the detected configuration no longer holds the user, the password, `sslmode` or `sslrootcert` the connector needs.
@@ -154,6 +200,10 @@ Its tests spawn the built binary (`env!("CARGO_BIN_EXE_noetaxis")`) on the commi
 `tests/limits.rs` runs the limit flags on a CSV file, the SQLite fixture and the DuckDB database fixture: the row limit with status 3, the statement timeout with status 4, the DuckDB limits as the session reports them, `--max-batch-rows` that leaves the rows printed unchanged, a SQLite column typed by its first batch that fails with a smaller batch, invalid values refused with status 2, and the `--duckdb-*` flags refused on SQLite; `tests/postgres.rs` runs the row limit and the statement timeout on the PostgreSQL fixture.
 `tests/profile.rs` runs `profile` on the CSV fixtures, checking every field of every column, the argument order of the tables and that a second run prints the same bytes, and on every file of `evals/dataset-hard`; it also covers a missing file with status 1, no path with status 2, the `--duckdb-*` flags refused on SQLite, and the statement timeout with status 4 for `profile` and `discover` on a large CSV file it writes under `CARGO_TARGET_TMPDIR`.
 `tests/discover.rs` runs `discover` on the CSV fixtures, which yield exactly `payments.user_id->users.id` and `events.user_id->users.id` with confidence 100, and on `evals/dataset-hard`, where it reads the relationship cases of `evals/cases/engine-hard.json` at test time and asserts every expected edge at or above its `minConfidence` and no edge a case marks absent; it also covers the error and usage statuses and the help.
+`tests/model.rs` runs `model` on `evals/dataset` and `evals/dataset-hard`: the entities, measures and associations, the same bytes on every run, the descriptions and synonyms that `--glossary` adds, a `--verdicts` file rejecting a printed relationship key that removes its association, a malformed curation file named in one error line, a curation file read before any source is opened, and the row limit and statement timeout with statuses 3 and 4 for `model`, `resolve` and `metric`.
+`tests/resolve.rs` resolves every term case of `evals/cases/engine.json` on `evals/dataset` and of `evals/cases/engine-hard.json` on `evals/dataset-hard` with `evals/glossary-hard.json`, and checks that a business word reaches an opaque measure only with the glossary and that a term sharing no word prints an empty list with status 0.
+`tests/metric.rs` compiles or refuses every metric case of both case files, refusals with nothing on stdout, one `error:` line and status 1, and runs a compiled metric through `noetaxis query`.
+`tests/eval.rs` runs `eval engine` on both datasets and asserts 18/18 and 25/25 with status 0, and, with case files it writes under `CARGO_TARGET_TMPDIR`, a failing case with status 1 while the other cases are still graded, one failure for each grading rule (an absent edge that is inferred, a `minConfidence` of 101, an entity with a missing measure, an `expectRefusal` metric that compiles, a wrong `resolvesTo` and an unknown kind), a case that cannot be graded, and malformed or missing inputs.
 The PostgreSQL tests in `tests/postgres.rs` spawn it against the fixture server and follow [the fixture rule](#the-postgresql-fixture) through the core's support module, which they include by `#[path]`; for that module, `tokio` and `tokio-postgres` are dev-dependencies of the CLI only.
 
 ### Code rules
@@ -243,8 +293,19 @@ The last six prove each connector with only its own feature.
 The `rust` job in `.github/workflows/ci.yml` runs these commands except the two duckdb-only ones, after one more step that enables TLS on its PostgreSQL service container.
 The `rust-duckdb-only` job runs the two duckdb-only commands in parallel, and the separate `parity` job runs the parity check below.
 Both Rust jobs set `CARGO_BUILD_TARGET`, so that their test steps reuse the DuckDB C++ build of their lint steps ("Build time" in [ADR 0007](docs/decisions/0007-embedded-duckdb.md)).
+`crates/noetaxis-core/tests/duckdb_metric.rs`, which needs the `duckdb` feature, prepares the CSV files of `evals/dataset` with the intelligence engine, compiles metrics with a many-to-one join and with filters, runs each SQL string through the DuckDB connector's `execute`, and checks the rows against values it computes from the CSV text itself; it runs in `cargo test --workspace` and in the duckdb-only test command.
+The Rust engine evaluation runs in `cargo test --workspace` through `crates/noetaxis-cli/tests/eval.rs`; to see its report, build the CLI and run it on both datasets:
 
-Run the parity check after any change under `crates/` that can change what `noetaxis schema`, `noetaxis query`, `noetaxis profile` or `noetaxis discover` prints for a data file, the intelligence engine included:
+```sh
+cargo build -p noetaxis-cli
+target/debug/noetaxis eval engine
+target/debug/noetaxis eval engine --dataset evals/dataset-hard --cases-file evals/cases/engine-hard.json --glossary evals/glossary-hard.json
+```
+
+Each must end with `engine: 18/18 passed (100.0%)` and `engine: 25/25 passed (100.0%)` and exit 0, as `npm run eval:engine` and `npm run eval:engine:hard` do for the oracle.
+After any change under `crates/` that can change a result, measure both again and update [docs/migration/engine-eval.md](docs/migration/engine-eval.md), which records the counts with the commit measured and the date.
+
+Run the parity check after any change under `crates/` that can change what `noetaxis schema`, `noetaxis query`, `noetaxis profile`, `noetaxis discover` or `noetaxis model` prints for a data file, the intelligence engine included:
 
 ```sh
 cargo build -p noetaxis-cli && node --import tsx --test test/parity/rust-parity.test.ts
@@ -253,7 +314,8 @@ cargo build -p noetaxis-cli && node --import tsx --test test/parity/rust-parity.
 It compares what the built `target/debug/noetaxis` reports with what the oracle code in `src/` reports for the same files, live, after the intended differences recorded in the file, which its output lists with their reasons:
 
 - on `fixtures/data/users.csv`, `payments.csv` and `events.csv`, the tables, columns, column types and query results of `schema` and `query`;
-- on every data file of `fixtures/data`, `evals/dataset` and `evals/dataset-hard`, each dataset in its own oracle database, the output of `profile` against the oracle's `loadFolder` and `profileTable` (tables, row counts, column counts and every column statistic) and the output of `discover` against its `discoverRelationships` and `relationshipKey` (the relationship keys and, per key, its endpoints, confidence, cardinality and four signals).
+- on every data file of `fixtures/data`, `evals/dataset` and `evals/dataset-hard`, each dataset in its own oracle database, the output of `profile` against the oracle's `loadFolder` and `profileTable` (tables, row counts, column counts and every column statistic) and the output of `discover` against its `discoverRelationships` and `relationshipKey` (the relationship keys and, per key, its endpoints, confidence, cardinality and four signals);
+- on the same three datasets, the output of `model` against the oracle's `buildSemanticModel` over the oracle's loaded table names, profiles and relationships: entity names and tables in order, synonyms, every dimension (name, column, kind, grain, values), every measure (name, agg, column, grain) and `belongsTo`, `hasMany` and `hasOne`.
 
 The Rust commands get a dataset's files in the order of the oracle's loaded tables, so both sides break ties alike.
 It runs offline and needs no PostgreSQL server, but it needs the Node dependencies, so run `npm ci` first.
@@ -296,6 +358,7 @@ core/engine are a type error, not a code-review catch.
 - `evals/dataset/` is a committed trap dataset; `evals/cases/*.json` are the graded cases.
   Both are inputs - never regenerate them to make a run pass.
 - `npm run eval:engine` is deterministic and gates CI. `npm run eval:agent` costs tokens and is manual.
+  The Rust port of the engine suite, `noetaxis eval engine`, grades the same case files with the same rules; see [Verification](#verification).
 - A failing case is either a real defect or a wrong case. **Do not tune the engine to turn a case green** -
   fix the defect or fix the case, and say which.
 - Agent grading is value-based (`src/evals/grade.ts`): column names and row order are ignored unless

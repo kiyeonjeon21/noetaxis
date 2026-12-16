@@ -2,6 +2,8 @@
 
 Status: Accepted (2026-12-16)
 
+The second milestone of Phase 3 extends the same module with the semantic model, curation, term resolution, metric compilation and the engine evaluation, and adds the `model`, `resolve`, `metric` and `eval engine` commands; [ADR 0011](0011-semantic-layer-and-engine-evaluation.md) records those decisions, and the boundary of this record holds for them unchanged.
+
 ## Context
 
 Phase 3 of [master-prompt.md](../master-prompt.md) section 27 migrates the data intelligence of the TypeScript implementation and asks for a reusable intelligence engine.

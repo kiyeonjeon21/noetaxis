@@ -1,0 +1,38 @@
+# Rust engine evaluation record
+
+This file records the result of the Rust engine evaluation, `noetaxis eval engine`, on the two committed evaluation datasets.
+It is a measured record, not a claim about any later commit: any change to the code under `crates/` after the measured commit must be followed by a new measurement and an update of this file.
+
+## Result
+
+| Dataset | Cases | Glossary | Result | Exit status |
+| --- | --- | --- | --- | --- |
+| `evals/dataset` | `evals/cases/engine.json` | none | `engine: 18/18 passed (100.0%)` | 0 |
+| `evals/dataset-hard` | `evals/cases/engine-hard.json` | `evals/glossary-hard.json` | `engine: 25/25 passed (100.0%)` | 0 |
+
+Every case of both files was reported `pass`, with no `fail` and no `error`.
+
+## How it was measured
+
+- Commit measured: `e2a08139f2eb60148d4d0dead93beab223404678`, as `git rev-parse HEAD` printed it, with a clean working tree.
+  It is the last commit that changes code in this milestone; the commit that adds this file comes after it and changes documentation and CI comments only.
+- Date: 2026-12-16.
+- Host: macOS (Darwin, arm64), `rustc 1.94.1`, a debug build.
+- Build: `cargo build -p noetaxis-cli`.
+- Commands, run from the repository root:
+
+  ```sh
+  target/debug/noetaxis eval engine
+  target/debug/noetaxis eval engine --dataset evals/dataset-hard --cases-file evals/cases/engine-hard.json --glossary evals/glossary-hard.json
+  ```
+
+  The first uses the defaults `--dataset evals/dataset` and `--cases-file evals/cases/engine.json`, with no glossary.
+  Each run took a few seconds and wrote nothing into the repository.
+
+The grading is a port of the oracle's `src/evals/run-engine.ts`, in `crates/noetaxis-core/src/intelligence/eval.rs`; no case is skipped or special-cased.
+The integration tests `the_engine_suite_passes_every_case_on_the_evaluation_dataset` and `the_hard_engine_suite_passes_every_case_with_its_glossary` in `crates/noetaxis-cli/tests/eval.rs` assert the same two results in `cargo test --workspace`.
+
+## The oracle at the same commit
+
+At the same commit, the oracle's own suites printed the same counts: `npm run eval:engine` printed `engine: 18/18 passed (100.0%)` and `npm run eval:engine:hard` printed `engine: 25/25 passed (100.0%)`.
+The oracle's code and inputs (`src/`, `evals/`) are unchanged from `main`.

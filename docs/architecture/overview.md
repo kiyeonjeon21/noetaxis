@@ -4,7 +4,7 @@
 
 The Phase 1 Rust foundation exists under `crates/`: the two crates `noetaxis-core` and `noetaxis-cli`, the core types, the connector and Arrow stream interfaces, one read-only SQLite connector and the `noetaxis` CLI with `schema` and `query`.
 Phase 2 adds to it a contained, read-only DuckDB connector for local data files and DuckDB database files, a read-only PostgreSQL connector, an execution router that the CLI uses to pick the engine, per-query resource limits, and a parity check of the CLI against the TypeScript oracle.
-Phase 3 has started with an engine-agnostic intelligence engine in `noetaxis-core` for column profiling and relationship discovery, and the `profile` and `discover` commands of the CLI.
+Phase 3 is in progress: an engine-agnostic intelligence engine in `noetaxis-core` ports column profiling, relationship discovery, the semantic model, verdicts and glossary curation, term resolution, the metric compiler and the grading of the engine evaluation, and the CLI exposes it with `profile`, `discover`, `model`, `resolve`, `metric` and `eval engine`.
 Where this document describes those, it uses the present tense.
 Every other Rust component, crate, binary and interface in it is planned, and is described in the future tense.
 The full-featured implementation is still the TypeScript one under `src/`, named QueryPad.
@@ -14,7 +14,7 @@ What it does today is recorded in [docs/migration/audit.md](../migration/audit.m
 
 The phases table in [ROADMAP.md](../../ROADMAP.md) lists Phase 0 as delivered and Phase 1 as delivered and merged into `main` in pull request #30, with its Rust CI job passing on GitHub.
 It lists Phase 2 as delivered and merged into `main` in pull request #31 (merge commit e76aafb), with its CI jobs passing on GitHub.
-Phases 3 to 9 are planned.
+It lists Phase 3 as in progress and Phases 4 to 9 as planned.
 This document does not change any of those statuses.
 
 The architecture follows [docs/master-prompt.md](../master-prompt.md) sections 4 (architectural principles), 5 (high-level system architecture) and 23 (repository architecture).
@@ -83,7 +83,8 @@ Engine and model access will reach it through interfaces that a caller supplies.
 The TypeScript core already works this way: its discovery algorithms are pure or take an injected `QueryRunner`, and its agent loop takes an injected `complete` function ([docs/migration/audit.md](../migration/audit.md) section 8).
 
 Phase: core types plus the connector and Arrow interfaces are Phase 1 and are delivered; the data intelligence migration into the core is Phase 3.
-Its first part exists as the module `intelligence` of `crates/noetaxis-core` ([ADR 0010](../decisions/0010-intelligence-engine-boundary.md)): column profiling and relationship discovery, ported from the TypeScript implementation and written against the `Connection` trait and Arrow only, so it compiles with no feature and links no engine.
+It exists as the module `intelligence` of `crates/noetaxis-core` ([ADR 0010](../decisions/0010-intelligence-engine-boundary.md)): column profiling and relationship discovery, ported from the TypeScript implementation and written against the `Connection` trait and Arrow only, so it compiles with no feature and links no engine.
+The same module holds pure ports of the semantic model, the verdicts and glossary curation applied in the oracle's order, the term catalog and lexical term resolution, the metric compiler and the grading of the engine evaluation, which send no statement and name tables by their bare name ([ADR 0011](../decisions/0011-semantic-layer-and-engine-evaluation.md)).
 The Data Context Graph and `.datactx` migration are still to come.
 Layers are not crates.
 In Phase 1 the libnoetaxis layer is the default-feature build of `crates/noetaxis-core`.
@@ -174,6 +175,7 @@ They consume libnoetaxis and the layers built on it, and no layer depends on the
 The `noetaxis` CLI is a Phase 1 surface: `noetaxis schema` discovers a SQLite schema and `noetaxis query` runs a read-only query end to end, refusing writes ([ROADMAP.md](../../ROADMAP.md), Phase 1 deliverables).
 In Phase 2 it detects whether each argument is a SQLite database, a DuckDB database file, a CSV, Parquet or JSON file or a PostgreSQL URL, asks the execution router which engine runs the command, and prints that decision without running the query under `query --route`.
 Its `query` command sets the per-query limits from five flags and exits with status 3 when the row limit cut the result off and 4 when the statement timeout stopped the query.
+In Phase 3 it prints what the intelligence engine derives, with `profile`, `discover`, `model`, `resolve` and `metric`, and grades it with `eval engine`; it stores nothing.
 It reaches the connectors only through the `Connector` and `Connection` traits.
 The MCP server is a Phase 5 surface.
 The initial vertical slice routes an agent's MCP queries through the daemon (master-prompt.md section 28); the exact shape of the Rust MCP server is decided in Phase 5.
@@ -211,9 +213,9 @@ The Cargo workspace contains exactly two crates, beside the TypeScript implement
 - `crates/noetaxis-core`, the library.
   Its default build links no database engine.
   Each connector sits behind an off-by-default feature that is the only thing pulling in its engine or driver: `sqlite` (`rusqlite` with `bundled`), `duckdb` (the `duckdb` crate with DuckDB compiled from source) and `postgres` (`tokio-postgres` with rustls and a `tokio` runtime).
-  The core types, the execution router and the intelligence engine (column profiling and relationship discovery) need no feature; [ADR 0010](../decisions/0010-intelligence-engine-boundary.md) records why the intelligence engine is a module of the core and not a crate.
+  The core types, the execution router and the intelligence engine (profiling, relationship discovery, the semantic model, curation, term resolution, metric compilation and evaluation grading) need no feature; [ADR 0010](../decisions/0010-intelligence-engine-boundary.md) records why the intelligence engine is a module of the core and not a crate.
 - `crates/noetaxis-cli`, the `noetaxis` binary.
-  It enables the core's `sqlite`, `duckdb` and `postgres` features and has none of its own, and its commands are `schema`, `query`, `profile` and `discover`.
+  It enables the core's `sqlite`, `duckdb` and `postgres` features and has none of its own, and its commands are `schema`, `query`, `profile`, `discover`, `model`, `resolve`, `metric` and `eval engine`.
 
 There are no placeholder crates.
 The long-term crate layout in master-prompt.md section 23 is a target, not a list to create up front; a crate is split out only when isolation, compilation, reuse, ownership or dependency management justifies it.

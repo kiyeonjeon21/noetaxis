@@ -64,7 +64,7 @@ Security, verification and an early cross-device prototype are not deferred to t
 | 0 | Repository reconnaissance: factual audit, reproduced baseline | Delivered |
 | 1 | Rust foundation: workspace, core types, connector and Arrow interfaces, CLI, CI | Delivered and merged into `main` (PR #30); the Rust CI job passes on GitHub |
 | 2 | Connectivity and execution: PostgreSQL, DuckDB and local files, execution routing | Delivered and merged into `main` (PR #31); its CI jobs pass on GitHub |
-| 3 | Data intelligence migration: profiling, relationships, Data Context Graph, `.datactx` migration | Planned |
+| 3 | Data intelligence migration: profiling, relationships, Data Context Graph, `.datactx` migration | In progress: profiling, relationship discovery, the semantic model, curation, term resolution, the metric compiler and the engine evaluation are ported; the Data Context Graph and `.datactx` migration are not |
 | 4 | Persistent daemon and session protocol: workspaces, sessions, events, replay | Planned |
 | 5 | Agent and terminal integration: MCP, PTY sessions, structured artifacts, approvals | Planned |
 | 6 | Native macOS workspace | Planned |
@@ -137,9 +137,24 @@ Each deliverable exists and is covered by a test; [`docs/capability-matrix.md`](
   The `rust` job in `.github/workflows/ci.yml` also lints and tests the `sqlite` and `postgres` features on their own and runs the PostgreSQL tests against a service container, a new `rust-duckdb-only` job lints and tests the `duckdb` feature on its own, and a new `parity` job runs the parity check.
   All of these jobs passed on GitHub on 2026-12-15.
 
-Not in Phase 2: cross-source execution, such as a join of a PostgreSQL table with a local file, which the router refuses and which belongs to Phase 8; any intelligence algorithm in Rust; `noetaxisd`, the session protocol and MCP in Rust.
+Not in Phase 2: cross-source execution, such as a join of a PostgreSQL table with a local file, which the router refuses and which belongs to Phase 8; any intelligence algorithm in Rust, which Phase 3 adds; `noetaxisd`, the session protocol and MCP in Rust.
 
-### Phase 3 and later
+### Phase 3 - Data intelligence migration
+
+Status: in progress.
+Its milestones port the oracle's deterministic intelligence into the engine-agnostic module `intelligence` of `noetaxis-core`, which compiles with no feature and links no engine ([ADR 0010](docs/decisions/0010-intelligence-engine-boundary.md), [ADR 0011](docs/decisions/0011-semantic-layer-and-engine-evaluation.md)); [`docs/capability-matrix.md`](docs/capability-matrix.md) names the tests.
+
+- Column profiling and relationship discovery.
+  Delivered as `noetaxis profile` and `noetaxis discover`, each printing one JSON document, compared with the oracle by the parity check on `fixtures/data`, `evals/dataset` and `evals/dataset-hard`.
+- The semantic model, verdicts and glossary curation, the term catalog and lexical term resolution, and the metric compiler with fan-out and ambiguous-join refusal.
+  Delivered as `noetaxis model`, `noetaxis resolve` and `noetaxis metric`, which take a verdicts file and a glossary file and apply them in the oracle's order; the parity check also compares the semantic model on the three datasets.
+- The deterministic engine evaluation.
+  Delivered as `noetaxis eval engine`, which passes 18/18 cases on `evals/dataset` and 25/25 on `evals/dataset-hard` with `evals/glossary-hard.json`, graded as the oracle grades them; [`docs/migration/engine-eval.md`](docs/migration/engine-eval.md) records the commit measured and the date.
+
+Not yet in Phase 3: the Data Context Graph, knowledge status, revisions and persistence, `.datactx` import and export, YAML rendering of the model, embeddings, `enrich` and the agent suites.
+No command stores anything yet.
+
+### Phase 4 and later
 
 The scope of each later phase is in [`docs/master-prompt.md`](docs/master-prompt.md) section 27.
 Each gets its own milestone plan, with acceptance criteria, when it starts.
