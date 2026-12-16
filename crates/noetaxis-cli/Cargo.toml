@@ -14,6 +14,8 @@ path = "src/main.rs"
 [dependencies]
 clap.workspace = true
 noetaxis-core = { path = "../noetaxis-core", features = ["sqlite", "duckdb", "postgres"] }
+serde.workspace = true
+serde_json.workspace = true
 
 # The PostgreSQL tests load the fixture with the shared support module of the
 # core tests, which drives a raw driver client.

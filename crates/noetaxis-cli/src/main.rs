@@ -12,6 +12,7 @@
     )
 )]
 
+mod intelligence;
 mod limits;
 mod query;
 mod render;
@@ -24,6 +25,9 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand};
 use limits::Limits;
 use noetaxis_core::duckdb::DuckDbConnector;
+use noetaxis_core::intelligence::{
+    Relationship, TableProfile, discover_relationships, profile_tables,
+};
 use noetaxis_core::postgres::PostgresConnector;
 use noetaxis_core::sqlite::SqliteConnector;
 use noetaxis_core::{
@@ -154,7 +158,90 @@ enum Command {
         #[command(flatten)]
         limits: Limits,
     },
+    /// Profile every table of one or more sources and print the profiles as JSON.
+    ///
+    /// Each PATH is a source, as for `noetaxis query`: a SQLite database, a
+    /// DuckDB database file, a CSV, Parquet or JSON file, or a PostgreSQL
+    /// database URL, routed to the engine `query` would use.
+    /// Several data files are read together in one embedded DuckDB session, each
+    /// as a table named by its file stem, so data/users.csv is the table users.
+    /// Every source is opened read-only and is never modified, and nothing is
+    /// stored.
+    ///
+    /// The output is one JSON document followed by one newline, with keys in
+    /// this order:
+    /// {"tables":[{"tableName","rowCount","columnCount","columns":[{"name","type","kind","nullCount","nullPercent","distinctCount","min","max","avg","topValues":[{"value","count"}]}]}]}.
+    /// Tables of data files are in argument order, and columns in table order.
+    /// tableName is the bare table name, type the declared type text, and kind
+    /// one of numeric, date, boolean, text and other.
+    /// Counts are JSON integers; nullPercent is nullCount / rowCount * 100, 0 for
+    /// an empty table.
+    /// A numeric column gets min, max and avg, a date column min and max, and a
+    /// boolean, text or other column its five most frequent values as text, by
+    /// count descending, then value ascending; every other statistic is null or
+    /// [].
+    /// The same sources in the same order always print the same bytes.
+    ///
+    /// The limits below apply to each statement profiling runs on its own.
+    /// A failed statement or a limit that is hit ends the run with nothing on
+    /// stdout and one error line on stderr, never with a statistic left out.
+    #[command(after_long_help = INTELLIGENCE_EXIT_STATUS_HELP)]
+    Profile {
+        /// Paths of the sources: one SQLite or DuckDB database, one or more
+        /// CSV, Parquet or JSON files, or one postgres:// or postgresql:// URL.
+        #[arg(value_name = "PATH", num_args = 1.., required = true)]
+        sources: Vec<String>,
+        #[command(flatten)]
+        limits: Limits,
+    },
+    /// Infer the relationships between the tables of one or more sources and
+    /// print them as JSON.
+    ///
+    /// Each PATH is a source, as for `noetaxis profile`, so a data file is a
+    /// table named by its file stem.
+    /// The tables are profiled first, then the value overlap of every candidate
+    /// column pair is measured in the same session.
+    /// Every source is opened read-only and is never modified, and nothing is
+    /// stored.
+    ///
+    /// The output is one JSON document followed by one newline, with keys in
+    /// this order:
+    /// {"relationships":[{"key","from":{"table","column"},"to":{"table","column"},"confidence","cardinality","signals":{"valueOverlap","nameSimilarity","typeMatch","cardinalityShape"}}]}.
+    /// key is from_table.from_column->to_table.to_column, from the referencing
+    /// column to the referenced key; confidence is a JSON integer from 50 to 100,
+    /// cardinality is many-to-one or one-to-one, and each signal is a number from
+    /// 0 to 1.
+    /// Relationships are ordered by confidence descending, then by key ascending,
+    /// and a tie between two targets is broken by the order of the paths.
+    /// The same sources in the same order always print the same bytes.
+    ///
+    /// The limits below apply to each statement on its own.
+    /// A failed statement or a limit that is hit ends the run with nothing on
+    /// stdout and one error line on stderr, never with an overlap taken as 0.
+    #[command(after_long_help = INTELLIGENCE_EXIT_STATUS_HELP)]
+    Discover {
+        /// Paths of the sources: one SQLite or DuckDB database, one or more
+        /// CSV, Parquet or JSON files, or one postgres:// or postgresql:// URL.
+        #[arg(value_name = "PATH", num_args = 1.., required = true)]
+        sources: Vec<String>,
+        #[command(flatten)]
+        limits: Limits,
+    },
 }
+
+/// The exit statuses of `noetaxis profile` and `noetaxis discover`, as their
+/// long help lists them.
+const INTELLIGENCE_EXIT_STATUS_HELP: &str = "\
+Exit status:
+  0  Every statement ran and the document was printed, or the reader closed the
+     output early.
+  1  An error, such as a source that cannot be read or a failed statement; one
+     error line is written to stderr and nothing to stdout.
+  2  A usage error, such as an unknown flag, an invalid flag value or no PATH;
+     nothing is opened.
+  3  A statement returned more rows than --max-rows allows; nothing is printed.
+  4  A statement ran past --statement-timeout-ms and was stopped; nothing is
+     printed.";
 
 /// The exit statuses of `noetaxis query`, as its long help lists them.
 const EXIT_STATUS_HELP: &str = "\
@@ -303,6 +390,114 @@ fn run(command: Command) -> Result<(), Failure> {
                 ),
             }
         }
+        Command::Profile { sources, limits } => print_analysis(&sources, &limits, Report::Profiles),
+        Command::Discover { sources, limits } => {
+            print_analysis(&sources, &limits, Report::Relationships)
+        }
+    }
+}
+
+/// Computes `report` on `sources` with `limits` and writes its JSON document to
+/// stdout.
+///
+/// The document is written only once every statement has finished, so a failed
+/// run writes nothing to stdout.
+fn print_analysis(sources: &[String], limits: &Limits, report: Report) -> Result<(), Failure> {
+    let analysis = analyze(sources, limits, report)?;
+    let mut stdout = io::stdout().lock();
+    match analysis {
+        Analysis::Profiles(profiles) => intelligence::write_profile(&mut stdout, &profiles)?,
+        Analysis::Relationships(relationships) => {
+            intelligence::write_relationships(&mut stdout, &relationships)?;
+        }
+    }
+    Ok(())
+}
+
+/// What `noetaxis profile` and `noetaxis discover` compute.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Report {
+    /// The profile of every table.
+    Profiles,
+    /// The relationships inferred between the profiled tables.
+    Relationships,
+}
+
+/// The result of a [`Report`].
+enum Analysis {
+    Profiles(Vec<TableProfile>),
+    Relationships(Vec<Relationship>),
+}
+
+/// Plans `sources`, builds the connector of the engine they route to, with the
+/// DuckDB limits of `limits`, and computes `report` in one connection with the
+/// query options of `limits`.
+///
+/// A `--duckdb-*` flag is refused before any connector is built when the
+/// sources do not run on embedded DuckDB.
+fn analyze(sources: &[String], limits: &Limits, report: Report) -> noetaxis_core::Result<Analysis> {
+    let (decision, configs) = plan(sources)?;
+    let engine = decision.engine();
+    if let Some(flag) = limits.duckdb_flag()
+        && engine != Engine::DuckDb
+    {
+        return Err(noetaxis_core::Error::config(
+            flag,
+            format!(
+                "applies only to sources that run on embedded DuckDB, \
+                 and these sources run on {engine}"
+            ),
+        ));
+    }
+    let stems = intelligence::file_stems(&configs);
+    let options = limits.query_options();
+    match engine {
+        Engine::Sqlite => analyze_with(
+            SqliteConnector::from_configs(configs)?,
+            &stems,
+            &options,
+            report,
+        ),
+        Engine::DuckDb => analyze_with(
+            DuckDbConnector::from_configs(configs)?
+                .with_limits(limits.duckdb_limits().unwrap_or_default()),
+            &stems,
+            &options,
+            report,
+        ),
+        Engine::Postgres => analyze_with(
+            postgres_connector(sources, &configs)?,
+            &stems,
+            &options,
+            report,
+        ),
+    }
+}
+
+/// Computes `report` through the connector interface alone, in one connection
+/// that holds every source.
+///
+/// Every table is profiled, the tables of data files in the order of `stems`
+/// and any other table after them in discovery order; for
+/// [`Report::Relationships`] discovery then runs on those profiles in the same
+/// connection.
+fn analyze_with<C: Connector>(
+    connector: C,
+    stems: &[String],
+    options: &QueryOptions,
+    report: Report,
+) -> noetaxis_core::Result<Analysis> {
+    let mut connection = connector.connect()?;
+    let metadata = connection.discover()?;
+    let tables = intelligence::ordered_tables(&metadata, stems);
+    let profiles = profile_tables(&mut connection, tables, options)?;
+    match report {
+        Report::Profiles => Ok(Analysis::Profiles(profiles)),
+        Report::Relationships => Ok(Analysis::Relationships(discover_relationships(
+            &mut connection,
+            &profiles,
+            options,
+        )?)),
     }
 }
 
@@ -396,6 +591,149 @@ mod tests {
         assert!(help.contains("--version"));
         assert!(help.contains("schema"));
         assert!(help.contains("query"));
+    }
+
+    #[test]
+    fn help_lists_profile_and_discover() {
+        let help = Cli::command().render_help().to_string();
+        assert!(help.contains("profile"), "{help}");
+        assert!(help.contains("discover"), "{help}");
+    }
+
+    /// The sources and limits of a parsed `profile` or `discover` command.
+    fn intelligence_args(args: &[&str]) -> (Vec<String>, Limits) {
+        match parse(args) {
+            Command::Profile { sources, limits } | Command::Discover { sources, limits } => {
+                (sources, limits)
+            }
+            other => panic!("parsed as another command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn profile_and_discover_take_one_or_more_paths_and_the_limit_flags() {
+        for command in ["profile", "discover"] {
+            let (sources, limits) = intelligence_args(&["noetaxis", command, "a.csv"]);
+            assert_eq!(sources, ["a.csv"]);
+            assert_eq!(limits.query_options(), QueryOptions::default());
+            assert_eq!(limits.duckdb_limits(), None);
+
+            let (sources, limits) = intelligence_args(&[
+                "noetaxis",
+                command,
+                "--max-batch-rows",
+                "2",
+                "--max-rows",
+                "3",
+                "--statement-timeout-ms",
+                "200",
+                "--duckdb-memory-limit",
+                "512MiB",
+                "--duckdb-threads",
+                "2",
+                "a.csv",
+                "data/b.csv",
+                "c.parquet",
+            ]);
+            assert_eq!(sources, ["a.csv", "data/b.csv", "c.parquet"]);
+            let options = limits.query_options();
+            assert_eq!(options.max_batch_rows.get(), 2);
+            assert_eq!(options.max_rows.map(std::num::NonZeroUsize::get), Some(3));
+            assert_eq!(
+                options.statement_timeout,
+                Some(std::time::Duration::from_millis(200))
+            );
+            let duckdb = limits.duckdb_limits().unwrap();
+            assert_eq!(duckdb.memory_limit_bytes.get(), 512 << 20);
+            assert_eq!(duckdb.threads.get(), 2);
+
+            let error = Cli::try_parse_from(["noetaxis", command]).unwrap_err();
+            assert_eq!(error.exit_code(), 2, "{command}");
+            let error = Cli::try_parse_from(["noetaxis", command, "--statement-timeout-ms", "200"])
+                .unwrap_err();
+            assert_eq!(error.exit_code(), 2, "{command}");
+            let error =
+                Cli::try_parse_from(["noetaxis", command, "--max-rows", "0", "a.csv"]).unwrap_err();
+            assert_eq!(error.exit_code(), 2, "{command}");
+        }
+        assert!(matches!(
+            parse(&["noetaxis", "profile", "a.csv"]),
+            Command::Profile { .. }
+        ));
+        assert!(matches!(
+            parse(&["noetaxis", "discover", "a.csv"]),
+            Command::Discover { .. }
+        ));
+    }
+
+    #[test]
+    fn help_documents_profile_and_discover() {
+        let mut command = Cli::command();
+        let common = [
+            "<PATH>",
+            "read-only",
+            "CSV",
+            "Parquet",
+            "JSON",
+            "file stem",
+            "postgres://",
+            "JSON document",
+            "same bytes",
+            "--max-batch-rows <N>",
+            "--max-rows <N>",
+            "--statement-timeout-ms <MS>",
+            "--duckdb-memory-limit <SIZE>",
+            "--duckdb-threads <N>",
+            "Exit status:",
+            "0  Every statement ran",
+            "1  An error",
+            "2  A usage error",
+            "3  A statement returned more rows than --max-rows allows",
+            "4  A statement ran past --statement-timeout-ms",
+        ];
+        let profile = command
+            .find_subcommand_mut("profile")
+            .unwrap()
+            .render_long_help()
+            .to_string();
+        for text in common.iter().chain(&[
+            "\"tableName\"",
+            "\"rowCount\"",
+            "\"columnCount\"",
+            "\"name\",\"type\",\"kind\"",
+            "\"nullCount\"",
+            "\"nullPercent\"",
+            "\"distinctCount\"",
+            "\"min\",\"max\",\"avg\"",
+            "\"topValues\":[{\"value\",\"count\"}]",
+            "numeric, date, boolean, text and other",
+            "argument order",
+        ]) {
+            assert!(
+                profile.contains(text),
+                "profile help lacks {text:?}:\n{profile}"
+            );
+        }
+        let discover = command
+            .find_subcommand_mut("discover")
+            .unwrap()
+            .render_long_help()
+            .to_string();
+        for text in common.iter().chain(&[
+            "\"key\"",
+            "\"from\":{\"table\",\"column\"},\"to\":{\"table\",\"column\"}",
+            "\"confidence\"",
+            "\"cardinality\"",
+            "{\"valueOverlap\",\"nameSimilarity\",\"typeMatch\",\"cardinalityShape\"}",
+            "from_table.from_column->to_table.to_column",
+            "many-to-one or one-to-one",
+            "confidence descending, then by key ascending",
+        ]) {
+            assert!(
+                discover.contains(text),
+                "discover help lacks {text:?}:\n{discover}"
+            );
+        }
     }
 
     fn parse(args: &[&str]) -> Command {
