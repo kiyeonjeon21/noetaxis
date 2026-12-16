@@ -120,7 +120,9 @@ jobs:
       # skipping without the fixture variables, which point at the service container
       # as in the postgres-only test step below. The Test step also runs the graph
       # tests that need a connector beside the graph store (graph_discovery.rs,
-      # graph_sqlite.rs and the CLI's tests/graph.rs).
+      # graph_sqlite.rs and the CLI's tests/graph.rs), and the CLI tests of
+      # graph import-datactx, graph export and graph import on hand-written .datactx
+      # folders and portable documents (the CLI's tests/graph_import.rs).
       # The Test step also runs the intelligence unit tests, the CLI tests of every
       # command, among them the Rust engine evaluation on evals/dataset (18/18) and
       # evals/dataset-hard (25/25) in crates/noetaxis-cli/tests/eval.rs, and the
@@ -165,7 +167,9 @@ jobs:
 
       # The graph-store feature on its own, which links SQLite through rusqlite
       # for the graph store and compiles neither a connector nor DuckDB. Its tests
-      # that also need a connector run in the workspace Test step above.
+      # are graph_store.rs, the .datactx import in graph_datactx.rs and the
+      # portable export and import in graph_portable.rs, which the workspace Test
+      # step above also runs; its tests that also need a connector run only there.
       - name: Lint core with only the graph-store feature
         run: cargo clippy -p noetaxis-core --no-default-features --features graph-store --all-targets -- -D warnings
 
@@ -205,9 +209,14 @@ jobs:
   # The Rust noetaxis binary against the TypeScript oracle: schema and query on the
   # CSV fixtures, and profile, discover and the semantic model of model on
   # fixtures/data, evals/dataset and evals/dataset-hard
-  # (test/parity/rust-parity.test.ts). It needs both toolchains, which neither the
-  # verify job (Node only) nor the rust job (Rust only) has, so it is a job of its own.
-  # It needs no PostgreSQL service: the parity check reads local CSV files only.
+  # (test/parity/rust-parity.test.ts); and graph import-datactx on the .datactx
+  # folders the oracle's inspect writes for temporary copies of those three
+  # datasets, with verdicts and the committed glossary on evals/dataset-hard
+  # (test/parity/datactx-import.test.ts). Both need both toolchains, which neither
+  # the verify job (Node only) nor the rust job (Rust only) has, so they run in a
+  # job of their own, on the one binary the build step compiles. Neither test
+  # skips: a missing binary or a failing oracle run fails it.
+  # It needs no PostgreSQL service: both tests read local CSV files only.
   parity:
     runs-on: ubuntu-latest
     # Building the CLI compiles DuckDB from C++ source once, with no cache, and
@@ -242,3 +251,6 @@ jobs:
 
       - name: Run the parity check
         run: node --import tsx --test test/parity/rust-parity.test.ts
+
+      - name: Run the .datactx import check
+        run: node --import tsx --test test/parity/datactx-import.test.ts
