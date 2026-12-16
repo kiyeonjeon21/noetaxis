@@ -1,0 +1,118 @@
+//! The Data Context Graph: what discovery found in a source, as typed nodes and
+//! edges with an explicit status, recorded run after run as revisions, with
+//! the user's decisions on relationships kept apart from them.
+//!
+//! The model is engine-free and always compiled; the SQLite persistence,
+//! `store`, is compiled only with the off-by-default `graph-store` feature,
+//! which is the only thing besides `sqlite` that pulls in `rusqlite`.
+//!
+//! # Nodes, edges and identifiers
+//!
+//! A [`Node`] has a [`NodeKind`]: `source`, `table`, `column`,
+//! `relationship`, `entity`, `dimension`, `measure`, `glossary-term` or
+//! `observation`.
+//! An [`Edge`] has an [`EdgeKind`], such as `contains` (source to table),
+//! `has-column` (table to column), `from-column` and `to-column`
+//! (relationship to its two columns), `describes-table` (entity to table),
+//! `has-dimension`, `has-measure`, `belongs-to`, `has-many`, `has-one`,
+//! `maps-to` (glossary term to table or column) and `about` (observation to
+//! table or column).
+//! Both carry a [`Status`], an optional confidence and their facts as a JSON
+//! object of properties.
+//!
+//! A [`NodeId`] is the kind's name, a colon and the
+//! [`Display`](std::fmt::Display) of the [`ident`](crate::ident) types it is
+//! built on, every part double-quoted, such as
+//! `column:"shop.db"."main"."Orders"."customer_id"`.
+//! It is therefore source-qualified, keeps every name verbatim, case
+//! included, and is the same on every run over the same source.
+//! A relationship's identifier joins its two columns with `->`; its
+//! `relationshipKey`, `from_table.from_column->to_table.to_column` with bare
+//! table names, is its `key` property, and [`Node::relationship`] writes the
+//! property shape a relationship node has.
+//! An [`EdgeId`] is `<kind>(<from>, <to>)`.
+//!
+//! # Statuses
+//!
+//! - `declared`: the source states it, such as a table, a column or a foreign
+//!   key constraint.
+//! - `observed`: profiling measured it, such as a statistic or an
+//!   observation.
+//! - `inferred`: discovery or the semantic model derived it, such as an
+//!   inferred relationship, an entity, a dimension or a measure.
+//! - `generated`: a generator wrote it, such as a glossary term, whatever its
+//!   `source` names (a language model included).
+//! - `approved`: a user decided on it.
+//!
+//! Approved is produced only by a decision on a relationship: one private
+//! function of the store writes it, reached only from `GraphStore::decide`.
+//! Every other write path refuses an item that claims status approved or
+//! carries a [`Decision`], with [`Error::GraphInput`](crate::Error::GraphInput),
+//! before anything is written; the graph file's tables also refuse status
+//! approved anywhere but in the decisions table.
+//! Both an accepted and a rejected relationship are approved: the status says
+//! that a user decided, and the [`Decision`] says what.
+//!
+//! # Revisions, decisions and conflicts
+//!
+//! A graph file is bound to the [`SourceId`](crate::SourceId) of its first
+//! recording run; a run over another source is refused, naming both.
+//! Each recording run, a [`RunSnapshot`], appends exactly one [`Revision`],
+//! numbered from 1, holding the full set of nodes and edges the run found, so
+//! the content of every earlier revision stays readable, including an item a
+//! later run no longer finds.
+//!
+//! A decision names a relationship by its `relationshipKey`, which is looked
+//! up among the relationships of the latest revision and those already
+//! decided; a key that names none, or more than one, is refused.
+//! Decisions are appended beside the revisions, never rewritten, each with
+//! its verdict, who recorded it, when, and the confidence, cardinality and
+//! signals the relationship had at that time.
+//! A later decision on the same key is kept in the history and the latest one
+//! counts.
+//! A run never changes or removes a decided relationship: the latest state,
+//! [`GraphView`], shows it as approved with its decision and the facts it had
+//! when decided, whatever the run found, and keeps it when the latest
+//! revision no longer holds it.
+//!
+//! A run passes the contradictions it measured as
+//! [`ConflictCandidate`]s; the store records, as a [`Conflict`] of the new
+//! revision, an [`ConflictReason::EndpointMissing`] of any decided
+//! relationship and an [`ConflictReason::OverlapBelowFloor`] of an accepted
+//! one, and drops the rest.
+//! A decided relationship is stale when the latest revision recorded a
+//! conflict for it, see [`GraphView::is_stale`]; stale is a marker, not a
+//! status, a later run without the conflict clears it, and the conflict stays
+//! in the history of its revision.
+//!
+//! Items supplied from outside a run, and the glossary terms of a glossary,
+//! are kept apart from the revisions, one current copy per identifier.
+//!
+//! # Storage
+//!
+//! The store keeps one SQLite file in WAL mode, at a path the caller always
+//! gives; a path with a `.datactx` component, as written or once its parent
+//! is resolved, is refused before anything is created, and no parent
+//! directory is ever created.
+//! The schema version, [`GRAPH_SCHEMA_VERSION`], is the file's
+//! `PRAGMA user_version`; it is read before anything is written and before
+//! the journal mode is set, so a file of a newer version is refused with the
+//! version found and the highest supported and stays byte for byte
+//! unchanged, and a file of an older version is migrated by the explicit,
+//! numbered migration steps in order, inside one transaction that also sets
+//! the new version.
+//! A database that holds tables but no schema version is not a graph file and
+//! is refused unchanged.
+//! Every logical write, one recording run, one decision, one ingest or one
+//! glossary, is one transaction, so a write that fails or is abandoned leaves
+//! the last committed state.
+
+pub mod model;
+#[cfg(feature = "graph-store")]
+pub mod store;
+
+pub use model::{
+    Conflict, ConflictCandidate, ConflictReason, Decision, DecisionRecord, Edge, EdgeId, EdgeKind,
+    GRAPH_SCHEMA_VERSION, GraphView, IngestItem, Node, NodeId, NodeKind, RelationshipFacts,
+    Revision, RunSnapshot, Status,
+};

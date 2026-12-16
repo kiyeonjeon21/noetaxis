@@ -11,6 +11,7 @@ publish.workspace = true
 default = []
 sqlite = ["dep:rusqlite"]
 duckdb = ["dep:duckdb"]
+graph-store = ["dep:rusqlite"]
 postgres = [
     "dep:rustls",
     "dep:tokio",

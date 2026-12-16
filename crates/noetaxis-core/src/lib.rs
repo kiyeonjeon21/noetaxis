@@ -14,6 +14,10 @@
 //! - [`intelligence`]: column profiling, relationship discovery, the semantic
 //!   model and its curation by verdicts and a glossary, written against the
 //!   [`Connection`] trait and Arrow only.
+//! - [`graph`]: the Data Context Graph, typed nodes and edges with an explicit
+//!   status, recorded run after run as revisions beside the user's decisions;
+//!   its SQLite persistence, `graph::store`, is compiled only with the
+//!   off-by-default `graph-store` feature.
 //! - [`route`](mod@route): the execution router that picks the [`Engine`] for a set of sources,
 //!   or refuses a target no single engine can run.
 //! - `sqlite`: a read-only SQLite connector, compiled only with the off-by-default
@@ -47,6 +51,7 @@ pub mod connector;
 #[cfg(feature = "duckdb")]
 pub mod duckdb;
 pub mod error;
+pub mod graph;
 pub mod ident;
 pub mod intelligence;
 pub mod metadata;
