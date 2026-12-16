@@ -37,6 +37,7 @@ use super::model::{
     GRAPH_SCHEMA_VERSION, GraphView, IngestItem, Node, NodeId, NodeKind, Revision, RunSnapshot,
     Status, parse_cardinality, parse_signals, signals_json, unix_millis,
 };
+use super::portable::{self, PortableDecision, PortableGraph, PortableRevision};
 use super::record::{DecidedRelationship, observe};
 use crate::connector;
 use crate::error::{Error, Result};
@@ -620,6 +621,104 @@ impl GraphStore {
         })
     }
 
+    /// Everything the graph holds, in its portable form: the bound source,
+    /// every revision with its nodes, edges and conflicts as its run recorded
+    /// them, the whole decision history with each relationship node as it
+    /// was when decided, and the ingested items and glossary terms in stored
+    /// order, all read from one snapshot of the file.
+    pub fn export_portable(&self) -> Result<PortableGraph> {
+        let path = &self.path;
+        // One read transaction, so a concurrent write is either wholly in the
+        // export or wholly out of it.
+        let snapshot = self
+            .connection
+            .unchecked_transaction()
+            .map_err(|error| sql_error(path, "cannot begin a read", error))?;
+        let source = read_source(&snapshot, path)?;
+        let revisions = read_revisions(&snapshot, path)?
+            .into_iter()
+            .map(|revision| {
+                let number = sql_number(revision.number, path)?;
+                Ok(PortableRevision {
+                    revision,
+                    nodes: read_nodes(&snapshot, path, number, None)?,
+                    edges: read_revision_edges(&snapshot, path, number)?,
+                    conflicts: read_conflicts(&snapshot, path, Some(number))?,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let decisions = read_decisions(&snapshot, path, false)?
+            .into_iter()
+            .map(|stored| PortableDecision {
+                record: stored.record,
+                node: stored.node,
+            })
+            .collect();
+        let items = read_items(&snapshot, path)?;
+        snapshot
+            .finish()
+            .map_err(|error| sql_error(path, "cannot end the read", error))?;
+        Ok(PortableGraph {
+            source,
+            revisions,
+            decisions,
+            items,
+        })
+    }
+
+    /// Writes the portable `graph` into this graph file, which must be empty,
+    /// in one transaction.
+    ///
+    /// `graph` is checked with [`portable::check`] first, and a graph that
+    /// holds a source, a revision, a decision or an item is refused, naming
+    /// what it holds: a portable graph is never merged into another.
+    /// Then, in one transaction, the source is bound and every revision is
+    /// written with its number, time, nodes, edges and conflicts as recorded;
+    /// every decision is appended in order through the one function that
+    /// writes status approved, with its verdict, recorded-by, time, facts and
+    /// node as decided; and every item is stored in order.
+    ///
+    /// Any failure leaves the graph empty as it was.
+    pub fn import_portable(&mut self, graph: &PortableGraph) -> Result<()> {
+        portable::check(graph)?;
+        let path = &self.path;
+        let transaction = begin(&mut self.connection, path)?;
+        refuse_non_empty(&transaction, path)?;
+        if let Some(source) = &graph.source {
+            bind_source(&transaction, path, source)?;
+        }
+        for revision in &graph.revisions {
+            let number = sql_number(revision.revision.number, path)?;
+            transaction
+                .execute(
+                    "INSERT INTO revisions (number, observed_at) VALUES (?1, ?2)",
+                    params![number, unix_millis(revision.revision.observed_at)?],
+                )
+                .map_err(|error| sql_error(path, "cannot write the revision", error))?;
+            write_nodes(&transaction, path, number, &revision.nodes)?;
+            write_edges(&transaction, path, number, &revision.edges)?;
+            for conflict in &revision.conflicts {
+                write_conflict(&transaction, path, number, conflict)?;
+            }
+        }
+        for decision in &graph.decisions {
+            approve(
+                &transaction,
+                path,
+                &decision.node,
+                &decision.record.key,
+                &decision.record.decision,
+            )?;
+        }
+        for item in &graph.items {
+            match item {
+                IngestItem::Node(node) => write_item_node(&transaction, path, node)?,
+                IngestItem::Edge(edge) => write_item_edge(&transaction, path, edge)?,
+            }
+        }
+        commit(transaction, path)
+    }
+
     /// The latest revision, or `None` before the first recording run.
     pub fn latest_revision(&self) -> Result<Option<Revision>> {
         let row: Option<(i64, i64)> = self
@@ -637,16 +736,7 @@ impl GraphStore {
 
     /// Every revision, in order.
     pub fn revisions(&self) -> Result<Vec<Revision>> {
-        let rows: Vec<(i64, i64)> = query_all(
-            &self.connection,
-            &self.path,
-            "SELECT number, observed_at FROM revisions ORDER BY number",
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )?;
-        rows.into_iter()
-            .map(|(number, observed_at)| revision(number, observed_at, &self.path))
-            .collect()
+        read_revisions(&self.connection, &self.path)
     }
 
     /// The nodes of `revision` as its run recorded them, in run order.
@@ -816,14 +906,7 @@ fn record_in(
     let observed_at = unix_millis(snapshot.observed_at)?;
     match read_source(transaction, path)? {
         Some(bound) => refuse_other_source(&bound, &snapshot.source)?,
-        None => {
-            transaction
-                .execute(
-                    "INSERT INTO meta (key, value) VALUES ('source', ?1)",
-                    [snapshot.source.as_str()],
-                )
-                .map_err(|error| sql_error(path, "cannot bind the source", error))?;
-        }
+        None => bind_source(transaction, path, &snapshot.source)?,
     }
 
     let number: i64 = transaction
@@ -865,29 +948,14 @@ fn record_in(
         {
             continue;
         }
-        let overlap = match candidate.reason {
-            ConflictReason::OverlapBelowFloor { overlap } => Some(overlap),
-            ConflictReason::EndpointMissing => None,
-        };
-        transaction
-            .execute(
-                "INSERT INTO conflicts (relationship, revision, key, reason, overlap)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![
-                    candidate.relationship.as_str(),
-                    number,
-                    stored.record.key,
-                    candidate.reason.as_str(),
-                    overlap,
-                ],
-            )
-            .map_err(|error| sql_error(path, "cannot write a conflict", error))?;
-        conflicts.push(Conflict {
+        let conflict = Conflict {
             relationship: candidate.relationship.clone(),
             key: stored.record.key.clone(),
             reason: candidate.reason,
             revision,
-        });
+        };
+        write_conflict(transaction, path, number, &conflict)?;
+        conflicts.push(conflict);
     }
     Ok(RecordOutcome {
         revision: Revision {
@@ -896,6 +964,73 @@ fn record_in(
         },
         conflicts,
     })
+}
+
+/// Binds the graph to `source`.
+fn bind_source(transaction: &Transaction<'_>, path: &Path, source: &SourceId) -> Result<()> {
+    transaction
+        .execute(
+            "INSERT INTO meta (key, value) VALUES ('source', ?1)",
+            [source.as_str()],
+        )
+        .map_err(|error| sql_error(path, "cannot bind the source", error))?;
+    Ok(())
+}
+
+/// Writes `conflict` as one of the revision numbered `number`.
+fn write_conflict(
+    transaction: &Transaction<'_>,
+    path: &Path,
+    number: i64,
+    conflict: &Conflict,
+) -> Result<()> {
+    let overlap = match conflict.reason {
+        ConflictReason::OverlapBelowFloor { overlap } => Some(overlap),
+        ConflictReason::EndpointMissing => None,
+    };
+    transaction
+        .execute(
+            "INSERT INTO conflicts (relationship, revision, key, reason, overlap)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                conflict.relationship.as_str(),
+                number,
+                conflict.key,
+                conflict.reason.as_str(),
+                overlap,
+            ],
+        )
+        .map_err(|error| sql_error(path, "cannot write a conflict", error))?;
+    Ok(())
+}
+
+/// Refuses a graph that holds a source, a revision, a decision or an item,
+/// naming what it holds.
+fn refuse_non_empty(connection: &Connection, path: &Path) -> Result<()> {
+    let source = read_source(connection, path)?;
+    let count = |table: &str| -> Result<i64> {
+        connection
+            .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+                row.get(0)
+            })
+            .map_err(|error| sql_error(path, format_args!("cannot read the {table}"), error))
+    };
+    let (revisions, decisions, items) = (count("revisions")?, count("decisions")?, count("items")?);
+    if source.is_none() && revisions == 0 && decisions == 0 && items == 0 {
+        return Ok(());
+    }
+    let source = source.map_or_else(
+        || "no source".to_owned(),
+        |source| format!("source {source}"),
+    );
+    Err(store_error(
+        path,
+        format!(
+            "the graph is not empty: it holds {source}, {revisions} revisions, {decisions} \
+             decisions and {items} items, and a portable graph is imported only into an empty \
+             graph, never merged"
+        ),
+    ))
 }
 
 /// The relationship whose `relationshipKey` is `key` among the relationships
@@ -934,9 +1069,11 @@ fn relationship_with_key(connection: &Connection, path: &Path, key: &str) -> Res
 /// its confidence, cardinality and signals, or none of them when the
 /// decision has no facts.
 ///
-/// Only [`GraphStore::decide`], a user's decision, and
+/// Only [`GraphStore::decide`], a user's decision,
 /// [`GraphStore::import_datactx`], the decisions a user wrote in the
-/// verdicts.json of the folder that the user asked to import, call it.
+/// verdicts.json of the folder that the user asked to import, and
+/// [`GraphStore::import_portable`], the decision history of the portable
+/// graph that the user asked to import, call it.
 fn approve(
     transaction: &Transaction<'_>,
     path: &Path,
@@ -1102,6 +1239,19 @@ fn read_source(connection: &Connection, path: &Path) -> Result<Option<SourceId>>
         .optional()
         .map(|source| source.map(SourceId::new))
         .map_err(|error| sql_error(path, "cannot read the bound source", error))
+}
+
+fn read_revisions(connection: &Connection, path: &Path) -> Result<Vec<Revision>> {
+    let rows: Vec<(i64, i64)> = query_all(
+        connection,
+        path,
+        "SELECT number, observed_at FROM revisions ORDER BY number",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    rows.into_iter()
+        .map(|(number, observed_at)| revision(number, observed_at, path))
+        .collect()
 }
 
 fn latest_number(connection: &Connection, path: &Path) -> Result<Option<i64>> {
@@ -1284,22 +1434,79 @@ fn read_edges(
             row.get(6)?,
         ))
     })?;
+    rows.into_iter().map(|row| decode_edge(row, path)).collect()
+}
+
+fn decode_edge(
+    (id, kind, from, to, status, confidence, properties): EdgeRow,
+    path: &Path,
+) -> Result<Edge> {
+    let kind = EdgeKind::parse(&kind).ok_or_else(|| invalid(path, "edge kind", &kind))?;
+    let from = NodeId::parse(&from).ok_or_else(|| invalid(path, "node identifier", &from))?;
+    let to = NodeId::parse(&to).ok_or_else(|| invalid(path, "node identifier", &to))?;
+    let edge = Edge::new(kind, from, to, decode_status(&status, path)?);
+    if edge.id.as_str() != id {
+        return Err(invalid(path, "edge identifier", &id));
+    }
+    Ok(Edge {
+        confidence,
+        properties: decode_json(&properties, path)?,
+        ..edge
+    })
+}
+
+/// An item row: element, identifier, kind, from, to, status, confidence and
+/// properties.
+type ItemRow = (
+    String,
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    String,
+    Option<f64>,
+    String,
+);
+
+/// The ingested items and glossary terms, nodes and edges, in stored order.
+fn read_items(connection: &Connection, path: &Path) -> Result<Vec<IngestItem>> {
+    let rows: Vec<ItemRow> = query_all(
+        connection,
+        path,
+        "SELECT element, id, kind, from_node, to_node, status, confidence, properties
+         FROM items ORDER BY rowid",
+        [],
+        |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+                row.get(5)?,
+                row.get(6)?,
+                row.get(7)?,
+            ))
+        },
+    )?;
     rows.into_iter()
-        .map(|(id, kind, from, to, status, confidence, properties)| {
-            let kind = EdgeKind::parse(&kind).ok_or_else(|| invalid(path, "edge kind", &kind))?;
-            let from =
-                NodeId::parse(&from).ok_or_else(|| invalid(path, "node identifier", &from))?;
-            let to = NodeId::parse(&to).ok_or_else(|| invalid(path, "node identifier", &to))?;
-            let edge = Edge::new(kind, from, to, decode_status(&status, path)?);
-            if edge.id.as_str() != id {
-                return Err(invalid(path, "edge identifier", &id));
-            }
-            Ok(Edge {
-                confidence,
-                properties: decode_json(&properties, path)?,
-                ..edge
-            })
-        })
+        .map(
+            |(element, id, kind, from, to, status, confidence, properties)| match (
+                element.as_str(),
+                from,
+                to,
+            ) {
+                ("node", None, None) => {
+                    decode_node((id, kind, status, confidence, properties), path)
+                        .map(IngestItem::Node)
+                }
+                ("edge", Some(from), Some(to)) => {
+                    decode_edge((id, kind, from, to, status, confidence, properties), path)
+                        .map(IngestItem::Edge)
+                }
+                _ => Err(invalid(path, "item", &id)),
+            },
+        )
         .collect()
 }
 

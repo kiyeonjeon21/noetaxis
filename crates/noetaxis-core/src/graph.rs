@@ -46,13 +46,16 @@
 //!
 //! Approved is produced only by a decision on a relationship: one private
 //! function of the store writes it, reached only from `GraphStore::decide`,
-//! a user's decision, and from `GraphStore::import_datactx`, for the
-//! verdicts of the verdicts.json of a `.datactx` folder a user imports.
+//! a user's decision, from `GraphStore::import_datactx`, for the verdicts of
+//! the verdicts.json of a `.datactx` folder a user imports, and from
+//! `GraphStore::import_portable`, for the decision history of a portable
+//! graph a user imports.
 //! Every other write path, and every other part of an import, refuses an item
 //! that claims status approved or carries a [`Decision`], with
-//! [`Error::GraphInput`](crate::Error::GraphInput), before anything is
-//! written; the graph file's tables also refuse status approved anywhere but
-//! in the decisions table.
+//! [`Error::GraphInput`](crate::Error::GraphInput), or for a portable graph
+//! [`Error::Config`](crate::Error::Config) naming its JSON path, before
+//! anything is written; the graph file's tables also refuse status approved
+//! anywhere but in the decisions table.
 //! Both an accepted and a rejected relationship are approved: the status says
 //! that a user decided, and the [`Decision`] says what.
 //!
@@ -115,8 +118,9 @@
 //! A database that holds tables but no schema version is not a graph file and
 //! is refused unchanged.
 //! Every logical write, one recording run, one decision, one ingest, one
-//! glossary or one import, is one transaction, so a write that fails or is
-//! abandoned leaves the last committed state.
+//! glossary or one import, of a `.datactx` folder or of a portable graph, is
+//! one transaction, so a write that fails or is abandoned leaves the last
+//! committed state.
 //!
 //! # Recording and traversal
 //!
@@ -154,9 +158,39 @@
 //! relationship node built from the key, without facts; and each glossary
 //! entry as a glossary term, generated.
 //! Any failure leaves the graph as it was.
+//!
+//! # The portable form
+//!
+//! [`portable`] holds a whole graph as one versioned JSON document,
+//! `docs/graph-export-format.md`: its format, `noetaxis-graph`, and format
+//! version, [`portable::PORTABLE_FORMAT_VERSION`]; the graph schema version,
+//! [`GRAPH_SCHEMA_VERSION`]; the bound source; every revision with its
+//! number, time, nodes, edges and conflicts; the whole decision history, each
+//! decision with its verdict, who recorded it, when, its facts or none, and
+//! the relationship node as decided; and the items kept outside the
+//! revisions, in stored order.
+//! [`portable::to_json`] writes it from structs in declaration order, so the
+//! same graph gives the same bytes, and [`portable::parse`] reads it,
+//! refusing with [`Error::Config`](crate::Error::Config) and the JSON path at
+//! fault invalid JSON, a wrong shape, an unknown format, format version or
+//! graph schema version (naming the one found and the one supported), an
+//! unknown kind or status, status approved on a node, an edge or an item,
+//! revision numbers other than 1 to n in order, and a conflict or a decision
+//! that names no revision or a node that is not a relationship.
+//!
+//! `GraphStore::export_portable` reads the whole graph from one snapshot of
+//! the file.
+//! `GraphStore::import_portable` refuses a graph file that holds a source, a
+//! revision, a decision or an item, so a portable graph is never merged, and
+//! writes the document in one transaction: the source, each revision with its
+//! nodes, edges and conflicts as recorded, each decision in order through the
+//! single approval function, and the items.
+//! An export, an import into an empty graph file and a second export give the
+//! same bytes.
 
 pub mod datactx;
 pub mod model;
+pub mod portable;
 pub mod record;
 #[cfg(feature = "graph-store")]
 pub mod store;
