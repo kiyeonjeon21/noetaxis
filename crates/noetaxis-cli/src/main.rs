@@ -22,12 +22,13 @@ mod semantic;
 mod source;
 
 use std::fmt;
+use std::fs;
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
-use curation::{CurationError, CurationFiles};
+use curation::CurationFiles;
 use limits::Limits;
 use noetaxis_core::duckdb::DuckDbConnector;
 use noetaxis_core::intelligence::{
@@ -522,12 +523,10 @@ enum Failure {
     Core(noetaxis_core::Error),
     /// The output could not be written, such as a closed pipe.
     Output(io::Error),
-    /// A verdicts or glossary file could not be read or parsed.
-    Curation(CurationError),
     /// The metric compiler refused the request, for the reason given.
     Refused(String),
-    /// An input of the evaluation, such as its case file or its dataset
-    /// directory, cannot be read or parsed.
+    /// A file or directory given on the command line, such as a verdicts,
+    /// glossary or case file or a dataset directory, cannot be read or parsed.
     Input {
         /// The path as given on the command line.
         path: String,
@@ -544,7 +543,6 @@ impl fmt::Display for Failure {
         match self {
             Self::Core(error) => write!(f, "{error}"),
             Self::Output(error) => write!(f, "cannot write to stdout: {error}"),
-            Self::Curation(error) => write!(f, "{error}"),
             Self::Refused(reason) => write!(f, "{reason}"),
             Self::Input { path, reason } => write!(f, "{path}: {reason}"),
             Self::Unpassed => write!(f, "a case did not pass"),
@@ -552,10 +550,30 @@ impl fmt::Display for Failure {
     }
 }
 
-impl From<CurationError> for Failure {
-    fn from(error: CurationError) -> Self {
-        Self::Curation(error)
+impl Failure {
+    /// The failure of the input at `path`, for `reason`.
+    fn input(path: &Path, reason: impl Into<String>) -> Self {
+        Self::Input {
+            path: path.display().to_string(),
+            reason: reason.into(),
+        }
     }
+
+    /// The failure of the input file at `path` that the core could not parse; a
+    /// configuration error names the JSON path at fault.
+    fn unparsable(path: &Path, error: noetaxis_core::Error) -> Self {
+        let reason = match error {
+            noetaxis_core::Error::Config { field, message } => format!("{field}: {message}"),
+            other => other.to_string(),
+        };
+        Self::input(path, reason)
+    }
+}
+
+/// The text of the input file at `path`.
+fn read_input(path: &Path) -> Result<String, Failure> {
+    fs::read_to_string(path)
+        .map_err(|error| Failure::input(path, format!("cannot read the file: {error}")))
 }
 
 impl From<noetaxis_core::Error> for Failure {

@@ -365,19 +365,17 @@ fn grade_term(case: &EngineCase, model: &SemanticModel) -> std::result::Result<S
         .iter()
         .map(|result| format_target(&result.entry.target))
         .collect();
-    let Some(expected) = &case.resolves_to else {
-        // The oracle looks for `undefined` among the targets, never finds it,
-        // and prints it as `undefined`.
-        return Ok(format!(
-            "resolved to {}, expected undefined",
-            first_three(&targets)
-        ));
-    };
-    Ok(if targets.contains(expected) {
-        String::new()
-    } else {
-        format!("resolved to {}, expected {expected}", first_three(&targets))
-    })
+    // Without `resolvesTo` the oracle looks for `undefined` among the targets,
+    // never finds it, and prints it as `undefined`.
+    let expected = case.resolves_to.as_ref();
+    if expected.is_some_and(|expected| targets.contains(expected)) {
+        return Ok(String::new());
+    }
+    Ok(format!(
+        "resolved to {}, expected {}",
+        first_three(&targets),
+        expected.map_or("undefined", String::as_str)
+    ))
 }
 
 /// The first three of `targets`, joined by `, `.

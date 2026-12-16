@@ -434,12 +434,9 @@ fn expected(path: &str, what: &str, found: &Value) -> Error {
 /// A short description of a JSON value for an error message.
 fn describe(value: &Value) -> String {
     match value {
-        Value::Null => "null".to_string(),
-        Value::Bool(value) => value.to_string(),
-        Value::Number(number) => number.to_string(),
-        Value::String(text) => Value::String(text.clone()).to_string(),
         Value::Array(_) => "an array".to_string(),
         Value::Object(_) => "an object".to_string(),
+        scalar => scalar.to_string(),
     }
 }
 

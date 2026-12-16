@@ -34,7 +34,7 @@ use noetaxis_core::intelligence::{
 
 use crate::curation::CurationFiles;
 use crate::limits::Limits;
-use crate::{Failure, analyze};
+use crate::{Failure, analyze, read_input};
 
 /// The extensions of the data files a dataset directory contributes, compared
 /// ASCII case-insensitively, as source detection compares them.
@@ -78,15 +78,7 @@ pub fn run_engine(
 
 /// The cases of the case file at `path`.
 fn read_cases(path: &Path) -> Result<Vec<EngineCase>, Failure> {
-    let text = fs::read_to_string(path)
-        .map_err(|error| input_error(path, format!("cannot read the file: {error}")))?;
-    parse_cases(&text).map_err(|error| {
-        let reason = match error {
-            noetaxis_core::Error::Config { field, message } => format!("{field}: {message}"),
-            other => other.to_string(),
-        };
-        input_error(path, reason)
-    })
+    parse_cases(&read_input(path)?).map_err(|error| Failure::unparsable(path, error))
 }
 
 /// The paths of the top-level regular files of `dir` whose extension is one of
@@ -96,7 +88,7 @@ fn read_cases(path: &Path) -> Result<Vec<EngineCase>, Failure> {
 /// never an empty dataset.
 fn data_files(dir: &Path) -> Result<Vec<String>, Failure> {
     let unreadable =
-        |error: io::Error| input_error(dir, format!("cannot read the directory: {error}"));
+        |error: io::Error| Failure::input(dir, format!("cannot read the directory: {error}"));
     let mut files: Vec<PathBuf> = Vec::new();
     for entry in fs::read_dir(dir).map_err(unreadable)? {
         let entry = entry.map_err(unreadable)?;
@@ -109,7 +101,7 @@ fn data_files(dir: &Path) -> Result<Vec<String>, Failure> {
         }
     }
     if files.is_empty() {
-        return Err(input_error(dir, "no .csv, .parquet or .json file"));
+        return Err(Failure::input(dir, "no .csv, .parquet or .json file"));
     }
     files.sort();
     files
@@ -117,7 +109,7 @@ fn data_files(dir: &Path) -> Result<Vec<String>, Failure> {
         .map(|name| {
             let path = dir.join(&name);
             path.to_str().map(str::to_string).ok_or_else(|| {
-                input_error(
+                Failure::input(
                     dir,
                     format!("the file name {} is not valid UTF-8", name.display()),
                 )
@@ -134,14 +126,6 @@ fn has_data_extension(path: &Path) -> bool {
             .iter()
             .any(|known| extension.eq_ignore_ascii_case(known))
     })
-}
-
-/// The failure of the input at `path`, for `reason`.
-fn input_error(path: &Path, reason: impl Into<String>) -> Failure {
-    Failure::Input {
-        path: path.display().to_string(),
-        reason: reason.into(),
-    }
 }
 
 /// Writes the report of the [module documentation](self) to `out`, then
