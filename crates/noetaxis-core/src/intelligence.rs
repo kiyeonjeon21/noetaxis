@@ -16,8 +16,9 @@
 //!   kind, null count, null percent, distinct count, minimum, maximum, average
 //!   and top values, within a row budget and marked with their
 //!   [`Exactness`], and report what they cannot read as observations.
-//! - [`relationships`]: [`discover_relationships`] infers foreign-key edges
-//!   between profiled tables.
+//! - [`relationships`]: [`discover_relationships`] reports the foreign keys
+//!   the source declares and infers foreign-key edges between profiled tables,
+//!   each with its [`RelationshipKind`], [`Provenance`] and observation time.
 //! - [`semantic`]: [`build_semantic_model`] rolls tables, their profiles and
 //!   their relationships into named entities with dimensions, measures and
 //!   associations.
@@ -73,8 +74,10 @@
 //! cast to text by the engine, and a boolean, text or other column gets its
 //! five most frequent values cast to text, by count descending and then value
 //! ascending.
-//! Discovery sends one value-overlap statement per candidate pair, with both
-//! sides cast to text.
+//! Discovery sends one value-overlap statement per declared foreign key and
+//! per candidate pair, with both sides cast to text and each side reading the
+//! rows its profile describes: the whole table, or the sample of a table over
+//! the budget.
 //!
 //! ## Dialects
 //!
@@ -138,9 +141,32 @@
 //!   unscaled, and the null percent divides by the sample size.
 //!
 //! No statement names a table over the budget except its bounded count, its
-//! row estimate and statements that read its sample.
+//! row estimate and statements that read its sample, including the overlap
+//! statements of discovery.
+//! Discovery compares a sampled column's distinct count with the sample size
+//! to decide whether it is unique.
 //! [`TableProfile::scope`] gives the rows a profile describes, the whole table
 //! or its sample, for the statements that read the table after profiling.
+//!
+//! # Declared and inferred relationships
+//!
+//! [`discover_relationships`] reads the foreign-key constraints of the tables
+//! it is given.
+//! A foreign key of one column between two profiled tables is a relationship
+//! of kind [`RelationshipKind::Declared`] with the provenance
+//! [`Provenance::Constraint`] and its constraint name: its confidence is the
+//! constant [`DECLARED_CONFIDENCE`], 100, never the weighted sum below; its
+//! cardinality is one-to-one exactly when the foreign column is unique; its
+//! four signals are measured as evidence; and it passes through none of the
+//! floors, the pruning, the best-target selection and the dedupe of inference.
+//! Inference runs as before beside it, with the kind
+//! [`RelationshipKind::Inferred`] and the provenance [`Provenance::Inference`],
+//! reusing the overlap measured for a declared key; then an inferred edge
+//! between the two columns of a declared key, in either direction, is dropped,
+//! so no column pair is reported twice.
+//! A verdicts override is inferred, with the provenance
+//! [`Provenance::Override`].
+//! Every relationship carries the observation time its caller gives.
 //!
 //! # Column kind
 //!
@@ -189,6 +215,19 @@
 //!
 //! The reason of an observation is the engine's message, which never holds a
 //! location or a credential.
+//!
+//! Discovery reports what it cannot report as an observation of its
+//! [`Discovery`]: a declared foreign key of more than one column
+//! ([`ObservationKind::CompositeForeignKey`]), a declared foreign key whose
+//! table or column, on either side, has no profile
+//! ([`ObservationKind::ForeignKeyUnprofiled`]), and a profiled table whose
+//! bare name an earlier profiled table has
+//! ([`ObservationKind::AmbiguousTableName`]), since relationship keys name
+//! tables by their bare name.
+//! Tables and profiles of more than one source are refused before any
+//! statement with [`Error::Routing`](crate::Error::Routing), whose message
+//! starts with [`CROSS_SOURCE_REFUSAL`]: cross-source discovery is out of scope
+//! until Phase 8.
 //!
 //! Every other error of `discover`, of `execute` and of every batch of a result
 //! stream is returned unchanged, so [`Error::Timeout`](crate::Error::Timeout),
@@ -258,7 +297,8 @@ pub use profile::{
     profile_tables,
 };
 pub use relationships::{
-    CONFIDENCE_FLOOR, Cardinality, Endpoint, Relationship, discover_relationships, relationship_key,
+    CONFIDENCE_FLOOR, CROSS_SOURCE_REFUSAL, Cardinality, DECLARED_CONFIDENCE, Discovery, Endpoint,
+    Provenance, Relationship, RelationshipKind, discover_relationships, relationship_key,
 };
 pub use semantic::{
     Aggregation, DimensionKind, SemanticDimension, SemanticEntity, SemanticMeasure, SemanticModel,
@@ -291,9 +331,10 @@ pub struct Curation {
 pub struct Prepared {
     /// The profile of every table that could be read, in the given order.
     pub profiles: Vec<TableProfile>,
-    /// What profiling could not read; see [`ProfileReport::observations`].
+    /// What profiling could not read, see [`ProfileReport::observations`],
+    /// then what discovery could not report, see [`Discovery::observations`].
     pub observations: Vec<Observation>,
-    /// The inferred relationships after the verdicts are applied.
+    /// The declared and inferred relationships after the verdicts are applied.
     pub relationships: Vec<Relationship>,
     /// The semantic model, with the glossary merged.
     pub model: SemanticModel,
@@ -310,8 +351,9 @@ pub struct Prepared {
 ///
 /// 1. [`profile_tables`] profiles every table in the given order, within the
 ///    row budget of `profile_options`.
-/// 2. [`discover_relationships`] infers the relationships between the tables
-///    that have a profile.
+/// 2. [`discover_relationships`] reports the declared foreign keys and infers
+///    the relationships between the tables that have a profile, stamped with
+///    `observed_at`.
 /// 3. [`apply_verdicts`] drops the rejected relationships and upserts the
 ///    overrides, so verdicts act before the model is derived.
 /// 4. [`build_semantic_model`] builds the model from the table names in the
@@ -332,14 +374,22 @@ pub fn prepare<'a>(
     options: &crate::QueryOptions,
     profile_options: &ProfileOptions,
     curation: &Curation,
+    observed_at: std::time::SystemTime,
 ) -> crate::Result<Prepared> {
     let tables: Vec<&crate::TableMetadata> = tables.into_iter().collect();
     let ProfileReport {
         profiles,
-        observations,
+        mut observations,
     } = profile_tables(connection, tables.iter().copied(), options, profile_options)?;
-    let inferred = discover_relationships(connection, &profiles, options)?;
-    let curated = apply_verdicts(&inferred, curation.verdicts.as_ref());
+    let discovery = discover_relationships(
+        connection,
+        tables.iter().copied(),
+        &profiles,
+        options,
+        observed_at,
+    )?;
+    observations.extend(discovery.observations);
+    let curated = apply_verdicts(&discovery.relationships, curation.verdicts.as_ref());
     let model = build_semantic_model(
         tables.iter().map(|table| table.id.name()),
         &curated.relationships,
@@ -835,6 +885,11 @@ mod tests {
         .unwrap()
     }
 
+    /// The observation time every test passes to [`prepare`].
+    fn observed_at() -> std::time::SystemTime {
+        std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_millis(1_765_843_200_000)
+    }
+
     /// The table ids of `tables`, in order.
     fn ids(tables: &[TableMetadata]) -> Vec<crate::TableId> {
         tables.iter().map(|table| table.id.clone()).collect()
@@ -843,7 +898,7 @@ mod tests {
     /// [`parsed_rejecting_tier`] resolved against `tables`.
     fn rejecting_tier(tables: &[TableMetadata], overrides: &str) -> VerdictsDocument {
         parsed_rejecting_tier(overrides)
-            .resolve(&ids(tables))
+            .resolve(&ids(tables), observed_at())
             .unwrap()
     }
 
@@ -857,6 +912,7 @@ mod tests {
             &options,
             &ProfileOptions::default(),
             &Curation::default(),
+            observed_at(),
         )
         .unwrap();
 
@@ -902,6 +958,7 @@ mod tests {
             &QueryOptions::default(),
             &ProfileOptions::default(),
             &curation,
+            observed_at(),
         )
         .unwrap();
 
@@ -947,6 +1004,7 @@ mod tests {
             &QueryOptions::default(),
             &ProfileOptions::default(),
             &curation,
+            observed_at(),
         )
         .unwrap();
 
@@ -990,6 +1048,7 @@ mod tests {
             &QueryOptions::default(),
             &ProfileOptions::default(),
             &curation,
+            observed_at(),
         )
         .unwrap();
         assert!(prepared.applied.is_empty());
@@ -1011,6 +1070,7 @@ mod tests {
             &QueryOptions::default(),
             &ProfileOptions::default(),
             &curation,
+            observed_at(),
         )
         .unwrap();
         let tier = entity(&prepared, "accounts")
@@ -1066,6 +1126,7 @@ mod tests {
             &QueryOptions::default(),
             &ProfileOptions::default(),
             &curation,
+            observed_at(),
         )
         .unwrap();
         assert_eq!(amount(&prepared), Some(vec!["net revenue".to_string()]));
@@ -1077,6 +1138,7 @@ mod tests {
             &QueryOptions::default(),
             &ProfileOptions::default(),
             &Curation::default(),
+            observed_at(),
         )
         .unwrap();
         assert_eq!(amount(&bare), None);
@@ -1094,7 +1156,7 @@ mod tests {
                 "confidence": 80, "cardinality": "many-to-one",
                 "signals": {"valueOverlap": 1, "nameSimilarity": 1, "typeMatch": 1, "cardinalityShape": 1}}"#,
         )
-        .resolve(&ids(&tables))
+        .resolve(&ids(&tables), observed_at())
         .err()
         .unwrap();
         assert!(
@@ -1120,6 +1182,7 @@ mod tests {
             &QueryOptions::default(),
             &ProfileOptions::default(),
             &Curation::default(),
+            observed_at(),
         )
         .unwrap();
 
@@ -1151,6 +1214,7 @@ mod tests {
             &QueryOptions::default(),
             &ProfileOptions::default(),
             &Curation::default(),
+            observed_at(),
         )
         .unwrap();
         let statements = connection.executed();
@@ -1167,6 +1231,7 @@ mod tests {
                     &QueryOptions::default(),
                     &ProfileOptions::default(),
                     &Curation::default(),
+                    observed_at(),
                 )
                 .err()
                 .unwrap();

@@ -11,11 +11,13 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use noetaxis_core::intelligence::sql::Sampling;
 use noetaxis_core::intelligence::{
     ColumnExactness, ColumnKind, ColumnProfile, Exactness, ObservationKind, ProfileOptions,
-    ProfileReport, Scalar, TableProfile, TopValue, discover_relationships, profile,
+    ProfileReport, Provenance, RelationshipKind, Scalar, TableProfile, TopValue,
+    discover_relationships, profile,
 };
 use noetaxis_core::sqlite::{SqliteConnection, SqliteConnector};
 use noetaxis_core::{
@@ -245,9 +247,16 @@ fn relationships_are_discovered_natively() {
         &ProfileOptions::default(),
     )
     .unwrap();
-    let relationships =
-        discover_relationships(&mut connection, &report.profiles, &QueryOptions::default())
-            .unwrap();
+    let metadata = connection.discover().unwrap();
+    let discovery = discover_relationships(
+        &mut connection,
+        metadata.tables(),
+        &report.profiles,
+        &QueryOptions::default(),
+        SystemTime::UNIX_EPOCH,
+    )
+    .unwrap();
+    let relationships = &discovery.relationships;
     let keys: Vec<String> = relationships.iter().map(|r| r.key()).collect();
     assert_eq!(
         keys,
@@ -259,6 +268,28 @@ fn relationships_are_discovered_natively() {
         ]
     );
     assert!(relationships.iter().all(|r| r.signals.value_overlap == 1.0));
+    // The three single-column foreign keys are declared; the composite one of
+    // Shipments is an observation, and its column is related by inference.
+    let kinds: Vec<RelationshipKind> = relationships.iter().map(|r| r.kind).collect();
+    assert_eq!(
+        kinds,
+        [
+            RelationshipKind::Declared,
+            RelationshipKind::Declared,
+            RelationshipKind::Declared,
+            RelationshipKind::Inferred,
+        ]
+    );
+    assert!(
+        relationships[..3]
+            .iter()
+            .all(|r| r.provenance == Provenance::Constraint { name: None })
+    );
+    let [observation] = discovery.observations.as_slice() else {
+        panic!("{:?}", discovery.observations);
+    };
+    assert_eq!(observation.table.name(), "Shipments");
+    assert_eq!(observation.kind, ObservationKind::CompositeForeignKey);
 }
 
 /// An empty table and a column with no non-null value are profiled; a text

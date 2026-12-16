@@ -7,10 +7,11 @@
 //! that replace or add edges, upserted by key.
 
 use std::collections::{BTreeMap, HashMap};
+use std::time::SystemTime;
 
 use serde_json::{Map, Value};
 
-use super::relationships::{Cardinality, Endpoint, Relationship};
+use super::relationships::{Cardinality, Endpoint, Provenance, Relationship, RelationshipKind};
 use super::signals::Signals;
 use crate::error::{Error, Result};
 use crate::ident::TableId;
@@ -35,6 +36,9 @@ impl Verdict {
 }
 
 /// A verdicts document with every override resolved to the tables of a source.
+///
+/// Every override is a relationship of kind [`RelationshipKind::Inferred`] with
+/// the provenance [`Provenance::Override`].
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct VerdictsDocument {
     /// The verdict per relationship key.
@@ -112,11 +116,15 @@ impl ParsedVerdicts {
     /// This document with every override's tables resolved among `tables` by
     /// bare name, the first match winning.
     ///
+    /// Every override becomes a relationship of kind
+    /// [`RelationshipKind::Inferred`] with the provenance
+    /// [`Provenance::Override`], observed at `observed_at`.
+    ///
     /// An override that names a table not in `tables` is an
     /// [`Error::Config`] whose field is the JSON path of that table name.
     /// This is stricter than the oracle, which keeps such an override in the
     /// curated list, where the semantic model then ignores it.
-    pub fn resolve(&self, tables: &[TableId]) -> Result<VerdictsDocument> {
+    pub fn resolve(&self, tables: &[TableId], observed_at: SystemTime) -> Result<VerdictsDocument> {
         let endpoint = |index: usize, side: &str, raw: &OverrideEndpoint| -> Result<Endpoint> {
             let table = tables
                 .iter()
@@ -143,6 +151,9 @@ impl ParsedVerdicts {
                     confidence: raw.confidence,
                     cardinality: raw.cardinality,
                     signals: raw.signals,
+                    kind: RelationshipKind::Inferred,
+                    provenance: Provenance::Override,
+                    observed_at,
                 })
             })
             .collect::<Result<Vec<_>>>()?;
@@ -246,7 +257,10 @@ impl Curated {
 /// of exactly the numbers `valueOverlap`, `nameSimilarity`, `typeMatch` and
 /// `cardinalityShape`, each from 0 to 1.
 /// It may also carry the `key` that `noetaxis discover` writes, which must then
-/// be its own key.
+/// be its own key, and the `kind`, `provenance` and `observedAt` that
+/// `noetaxis discover` writes, which are ignored, so a relationship copied from
+/// its output parses: an override is always inferred, with the provenance
+/// `override`.
 ///
 /// Invalid JSON, another shape, an unknown key and a missing or invalid field
 /// are an [`Error::Config`] whose field is the JSON path at fault, such as
@@ -298,7 +312,17 @@ fn parse_override(path: &str, value: &Value) -> Result<OverrideRelationship> {
     let fields = object(
         value,
         path,
-        &["key", "from", "to", "confidence", "cardinality", "signals"],
+        &[
+            "key",
+            "from",
+            "to",
+            "confidence",
+            "cardinality",
+            "signals",
+            "kind",
+            "provenance",
+            "observedAt",
+        ],
     )?;
     let from = parse_endpoint(&format!("{path}.from"), required(fields, path, "from")?)?;
     let to = parse_endpoint(&format!("{path}.to"), required(fields, path, "to")?)?;
@@ -463,7 +487,15 @@ mod tests {
                 type_match: 1.0,
                 cardinality_shape: 1.0,
             },
+            kind: RelationshipKind::Inferred,
+            provenance: Provenance::Override,
+            observed_at: observed_at(),
         }
+    }
+
+    /// The observation time the tests resolve overrides at.
+    fn observed_at() -> SystemTime {
+        SystemTime::UNIX_EPOCH + std::time::Duration::from_millis(1_765_843_200_000)
     }
 
     fn payments_users() -> Relationship {
@@ -598,6 +630,31 @@ mod tests {
         assert_eq!(parse_verdicts("{}").unwrap(), ParsedVerdicts::default());
     }
 
+    /// A relationship copied from the output of `noetaxis discover` parses as an
+    /// override: its kind, provenance and observation time are ignored, and it
+    /// resolves as an inferred relationship with the provenance `override`.
+    #[test]
+    fn a_relationship_copied_from_discover_parses_as_an_override() {
+        let parsed = parse_verdicts(
+            r#"{"overrides": [{
+                "key": "payments.user_id->users.id",
+                "from": {"table": "payments", "column": "user_id"},
+                "to": {"table": "users", "column": "id"},
+                "confidence": 90, "cardinality": "many-to-one",
+                "signals": {"valueOverlap": 1, "nameSimilarity": 1, "typeMatch": 1, "cardinalityShape": 1},
+                "kind": "declared",
+                "provenance": {"type": "constraint", "name": "fk_payments_user"},
+                "observedAt": 1765843200000
+            }]}"#,
+        )
+        .unwrap();
+        let tables = [metadata("users", &[]).id, metadata("payments", &[]).id];
+        let resolved = parsed.resolve(&tables, observed_at()).unwrap();
+        assert_eq!(resolved.overrides, [payments_users()]);
+        assert_eq!(resolved.overrides[0].kind, RelationshipKind::Inferred);
+        assert_eq!(resolved.overrides[0].provenance, Provenance::Override);
+    }
+
     #[test]
     fn parse_verdicts_refuses_anything_else_with_the_path_at_fault() {
         let valid = r#"{"from": {"table": "a", "column": "b"}, "to": {"table": "c", "column": "d"},
@@ -671,11 +728,11 @@ mod tests {
         )
         .unwrap();
         let tables = [metadata("users", &[]).id, metadata("payments", &[]).id];
-        let resolved = parsed.resolve(&tables).unwrap();
+        let resolved = parsed.resolve(&tables, observed_at()).unwrap();
         assert_eq!(resolved.overrides, [payments_users()]);
         assert_eq!(resolved.verdicts, parsed.verdicts);
 
-        match parsed.resolve(&tables[..1]) {
+        match parsed.resolve(&tables[..1], observed_at()) {
             Err(Error::Config { field, message }) => {
                 assert_eq!(field, "$.overrides[0].from.table");
                 assert_eq!(message, "no table of the source is named `payments`");

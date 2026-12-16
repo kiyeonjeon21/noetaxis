@@ -7,6 +7,7 @@
 //! resolved is one error line, `<file>: <reason>`, and never an empty curation.
 
 use std::path::PathBuf;
+use std::time::SystemTime;
 
 use clap::Args;
 use noetaxis_core::TableMetadata;
@@ -76,17 +77,21 @@ pub struct LoadedCuration {
 
 impl LoadedCuration {
     /// The curation of the source whose tables are `tables`, with every override
-    /// resolved among them by bare name.
+    /// resolved among them by bare name and observed at `observed_at`.
     ///
     /// An override that names no table of `tables` is an error naming the
     /// verdicts file and the JSON path of that table name, as a parse error is.
-    pub fn resolve(self, tables: &[&TableMetadata]) -> Result<Curation, Failure> {
+    pub fn resolve(
+        self,
+        tables: &[&TableMetadata],
+        observed_at: SystemTime,
+    ) -> Result<Curation, Failure> {
         let verdicts = match self.verdicts {
             Some((path, parsed)) => {
                 let ids: Vec<_> = tables.iter().map(|table| table.id.clone()).collect();
                 Some(
                     parsed
-                        .resolve(&ids)
+                        .resolve(&ids, observed_at)
                         .map_err(|error| Failure::unparsable(&path, error))?,
                 )
             }
@@ -127,7 +132,9 @@ mod tests {
             LoadedCuration::default()
         );
         assert_eq!(
-            LoadedCuration::default().resolve(&[]).unwrap(),
+            LoadedCuration::default()
+                .resolve(&[], SystemTime::UNIX_EPOCH)
+                .unwrap(),
             Curation::default()
         );
     }
@@ -144,7 +151,11 @@ mod tests {
                 r#"{"entries": [{"term": "revenue", "definition": "Money.", "confidence": 0.9}]}"#,
             )),
         };
-        let curation = files.load().unwrap().resolve(&[]).unwrap();
+        let curation = files
+            .load()
+            .unwrap()
+            .resolve(&[], SystemTime::UNIX_EPOCH)
+            .unwrap();
         assert_eq!(curation.verdicts.unwrap().verdicts.len(), 1);
         assert_eq!(curation.glossary.len(), 1);
         assert_eq!(curation.glossary[0].term, "revenue");

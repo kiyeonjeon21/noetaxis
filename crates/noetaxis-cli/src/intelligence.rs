@@ -232,7 +232,8 @@ struct SignalsJson {
 mod tests {
     use super::*;
     use noetaxis_core::intelligence::{
-        Cardinality, ColumnExactness, ColumnKind, Endpoint, Exactness, Signals,
+        Cardinality, ColumnExactness, ColumnKind, Endpoint, Exactness, Provenance,
+        RelationshipKind, Signals,
     };
     use noetaxis_core::{ColumnMetadata, SchemaId, SchemaMetadata, SourceId, TableId};
 
@@ -323,6 +324,9 @@ mod tests {
                 type_match: 0.85,
                 cardinality_shape: 0.8,
             },
+            kind: RelationshipKind::Inferred,
+            provenance: Provenance::Inference,
+            observed_at: std::time::SystemTime::UNIX_EPOCH,
         }];
         assert_eq!(
             render(|out| write_relationships(out, &relationships)),

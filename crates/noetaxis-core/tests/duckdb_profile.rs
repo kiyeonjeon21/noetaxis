@@ -12,6 +12,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use noetaxis_core::duckdb::{DuckDbConnection, DuckDbConnector};
 use noetaxis_core::intelligence::sql::Sampling;
@@ -173,12 +174,27 @@ fn same_as_generic(connect: fn() -> DuckDbConnection) -> ProfileReport {
     let mut native = Recording::new(connect(), SqlDialect::DuckDb);
     assert_eq!(native.inner.dialect(), SqlDialect::DuckDb);
     let report = profile(&mut native, &options, &ProfileOptions::default()).unwrap();
-    let relationships = discover_relationships(&mut native, &report.profiles, &options).unwrap();
+    let metadata = native.discover().unwrap();
+    let relationships = discover_relationships(
+        &mut native,
+        metadata.tables(),
+        &report.profiles,
+        &options,
+        SystemTime::UNIX_EPOCH,
+    )
+    .unwrap();
 
     let mut generic = Recording::new(connect(), SqlDialect::Generic);
     let generic_report = profile(&mut generic, &options, &ProfileOptions::default()).unwrap();
-    let generic_relationships =
-        discover_relationships(&mut generic, &generic_report.profiles, &options).unwrap();
+    let generic_metadata = generic.discover().unwrap();
+    let generic_relationships = discover_relationships(
+        &mut generic,
+        generic_metadata.tables(),
+        &generic_report.profiles,
+        &options,
+        SystemTime::UNIX_EPOCH,
+    )
+    .unwrap();
 
     assert_eq!(native.executed, generic.executed);
     assert!(native.executed.iter().any(|sql| sql.ends_with(" LIMIT 0")));
@@ -258,12 +274,19 @@ fn csv_files_are_profiled_and_related_with_the_generic_statements() {
     )
     .unwrap()
     .profiles;
-    let keys: Vec<String> =
-        discover_relationships(&mut connection, &profiles, &QueryOptions::default())
-            .unwrap()
-            .iter()
-            .map(|relationship| relationship.key())
-            .collect();
+    let metadata = connection.discover().unwrap();
+    let keys: Vec<String> = discover_relationships(
+        &mut connection,
+        metadata.tables(),
+        &profiles,
+        &QueryOptions::default(),
+        SystemTime::UNIX_EPOCH,
+    )
+    .unwrap()
+    .relationships
+    .iter()
+    .map(|relationship| relationship.key())
+    .collect();
     assert!(
         keys.iter().any(|key| key == "payments.user_id->users.id"),
         "{keys:?}"

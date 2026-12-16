@@ -10,6 +10,8 @@
 
 mod postgres_support;
 
+use std::time::SystemTime;
+
 use noetaxis_core::intelligence::sql::Sampling;
 use noetaxis_core::intelligence::{
     ColumnExactness, ColumnKind, ColumnProfile, Exactness, ObservationKind, ProfileOptions,
@@ -238,9 +240,16 @@ fn a_json_column_is_an_observation_and_the_run_succeeds() {
     }
 
     // The session stays usable after the failed statement.
-    let relationships =
-        discover_relationships(&mut connection, &report.profiles, &QueryOptions::default())
-            .unwrap();
+    let metadata = connection.discover().unwrap();
+    let relationships = discover_relationships(
+        &mut connection,
+        metadata.tables(),
+        &report.profiles,
+        &QueryOptions::default(),
+        SystemTime::UNIX_EPOCH,
+    )
+    .unwrap()
+    .relationships;
     let keys: Vec<String> = relationships.iter().map(|r| r.key()).collect();
     for key in [
         "orders.customer_id->customers.id",

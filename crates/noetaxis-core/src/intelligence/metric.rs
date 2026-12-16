@@ -422,7 +422,7 @@ fn compile(
 
 #[cfg(test)]
 mod tests {
-    use super::super::relationships::{Cardinality, Endpoint};
+    use super::super::relationships::{Cardinality, Endpoint, Provenance, RelationshipKind};
     use super::super::semantic::{DimensionKind, SemanticDimension, SemanticEntity};
     use super::super::signals::Signals;
     use super::*;
@@ -515,6 +515,9 @@ mod tests {
                 type_match: 1.0,
                 cardinality_shape: 1.0,
             },
+            kind: RelationshipKind::Inferred,
+            provenance: Provenance::Inference,
+            observed_at: std::time::SystemTime::UNIX_EPOCH,
         }
     }
 

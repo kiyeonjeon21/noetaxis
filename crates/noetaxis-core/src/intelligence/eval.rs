@@ -431,7 +431,7 @@ fn to_fixed_one(value: f64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::super::relationships::{Cardinality, Endpoint};
+    use super::super::relationships::{Cardinality, Endpoint, Provenance, RelationshipKind};
     use super::super::semantic::{
         Aggregation, DimensionKind, SemanticDimension, SemanticEntity, SemanticMeasure,
     };
@@ -532,6 +532,9 @@ mod tests {
                 type_match: 1.0,
                 cardinality_shape: 0.5,
             },
+            kind: RelationshipKind::Inferred,
+            provenance: Provenance::Inference,
+            observed_at: std::time::SystemTime::UNIX_EPOCH,
         }]
     }
 

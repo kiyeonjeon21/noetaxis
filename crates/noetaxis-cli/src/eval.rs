@@ -27,6 +27,7 @@
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use noetaxis_core::intelligence::{
     EngineCase, ProfileOptions, SuiteReport, grade, parse_cases, prepare, summary_line,
@@ -61,14 +62,16 @@ pub fn run_engine(
     }
     .load()?;
     let sources = data_files(dataset)?;
+    let observed_at = SystemTime::now();
     let prepared = analyze(&sources, limits, |connection, tables, options| {
-        let curation = loaded.resolve(&tables)?;
+        let curation = loaded.resolve(&tables, observed_at)?;
         Ok::<_, Failure>(prepare(
             connection,
             tables,
             options,
             &ProfileOptions::default(),
             &curation,
+            observed_at,
         )?)
     })?;
     let report = grade(&cases, &prepared.relationships, &prepared.model);

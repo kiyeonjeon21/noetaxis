@@ -106,8 +106,8 @@ impl ProfileReport {
     }
 }
 
-/// A table or column that profiling could not read, and why, reported instead
-/// of failing the run.
+/// A table or column that profiling could not read, or that relationship
+/// discovery could not report, and why, reported instead of failing the run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Observation {
     /// The table, with its schema.
@@ -116,8 +116,9 @@ pub struct Observation {
     pub column: Option<String>,
     /// What was observed.
     pub kind: ObservationKind,
-    /// The engine's message, naming what failed; it never holds a location or a
-    /// credential.
+    /// The engine's message naming what failed, or for an observation of
+    /// discovery what it could not report and why; it never holds a location
+    /// or a credential.
     pub reason: String,
 }
 
@@ -129,14 +130,28 @@ pub enum ObservationKind {
     /// A statement of the column failed or returned a value that cannot be
     /// read, so the column is left out of its table's profile.
     ColumnSkipped,
+    /// A declared foreign key of the table has more than one column, so it is
+    /// not reported as a relationship.
+    CompositeForeignKey,
+    /// A declared foreign key of the table references, or is declared on, a
+    /// table or column that has no profile, so it is not reported as a
+    /// relationship.
+    ForeignKeyUnprofiled,
+    /// The table has the bare name of another profiled table, so relationship
+    /// keys, which name tables by their bare name, cannot tell the two apart.
+    AmbiguousTableName,
 }
 
 impl ObservationKind {
-    /// `permission-denied` or `column-skipped`.
+    /// `permission-denied`, `column-skipped`, `composite-foreign-key`,
+    /// `foreign-key-unprofiled` or `ambiguous-table-name`.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::PermissionDenied => "permission-denied",
             Self::ColumnSkipped => "column-skipped",
+            Self::CompositeForeignKey => "composite-foreign-key",
+            Self::ForeignKeyUnprofiled => "foreign-key-unprofiled",
+            Self::AmbiguousTableName => "ambiguous-table-name",
         }
     }
 }

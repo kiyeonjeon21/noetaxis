@@ -461,7 +461,7 @@ mod tests {
     use super::super::signals::Signals;
     use super::super::stub::metadata;
     use super::*;
-    use crate::intelligence::Endpoint;
+    use crate::intelligence::{Endpoint, Provenance, RelationshipKind};
 
     fn relationship(
         from: (&str, &str),
@@ -485,6 +485,9 @@ mod tests {
                 type_match: 1.0,
                 cardinality_shape: 1.0,
             },
+            kind: RelationshipKind::Inferred,
+            provenance: Provenance::Inference,
+            observed_at: std::time::SystemTime::UNIX_EPOCH,
         }
     }
 

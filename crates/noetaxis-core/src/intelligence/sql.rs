@@ -154,12 +154,28 @@ impl<'a> TableScope<'a> {
     fn relation(&self) -> String {
         match self.sampling {
             None => table_ref(self.table),
-            Some(sampling) => format!(
-                "(SELECT * FROM {} {}) AS sampled",
-                table_ref(self.table),
-                sampling.clause()
-            ),
+            Some(sampling) => format!("{} AS sampled", self.sample(sampling)),
         }
+    }
+
+    /// The relation a statement reads from under the alias `alias`: the table
+    /// reference, such as `"main"."users" f`, or the derived table of the
+    /// sample, such as `(SELECT * FROM "main"."users" LIMIT 1000) f`.
+    fn aliased(&self, alias: &str) -> String {
+        match self.sampling {
+            None => format!("{} {alias}", table_ref(self.table)),
+            Some(sampling) => format!("{} {alias}", self.sample(sampling)),
+        }
+    }
+
+    /// The parenthesized query of the sample of the table that `sampling`
+    /// reads, such as `(SELECT * FROM "main"."users" LIMIT 1000)`.
+    fn sample(&self, sampling: Sampling) -> String {
+        format!(
+            "(SELECT * FROM {} {})",
+            table_ref(self.table),
+            sampling.clause()
+        )
     }
 }
 
@@ -379,29 +395,33 @@ pub fn top_values<'a>(
     )
 }
 
-/// The distinct non-null values of `foreign_column`, as `distinct_fk`, and how
-/// many of them are values of `key_column`, as `matched_fk`, with both sides
-/// read as text so numeric and text keys still match.
-pub fn overlap(
+/// The distinct non-null values of `foreign_column` in `foreign`, as
+/// `distinct_fk`, and how many of them are values of `key_column` in `key`, as
+/// `matched_fk`, with both sides read as text so numeric and text keys still
+/// match.
+///
+/// Each side reads the rows of its scope: the whole table, or the sample of a
+/// table over the row budget.
+pub fn overlap<'a, 'b>(
     dialect: SqlDialect,
-    foreign_table: &TableId,
+    foreign: impl Into<TableScope<'a>>,
     foreign_column: &str,
-    key_table: &TableId,
+    key: impl Into<TableScope<'b>>,
     key_column: &str,
 ) -> String {
-    let foreign = as_text(dialect, &format!("f.{}", quote_ident(foreign_column)));
-    let key = as_text(dialect, &quote_ident(key_column));
+    let foreign_value = as_text(dialect, &format!("f.{}", quote_ident(foreign_column)));
+    let key_value = as_text(dialect, &quote_ident(key_column));
     let foreign_column = quote_ident(foreign_column);
     format!(
-        "SELECT COUNT(DISTINCT {foreign}) AS distinct_fk, \
-         COUNT(DISTINCT CASE WHEN k.key IS NOT NULL THEN {foreign} END) \
+        "SELECT COUNT(DISTINCT {foreign_value}) AS distinct_fk, \
+         COUNT(DISTINCT CASE WHEN k.key IS NOT NULL THEN {foreign_value} END) \
          AS matched_fk \
-         FROM {} f \
-         LEFT JOIN (SELECT DISTINCT {key} AS key FROM {}) k \
-         ON {foreign} = k.key \
+         FROM {} \
+         LEFT JOIN (SELECT DISTINCT {key_value} AS key FROM {}) k \
+         ON {foreign_value} = k.key \
          WHERE f.{foreign_column} IS NOT NULL",
-        table_ref(foreign_table),
-        table_ref(key_table)
+        foreign.into().aliased("f"),
+        key.into().relation()
     )
 }
 
@@ -1031,6 +1051,54 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Each side of an overlap statement reads its own scope: a table over the
+    /// budget is read through its sample, under the alias the statement gives
+    /// it, and a whole table as before.
+    #[test]
+    fn each_side_of_an_overlap_reads_its_scope() {
+        let users = table("main", "users");
+        let payments = table("main", "payments");
+        let whole = overlap(SqlDialect::Postgres, &payments, "user_id", &users, "id");
+        let foreign_sample = Sampling::Bernoulli {
+            percent: 0.16,
+            rows: 4,
+        };
+        let key_sample = Sampling::Limit { rows: 3 };
+        assert_eq!(
+            overlap(
+                SqlDialect::Postgres,
+                TableScope::sampled(&payments, foreign_sample),
+                "user_id",
+                TableScope::sampled(&users, key_sample),
+                "id",
+            ),
+            whole
+                .replace(
+                    "\"main\".\"payments\" f",
+                    "(SELECT * FROM \"main\".\"payments\" TABLESAMPLE BERNOULLI(0.16) \
+                     REPEATABLE(1) LIMIT 4) f"
+                )
+                .replace(
+                    "FROM \"main\".\"users\")",
+                    "FROM (SELECT * FROM \"main\".\"users\" LIMIT 3) AS sampled)"
+                )
+        );
+        assert_eq!(
+            overlap(
+                SqlDialect::DuckDb,
+                TableScope::sampled(&payments, Sampling::Reservoir { rows: 4 }),
+                "user_id",
+                &users,
+                "id",
+            ),
+            overlap(SqlDialect::DuckDb, &payments, "user_id", &users, "id").replace(
+                "\"main\".\"payments\" f",
+                "(SELECT * FROM \"main\".\"payments\" USING SAMPLE reservoir(4 ROWS) \
+                 REPEATABLE (1)) f"
+            )
+        );
     }
 
     #[test]

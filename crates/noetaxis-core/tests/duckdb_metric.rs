@@ -12,6 +12,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use noetaxis_core::arrow::array::{Array, Decimal128Array, Float64Array, Int64Array, StringArray};
 use noetaxis_core::duckdb::{DuckDbConnection, DuckDbConnector};
@@ -64,6 +65,7 @@ fn prepared() -> (DuckDbConnection, Prepared) {
         &QueryOptions::default(),
         &ProfileOptions::default(),
         &Curation::default(),
+        SystemTime::UNIX_EPOCH,
     )
     .unwrap();
     (connection, prepared)

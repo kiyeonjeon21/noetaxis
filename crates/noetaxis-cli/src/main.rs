@@ -26,6 +26,7 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::SystemTime;
 
 use clap::{Parser, Subcommand};
 use curation::CurationFiles;
@@ -696,10 +697,16 @@ fn run(command: Command) -> Result<(), Failure> {
             Ok(())
         }
         Command::Discover { sources, limits } => {
+            let observed_at = SystemTime::now();
             let relationships = analyze(&sources, &limits, |connection, tables, options| {
-                let report =
-                    profile_tables(connection, tables, options, &ProfileOptions::default())?;
-                discover_relationships(connection, &report.profiles, options)
+                let report = profile_tables(
+                    connection,
+                    tables.iter().copied(),
+                    options,
+                    &ProfileOptions::default(),
+                )?;
+                discover_relationships(connection, tables, &report.profiles, options, observed_at)
+                    .map(|discovery| discovery.relationships)
             })?;
             intelligence::write_relationships(&mut io::stdout().lock(), &relationships)?;
             Ok(())
@@ -776,14 +783,16 @@ fn prepare_sources(
     files: &CurationFiles,
 ) -> Result<Prepared, Failure> {
     let loaded = files.load()?;
+    let observed_at = SystemTime::now();
     analyze(sources, limits, |connection, tables, options| {
-        let curation = loaded.resolve(&tables)?;
+        let curation = loaded.resolve(&tables, observed_at)?;
         Ok(prepare(
             connection,
             tables,
             options,
             &ProfileOptions::default(),
             &curation,
+            observed_at,
         )?)
     })
 }
