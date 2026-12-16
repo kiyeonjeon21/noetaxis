@@ -16,12 +16,14 @@ The persistent execution host (`noetaxisd`) and the macOS, iOS and iPadOS client
 
 The Rust core grows beside it.
 Its foundation (Phase 1) and connectivity and execution (Phase 2, pull request #31, which passes CI) are merged into `main`; see [ROADMAP.md](ROADMAP.md).
-It builds a `noetaxis` binary with two commands:
+It builds a `noetaxis` binary with four commands:
 
 ```bash
 cargo build
 target/debug/noetaxis schema <SOURCE>                     # every table and view of one source, with columns and constraints
 target/debug/noetaxis query [OPTIONS] <SOURCE>... <SQL>   # one read-only query, printed as tab-separated rows
+target/debug/noetaxis profile [OPTIONS] <SOURCE>...       # the column profiles of every table, as one JSON document
+target/debug/noetaxis discover [OPTIONS] <SOURCE>...      # the relationships inferred between the tables, as one JSON document
 ```
 
 A source is a SQLite database, a DuckDB database file, a CSV, Parquet or JSON file, or a `postgres://` or `postgresql://` URL.
@@ -38,7 +40,8 @@ The exit status is 0 when the query printed its whole result, 1 on an error, 2 o
 
 Its limits are deliberate for now.
 A database is queried alone: a database together with any other source, such as a PostgreSQL URL with a CSV file, is refused, because cross-source execution comes in Phase 8.
-There is no intelligence layer in Rust yet (profiling, relationships, semantic model, `.datactx/`), no agent, no daemon and no MCP server.
+`noetaxis profile` and `noetaxis discover` are the first part of Phase 3, which is in progress: they port the TypeScript implementation's column profiling and relationship discovery, take the same limit flags as `query`, and store nothing.
+There is no semantic model, `.datactx/`, agent, daemon or MCP server in Rust yet.
 For everything else, the `querypad` TypeScript CLI remains the full-featured implementation.
 
 The TypeScript implementation is the reference implementation and migration oracle for the Rust core.

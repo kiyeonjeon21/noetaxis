@@ -186,10 +186,12 @@ jobs:
       - name: Test core with only the duckdb feature
         run: cargo test -p noetaxis-core --no-default-features --features duckdb
 
-  # The Rust noetaxis binary against the TypeScript oracle on the CSV fixtures
-  # (test/parity/rust-parity.test.ts). It needs both toolchains, which neither the
-  # verify job (Node only) nor the rust job (Rust only) has, so it is a job of its own.
-  # It needs no PostgreSQL service: the parity check reads local CSV files only.
+  # The Rust noetaxis binary against the TypeScript oracle: schema and query on the
+  # CSV fixtures, and profile and discover on fixtures/data, evals/dataset and
+  # evals/dataset-hard (test/parity/rust-parity.test.ts). It needs both toolchains,
+  # which neither the verify job (Node only) nor the rust job (Rust only) has, so it
+  # is a job of its own. It needs no PostgreSQL service: the parity check reads local
+  # CSV files only.
   parity:
     runs-on: ubuntu-latest
     # Building the CLI compiles DuckDB from C++ source once, with no cache, and

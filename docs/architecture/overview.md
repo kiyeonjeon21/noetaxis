@@ -4,6 +4,7 @@
 
 The Phase 1 Rust foundation exists under `crates/`: the two crates `noetaxis-core` and `noetaxis-cli`, the core types, the connector and Arrow stream interfaces, one read-only SQLite connector and the `noetaxis` CLI with `schema` and `query`.
 Phase 2 adds to it a contained, read-only DuckDB connector for local data files and DuckDB database files, a read-only PostgreSQL connector, an execution router that the CLI uses to pick the engine, per-query resource limits, and a parity check of the CLI against the TypeScript oracle.
+Phase 3 has started with an engine-agnostic intelligence engine in `noetaxis-core` for column profiling and relationship discovery, and the `profile` and `discover` commands of the CLI.
 Where this document describes those, it uses the present tense.
 Every other Rust component, crate, binary and interface in it is planned, and is described in the future tense.
 The full-featured implementation is still the TypeScript one under `src/`, named QueryPad.
@@ -82,6 +83,8 @@ Engine and model access will reach it through interfaces that a caller supplies.
 The TypeScript core already works this way: its discovery algorithms are pure or take an injected `QueryRunner`, and its agent loop takes an injected `complete` function ([docs/migration/audit.md](../migration/audit.md) section 8).
 
 Phase: core types plus the connector and Arrow interfaces are Phase 1 and are delivered; the data intelligence migration into the core is Phase 3.
+Its first part exists as the module `intelligence` of `crates/noetaxis-core` ([ADR 0010](../decisions/0010-intelligence-engine-boundary.md)): column profiling and relationship discovery, ported from the TypeScript implementation and written against the `Connection` trait and Arrow only, so it compiles with no feature and links no engine.
+The Data Context Graph and `.datactx` migration are still to come.
 Layers are not crates.
 In Phase 1 the libnoetaxis layer is the default-feature build of `crates/noetaxis-core`.
 The Phase 1 SQLite connector lives in the same crate as a separate module behind the off-by-default `sqlite` feature ([ADR 0002](../decisions/0002-initial-crate-boundaries.md)), so the layer rules hold at module level and a default-feature build links no database engine; the `rust` CI job builds and tests the core with `--no-default-features` to check that.
@@ -203,14 +206,14 @@ Forbidden edges:
 
 ## Crates
 
-The Cargo workspace contains exactly two crates, beside the TypeScript implementation, and Phase 2 added none:
+The Cargo workspace contains exactly two crates, beside the TypeScript implementation, and neither Phase 2 nor Phase 3 so far added one:
 
 - `crates/noetaxis-core`, the library.
   Its default build links no database engine.
   Each connector sits behind an off-by-default feature that is the only thing pulling in its engine or driver: `sqlite` (`rusqlite` with `bundled`), `duckdb` (the `duckdb` crate with DuckDB compiled from source) and `postgres` (`tokio-postgres` with rustls and a `tokio` runtime).
-  The execution router and the core types need no feature.
+  The core types, the execution router and the intelligence engine (column profiling and relationship discovery) need no feature; [ADR 0010](../decisions/0010-intelligence-engine-boundary.md) records why the intelligence engine is a module of the core and not a crate.
 - `crates/noetaxis-cli`, the `noetaxis` binary.
-  It enables the core's `sqlite`, `duckdb` and `postgres` features and has none of its own.
+  It enables the core's `sqlite`, `duckdb` and `postgres` features and has none of its own, and its commands are `schema`, `query`, `profile` and `discover`.
 
 There are no placeholder crates.
 The long-term crate layout in master-prompt.md section 23 is a target, not a list to create up front; a crate is split out only when isolation, compilation, reuse, ownership or dependency management justifies it.

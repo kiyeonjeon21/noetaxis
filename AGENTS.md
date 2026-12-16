@@ -8,7 +8,8 @@ The vision is `docs/master-prompt.md`; the plan and its status are `ROADMAP.md`.
 There are two implementations side by side.
 The TypeScript one under `src/`, still named QueryPad, is the full-featured product: discovery, the semantic model, curation, the agent, MCP and the evals.
 The Rust workspace under `crates/` holds Phases 1 and 2: core types, an engine-agnostic execution router, one read-only SQLite connector, a contained DuckDB connector for local data files and DuckDB database files, a read-only PostgreSQL connector, and a `noetaxis` CLI with `schema` and `query` over SQLite databases, DuckDB database files, CSV, Parquet and JSON files and PostgreSQL databases, with `query --route` and five limit flags; see [Rust workspace](#rust-workspace).
-A parity check compares the Rust CLI with the TypeScript oracle on the CSV fixtures; see [Verification](#verification).
+Phase 3 has started: the core holds an engine-agnostic intelligence engine that ports the oracle's column profiling and relationship discovery, and the CLI prints its results with `profile` and `discover`.
+A parity check compares the Rust CLI with the TypeScript oracle on the CSV fixtures and on the two evaluation datasets, `evals/dataset` and `evals/dataset-hard`; see [Verification](#verification).
 The TypeScript implementation is the **reference implementation and migration oracle** for the Rust core:
 
 - Do not change its observable behavior, its artifact formats or its eval inputs to make Rust parity easier.
@@ -47,6 +48,12 @@ It has three features, all off by default, one per connector: `sqlite`, `duckdb`
 - `connector` - the `Connector` and `Connection` traits and the `CancelHandle`; `Connector::from_configs` opens several sources in one session, and its default accepts exactly one.
 - `route` - the execution router: `route` takes the sources a query names and returns a `RouteDecision` (engine, sources, reason, printed as three `engine:`, `source:` or `sources:`, and `reason:` lines) or refuses the target with `Error::Routing`, such as a PostgreSQL URL with a local file, which is cross-source execution and out of scope until Phase 8.
   It reads only source names and kinds and compiles with no feature; its module documentation is the rules table, and [ADR 0008](docs/decisions/0008-execution-routing.md) records the decision.
+- `intelligence` (`src/intelligence.rs`, `src/intelligence/`) - the intelligence engine, a port of the oracle's column profiling (`src/engine/duckdb/profile.ts`) and relationship discovery (`src/core/discovery/signals.ts` and `relationships.ts`) with the same signals, weights, floors, pruning, best-target selection, one-to-one dedupe and `relationshipKey` format.
+  It compiles with no feature and is written against `Connection`, `QueryOptions`, the metadata types, `Error` and Arrow only: it reads tables and columns with `Connection::discover` and sends every statement, each a single SELECT that its `sql` submodule builds, through `Connection::execute` with the caller's `QueryOptions`.
+  `profile_tables` gives each table's row count and, per column, its declared type, kind, null count, null percent, distinct count, `min`, `max`, `avg` and top values; `discover_relationships` infers foreign-key edges between profiled tables with an integer confidence, a cardinality and the four signals `valueOverlap`, `nameSimilarity`, `typeMatch` and `cardinalityShape`.
+  A column's kind (`numeric`, `date`, `boolean`, `text` or `other`) is a function of its Arrow `DataType`, read from the result schema of `SELECT * FROM <table> LIMIT 0`, never of the declared type text; `ColumnKind::from_data_type` in `src/intelligence/kind.rs` is the mapping.
+  Every error of `discover`, `execute` or a result batch is returned unchanged, so `Error::Timeout`, `Error::RowLimit` and `Error::Cancelled` reach the caller and no statistic or overlap is ever zeroed because a statement failed, unlike in the oracle.
+  Its module documentation is the specification of the statements, the kind mapping, the arithmetic and the errors, and its unit tests run on a stub `Connection` with no engine; [ADR 0010](docs/decisions/0010-intelligence-engine-boundary.md) records the decision.
 - `arrow` - the re-exported `arrow-array` and `arrow-schema` crates.
 - `sqlite` (`src/sqlite.rs`, `src/sqlite/`) - the read-only SQLite connector: schema discovery, query execution as a lazily stepped Arrow batch stream, and cancellation through SQLite's interrupt.
   Its module documentation is the specification of the read-only layers, the SQLite-to-Arrow type rule, the mixed-storage-class rule and the limits.
@@ -85,6 +92,9 @@ Rules for the core:
 - A limit hit is never silent: a cut-off result ends with `Err(Error::RowLimit)` and a statement past its timeout fails with `Error::Timeout`, never with `Error::Cancelled` or a clean end.
 - The router stays engine-agnostic: it reads only the name and kind of each source, does no I/O, and its public items name no engine crate type and no item of the `sqlite` or `duckdb` modules.
   A caller maps its `Engine` to a connector, and a session over several sources is opened only through `Connector::from_configs`, never through an engine-specific constructor.
+- The intelligence engine stays engine-agnostic: it uses only `Connection`, `QueryOptions`, the metadata types, `Error` and Arrow, names no `duckdb`, `rusqlite` or `tokio_postgres` item and no item of the `sqlite`, `duckdb` or `postgres` modules, and holds no `cfg(feature` attribute, so the build with `--no-default-features` would fail on such a reference.
+  It decides a column's kind from the Arrow `DataType`, never from engine type names, and never turns a failed statement into a zero, `null` or empty statistic.
+  A crate is split out of it only when an ADR 0002 criterion holds ([ADR 0010](docs/decisions/0010-intelligence-engine-boundary.md), "The crate boundary").
 - Arrow comes only from `arrow-array` and `arrow-schema`, pinned once in the root manifest; do not add the `arrow` facade.
   Other crates reach Arrow through `noetaxis_core::arrow`, so the workspace has one Arrow major ([ADR 0003](docs/decisions/0003-arrow-data-plane-and-version-pin.md)).
 - SQLite is always opened read-only, and a statement that is not a single read-only statement returning rows is refused with `Error::ReadOnly` before it is stepped.
@@ -98,7 +108,21 @@ It holds source detection, argument parsing, output rendering and process concer
 - `noetaxis schema <PATH>` prints every table and view of one source with its columns and constraints.
 - `noetaxis query <PATH>... <SQL>` runs one read-only statement on one SQLite database, one DuckDB database file, one or more CSV, Parquet or JSON files queried together under their file stems, or one PostgreSQL database, and prints a tab-separated header and rows, batch by batch.
   The cell format (bare `NULL`, quoted text, `x'..'` blobs, bare `true` or `false`, bare `YYYY-MM-DD` dates, and for PostgreSQL's types bare decimals with every digit of their scale, `HH:MM:SS[.ffffff]` times, ISO timestamps with a final `Z` for a `timestamptz`, ISO 8601 intervals and `[a, b]` lists) is documented in `src/query.rs`.
-- Both commands accept a `postgres://` or `postgresql://` URL, with the password in the URL or, so it never has to be on the command line, in `PGPASSWORD`; no output or message ever holds it.
+- `noetaxis profile <PATH>...` prints the profile of every table of its sources, and `noetaxis discover <PATH>...` the relationships inferred between those tables; both compute them with the core's `intelligence` engine, and neither stores anything.
+  Each takes one or more paths, detected and routed exactly as for `query`, and opens one session over all of them with `Connector::from_configs`; a data file is the table named by its file stem.
+  Each writes one JSON document on stdout, followed by one newline, with the oracle's field names in this order, as [ADR 0010](docs/decisions/0010-intelligence-engine-boundary.md) fixes and `src/intelligence.rs` writes it:
+
+  ```text
+  profile:  {"tables":[{"tableName":..,"rowCount":..,"columnCount":..,"columns":[{"name":..,"type":..,"kind":..,"nullCount":..,"nullPercent":..,"distinctCount":..,"min":..,"max":..,"avg":..,"topValues":[{"value":..,"count":..}]}]}]}
+  discover: {"relationships":[{"key":..,"from":{"table":..,"column":..},"to":{"table":..,"column":..},"confidence":..,"cardinality":..,"signals":{"valueOverlap":..,"nameSimilarity":..,"typeMatch":..,"cardinalityShape":..}}]}
+  ```
+
+  Table names are bare, without their schema; tables of data files are in argument order; `key` is `from_table.from_column->to_table.to_column`; relationships are ordered by confidence descending, then by key ascending.
+  The same sources in the same order print the same bytes, and the oracle's `generatedAt` timestamp is not printed.
+  Each takes the five limit flags of `query` below, parsed and refused the same way, and they apply to each statement on its own.
+  The document is written only once every statement has finished, so a failed run prints nothing on stdout and one `error:` line on stderr, and exits with the statuses of `query`: 0 on success or an output closed early, 1 on an error, 2 on a usage error, 3 when a statement returned more rows than `--max-rows` allows and 4 when a statement ran past `--statement-timeout-ms`, with `error: statement timeout of MS ms exceeded`.
+  Their long help lists the output form and these statuses.
+- Every command accepts a `postgres://` or `postgresql://` URL, with the password in the URL or, so it never has to be on the command line, in `PGPASSWORD`; no output or message ever holds it.
   The Postgres connector is built with `PostgresConnector::from_url` from the URL exactly as given, named by its detected name.
   That is the one engine-specific constructor the CLI calls, because detection keeps only the URL's scheme, host and path, so the detected configuration no longer holds the user, the password, `sslmode` or `sslrootcert` the connector needs.
 - `noetaxis query --route <PATH>... <SQL>` prints the routing decision as `engine:`, `source:` or `sources:`, and `reason:` lines and exits without running the query.
@@ -128,6 +152,8 @@ It holds source detection, argument parsing, output rendering and process concer
 
 Its tests spawn the built binary (`env!("CARGO_BIN_EXE_noetaxis")`) on the committed fixtures.
 `tests/limits.rs` runs the limit flags on a CSV file, the SQLite fixture and the DuckDB database fixture: the row limit with status 3, the statement timeout with status 4, the DuckDB limits as the session reports them, `--max-batch-rows` that leaves the rows printed unchanged, a SQLite column typed by its first batch that fails with a smaller batch, invalid values refused with status 2, and the `--duckdb-*` flags refused on SQLite; `tests/postgres.rs` runs the row limit and the statement timeout on the PostgreSQL fixture.
+`tests/profile.rs` runs `profile` on the CSV fixtures, checking every field of every column, the argument order of the tables and that a second run prints the same bytes, and on every file of `evals/dataset-hard`; it also covers a missing file with status 1, no path with status 2, the `--duckdb-*` flags refused on SQLite, and the statement timeout with status 4 for `profile` and `discover` on a large CSV file it writes under `CARGO_TARGET_TMPDIR`.
+`tests/discover.rs` runs `discover` on the CSV fixtures, which yield exactly `payments.user_id->users.id` and `events.user_id->users.id` with confidence 100, and on `evals/dataset-hard`, where it reads the relationship cases of `evals/cases/engine-hard.json` at test time and asserts every expected edge at or above its `minConfidence` and no edge a case marks absent; it also covers the error and usage statuses and the help.
 The PostgreSQL tests in `tests/postgres.rs` spawn it against the fixture server and follow [the fixture rule](#the-postgresql-fixture) through the core's support module, which they include by `#[path]`; for that module, `tokio` and `tokio-postgres` are dev-dependencies of the CLI only.
 
 ### Code rules
@@ -211,19 +237,25 @@ cargo test -p noetaxis-core --no-default-features --features postgres
 ```
 
 `cargo clippy --all-targets` and `cargo test --workspace` build the core with all three features, `sqlite`, `duckdb` and `postgres`, because the CLI enables them, so they prove no connector on its own.
-The fourth and fifth commands prove the core, the router included, without any engine, and the last six prove each connector with only its own feature.
+The fourth and fifth commands prove the core, the router and the intelligence engine included, without any engine: the fifth runs the intelligence unit tests on a stub `Connection`, and the build would fail if the intelligence code named a feature-gated engine module.
+The last six prove each connector with only its own feature.
 `cargo test --workspace` and the last command test PostgreSQL only with the fixture server's variables set (see [The PostgreSQL fixture](#the-postgresql-fixture)); run them as `bash scripts/postgres-fixture.sh run cargo test --workspace` and `bash scripts/postgres-fixture.sh run cargo test -p noetaxis-core --no-default-features --features postgres`.
 The `rust` job in `.github/workflows/ci.yml` runs these commands except the two duckdb-only ones, after one more step that enables TLS on its PostgreSQL service container.
 The `rust-duckdb-only` job runs the two duckdb-only commands in parallel, and the separate `parity` job runs the parity check below.
 Both Rust jobs set `CARGO_BUILD_TARGET`, so that their test steps reuse the DuckDB C++ build of their lint steps ("Build time" in [ADR 0007](docs/decisions/0007-embedded-duckdb.md)).
 
-Run the parity check after any change under `crates/` that can change what `noetaxis schema` or `noetaxis query` prints for a data file:
+Run the parity check after any change under `crates/` that can change what `noetaxis schema`, `noetaxis query`, `noetaxis profile` or `noetaxis discover` prints for a data file, the intelligence engine included:
 
 ```sh
 cargo build -p noetaxis-cli && node --import tsx --test test/parity/rust-parity.test.ts
 ```
 
-It compares the tables, columns, column types and query results that the built `target/debug/noetaxis` reports for `fixtures/data/users.csv`, `payments.csv` and `events.csv` with what the oracle code in `src/` reports for the same files, after the intended differences recorded in the file, which its output lists with their reasons.
+It compares what the built `target/debug/noetaxis` reports with what the oracle code in `src/` reports for the same files, live, after the intended differences recorded in the file, which its output lists with their reasons:
+
+- on `fixtures/data/users.csv`, `payments.csv` and `events.csv`, the tables, columns, column types and query results of `schema` and `query`;
+- on every data file of `fixtures/data`, `evals/dataset` and `evals/dataset-hard`, each dataset in its own oracle database, the output of `profile` against the oracle's `loadFolder` and `profileTable` (tables, row counts, column counts and every column statistic) and the output of `discover` against its `discoverRelationships` and `relationshipKey` (the relationship keys and, per key, its endpoints, confidence, cardinality and four signals).
+
+The Rust commands get a dataset's files in the order of the oracle's loaded tables, so both sides break ties alike.
 It runs offline and needs no PostgreSQL server, but it needs the Node dependencies, so run `npm ci` first.
 It sits outside `test/*.test.ts`, so `npm run test:cli` does not run it; the `parity` job in `.github/workflows/ci.yml` runs it after `npm ci` and `cargo build -p noetaxis-cli`.
 An intended difference is added to `INTENDED_DIFFERENCES` with its reason, and to the parity row of [`docs/capability-matrix.md`](docs/capability-matrix.md), only when the difference is deliberate; never change the oracle to make the check pass.
