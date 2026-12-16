@@ -174,6 +174,26 @@ Like the two steps before it, it only runs `node` on the binary that the job's o
 Its wall clock was about 51 s (50.6 s as `node --test` reports it), measured locally on the Apple M5 with 10 cores above, against a debug build; it is a local measurement, not a CI one, and the workflow has not been run with this step.
 No timeout changed: every job keeps its limit, and the `parity` job its 30 minutes, against the 14 min 14 s it took on the run above, before this step and the `.datactx` import check were added.
 
+Note of 2026-12-17, after Phase 3 was merged: on the last run of pull request #32, at commit 2786a4e, the `rust` job took 29 min 10 s against its 30-minute limit.
+Its `Lint` step took 15 min 10 s and its `Test` step 11 min 57 s, of which the test binaries ran for about 463 s; six CLI test files that run discovery and the engine evaluation on the evaluation datasets took 38 s to 87 s each (`metric.rs`, `resolve.rs`, `graph_import.rs`, `model.rs`, `graph_discovery.rs` and `eval.rs`).
+The cause is the debug profile: `libduckdb-sys` compiles the bundled C++ with the profile's optimization level and debug setting, so DuckDB ran unoptimized and every query of those tests was slow.
+The workspace manifest now sets `opt-level = 1` and `debug = false` for the package `libduckdb-sys` in the `dev` profile, which the `test` profile inherits; release builds and every other package are unchanged.
+Measured on the Apple M5 above on 2026-12-17, each row on a new empty target directory with `--target aarch64-apple-darwin`, in the same session:
+
+| `libduckdb-sys` in `dev` | `cargo clippy --all-targets -- -D warnings` | `cargo test --workspace --no-run` after it | Five slowest CLI test files | Target directory |
+| --- | --- | --- | --- | --- |
+| unchanged (no optimization, debug information) | 207 s | 70 s | 129 s | 14 GB |
+| `opt-level = 2`, `debug = false` | 208 s | 47 s | 17 s | 4.5 GB |
+| `opt-level = 1`, `debug = false` | 182 s | 37 s | 19 s | not measured |
+
+The five test files are `metric.rs`, `resolve.rs`, `model.rs`, `graph_import.rs` and `eval.rs` of `noetaxis-cli`, run together with `cargo test -p noetaxis-cli --test ...`.
+Level 1 is chosen: its compile is the shortest of the three and its tests are as fast as at level 2 within the noise of a loaded machine.
+With it, locally, the workspace tests outside PostgreSQL, the duckdb-only lint and tests, the parity check, the `.datactx` import check, the acceptance test and both engine evaluations (18/18 and 25/25) passed.
+The PostgreSQL tests could not run locally that day, because the Docker disk the fixture writes to was full; the CI run of pull request #33, which made this change, ran them.
+On that run, at commit f56b433, every job passed, and the `rust` job took 16 min 34 s instead of 29 min 10 s: its `Lint` step took 11 min 43 s and its `Test` step 2 min 58 s.
+The `rust-duckdb-only` job took 10 min 26 s and the `parity` job 10 min 33 s, of which 9 min 16 s was the build of the CLI.
+The cost is that a debugger stepping into DuckDB's C++ in a debug build sees optimized code without its debug information; to get it back, remove the two settings locally.
+
 ## Trade-offs
 
 Compiling DuckDB from source makes the first build with the feature take minutes instead of seconds, locally and in CI, about 14 minutes per cold compile on the GitHub runner, and CI compiles it in three parallel jobs (`rust`, `rust-duckdb-only` and `parity`).
