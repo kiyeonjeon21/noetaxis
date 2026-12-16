@@ -58,12 +58,6 @@ impl Cardinality {
     }
 }
 
-impl fmt::Display for Cardinality {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
 /// An inferred foreign-key relationship, directed from the referencing column to
 /// the referenced key.
 #[derive(Debug, Clone, PartialEq)]

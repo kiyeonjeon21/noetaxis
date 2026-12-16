@@ -463,21 +463,13 @@ function datasetFiles(dataset: string): string[] {
   });
 }
 
-function parseJson(output: string): unknown {
+/** The `field` of the JSON document `noetaxis <command>` prints for the files of `dataset`. */
+function rustDocumentField(command: "profile" | "discover", field: string, dataset: string): unknown {
+  const output = noetaxis([command, ...datasetFiles(dataset)]);
   assert.ok(output.endsWith("}\n"), "the JSON output ends with one newline");
-  return JSON.parse(output);
-}
-
-function rustProfiles(dataset: string): unknown {
-  const document = parseJson(noetaxis(["profile", ...datasetFiles(dataset)]));
-  assert.ok(document !== null && typeof document === "object" && "tables" in document);
-  return document.tables;
-}
-
-function rustRelationships(dataset: string): unknown {
-  const document = parseJson(noetaxis(["discover", ...datasetFiles(dataset)]));
-  assert.ok(document !== null && typeof document === "object" && "relationships" in document);
-  return document.relationships;
+  const document: unknown = JSON.parse(output);
+  assert.ok(document !== null && typeof document === "object" && field in document);
+  return (document as Record<string, unknown>)[field];
 }
 
 /** The oracle's table profile without its timestamp, which the Rust side does not print. */
@@ -521,13 +513,13 @@ function oracleRelationship(relationship: Relationship): ComparedRelationship {
 
 for (const dataset of DATASETS) {
   test(`profile: every table of ${dataset} has the same row count, columns and statistics`, () => {
-    const rust = rustProfiles(dataset);
+    const rust = rustDocumentField("profile", "tables", dataset);
     const oracle = oracleDataset(dataset).profiles.map(oracleProfile);
     assert.deepStrictEqual(rust, oracle);
   });
 
   test(`discover: ${dataset} yields the same relationships with the same evidence`, () => {
-    const rust = rustRelationships(dataset);
+    const rust = rustDocumentField("discover", "relationships", dataset);
     const oracle = inRustOrder(oracleDataset(dataset).relationships.map(oracleRelationship));
     assert.deepStrictEqual(rust, oracle);
   });

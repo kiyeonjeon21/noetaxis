@@ -107,12 +107,9 @@ fn jaccard(a: &[String], b: &[String]) -> f64 {
     let set_a: HashSet<&str> = a.iter().map(String::as_str).collect();
     let set_b: HashSet<&str> = b.iter().map(String::as_str).collect();
     let intersection = set_a.iter().filter(|token| set_b.contains(*token)).count();
+    // Both sets are non-empty, so the union is too.
     let union = set_a.union(&set_b).count();
-    if union == 0 {
-        0.0
-    } else {
-        intersection as f64 / union as f64
-    }
+    intersection as f64 / union as f64
 }
 
 /// The name similarity between a foreign column and the key column of
