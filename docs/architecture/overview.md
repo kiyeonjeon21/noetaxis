@@ -4,7 +4,7 @@
 
 The Phase 1 Rust foundation exists under `crates/`: the two crates `noetaxis-core` and `noetaxis-cli`, the core types, the connector and Arrow stream interfaces, one read-only SQLite connector and the `noetaxis` CLI with `schema` and `query`.
 Phase 2 adds to it a contained, read-only DuckDB connector for local data files and DuckDB database files, a read-only PostgreSQL connector, an execution router that the CLI uses to pick the engine, per-query resource limits, and a parity check of the CLI against the TypeScript oracle.
-Phase 3, delivered on its development branch, adds an engine-agnostic intelligence engine in `noetaxis-core` that ports column profiling, relationship discovery, the semantic model, verdicts and glossary curation, term resolution, the metric compiler and the grading of the engine evaluation, and the CLI exposes it with `profile`, `discover`, `model`, `resolve`, `metric` and `eval engine`.
+Phase 3, merged into `main` in pull request #32, adds an engine-agnostic intelligence engine in `noetaxis-core` that ports column profiling, relationship discovery, the semantic model, verdicts and glossary curation, term resolution, the metric compiler and the grading of the engine evaluation, and the CLI exposes it with `profile`, `discover`, `model`, `resolve`, `metric` and `eval engine`.
 Profiling and relationship discovery run natively on SQLite, DuckDB and PostgreSQL, in the SQL dialect each connection reports, within a row budget, and report unreadable tables and columns as observations and declared foreign keys apart from inferred relationships.
 The core also holds the Data Context Graph, which records discovery run after run in a graph file, keeps an explicit status for every item and the user's decisions on relationships, imports a `.datactx` folder the oracle wrote, and exports and imports a whole graph as one portable, versioned JSON document.
 An end-to-end acceptance test, `test/parity/acceptance.test.ts`, runs the built `noetaxis` binary on `evals/dataset-hard` through profiling, discovery into a graph, an accepted and a rejected relationship kept across a second run, the import of the `.datactx` folder the oracle's `inspect` writes with the same verdicts and a byte-equal export and import round trip.
@@ -17,7 +17,7 @@ What it does today is recorded in [docs/migration/audit.md](../migration/audit.m
 
 The phases table in [ROADMAP.md](../../ROADMAP.md) lists Phase 0 as delivered and Phase 1 as delivered and merged into `main` in pull request #30, with its Rust CI job passing on GitHub.
 It lists Phase 2 as delivered and merged into `main` in pull request #31 (merge commit e76aafb), with its CI jobs passing on GitHub.
-It lists Phase 3 as delivered on its development branch and Phases 4 to 9 as planned.
+It lists Phase 3 as delivered and merged into `main` in pull request #32 (merge commit a112f58), with its CI jobs passing on GitHub, and Phases 4 to 9 as planned.
 This document does not change any of those statuses.
 
 The architecture follows [docs/master-prompt.md](../master-prompt.md) sections 4 (architectural principles), 5 (high-level system architecture) and 23 (repository architecture).

@@ -68,7 +68,7 @@ Security, verification and an early cross-device prototype are not deferred to t
 | 0 | Repository reconnaissance: factual audit, reproduced baseline | Delivered |
 | 1 | Rust foundation: workspace, core types, connector and Arrow interfaces, CLI, CI | Delivered and merged into `main` (PR #30); the Rust CI job passes on GitHub |
 | 2 | Connectivity and execution: PostgreSQL, DuckDB and local files, execution routing | Delivered and merged into `main` (PR #31); its CI jobs pass on GitHub |
-| 3 | Data intelligence migration: profiling, relationships, Data Context Graph, `.datactx` migration | Delivered on its development branch: profiling, relationship discovery, the semantic model, curation, term resolution, the metric compiler and the engine evaluation are ported, and profiling and discovery run natively on SQLite, DuckDB and PostgreSQL within a row budget; a versioned Data Context Graph keeps statuses, revisions and decisions; `.datactx` folders import into it, and a graph exports and imports as one portable document |
+| 3 | Data intelligence migration: profiling, relationships, Data Context Graph, `.datactx` migration | Delivered and merged into `main` (PR #32); its CI jobs pass on GitHub. Profiling, relationship discovery, the semantic model, curation, term resolution, the metric compiler and the engine evaluation are ported, and profiling and discovery run natively on SQLite, DuckDB and PostgreSQL within a row budget; a versioned Data Context Graph keeps statuses, revisions and decisions; `.datactx` folders import into it, and a graph exports and imports as one portable document |
 | 4 | Persistent daemon and session protocol: workspaces, sessions, events, replay | Planned |
 | 5 | Agent and terminal integration: MCP, PTY sessions, structured artifacts, approvals | Planned |
 | 6 | Native macOS workspace | Planned |
@@ -145,7 +145,8 @@ Not in Phase 2: cross-source execution, such as a join of a PostgreSQL table wit
 
 ### Phase 3 - Data intelligence migration
 
-Status: delivered on its development branch.
+Status: delivered, and merged into `main` in pull request #32 (merge commit a112f58).
+On GitHub the `verify`, `rust`, `rust-duckdb-only` and `parity` jobs all passed on 2026-12-16, at commit 2786a4e.
 Its milestones port the oracle's deterministic intelligence into the engine-agnostic module `intelligence` of `noetaxis-core`, which compiles with no feature and links no engine, and add the Data Context Graph in the module `graph`, whose SQLite store sits behind the `graph-store` feature.
 Its decisions are recorded in [ADR 0010](docs/decisions/0010-intelligence-engine-boundary.md) (the crate boundary, following [ADR 0002](docs/decisions/0002-initial-crate-boundaries.md)), [ADR 0011](docs/decisions/0011-semantic-layer-and-engine-evaluation.md) (the semantic layer and the engine evaluation), [ADR 0012](docs/decisions/0012-profiling-dialect-layer-and-resource-budget.md) (the profiling dialect and the row budget), [ADR 0013](docs/decisions/0013-data-context-graph-model-and-storage.md) (the graph model and its storage), [ADR 0014](docs/decisions/0014-knowledge-status-and-revision-semantics.md) (knowledge status and revisions) and [ADR 0015](docs/decisions/0015-datactx-import-and-portable-graph-export.md) (the `.datactx` import mapping and the portable form).
 [`docs/capability-matrix.md`](docs/capability-matrix.md) names the tests of each deliverable.
