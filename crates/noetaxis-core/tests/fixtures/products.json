@@ -1,0 +1,6 @@
+{"id":1,"name":"Keyboard","price":49.9,"category":"hardware","stock":12}
+{"id":2,"name":"Mouse","price":19.5,"category":"hardware","stock":40}
+{"id":3,"name":"Monitor","price":189.0,"category":"hardware","stock":3}
+{"id":4,"name":"Notebook","price":4.25,"category":null,"stock":120}
+{"id":5,"name":"Pen","price":1.5,"category":"stationery","stock":500}
+{"id":6,"name":"Desk Lamp","price":32.0,"category":"furniture","stock":0}

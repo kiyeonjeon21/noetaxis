@@ -55,6 +55,13 @@ impl Serialize for Secret {
 pub enum SourceKind {
     /// A SQLite database file.
     Sqlite,
+    /// A local data file, such as a CSV, Parquet or JSON file, read by an embedded
+    /// query engine; several of them can be queried together.
+    File,
+    /// A DuckDB database file.
+    DuckDb,
+    /// A PostgreSQL server.
+    Postgres,
 }
 
 impl SourceKind {
@@ -62,6 +69,9 @@ impl SourceKind {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Sqlite => "sqlite",
+            Self::File => "file",
+            Self::DuckDb => "duckdb",
+            Self::Postgres => "postgres",
         }
     }
 }
@@ -202,8 +212,27 @@ mod tests {
             assert_eq!(config.name(), "My Shop");
             assert_eq!(config.location(), "Data/Shop.DB");
             assert_eq!(config.kind(), SourceKind::Sqlite);
+            assert_eq!(SourceKind::File.as_str(), "file");
             assert!(config.credential().is_none());
             assert!(config.validate().is_ok());
+        }
+    }
+
+    #[test]
+    fn kind_names_agree_in_every_form() {
+        let kinds = [
+            (SourceKind::Sqlite, "sqlite"),
+            (SourceKind::File, "file"),
+            (SourceKind::DuckDb, "duckdb"),
+            (SourceKind::Postgres, "postgres"),
+        ];
+        for (kind, name) in kinds {
+            assert_eq!(kind.as_str(), name);
+            assert_eq!(kind.to_string(), name);
+            assert_eq!(
+                serde_json::to_string(&kind).unwrap_or_default(),
+                format!("\"{name}\"")
+            );
         }
     }
 }

@@ -7,7 +7,8 @@ The vision is `docs/master-prompt.md`; the plan and its status are `ROADMAP.md`.
 
 There are two implementations side by side.
 The TypeScript one under `src/`, still named QueryPad, is the full-featured product: discovery, the semantic model, curation, the agent, MCP and the evals.
-The Rust workspace under `crates/` is the Phase 1 foundation: core types, one read-only SQLite connector and a `noetaxis` CLI with `schema` and `query`; see [Rust workspace](#rust-workspace).
+The Rust workspace under `crates/` holds Phases 1 and 2: core types, an engine-agnostic execution router, one read-only SQLite connector, a contained DuckDB connector for local data files and DuckDB database files, a read-only PostgreSQL connector, and a `noetaxis` CLI with `schema` and `query` over SQLite databases, DuckDB database files, CSV, Parquet and JSON files and PostgreSQL databases, with `query --route` and five limit flags; see [Rust workspace](#rust-workspace).
+A parity check compares the Rust CLI with the TypeScript oracle on the CSV fixtures; see [Verification](#verification).
 The TypeScript implementation is the **reference implementation and migration oracle** for the Rust core:
 
 - Do not change its observable behavior, its artifact formats or its eval inputs to make Rust parity easier.
@@ -27,23 +28,63 @@ There are no placeholder crates; a crate is split out only when a criterion in [
 
 The engine-independent library.
 Its default build links no database engine.
+It has three features, all off by default, one per connector: `sqlite`, `duckdb` and `postgres`.
 
 - `ident` - source-qualified identifiers that keep the original spelling and case.
 - `metadata` - sources, schemas, tables, columns and constraints as declared.
-- `error` - the structured `Error` enum every fallible function returns, with dedicated `ReadOnly`, `Cancelled` and `Conversion` variants beside the generic `Query`.
-- `config` - source configuration, with a credential held in a redacting `Secret`.
+- `error` - the structured `Error` enum every fallible function returns, with dedicated `ReadOnly`, `Cancelled`, `Conversion`, `Routing`, `RowLimit` and `Timeout` variants beside the generic `Query`.
+  `RowLimit { max_rows }` reads `row limit of N reached: the result was cut off`, and `Timeout { timeout }` reads `statement timeout of MS ms exceeded`.
+- `config` - source configuration, with a credential held in a redacting `Secret`, and the `SourceKind` of a source: `sqlite`, `file` (CSV, Parquet or JSON), `duckdb` (a DuckDB database file) or `postgres`.
 - `capability` - the explicit `Capabilities` report of a connector.
-- `stream` - the `RecordBatchStream` result interface and `QueryOptions::max_batch_rows`, the bound on rows per batch.
-- `connector` - the `Connector` and `Connection` traits and the `CancelHandle`.
+- `stream` - the `RecordBatchStream` result interface and the `QueryOptions` limits every connector honors: `max_batch_rows`, the bound on rows per batch (8192 by default); `max_rows`, an optional bound on the rows of the whole result; and `statement_timeout`, an optional bound on how long a statement may run (below 1 ms it counts as 1 ms).
+  `QueryOptions::default()` and `QueryOptions::with_max_batch_rows` set neither `max_rows` nor `statement_timeout`; the chainable setters `max_rows` and `statement_timeout` add them.
+  A result cut off by `max_rows` yields exactly `max_rows` rows and then a final `Err(Error::RowLimit)`, never a clean end after dropped rows; a result with exactly `max_rows` rows, or fewer, ends cleanly.
+  DuckDB applies it by wrapping its stream in the public adaptor `RowLimitStream`.
+  SQLite and PostgreSQL convert each value, so they apply it in their own streams and never convert a row past the limit: no batch or fetch holds more rows than the limit leaves, and after the last allowed row one more step or one-row fetch only checks whether a row follows.
+  A value past the limit that cannot be converted therefore never fails a query whose allowed rows convert.
+  A statement that runs past its timeout fails with `Error::Timeout`, which is distinct from `Error::Cancelled`: `Cancelled` comes only from a `CancelHandle`.
+  SQLite and DuckDB time a statement with the private `watchdog` module (compiled only with either feature), a timer thread that records that it fired before it interrupts the connection and is joined when the stream ends, fails or is dropped, so it never interrupts a later query.
+- `connector` - the `Connector` and `Connection` traits and the `CancelHandle`; `Connector::from_configs` opens several sources in one session, and its default accepts exactly one.
+- `route` - the execution router: `route` takes the sources a query names and returns a `RouteDecision` (engine, sources, reason, printed as three `engine:`, `source:` or `sources:`, and `reason:` lines) or refuses the target with `Error::Routing`, such as a PostgreSQL URL with a local file, which is cross-source execution and out of scope until Phase 8.
+  It reads only source names and kinds and compiles with no feature; its module documentation is the rules table, and [ADR 0008](docs/decisions/0008-execution-routing.md) records the decision.
 - `arrow` - the re-exported `arrow-array` and `arrow-schema` crates.
 - `sqlite` (`src/sqlite.rs`, `src/sqlite/`) - the read-only SQLite connector: schema discovery, query execution as a lazily stepped Arrow batch stream, and cancellation through SQLite's interrupt.
-  Its module documentation is the specification of the read-only layers, the SQLite-to-Arrow type rule and the mixed-storage-class rule.
+  Its module documentation is the specification of the read-only layers, the SQLite-to-Arrow type rule, the mixed-storage-class rule and the limits.
+  A row limit drops the SQLite stream, which finalizes the statement; a statement timeout arms the watchdog before the first batch is stepped and interrupts the connection through the same SQLite interrupt as cancellation, and the interrupted step fails with `Error::Timeout`.
+  The timeout is wall-clock time from `execute` until the stream ends or is dropped, so the time the consumer spends between batches counts.
+- `duckdb` (`src/duckdb.rs`, `src/duckdb/`) - the contained DuckDB connector for one or more CSV, Parquet or JSON files queried together, each exposed as one view named after its file stem, or for exactly one DuckDB database file opened read-only; it discovers tables and views with their DuckDB types from the engine catalog, streams query results as a lazily fetched Arrow batch stream, and cancels a running query through the `duckdb` crate's `interrupt_handle()`.
+  Its module documentation is the specification of the view naming (a colliding or non-identifier stem is an error, never a renamed view), the session shapes, the containment settings and their order, the read-only check, which layer refuses which action, discovery, cancellation and the limits; [ADR 0007](docs/decisions/0007-embedded-duckdb.md) records the decision and the evidence.
+  A row limit drops the DuckDB stream and with it the statement and its pending result, which stops the query even inside an engine chunk; a statement timeout arms the watchdog before the read-only check and interrupts the connection through the same `interrupt_handle()` as cancellation, an engine failure seen once it fired is `Error::Timeout`, and a cancellation through the `CancelHandle` still wins as `Error::Cancelled`.
+  As on SQLite, the timeout is wall-clock time from `execute` until the stream ends or is dropped.
+  The session's `memory_limit` and `threads` are set explicitly, never left to DuckDB's machine-dependent defaults (80% of the memory, one thread per core): `DuckDbLimits` holds `memory_limit_bytes` and `threads`, 4 GiB (`DuckDbLimits::DEFAULT_MEMORY_LIMIT_BYTES`) and 4 (`DuckDbLimits::DEFAULT_THREADS`) by default, and `DuckDbConnector::with_limits` chooses others.
+  They are applied with the open settings, so before `allowed_paths`, external access off and `lock_configuration`, and no SQL can change them afterwards.
+  The session has no temporary directory, so DuckDB cannot spill to disk and a query that needs more than the memory limit fails with DuckDB's out-of-memory error, an `Error::Query`; hence the generous default.
+- `postgres` (`src/postgres.rs`, `src/postgres/`) - the read-only PostgreSQL connector on `tokio-postgres`, driven on one dedicated thread per connection with its own runtime: a `postgres://` or `postgresql://` URL with the password moved into a `Secret` (or taken from `PGPASSWORD`), TLS through rustls with `sslmode` `disable`, `require` or `verify-full` (the default), schema discovery from `pg_catalog`, queries as a lazily fetched Arrow batch stream with every listed PostgreSQL type mapped to Arrow exactly or refused with `Error::Conversion` naming the column and a cast to text, every session in the time zone UTC, and cancellation through the server's cancel token.
+  Its module documentation is the specification of the URL, the password sources, the `sslmode` rules, the two read-only layers and what a read-only transaction does not stop, the type mapping table with the field metadata key `noetaxis.postgres.type` (`POSTGRES_TYPE_METADATA_KEY`), the session time zone, discovery, cancellation and the limits; [ADR 0009](docs/decisions/0009-postgresql-connector.md) records the decision and the evidence.
+  A row limit drops the PostgreSQL stream, so the worker fetches no further batch and rolls the query's transaction back.
+  A statement timeout is the server's own: the worker sends `SET LOCAL statement_timeout = <ms>` inside the query's read-only transaction before the statement is prepared, so the setting ends with the rollback and never stays on the session.
+  The server times each fetch of `max_batch_rows` rows through the portal on its own, so the timeout bounds the server's time for one batch, not the whole result, and the consumer's time between batches does not count.
+  The server reports a timeout and a cancel request with the same SQLSTATE 57014; for a query with a timeout, its message tells them apart into `Error::Timeout` and `Error::Cancelled`, and a message in another language is `Error::Cancelled` only when this connection's `CancelHandle` was called while the query ran.
+  Values are decoded by hand from the server's binary format in `src/postgres/decode.rs`, so no decoding crate or driver `with-*` feature is pinned.
 
 Rules for the core:
 
 - The `sqlite` feature is off by default and is the only thing that pulls in `rusqlite` (with `bundled`, `hooks` for the authorizer that refuses setter pragmas, and `column_decltype` for the declared types that make a `DECIMAL` column `Float64`).
   The core must build, lint and test with `--no-default-features`.
 - No `rusqlite` type appears outside the `sqlite` module, so the engine stays behind the feature boundary.
+- The `duckdb` feature is off by default and is the only thing that pulls in the `duckdb` crate, pinned `~1.20001` with `default-features = false` and the `parquet` and `json` features, which compile DuckDB from source (`bundled`) with both formats linked in, so nothing is downloaded at build time or at run time.
+- No `duckdb` crate type appears outside the `duckdb` module, so that engine stays behind its feature boundary too.
+- The `postgres` feature is off by default and is the only thing that pulls in the PostgreSQL driver (`tokio-postgres`), the TLS crates (`tokio-postgres-rustls`, `rustls` with the `aws-lc-rs` provider, `webpki-roots`) and the `tokio` runtime.
+  No driver, TLS or runtime type, and no mention of `tokio_postgres`, `tokio::` or `rustls`, appears in `src/` outside the `postgres` module.
+- A PostgreSQL statement that is not a single read-only statement is refused with `Error::ReadOnly` by the client-side check before anything is sent, and every session runs with `default_transaction_read_only` on and every statement in a read-only transaction that is rolled back.
+  Do not loosen either layer.
+- A DuckDB session reads the data files or the one database file it was given and nothing else, and a statement that is not a single SELECT is refused with `Error::ReadOnly` before it is prepared.
+  Do not loosen the containment settings or the read-only check.
+- The DuckDB `memory_limit` and `threads` stay inside the locked configuration: they are set with the open settings, before `lock_configuration`, and a unit test in `src/duckdb.rs` checks that SQL cannot change them after the lock.
+  Never set or relax either after the lock, and never unlock the configuration to do it.
+- A limit hit is never silent: a cut-off result ends with `Err(Error::RowLimit)` and a statement past its timeout fails with `Error::Timeout`, never with `Error::Cancelled` or a clean end.
+- The router stays engine-agnostic: it reads only the name and kind of each source, does no I/O, and its public items name no engine crate type and no item of the `sqlite` or `duckdb` modules.
+  A caller maps its `Engine` to a connector, and a session over several sources is opened only through `Connector::from_configs`, never through an engine-specific constructor.
 - Arrow comes only from `arrow-array` and `arrow-schema`, pinned once in the root manifest; do not add the `arrow` facade.
   Other crates reach Arrow through `noetaxis_core::arrow`, so the workspace has one Arrow major ([ADR 0003](docs/decisions/0003-arrow-data-plane-and-version-pin.md)).
 - SQLite is always opened read-only, and a statement that is not a single read-only statement returning rows is refused with `Error::ReadOnly` before it is stepped.
@@ -51,14 +92,43 @@ Rules for the core:
 
 ### `crates/noetaxis-cli`
 
-A binary crate that builds the executable `noetaxis` and enables the core's `sqlite` feature.
-It holds argument parsing, output rendering and process concerns, and talks to the connector only through the `Connector` and `Connection` traits.
+A binary crate that builds the executable `noetaxis` and enables the core's `sqlite`, `duckdb` and `postgres` features; it has no features of its own.
+It holds source detection, argument parsing, output rendering and process concerns, asks `noetaxis_core::route` which engine runs a command, and talks to the connectors only through the `Connector` and `Connection` traits once one is built.
 
-- `noetaxis schema <PATH>` prints every table of a SQLite file with its columns and constraints.
-- `noetaxis query <PATH> <SQL>` runs one read-only statement and prints a tab-separated header and rows, batch by batch.
-  The cell format (bare `NULL`, quoted text, `x'..'` blobs) is documented in `src/query.rs`.
+- `noetaxis schema <PATH>` prints every table and view of one source with its columns and constraints.
+- `noetaxis query <PATH>... <SQL>` runs one read-only statement on one SQLite database, one DuckDB database file, one or more CSV, Parquet or JSON files queried together under their file stems, or one PostgreSQL database, and prints a tab-separated header and rows, batch by batch.
+  The cell format (bare `NULL`, quoted text, `x'..'` blobs, bare `true` or `false`, bare `YYYY-MM-DD` dates, and for PostgreSQL's types bare decimals with every digit of their scale, `HH:MM:SS[.ffffff]` times, ISO timestamps with a final `Z` for a `timestamptz`, ISO 8601 intervals and `[a, b]` lists) is documented in `src/query.rs`.
+- Both commands accept a `postgres://` or `postgresql://` URL, with the password in the URL or, so it never has to be on the command line, in `PGPASSWORD`; no output or message ever holds it.
+  The Postgres connector is built with `PostgresConnector::from_url` from the URL exactly as given, named by its detected name.
+  That is the one engine-specific constructor the CLI calls, because detection keeps only the URL's scheme, host and path, so the detected configuration no longer holds the user, the password, `sslmode` or `sslrootcert` the connector needs.
+- `noetaxis query --route <PATH>... <SQL>` prints the routing decision as `engine:`, `source:` or `sources:`, and `reason:` lines and exits without running the query.
+- `noetaxis query` takes five limit flags, defined in `src/limits.rs` and listed under `Limits` in `noetaxis query --help`:
+  - `--max-batch-rows <N>` - the most rows of one batch read from the engine, in rows, 8192 by default; it bounds memory, and a query that succeeds prints the same rows at any size.
+    On SQLite, though, a column's type comes from the first batch, so a column whose first batch holds only NULL, or a storage class that a later row does not share, can fail the query with a smaller batch.
+  - `--max-rows <N>` - the most rows the result may print, in rows, no limit by default.
+  - `--statement-timeout-ms <MS>` - the longest the query may run, in milliseconds, no timeout by default.
+    On SQLite and DuckDB the time counts from the start of the query until its last row is printed.
+    On PostgreSQL the server times each fetch of `--max-batch-rows` rows on its own, so a result fetched in several batches can run longer in total.
+  - `--duckdb-memory-limit <SIZE>` - the most memory embedded DuckDB may use, a whole number followed by B, KB, MB or GB (counting by 1000) or KiB, MiB or GiB (counting by 1024) in any case, 4GiB by default.
+  - `--duckdb-threads <N>` - the most threads embedded DuckDB runs a query on, 4 by default.
 
-Its tests spawn the built binary (`env!("CARGO_BIN_EXE_noetaxis")`) on the committed fixture.
+  Without any of them, the query runs with `QueryOptions::default()` and the default `DuckDbLimits`, so behavior and output are unchanged.
+  Every value is parsed by a typed clap value parser, so a zero count, a non-numeric timeout or a malformed memory size is a usage error with exit status 2 before any source is opened.
+  The two `--duckdb-*` flags are refused with a one-line `error:` and exit status 1 when the query runs on SQLite or PostgreSQL; with `--route` every limit is accepted and ignored.
+- `noetaxis query` exits with these statuses, which its long help lists under `Exit status:`:
+  - 0 - the query printed every row of its result, or `--route` printed the decision, or the reader closed the output early.
+  - 1 - an error, such as a source that cannot be read, a refused statement or a failed query, reported as one `error:` line on stderr.
+  - 2 - a usage error, such as an unknown flag or an invalid flag value; nothing is opened.
+  - 3 - the row limit of `--max-rows` was reached: stdout holds the header and exactly that many rows, and stderr holds `error: row limit of N reached: the result was cut off` and a hint naming `--max-rows`.
+  - 4 - the statement timeout of `--statement-timeout-ms` was exceeded: stderr holds `error: statement timeout of MS ms exceeded`, and stdout holds at most the header and the rows printed before the timeout.
+
+  The rows printed before a limit is hit are flushed before the notice is written.
+- `src/source.rs` detects each argument: a `postgres://` or `postgresql://` URL by its prefix, named by its scheme, host and path only, so its userinfo, query string and fragment, and any password in them, are dropped; a SQLite database or a DuckDB database file by its first bytes, whatever its extension; then a `.csv`, `.parquet` or `.json` file by its extension.
+  A mix the router refuses, such as a SQLite database with a CSV file, or a PostgreSQL URL with a local file, is a one-line `error:` and exit code 1.
+
+Its tests spawn the built binary (`env!("CARGO_BIN_EXE_noetaxis")`) on the committed fixtures.
+`tests/limits.rs` runs the limit flags on a CSV file, the SQLite fixture and the DuckDB database fixture: the row limit with status 3, the statement timeout with status 4, the DuckDB limits as the session reports them, `--max-batch-rows` that leaves the rows printed unchanged, a SQLite column typed by its first batch that fails with a smaller batch, invalid values refused with status 2, and the `--duckdb-*` flags refused on SQLite; `tests/postgres.rs` runs the row limit and the statement timeout on the PostgreSQL fixture.
+The PostgreSQL tests in `tests/postgres.rs` spawn it against the fixture server and follow [the fixture rule](#the-postgresql-fixture) through the core's support module, which they include by `#[path]`; for that module, `tokio` and `tokio-postgres` are dev-dependencies of the CLI only.
 
 ### Code rules
 
@@ -79,6 +149,49 @@ Its tests spawn the built binary (`env!("CARGO_BIN_EXE_noetaxis")`) on the commi
   They open it read-only, assert that its bytes are unchanged, and write scratch files only under `CARGO_TARGET_TMPDIR`.
 - A schema change is mirrored in `expected()` in `crates/noetaxis-core/tests/sqlite.rs` and in `EXPECTED` in `crates/noetaxis-cli/tests/schema.rs`.
 
+### The DuckDB database fixture
+
+- `crates/noetaxis-core/tests/fixtures/warehouse.duckdb` was written once by the bundled DuckDB engine; the SQL that produced it, its relations and their types are in `crates/noetaxis-core/tests/fixtures/README.md`.
+  No `duckdb` CLI is needed or assumed: to change it, edit that SQL and run it the same way through the `duckdb` crate, then update the expected values in the core's `tests/duckdb.rs` and `tests/duckdb_containment.rs` and in the CLI's `tests/routing.rs`, `tests/sources_schema.rs` and `tests/sources_query.rs`.
+- Tests never write it: they open it read-only, in place or as a scratch copy, and compare its bytes and its directory listing before and after, so a sidecar such as a `.wal` file is noticed.
+
+### The PostgreSQL fixture
+
+The `postgres` feature tests run against a real server: the pinned image `postgres:18.7`, started by `scripts/postgres-fixture.sh` with Docker.
+The host needs only Docker and bash.
+
+- Start it with `bash scripts/postgres-fixture.sh start`.
+  It starts, or reuses, the container `noetaxis-postgres-fixture`, published on `127.0.0.1:54329` only, so it works while another server holds 5432.
+  It generates a test certificate authority and server certificate inside the container, turns TLS on, and copies the authority to `target/postgres-fixture/ca.crt`; no certificate or key is committed.
+- Then export the two variables that `bash scripts/postgres-fixture.sh env` prints, in this checkout:
+
+  ```sh
+  export NOETAXIS_TEST_POSTGRES_URL=postgres://postgres:noetaxis-fixture-password@localhost:54329/noetaxis_test
+  export NOETAXIS_TEST_POSTGRES_CA=<repository>/target/postgres-fixture/ca.crt
+  ```
+
+  The second line holds the absolute path of this checkout; `eval "$(bash scripts/postgres-fixture.sh env)"` sets both.
+- Or do both in one step, which also suits a command that cannot `eval`: `bash scripts/postgres-fixture.sh run cargo test -p noetaxis-core --no-default-features --features postgres`.
+  `run` starts or reuses the server, then runs the command with both variables exported; it can run again against the same server.
+- To run the CLI by hand against the fixture, append the certificate authority to the URL, because `sslmode` defaults to `verify-full` and the test authority is not a public root:
+
+  ```sh
+  bash scripts/postgres-fixture.sh run sh -c 'target/debug/noetaxis schema "$NOETAXIS_TEST_POSTGRES_URL?sslrootcert=$NOETAXIS_TEST_POSTGRES_CA"'
+  ```
+
+- Set `NOETAXIS_PG_PORT` for another host port, for `start`, `env` and `run` alike.
+  A container already publishing another port is refused with a message, not reconfigured.
+- With `NOETAXIS_TEST_POSTGRES_URL` unset, each PostgreSQL test returns without testing anything and the test binary prints a notice naming the variable, so a plain `cargo test` passes on a machine without Docker.
+  With `CI` set to a non-empty value, as on GitHub Actions, the same tests fail instead, naming the variable, so CI can never pass by skipping.
+  With the URL set, a missing `NOETAXIS_TEST_POSTGRES_CA` always fails.
+- Stop and remove the server with `bash scripts/postgres-fixture.sh stop`.
+  The script only ever starts, reuses or removes the container it created, recognized by its name and the label `noetaxis.fixture=1`; a container with that name but without the label is left alone and reported.
+- The fixture data is `crates/noetaxis-core/tests/fixtures/postgres.sql`.
+  The tests load it themselves before the first test uses the server (`tests/postgres_support/mod.rs`): under a PostgreSQL advisory lock, in one transaction, and only when a content marker stored on the server differs from the file, so an edit is picked up by the next run.
+  The fixtures README describes its relations and how to load it by hand.
+- The CLI's PostgreSQL tests (`crates/noetaxis-cli/tests/postgres.rs`) use the same server, variables and rule, so `cargo test --workspace` skips them locally without the URL and fails under `CI` without it.
+- The CI `rust` job runs the same image as a service container and runs `bash scripts/postgres-fixture.sh enable-tls <container>` on it after checkout, then the workspace `Test` step and the `--features postgres` test step with both variables set.
+
 ### Verification
 
 Run these after any change under `crates/` or to the root `Cargo.toml`:
@@ -89,10 +202,31 @@ cargo clippy --all-targets -- -D warnings
 cargo test --workspace
 cargo clippy -p noetaxis-core --no-default-features --all-targets -- -D warnings
 cargo test -p noetaxis-core --no-default-features
+cargo clippy -p noetaxis-core --no-default-features --features sqlite --all-targets -- -D warnings
+cargo test -p noetaxis-core --no-default-features --features sqlite
+cargo clippy -p noetaxis-core --no-default-features --features duckdb --all-targets -- -D warnings
+cargo test -p noetaxis-core --no-default-features --features duckdb
+cargo clippy -p noetaxis-core --no-default-features --features postgres --all-targets -- -D warnings
+cargo test -p noetaxis-core --no-default-features --features postgres
 ```
 
-`cargo test --workspace` builds the core with the `sqlite` feature, because the CLI enables it, so only the last two commands prove the core without an engine.
-The `rust` job in `.github/workflows/ci.yml` runs all five.
+`cargo clippy --all-targets` and `cargo test --workspace` build the core with all three features, `sqlite`, `duckdb` and `postgres`, because the CLI enables them, so they prove no connector on its own.
+The fourth and fifth commands prove the core, the router included, without any engine, and the last six prove each connector with only its own feature.
+`cargo test --workspace` and the last command test PostgreSQL only with the fixture server's variables set (see [The PostgreSQL fixture](#the-postgresql-fixture)); run them as `bash scripts/postgres-fixture.sh run cargo test --workspace` and `bash scripts/postgres-fixture.sh run cargo test -p noetaxis-core --no-default-features --features postgres`.
+The `rust` job in `.github/workflows/ci.yml` runs these commands except the two duckdb-only ones, after one more step that enables TLS on its PostgreSQL service container.
+The `rust-duckdb-only` job runs the two duckdb-only commands in parallel, and the separate `parity` job runs the parity check below.
+Both Rust jobs set `CARGO_BUILD_TARGET`, so that their test steps reuse the DuckDB C++ build of their lint steps ("Build time" in [ADR 0007](docs/decisions/0007-embedded-duckdb.md)).
+
+Run the parity check after any change under `crates/` that can change what `noetaxis schema` or `noetaxis query` prints for a data file:
+
+```sh
+cargo build -p noetaxis-cli && node --import tsx --test test/parity/rust-parity.test.ts
+```
+
+It compares the tables, columns, column types and query results that the built `target/debug/noetaxis` reports for `fixtures/data/users.csv`, `payments.csv` and `events.csv` with what the oracle code in `src/` reports for the same files, after the intended differences recorded in the file, which its output lists with their reasons.
+It runs offline and needs no PostgreSQL server, but it needs the Node dependencies, so run `npm ci` first.
+It sits outside `test/*.test.ts`, so `npm run test:cli` does not run it; the `parity` job in `.github/workflows/ci.yml` runs it after `npm ci` and `cargo build -p noetaxis-cli`.
+An intended difference is added to `INTENDED_DIFFERENCES` with its reason, and to the parity row of [`docs/capability-matrix.md`](docs/capability-matrix.md), only when the difference is deliberate; never change the oracle to make the check pass.
 
 ## TypeScript layout: core / engine / adapters
 

@@ -57,11 +57,51 @@ jobs:
 
   rust:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    # The workspace Lint and Test steps compile DuckDB from C++ source (the CLI enables
+    # the duckdb feature). On ubuntu-latest one cold DuckDB compile took 14 min 16 s
+    # (the Lint step of the first run on pull request #31). That run compiled it twice
+    # more and hit the 30-minute limit: without an explicit target, cargo shares host
+    # build dependencies with target dependencies when their features match, so clippy
+    # and test resolved different units for the libduckdb-sys build script. With
+    # CARGO_BUILD_TARGET set, the Test step reuses the C++ build of the Lint step, so the
+    # job compiles DuckDB once. The duckdb-only steps resolve another build script unit
+    # even then, so they run in their own job, rust-duckdb-only, in parallel. See
+    # "Build time" in docs/decisions/0007-embedded-duckdb.md. The workspace steps and
+    # the postgres-only steps also compile aws-lc-sys (the rustls crypto provider) from
+    # C, which took about 13 s on a cold target directory on a 10-core Apple M5
+    # (docs/decisions/0009-postgresql-connector.md, "Build time"). No cache is added.
+    timeout-minutes: 30
+
+    env:
+      CARGO_BUILD_TARGET: x86_64-unknown-linux-gnu
+
+    # The PostgreSQL server of the postgres feature tests: the same pinned image as
+    # scripts/postgres-fixture.sh, with the same password and database. The health
+    # check connects over TCP, which only the final server of the image accepts, not
+    # the temporary one its first start runs for initialization.
+    services:
+      postgres:
+        image: postgres:18.7
+        env:
+          POSTGRES_PASSWORD: noetaxis-fixture-password
+          POSTGRES_DB: noetaxis_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -p 5432 -U postgres"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 60
 
     steps:
       - name: Checkout
         uses: actions/checkout@v6
+
+      # Generates a test certificate authority and server certificate inside the
+      # service container, switches ssl on, and copies the authority to
+      # target/postgres-fixture/ca.crt, exactly as the local fixture command does.
+      - name: Enable TLS on the PostgreSQL service
+        run: bash scripts/postgres-fixture.sh enable-tls "${{ job.services.postgres.id }}"
 
       # The workspace needs rust-version 1.89 and edition 2024; the current stable
       # toolchain satisfies both, with rustfmt and clippy for the checks below.
@@ -73,15 +113,114 @@ jobs:
       - name: Format
         run: cargo fmt --check
 
+      # The CLI enables the sqlite, duckdb and postgres features of the core, so these
+      # two steps build all three connectors together, with DuckDB and the PostgreSQL
+      # driver with aws-lc-sys. CI is set on the runner, so the PostgreSQL tests of the
+      # core and of the CLI fail instead of skipping without the fixture variables,
+      # which point at the service container as in the postgres-only test step below.
       - name: Lint
         run: cargo clippy --all-targets -- -D warnings
 
       - name: Test
+        env:
+          NOETAXIS_TEST_POSTGRES_URL: postgres://postgres:noetaxis-fixture-password@localhost:5432/noetaxis_test
+          NOETAXIS_TEST_POSTGRES_CA: ${{ github.workspace }}/target/postgres-fixture/ca.crt
         run: cargo test --workspace
 
-      # The core must also build without the sqlite feature, linking no database engine.
-      - name: Lint core without the sqlite feature
+      # The core, the execution router included, must also build with no feature,
+      # linking no database engine.
+      - name: Lint core without any engine feature
         run: cargo clippy -p noetaxis-core --no-default-features --all-targets -- -D warnings
 
-      - name: Test core without the sqlite feature
+      - name: Test core without any engine feature
         run: cargo test -p noetaxis-core --no-default-features
+
+      # Each connector feature must also build, lint and test on its own, without the
+      # others, which the workspace steps above cannot show. The duckdb feature on its
+      # own is checked by the rust-duckdb-only job below.
+      - name: Lint core with only the sqlite feature
+        run: cargo clippy -p noetaxis-core --no-default-features --features sqlite --all-targets -- -D warnings
+
+      - name: Test core with only the sqlite feature
+        run: cargo test -p noetaxis-core --no-default-features --features sqlite
+
+      # The postgres feature on its own. CI is set on the runner, so a test without
+      # NOETAXIS_TEST_POSTGRES_URL fails instead of skipping. The server certificate
+      # names localhost, so the URL uses that host name for sslmode=verify-full.
+      - name: Lint core with only the postgres feature
+        run: cargo clippy -p noetaxis-core --no-default-features --features postgres --all-targets -- -D warnings
+
+      - name: Test core with only the postgres feature
+        env:
+          NOETAXIS_TEST_POSTGRES_URL: postgres://postgres:noetaxis-fixture-password@localhost:5432/noetaxis_test
+          NOETAXIS_TEST_POSTGRES_CA: ${{ github.workspace }}/target/postgres-fixture/ca.crt
+        run: cargo test -p noetaxis-core --no-default-features --features postgres
+
+  # The duckdb feature of the core on its own, without the sqlite and postgres
+  # features. It is a job of its own because its build script unit for libduckdb-sys
+  # differs from the one of the workspace steps, so in the rust job it would compile
+  # DuckDB a second time; see the comment on the rust job. CARGO_BUILD_TARGET lets the
+  # Test step reuse the C++ build of the Lint step, so this job compiles DuckDB once.
+  rust-duckdb-only:
+    runs-on: ubuntu-latest
+    # One cold DuckDB compile, about 14 minutes on ubuntu-latest, with the margin of
+    # the rust job.
+    timeout-minutes: 30
+
+    env:
+      CARGO_BUILD_TARGET: x86_64-unknown-linux-gnu
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      # The same toolchain setup as the rust job.
+      - name: Setup Rust
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt,clippy
+          rustup default stable
+
+      - name: Lint core with only the duckdb feature
+        run: cargo clippy -p noetaxis-core --no-default-features --features duckdb --all-targets -- -D warnings
+
+      - name: Test core with only the duckdb feature
+        run: cargo test -p noetaxis-core --no-default-features --features duckdb
+
+  # The Rust noetaxis binary against the TypeScript oracle on the CSV fixtures
+  # (test/parity/rust-parity.test.ts). It needs both toolchains, which neither the
+  # verify job (Node only) nor the rust job (Rust only) has, so it is a job of its own.
+  # It needs no PostgreSQL service: the parity check reads local CSV files only.
+  parity:
+    runs-on: ubuntu-latest
+    # Building the CLI compiles DuckDB from C++ source once, with no cache, and
+    # aws-lc-sys from C, since the CLI also enables the postgres feature; see "Build
+    # time" in docs/decisions/0007-embedded-duckdb.md and
+    # docs/decisions/0009-postgresql-connector.md. On the first run on pull request #31
+    # the build step took 12 min 8 s and the whole job about 13 minutes, so the limit
+    # is set for the DuckDB build, with the same margin as the rust job.
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Setup Node
+        uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      # The same toolchain setup as the rust job.
+      - name: Setup Rust
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt,clippy
+          rustup default stable
+
+      - name: Build the Rust CLI
+        run: cargo build -p noetaxis-cli
+
+      - name: Run the parity check
+        run: node --import tsx --test test/parity/rust-parity.test.ts

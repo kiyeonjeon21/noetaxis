@@ -1,0 +1,419 @@
+/**
+ * Parity check: the Rust `noetaxis` binary against the frozen TypeScript oracle.
+ *
+ * Run from the repository root:
+ *
+ *   cargo build -p noetaxis-cli && node --import tsx --test test/parity/rust-parity.test.ts
+ *
+ * Both sides run live on fixtures/data/{users,payments,events}.csv.
+ * The oracle side is the code in src/ itself: `loadFolder` for discovery and
+ * `db.query` for rows, in memory, writing nothing.
+ * The Rust side is the built binary `target/debug/noetaxis`, spawned without a shell.
+ *
+ * Both sides are parsed into the same typed values and compared with
+ * `assert.deepStrictEqual`.
+ * The only normalizations and tolerated differences are the entries of
+ * INTENDED_DIFFERENCES below, each of which counts a hit only when it really
+ * changed or dropped something, and the last test fails on an entry that was
+ * never hit, so the list cannot go stale.
+ * Any other difference reaches `assert.deepStrictEqual` and fails with its diff.
+ *
+ * This file sits in test/parity/ so that `npm run test:cli` (test/*.test.ts)
+ * and the Node CI job, which has no Rust toolchain, do not run it.
+ */
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { existsSync } from "node:fs";
+import path from "node:path";
+import test, { after, before } from "node:test";
+import { fileURLToPath } from "node:url";
+import { createNodeDb, type NodeDb } from "../../src/engine/duckdb/connection";
+import { loadFolder, type LoadFolderResult } from "../../src/engine/duckdb/load";
+
+// ---- Intended differences ----------------------------------------------------
+
+/** The DuckDB version each side reports for `select version()`, checked live. */
+const ORACLE_ENGINE_VERSION = "v1.5.3";
+const RUST_ENGINE_VERSION = "v2.0.1";
+
+interface IntendedDifference {
+  id: string;
+  where: string;
+  what: string;
+  why: string;
+}
+
+const INTENDED_DIFFERENCES = [
+  {
+    id: "schema-qualifier",
+    where: "discovery (noetaxis schema)",
+    what: 'Rust names each table with its schema, as "main"."users"; the oracle names it users. The schema main is dropped.',
+    why: "The Rust metadata model is source, schema, table for every connector; the oracle loads files into one flat namespace.",
+  },
+  {
+    id: "schema-identifier-quoting",
+    where: "discovery (noetaxis schema)",
+    what: 'Rust prints table and column names double-quoted, with embedded quotes doubled; the oracle gives plain strings. The quotes are removed.',
+    why: "The Rust schema output quotes every identifier so that a space or a dot in a name cannot be read as a separator.",
+  },
+  {
+    id: "schema-column-position",
+    where: "discovery (noetaxis schema)",
+    what: "Rust prints the 1-based position of each column; the oracle gives the columns in array order. The position is checked against the array index, then dropped.",
+    why: "The Rust column metadata carries an explicit ordinal; the oracle's DESCRIBE result is ordered and has none.",
+  },
+  {
+    id: "schema-nullability",
+    where: "discovery (noetaxis schema)",
+    what: "Rust prints NULL or NOT NULL for each column; the oracle's column info has a name and a type only. The nullability is dropped.",
+    why: "The oracle's loadFolder keeps only column_name and column_type from DESCRIBE, so it has nothing to compare it with.",
+  },
+  {
+    id: "query-text-quoting",
+    where: "query rows (noetaxis query)",
+    what: "Rust prints text as a single-quoted SQL string with embedded quotes doubled; the oracle gives JS strings. The quotes are removed.",
+    why: "The Rust query output is plain text in which a quoted string, a bare NULL and a bare number must stay distinguishable.",
+  },
+  {
+    id: "query-real-rendering",
+    where: "query rows (noetaxis query)",
+    what: "Rust prints an integral DOUBLE with a fraction, as 42.0; the oracle gives the JS number 42. Both are read as the same double.",
+    why: "The Rust output marks a real with a fractional part so that it cannot be read as an integer; a JS number has no such mark.",
+  },
+  {
+    id: "query-unordered-row-order",
+    where: "query rows without ORDER BY",
+    what: "Rows of a query without ORDER BY are sorted on both sides and compared as a multiset.",
+    why: "SQL defines no row order without ORDER BY, so the order is not part of the result either engine promises.",
+  },
+  {
+    id: "engine-version",
+    where: "select version()",
+    what: `The oracle runs DuckDB ${ORACLE_ENGINE_VERSION} (@duckdb/node-api) and Rust runs DuckDB ${RUST_ENGINE_VERSION} (the bundled duckdb crate); the two values are replaced by one placeholder.`,
+    why: "The oracle is frozen with its Node binding, while the Rust core pins its own bundled engine (docs/decisions/0007-embedded-duckdb.md).",
+  },
+] as const satisfies readonly IntendedDifference[];
+
+type DifferenceId = (typeof INTENDED_DIFFERENCES)[number]["id"];
+
+/** What the oracle reports that has no Rust counterpart yet, so nothing compares it. */
+const NOT_COMPARED = [
+  {
+    what: "row counts",
+    why: "the oracle's loadFolder counts rows of each table; noetaxis schema reports none (Phase 3).",
+  },
+  {
+    what: "profiling statistics",
+    why: "the oracle's profileTable has no Rust counterpart yet (Phase 3).",
+  },
+  {
+    what: "inferred relationships",
+    why: "the oracle's discoverRelationships has no Rust counterpart yet (Phase 3).",
+  },
+] as const;
+
+const hits = new Map<DifferenceId, number>();
+
+/** Record that an intended difference really changed or dropped something. */
+function hit(id: DifferenceId): void {
+  hits.set(id, (hits.get(id) ?? 0) + 1);
+}
+
+// ---- Typed values --------------------------------------------------------------
+
+type Value =
+  | { kind: "null" }
+  | { kind: "bool"; value: boolean }
+  | { kind: "int"; value: bigint }
+  | { kind: "real"; value: number }
+  | { kind: "text"; value: string };
+
+interface Result {
+  columns: string[];
+  rows: Value[][];
+}
+
+interface Table {
+  name: string;
+  columns: { name: string; type: string }[];
+}
+
+// ---- Rust side -------------------------------------------------------------------
+
+/**
+ * The repository root, from this file's own location, so the check does not depend
+ * on the working directory it is started from. The binary runs there and gets the
+ * fixture paths relative to it, so its output holds no machine-specific path.
+ */
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
+const FIXTURES = "fixtures/data";
+const BINARY = path.join(ROOT, "target", "debug", process.platform === "win32" ? "noetaxis.exe" : "noetaxis");
+
+function noetaxis(args: string[]): string {
+  if (!existsSync(BINARY)) {
+    throw new Error(
+      `The Rust binary ${BINARY} is missing: run \`cargo build -p noetaxis-cli\` in ${ROOT} first.`
+    );
+  }
+  return execFileSync(BINARY, args, { cwd: ROOT, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+}
+
+function fixture(stem: string): string {
+  return `${FIXTURES}/${stem}.csv`;
+}
+
+/** A double-quoted identifier of the schema output, unquoted. */
+function unquoteIdentifier(quoted: string): string {
+  const match = /^"((?:[^"]|"")*)"$/.exec(quoted);
+  assert.ok(match, `not a quoted identifier: ${quoted}`);
+  hit("schema-identifier-quoting");
+  return match[1].replaceAll('""', '"');
+}
+
+const IDENT = '"(?:[^"]|"")*"';
+const TABLE_LINE = new RegExp(`^table (${IDENT})\\.(${IDENT})$`);
+const COLUMN_LINE = new RegExp(`^  (\\d+) (${IDENT}) (.+?) (NOT NULL|NULL)$`);
+
+/** Parse the one table block `noetaxis schema <file>` prints for a data file. */
+function parseRustSchema(output: string): Table {
+  const lines = output.split("\n");
+  assert.equal(lines.pop(), "", "the schema output ends with a newline");
+  const header = TABLE_LINE.exec(lines[0] ?? "");
+  assert.ok(header, `unexpected first schema line: ${lines[0]}`);
+  const schema = unquoteIdentifier(header[1]);
+  let name = unquoteIdentifier(header[2]);
+  if (schema === "main") {
+    hit("schema-qualifier");
+  } else {
+    name = `${schema}.${name}`;
+  }
+  const columns = lines.slice(1).map((line, index) => {
+    const column = COLUMN_LINE.exec(line);
+    assert.ok(column, `unexpected schema line: ${line}`);
+    assert.equal(Number(column[1]), index + 1, `position of column line: ${line}`);
+    hit("schema-column-position");
+    hit("schema-nullability");
+    return { name: unquoteIdentifier(column[2]), type: column[3] };
+  });
+  return { name, columns };
+}
+
+/** Parse one field of the `noetaxis query` output into a typed value. */
+function parseRustField(field: string): Value {
+  if (field === "NULL") return { kind: "null" };
+  if (field === "true" || field === "false") return { kind: "bool", value: field === "true" };
+  const text = /^'((?:[^']|'')*)'$/.exec(field);
+  if (text) {
+    hit("query-text-quoting");
+    return { kind: "text", value: text[1].replaceAll("''", "'") };
+  }
+  if (/^-?\d+$/.test(field)) return { kind: "int", value: BigInt(field) };
+  if (/^-?\d+(\.\d+)?(e[+-]?\d+)?$/i.test(field)) {
+    const value = Number(field);
+    if (String(value) !== field) hit("query-real-rendering");
+    return { kind: "real", value };
+  }
+  throw new Error(`unparsed field of the Rust query output: ${field}`);
+}
+
+function parseRustQuery(output: string): Result {
+  const lines = output.split("\n");
+  assert.equal(lines.pop(), "", "the query output ends with a newline");
+  const [header, ...rows] = lines;
+  assert.ok(header !== undefined, "the query output has a header line");
+  const columns = header.split("\t");
+  return {
+    columns,
+    rows: rows.map((line) => {
+      const fields = line.split("\t");
+      assert.equal(fields.length, columns.length, `field count of row: ${line}`);
+      return fields.map(parseRustField);
+    }),
+  };
+}
+
+function rustQuery(stems: string[], sql: string): Result {
+  return parseRustQuery(noetaxis(["query", ...stems.map(fixture), sql]));
+}
+
+// ---- Oracle side -----------------------------------------------------------------
+
+let db: NodeDb;
+let loaded: LoadFolderResult;
+
+before(async () => {
+  db = await createNodeDb();
+  loaded = await loadFolder(path.join(ROOT, FIXTURES), db.runner);
+});
+
+after(() => {
+  db.close();
+});
+
+function oracleValue(value: unknown): Value {
+  if (value === null) return { kind: "null" };
+  if (typeof value === "boolean") return { kind: "bool", value };
+  if (typeof value === "bigint") return { kind: "int", value };
+  if (typeof value === "number") return { kind: "real", value };
+  if (typeof value === "string") return { kind: "text", value };
+  throw new Error(`unsupported oracle value: ${String(value)}`);
+}
+
+async function oracleQuery(sql: string): Promise<Result> {
+  const result = await db.query(sql);
+  return {
+    columns: result.columns,
+    rows: result.rows.map((row) => result.columns.map((column) => oracleValue(row[column]))),
+  };
+}
+
+function oracleTable(name: string): Table {
+  const table = loaded.tables.find((candidate) => candidate.name === name);
+  assert.ok(table, `the oracle loaded no table ${name}`);
+  return {
+    name: table.name,
+    columns: table.columns.map((column) => ({ name: column.name, type: column.type })),
+  };
+}
+
+// ---- Comparison helpers ------------------------------------------------------------
+
+function rowKey(row: Value[]): string {
+  return JSON.stringify(row, (_key, value: unknown) =>
+    typeof value === "bigint" ? value.toString() : value
+  );
+}
+
+/** Sort rows as a multiset; record a hit when the order of the rows changed. */
+function sortRows(result: Result): Result {
+  const keys = result.rows.map(rowKey);
+  const sorted = [...result.rows].sort((a, b) => {
+    const left = rowKey(a);
+    const right = rowKey(b);
+    return left < right ? -1 : left > right ? 1 : 0;
+  });
+  if (sorted.map(rowKey).some((key, index) => key !== keys[index])) {
+    hit("query-unordered-row-order");
+  }
+  return { columns: result.columns, rows: sorted };
+}
+
+// ---- Discovery -----------------------------------------------------------------------
+
+const STEMS = ["events", "payments", "users"];
+
+test("discovery: both sides find the same tables in fixtures/data", () => {
+  const rustNames = STEMS.map((stem) => parseRustSchema(noetaxis(["schema", fixture(stem)])).name);
+  const oracleNames = loaded.tables.map((table) => table.name).sort();
+  assert.deepStrictEqual(rustNames.sort(), oracleNames);
+});
+
+for (const stem of STEMS) {
+  test(`discovery: ${stem}.csv has the same columns, in order, with the same types`, () => {
+    const rust = parseRustSchema(noetaxis(["schema", fixture(stem)]));
+    assert.deepStrictEqual(rust, oracleTable(stem));
+  });
+}
+
+// ---- Queries ---------------------------------------------------------------------------
+
+interface QueryCase {
+  name: string;
+  stems: string[];
+  sql: string;
+  /** False for a query without ORDER BY, compared as a sorted multiset. */
+  ordered: boolean;
+}
+
+const QUERIES: QueryCase[] = [
+  {
+    name: "users: every row",
+    stems: ["users"],
+    sql: "SELECT id, name, plan FROM users ORDER BY id",
+    ordered: true,
+  },
+  {
+    name: "payments: every row",
+    stems: ["payments"],
+    sql: "SELECT id, user_id, amount FROM payments ORDER BY id",
+    ordered: true,
+  },
+  {
+    name: "events: count per event type",
+    stems: ["events"],
+    sql: "SELECT event_type, count(*) AS n FROM events GROUP BY event_type ORDER BY event_type",
+    ordered: true,
+  },
+  {
+    name: "users without ORDER BY",
+    stems: ["users"],
+    sql: "SELECT plan, name FROM users",
+    ordered: false,
+  },
+  {
+    name: "join users and payments: total per user",
+    stems: ["users", "payments"],
+    sql:
+      "SELECT u.name, count(*) AS payments, sum(p.amount) AS total, max(p.amount) AS largest " +
+      "FROM users u JOIN payments p ON p.user_id = u.id GROUP BY u.name ORDER BY u.name",
+    ordered: true,
+  },
+  {
+    name: "join users and events: events per plan and type",
+    stems: ["events", "users"],
+    sql:
+      "SELECT u.plan, e.event_type, count(*) AS n FROM events e JOIN users u ON u.id = e.user_id " +
+      "GROUP BY u.plan, e.event_type ORDER BY u.plan, e.event_type",
+    ordered: true,
+  },
+];
+
+for (const query of QUERIES) {
+  test(`query: ${query.name}`, async () => {
+    const rust = rustQuery(query.stems, query.sql);
+    const oracle = await oracleQuery(query.sql);
+    if (query.ordered) {
+      assert.deepStrictEqual(rust, oracle);
+    } else {
+      assert.deepStrictEqual(sortRows(rust), sortRows(oracle));
+    }
+  });
+}
+
+test("query: select version() differs only by the recorded engine versions", async () => {
+  const sql = "SELECT version() AS version";
+  const rust = rustQuery(["users"], sql);
+  const oracle = await oracleQuery(sql);
+  const placeholder: Value = { kind: "text", value: "<engine version>" };
+  const recorded = (result: Result, version: string): boolean =>
+    result.rows.length === 1 &&
+    result.rows[0].length === 1 &&
+    result.rows[0][0].kind === "text" &&
+    result.rows[0][0].value === version;
+  if (recorded(rust, RUST_ENGINE_VERSION) && recorded(oracle, ORACLE_ENGINE_VERSION)) {
+    hit("engine-version");
+    rust.rows[0][0] = placeholder;
+    oracle.rows[0][0] = placeholder;
+  }
+  assert.deepStrictEqual(rust, oracle);
+});
+
+// ---- Registry ----------------------------------------------------------------------------
+
+test("every intended difference was hit at least once", (t) => {
+  const lines = [
+    `Intended differences (${INTENDED_DIFFERENCES.length}), each with its reason:`,
+    ...INTENDED_DIFFERENCES.flatMap((entry) => [
+      `- ${entry.id} [${entry.where}]: ${entry.what}`,
+      `  why: ${entry.why}`,
+    ]),
+    "Not compared, because the Rust side has no counterpart yet:",
+    ...NOT_COMPARED.map((entry) => `- ${entry.what}: ${entry.why}`),
+  ];
+  for (const line of lines) t.diagnostic(line);
+
+  const stale = INTENDED_DIFFERENCES.filter((entry) => !hits.has(entry.id)).map(
+    (entry) => entry.id
+  );
+  assert.deepStrictEqual(stale, [], "intended differences that no comparison exercised");
+});

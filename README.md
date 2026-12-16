@@ -14,17 +14,31 @@ Noetaxis is the successor of QueryPad (renamed 2026-12-15).
 The full-featured product today is the **QueryPad TypeScript implementation**: the `querypad` CLI and MCP server documented below.
 The persistent execution host (`noetaxisd`) and the macOS, iOS and iPadOS clients are planned; see [ROADMAP.md](ROADMAP.md) for the phases and [docs/master-prompt.md](docs/master-prompt.md) for the full vision.
 
-The Rust foundation (Phase 1) builds a first `noetaxis` binary with two commands:
+The Rust core grows beside it.
+Its foundation (Phase 1) is merged into `main`, and connectivity and execution (Phase 2) are delivered in pull request #31, which passes CI and is not yet merged; see [ROADMAP.md](ROADMAP.md).
+It builds a `noetaxis` binary with two commands:
 
 ```bash
 cargo build
-target/debug/noetaxis schema <PATH>         # every table, column and constraint of a SQLite file
-target/debug/noetaxis query <PATH> <SQL>    # one read-only query, printed as tab-separated rows
+target/debug/noetaxis schema <SOURCE>                     # every table and view of one source, with columns and constraints
+target/debug/noetaxis query [OPTIONS] <SOURCE>... <SQL>   # one read-only query, printed as tab-separated rows
 ```
 
+A source is a SQLite database, a DuckDB database file, a CSV, Parquet or JSON file, or a `postgres://` or `postgresql://` URL.
+A query runs where its data lives: a SQLite database on SQLite, a PostgreSQL database natively on its server, and a DuckDB database file or one or more data files on embedded DuckDB.
+Several data files are queried together, each as a view named by its file stem, so `users.csv` and `payments.csv` can be joined as `users` and `payments`.
+`noetaxis query --route` prints which engine would run the query, on which sources and why, and exits without running it.
+A PostgreSQL URL connects over TLS with `sslmode=verify-full` by default, and its password comes from the URL or from `PGPASSWORD` and is never printed.
+
+Every source is opened read-only, and any statement that could write is refused with an error; on PostgreSQL every query also runs in a read-only transaction.
+`noetaxis query` takes five limit flags: `--max-batch-rows`, `--max-rows`, `--statement-timeout-ms`, `--duckdb-memory-limit` and `--duckdb-threads`.
+A limit that is hit is never silent: the rows printed before it stay on stdout and the limit is reported on stderr.
+The exit status is 0 when the query printed its whole result, 1 on an error, 2 on a usage error, 3 when `--max-rows` cut the result off and 4 when `--statement-timeout-ms` stopped the query.
+`noetaxis query --help` documents every flag, the output format and these statuses.
+
 Its limits are deliberate for now.
-It opens SQLite files only, always read-only, and refuses any statement that could write.
-It has no PostgreSQL, DuckDB or local-file connector, no intelligence layer (profiling, relationships, semantic model, `.datactx/`), no agent and no daemon.
+A database is queried alone: a database together with any other source, such as a PostgreSQL URL with a CSV file, is refused, because cross-source execution comes in Phase 8.
+There is no intelligence layer in Rust yet (profiling, relationships, semantic model, `.datactx/`), no agent, no daemon and no MCP server.
 For everything else, the `querypad` TypeScript CLI remains the full-featured implementation.
 
 The TypeScript implementation is the reference implementation and migration oracle for the Rust core.

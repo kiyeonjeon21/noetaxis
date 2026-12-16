@@ -82,7 +82,8 @@ Build modes [4]:
 
 - `bundled`: compiles DuckDB from C++ source with the `cc` crate.
   The compressed `libduckdb-sys` 1.20001.0 crate is about 9.2 MB [6].
-  Wall-clock build cost: not verified (the README does not quantify it, and no measurement was made for this document).
+  Wall-clock build cost, measured on 2026-12-15 for `default-features = false` with the `parquet` and `json` features on an Apple M5 (10 cores, 32 GB, macOS arm64, `rustc 1.94.1`), on a cold target directory and with other load on the machine: `cargo clippy -p noetaxis-core --no-default-features --features duckdb --all-targets -- -D warnings` took 1 min 58 s to 2 min 13 s (about 760 to 790 CPU seconds), and the `cargo test -p noetaxis-core --no-default-features --features duckdb` that followed took 2 min 1 s to 2 min 25 s (about 855 to 885 CPU seconds), because the `test` profile compiles the C++ again.
+  The README does not quantify it; the full measurement and how it carries over to CI are in [ADR 0007](../decisions/0007-embedded-duckdb.md) "Build time".
 - Default (no `bundled`): the build script downloads a pinned prebuilt DuckDB shared library (`download-lib` feature, on by default, which pulls `ureq`/`rustls` into the build script) and links dynamically [4], [6].
   The pin file currently points at `https://install.duckdb.org/v2.0.1` [7].
 - `DUCKDB_LIB_DIR`: link a system library.
@@ -108,6 +109,25 @@ iOS: not verified (not mentioned in the README) [4].
 
 Maintenance: very active; releases roughly monthly through 2026 [1], repository pushed 2026-12-14 [12].
 A separate beta crate `duckdb-neo` 0.20001.0 ("Ergonomic wrapper for DuckDB's v2 C API (beta)") exists [13]; its future relationship to `duckdb` is not verified.
+
+### Verified in this repository (2026-12-15)
+
+These facts were checked against `duckdb` 1.20001.0 and `libduckdb-sys` 1.20001.0 as built by the core's `duckdb` feature (`default-features = false`, features `parquet` and `json`), with the evidence named on each line.
+Crate source paths are relative to `~/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/`.
+Test names are tests of `noetaxis-core`, run with `cargo test -p noetaxis-core --no-default-features --features duckdb`.
+
+- The bundled engine is DuckDB v2.0.1: `tar -xzOf libduckdb-sys-1.20001.0/duckdb.tar.gz duckdb/src/function/table/version/pragma_version.cpp | grep 'define DUCKDB_VERSION'` prints `#define DUCKDB_VERSION "v2.0.1"`.
+- The features `parquet` and `json` each imply `bundled` (`libduckdb-sys-1.20001.0/Cargo.toml`, `json = ["bundled"]` and `parquet = ["bundled"]`), and with `default-features = false` the build has no download path: `cargo tree -p noetaxis-core --no-default-features --features duckdb -e all | grep -cE 'ureq|rustls'` prints `0`.
+- The `cc` build links only the `core_functions` extension, plus `parquet`, `json` and `icu` when their features are on (`libduckdb-sys-1.20001.0/build_bundled_cc.rs`, `extension_enabled`, lines 37 to 44).
+- That build compiles with automatic extension install and load on by default (`libduckdb-sys-1.20001.0/build_bundled_cc.rs` lines 80 and 81 define `DUCKDB_EXTENSION_AUTOINSTALL_DEFAULT` and `DUCKDB_EXTENSION_AUTOLOAD_DEFAULT` as `1`), so a contained session has to turn both off itself.
+- These setting names exist in the bundled v2.0.1 source: `autoinstall_known_extensions`, `autoload_known_extensions`, `allow_community_extensions`, `allow_persistent_secrets`, `extension_directory`, `temp_directory`, `allowed_paths`, `enable_external_access` and `lock_configuration`.
+  `tar -xzOf libduckdb-sys-1.20001.0/duckdb.tar.gz duckdb/src/include/duckdb/main/settings.hpp | grep -cE 'Name = "(autoinstall_known_extensions|autoload_known_extensions|allow_community_extensions|allow_persistent_secrets|extension_directory|temp_directory|allowed_paths|enable_external_access|lock_configuration)"'` prints `9`.
+- `allowed_paths` can be set only after the database has started and only while `enable_external_access` is still on (`duckdb/src/main/settings/custom_settings.cpp` in `libduckdb-sys-1.20001.0/duckdb.tar.gz`, `AllowedPathsSetting::SetGlobal`, lines 363 to 378).
+- CSV, Parquet and JSON files are read with no extension installed or loaded at run time, with `autoinstall_known_extensions` and `autoload_known_extensions` off and the extension directory set to `/dev/null`: `csv_users_reads_names_types_and_values`, `parquet_orders_reads_names_types_and_values`, `json_products_reads_names_types_and_values` and `no_extension_is_installed_or_loaded`.
+- `Connection::prepare` runs every statement of a multi-statement string except the last, and prepares only the last (`duckdb-1.20001.0/src/inner_connection.rs`, `InnerConnection::prepare`, lines 142 to 161, "Execute all intermediate statements").
+  A read-only check therefore has to judge the whole string before `prepare` is called.
+- `Statement::step` fetches the chunks of the result that `Statement::stream_arrow` started: `stream_arrow` calls `execute_streaming` (`duckdb-1.20001.0/src/statement.rs` line 156, `duckdb-1.20001.0/src/raw_statement.rs` line 172), and the public `step` (`statement.rs` line 417) reads the next chunk of that executed result (`raw_statement.rs` line 83).
+  The connector's stream is built on exactly that pair, and `every_format_yields_batches_within_the_bound` and `results_beyond_the_vector_size_are_bounded_and_ordered` pass through it.
 
 Sources:
 
@@ -301,6 +321,29 @@ Arrow-native PostgreSQL options:
 | `connectorx` | 0.4.6 (2026-09-18), MIT | `arrow ^56` (optional), `datafusion ^50.3`, `sqlparser ^0.37` | Arrow and sqlparser are several majors behind current [9], [10] |
 | `pgpq` | 0.12.0 (2026-08-15), MIT | `arrow-array ^59` | Encodes Arrow into Postgres binary COPY ("Stream Apache Arrow RecordBatches into Postgres"); write direction only, not a reader [9], [11] |
 | `datafusion-table-providers-postgres` | 0.16.0 (2026-12-08), Apache-2.0 | `arrow ^60.1` | Built on `tokio-postgres ^0.7` and `datafusion ^56.0`; a DataFusion `TableProvider`, so it brings DataFusion along [9], [12] |
+
+### Verified in this repository (2026-12-15)
+
+These facts were checked against the crates the core's `postgres` feature builds, as locked in `Cargo.lock` (`tokio-postgres` 0.7.19, `tokio` 1.54.2, `tokio-postgres-rustls` 0.14.0, `rustls` 0.23.49, `webpki-roots` 1.0.12, `aws-lc-rs` 1.20.0, `aws-lc-sys` 0.48.0), and against two crates fetched only for comparison (`postgres` 0.19.15, `postgres-native-tls` 0.5.2), with the evidence named on each line.
+Crate source paths are relative to `~/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/`.
+Test names are tests of `noetaxis-core`, run with `bash scripts/postgres-fixture.sh run cargo test -p noetaxis-core --no-default-features --features postgres`.
+[ADR 0009](../decisions/0009-postgresql-connector.md) records the decisions these facts support.
+
+- The published MSRVs are 1.85 for `tokio-postgres` 0.7.19, `postgres` 0.19.15 and `tokio` 1.54.2, and 1.71 for `rustls` 0.23.49 and `webpki-roots` 1.0.12 (the `rust-version` field of each `Cargo.toml`).
+- The synchronous `postgres` wrapper builds a current-thread runtime and calls `block_on` on the calling thread when it connects (`postgres-0.19.15/src/config.rs`, lines 460 to 465), and on every later call (`postgres-0.19.15/src/connection.rs`, `Connection::block_on`, lines 51 to 66); tokio panics with "Cannot start a runtime from within a runtime" when `block_on` runs on a thread that drives a runtime (`tokio-1.54.2/src/runtime/context/runtime.rs`, line 69).
+- `tokio_postgres::Config` defaults to `SslMode::Prefer` (`tokio-postgres-0.7.19/src/config.rs`, line 256), its `SslMode` has only `Disable`, `Prefer` and `Require` (lines 46 to 53), and `Prefer` continues in plain text when the server declines TLS, while `Require` fails (`tokio-postgres-0.7.19/src/connect_tls.rs`, lines 22 to 47).
+  Certificate and host-name verification are left to the TLS connector.
+- `tokio-postgres-rustls` 0.14.0 hands the URL's host name to rustls as the `ServerName` to verify (`tokio-postgres-rustls-0.14.0/src/lib.rs`, line 70), and selects the crypto provider only through its `aws-lc-rs` or `ring` feature (`tokio-postgres-rustls-0.14.0/Cargo.toml`, `[features]`).
+- rustls 0.23.49 marks `rustls::crypto::ring::default_provider` `#[deprecated(since = "0.23.48", note = "no support for post-quantum algorithms")]` (`rustls-0.23.49/src/crypto/ring/mod.rs`, line 32).
+- `aws-lc-sys` 0.48.0 builds with the `cc` crate unless a FIPS build, a no-assembly build, a sanitizer, required bindgen or `AWS_LC_SYS_CMAKE_BUILDER` selects CMake (`aws-lc-sys-0.48.0/builder/main.rs`, lines 865 to 898), and ships `cc` build descriptions for Linux x86_64 and Apple targets (`aws-lc-sys-0.48.0/builder/cc_builder/`).
+  The local build took the `cc` path (its `out` directory holds the `cc` crate's object files and no `CMakeCache.txt`); the machine also has CMake, so this does not prove CMake is unnecessary.
+- `postgres-native-tls` 0.5.2 depends on `native-tls` 0.2, which uses OpenSSL on every target that is neither Windows nor Apple, Security.framework on Apple targets and SChannel on Windows (`native-tls-0.2.18/Cargo.toml`, its `target.'cfg(...)'.dependencies` tables).
+- `TransactionBuilder::read_only(true)` starts the transaction with `START TRANSACTION READ ONLY` (`tokio-postgres-0.7.19/src/transaction_builder.rs`, `start`, lines 65 to 93), and `Transaction::bind` and `Transaction::query_portal` fetch a prepared statement's rows at most `max_rows` at a time (`tokio-postgres-0.7.19/src/transaction.rs`, lines 214 and 246); `max_batch_rows_bounds_every_batch` passes through them.
+- The driver's connection task logs every server notice through the `log` facade at `info` level (`tokio-postgres-0.7.19/src/connection.rs`, line 351), and its `Config` redacts the password in its own `Debug` output (`tokio-postgres-0.7.19/src/config.rs`, lines 765 to 777).
+  `a_password_in_the_url_never_appears` and the other tests in `tests/postgres_redaction.rs` capture those log records.
+- PostgreSQL 18.7 (the `postgres:18.7` image; `SHOW server_version` prints `18.7 (Debian 18.7-1.pgdg13+5)`) refuses a write inside a read-only transaction with SQLSTATE 25006, also through a function or `nextval` (`the_read_only_transaction_refuses_a_write_the_client_check_accepts`), and its rollback undoes `set_config(..., false)` (`a_session_setting_changed_by_a_function_does_not_outlive_the_query`).
+- A session-level advisory lock taken inside a read-only transaction survives its rollback: on the fixture server, `START TRANSACTION READ ONLY; SELECT pg_advisory_lock(424242); ROLLBACK;` left one advisory lock of the session in `pg_locks`.
+- `ssl` can be switched on in a running `postgres:18.7` container with `ALTER SYSTEM SET ssl = on` and `pg_reload_conf()`, after installing a certificate and key in the data directory (`scripts/postgres-fixture.sh enable-tls`), which `verify_full_connects_encrypted_with_the_test_authority` then uses.
 
 Sources:
 
@@ -585,13 +628,14 @@ These are recommendations for the ADRs, each tied to the evidence above.
    sqlx's server-side cancellation is not verified, and its MSRV is 1.94.0 (section 5).
    There is no maintained, standalone, arrow-60 Postgres-to-Arrow reader crate: `connectorx` is on arrow 56, `pgpq` writes rather than reads, and `datafusion-table-providers-postgres` requires DataFusion (section 5).
    Plan to write the row-to-RecordBatch conversion in the connector, or accept the ADBC C++ driver and its packaging cost.
+   The connector was built on `tokio-postgres` 0.7.19 with TLS from `tokio-postgres-rustls` and rustls on `aws-lc-rs`, writing the conversion itself for plain types first (section 5, [ADR 0009](../decisions/0009-postgresql-connector.md)).
 
 6. **DuckDB in Phase 2: `duckdb` with a tilde pin, decide `bundled` per artifact.**
    Use `~1.20001` so a patch release cannot silently change the embedded DuckDB (section 2).
    Use `stream_arrow` for bounded streaming; it now returns per-batch `Result` rather than panicking (section 2).
    Give each worker its own connection via `try_clone()` because `Connection` is `!Sync`, and wire `interrupt_handle()` into the same cancellation path as SQLite (section 2).
    The default build downloads a prebuilt shared library at build time; `bundled` compiles DuckDB from source (section 2).
-   Measure `bundled` build time before choosing it for CI; it was not measured here.
+   `bundled` was measured on 2026-12-15 and chosen for the core's `duckdb` feature: on a cold target directory the CI job's clippy and test steps for that feature took 3 min 59 s to 4 min 38 s together on a 10-core Apple M5, compiling the C++ once per step (section 2, [ADR 0007](../decisions/0007-embedded-duckdb.md)).
 
 7. **DataFusion: not in Phase 1 or 2.**
    Its MSRV (1.95.0) is above the local toolchain (1.94.1), it ties the workspace to its arrow major, and it ships a new major every two to three months (section 8).

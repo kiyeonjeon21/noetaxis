@@ -10,13 +10,28 @@ publish.workspace = true
 [features]
 default = []
 sqlite = ["dep:rusqlite"]
+duckdb = ["dep:duckdb"]
+postgres = [
+    "dep:rustls",
+    "dep:tokio",
+    "dep:tokio-postgres",
+    "dep:tokio-postgres-rustls",
+    "dep:webpki-roots",
+]
 
 [dependencies]
 arrow-array.workspace = true
 arrow-schema.workspace = true
+duckdb = { workspace = true, optional = true }
 rusqlite = { workspace = true, optional = true }
+rustls = { workspace = true, optional = true }
 serde.workspace = true
 thiserror.workspace = true
+tokio = { workspace = true, optional = true }
+tokio-postgres = { workspace = true, optional = true }
+tokio-postgres-rustls = { workspace = true, optional = true }
+webpki-roots = { workspace = true, optional = true }
 
 [dev-dependencies]
+log.workspace = true
 serde_json.workspace = true
