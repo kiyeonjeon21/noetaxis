@@ -1,4 +1,5 @@
-//! The resource limit flags of `noetaxis query`.
+//! The resource limit flags of `noetaxis query`, and the row budget of the
+//! commands that profile.
 //!
 //! Every value is parsed by a typed value parser, so an invalid one, such as a
 //! zero row count, a non-numeric timeout or a malformed memory size, is a usage
@@ -8,6 +9,8 @@
 //! [`DuckDbLimits`] of an embedded DuckDB session.
 //! Without any flag the options are [`QueryOptions::default`] and the DuckDB
 //! session keeps [`DuckDbLimits::default`], so nothing changes.
+//! `--row-budget` builds the [`ProfileOptions`] of profiling, which are
+//! [`ProfileOptions::default`] without it.
 
 use std::num::{IntErrorKind, NonZeroU64, NonZeroUsize, ParseIntError};
 use std::str::FromStr;
@@ -16,6 +19,7 @@ use std::time::Duration;
 use clap::Args;
 use noetaxis_core::QueryOptions;
 use noetaxis_core::duckdb::DuckDbLimits;
+use noetaxis_core::intelligence::{DEFAULT_ROW_BUDGET, ProfileOptions};
 
 /// The flag that sets the DuckDB memory limit.
 pub const DUCKDB_MEMORY_LIMIT_FLAG: &str = "--duckdb-memory-limit";
@@ -128,6 +132,48 @@ impl Limits {
     }
 }
 
+/// The default of `--row-budget`, [`DEFAULT_ROW_BUDGET`] rows.
+const DEFAULT_ROW_BUDGET_ROWS: NonZeroU64 = match NonZeroU64::new(DEFAULT_ROW_BUDGET) {
+    Some(rows) => rows,
+    None => NonZeroU64::MIN,
+};
+
+/// The row budget of the commands that profile: `profile`, `discover`,
+/// `model`, `resolve`, `metric` and `eval engine`.
+///
+/// It is listed under the same heading as the [`Limits`], after them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Args)]
+#[command(next_help_heading = "Limits")]
+pub struct RowBudget {
+    /// The most rows profiling reads from one table, a whole number of rows of
+    /// at least 1.
+    ///
+    /// One bounded count of at most ROWS + 1 rows decides for each table.
+    /// A table of at most ROWS rows is read whole, and every statistic is
+    /// exact.
+    /// A larger table is profiled on a sample of at most ROWS rows, which
+    /// relationship discovery reads too: its rowCount is estimated, its column
+    /// statistics are sampled and describe the sample, and sampleSize is the
+    /// number of rows of the sample.
+    #[arg(
+        long,
+        value_name = "ROWS",
+        value_parser = positive::<NonZeroU64>,
+        default_value_t = DEFAULT_ROW_BUDGET_ROWS
+    )]
+    pub row_budget: NonZeroU64,
+}
+
+impl RowBudget {
+    /// The options profiling runs with: [`ProfileOptions::default`] unless
+    /// `--row-budget` is given.
+    pub fn profile_options(&self) -> ProfileOptions {
+        ProfileOptions {
+            row_budget: self.row_budget.get(),
+        }
+    }
+}
+
 /// Parses a whole number of at least 1.
 fn positive<T: FromStr<Err = ParseIntError>>(value: &str) -> Result<T, String> {
     value.parse().map_err(|error: ParseIntError| {
@@ -197,6 +243,34 @@ mod tests {
     fn parse(args: &[&str]) -> Result<Limits, clap::Error> {
         Probe::try_parse_from(std::iter::once("probe").chain(args.iter().copied()))
             .map(|probe| probe.limits)
+    }
+
+    #[derive(Debug, Parser)]
+    struct BudgetProbe {
+        #[command(flatten)]
+        budget: RowBudget,
+    }
+
+    fn parse_budget(args: &[&str]) -> Result<RowBudget, clap::Error> {
+        BudgetProbe::try_parse_from(std::iter::once("probe").chain(args.iter().copied()))
+            .map(|probe| probe.budget)
+    }
+
+    #[test]
+    fn the_row_budget_defaults_to_the_core_default_and_takes_a_positive_count() {
+        assert_eq!(DEFAULT_ROW_BUDGET_ROWS.get(), DEFAULT_ROW_BUDGET);
+        let budget = parse_budget(&[]).unwrap();
+        assert_eq!(budget.profile_options(), ProfileOptions::default());
+        let budget = parse_budget(&["--row-budget", "25"]).unwrap();
+        assert_eq!(budget.profile_options(), ProfileOptions { row_budget: 25 });
+
+        for value in ["0", "-1", "many", "1.5", "99999999999999999999"] {
+            let error = parse_budget(&[&format!("--row-budget={value}")]).expect_err(value);
+            assert_eq!(error.kind(), clap::error::ErrorKind::ValueValidation);
+            assert_eq!(error.exit_code(), 2);
+            let message = error.to_string();
+            assert!(message.contains("--row-budget"), "{value}: {message}");
+        }
     }
 
     fn size(value: &str) -> u64 {

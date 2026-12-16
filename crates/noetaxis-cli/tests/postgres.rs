@@ -1,7 +1,10 @@
-//! `noetaxis schema` and `noetaxis query` run as real processes against the
-//! PostgreSQL fixture server: the fixture schema, exact query output for every
-//! Arrow type the connector produces, the read-only refusals, and the password,
-//! which no output ever holds.
+//! `noetaxis schema`, `noetaxis query`, `noetaxis profile` and
+//! `noetaxis discover` run as real processes against the PostgreSQL fixture
+//! server: the fixture schema, exact query output for every Arrow type the
+//! connector produces, the read-only refusals, the profile and relationship
+//! documents with their exactness, observations and declared and inferred
+//! relationships, and the password, which no output ever holds, nor the graph
+//! file `discover --graph` writes and its `graph show` and `graph export`.
 //!
 //! The server and the fixture are those of the core tests, through their shared
 //! support module, which also decides when these tests skip or fail.
@@ -10,7 +13,13 @@
 #[path = "../../noetaxis-core/tests/postgres_support/mod.rs"]
 mod postgres_support;
 
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde_json::{Value, json};
 
 use postgres_support::{READER_PASSWORD, Server, Url, server};
 
@@ -50,6 +59,29 @@ table "analytics"."type_samples"
   24 "counts" integer[] NULL
   25 "tags" text[] NULL
   CONSTRAINT "type_samples_pkey" PRIMARY KEY ("id")
+
+table "ledger"."accounts"
+  1 "id" integer NOT NULL
+  2 "holder" text NOT NULL
+  CONSTRAINT "accounts_pkey" PRIMARY KEY ("id")
+
+table "ledger"."payroll"
+  1 "id" integer NOT NULL
+  2 "salary" bigint NOT NULL
+  CONSTRAINT "payroll_pkey" PRIMARY KEY ("id")
+
+table "ledger"."statements"
+  1 "id" integer NOT NULL
+  2 "account_id" integer NOT NULL
+  3 "period" date NOT NULL
+  CONSTRAINT "statements_pkey" PRIMARY KEY ("id")
+
+table "ledger"."transfers"
+  1 "id" integer NOT NULL
+  2 "payer" integer NOT NULL
+  3 "cents" bigint NOT NULL
+  CONSTRAINT "transfers_pkey" PRIMARY KEY ("id")
+  CONSTRAINT "transfers_payer_fkey" FOREIGN KEY ("payer") REFERENCES "ledger"."accounts" ("id")
 
 table "shop"."OrderItems"
   1 "order_id" bigint NOT NULL
@@ -529,6 +561,8 @@ fn failing_commands_never_print_the_password() {
         for args in [
             vec!["query".to_string(), source.url.clone(), "SELECT 1".into()],
             vec!["schema".to_string(), source.url.clone()],
+            vec!["profile".to_string(), source.url.clone()],
+            vec!["discover".to_string(), source.url.clone()],
         ] {
             cases.push((
                 format!("wrong password in {}", source.case),
@@ -551,6 +585,16 @@ fn failing_commands_never_print_the_password() {
             (
                 "unreachable server",
                 vec!["schema".to_string(), unreachable.clone()],
+                Expected::Unreachable,
+            ),
+            (
+                "unreachable server",
+                vec!["profile".to_string(), unreachable.clone()],
+                Expected::Unreachable,
+            ),
+            (
+                "unreachable server",
+                vec!["discover".to_string(), unreachable.clone()],
                 Expected::Unreachable,
             ),
             (
@@ -702,4 +746,517 @@ fn statement_timeout_stops_a_long_query_with_status_4() {
     assert!(stderr.contains("--duckdb-threads"), "{stderr}");
     assert!(stderr.contains("PostgreSQL"), "{stderr}");
     assert_no_password(&output, READER_PASSWORD, "--duckdb-threads on PostgreSQL");
+}
+
+/// Every field of a relationship in the `discover` document.
+const RELATIONSHIP_FIELDS: [&str; 9] = [
+    "key",
+    "from",
+    "to",
+    "confidence",
+    "cardinality",
+    "signals",
+    "kind",
+    "provenance",
+    "observedAt",
+];
+
+/// Every field of a table in the `profile` document.
+const TABLE_FIELDS: [&str; 6] = [
+    "tableName",
+    "rowCount",
+    "columnCount",
+    "columns",
+    "rowCountExactness",
+    "sampleSize",
+];
+
+/// The statistics the `exactness` of a column marks.
+const COLUMN_STATISTICS: [&str; 6] = [
+    "nullCount",
+    "distinctCount",
+    "min",
+    "max",
+    "avg",
+    "topValues",
+];
+
+/// Every field of an observation.
+const OBSERVATION_FIELDS: [&str; 5] = ["schema", "table", "column", "kind", "reason"];
+
+/// The four signals of a relationship.
+const SIGNALS: [&str; 4] = [
+    "valueOverlap",
+    "nameSimilarity",
+    "typeMatch",
+    "cardinalityShape",
+];
+
+/// The foreign keys the fixture declares, with their constraint names.
+const DECLARED: [(&str, &str); 5] = [
+    ("transfers.payer->accounts.id", "transfers_payer_fkey"),
+    (
+        "orders.customer_id->customers.id",
+        "orders_customer_id_fkey",
+    ),
+    (
+        "events.customer_id->customers.id",
+        "events_customer_id_fkey",
+    ),
+    ("OrderItems.order_id->orders.id", "OrderItems_order_id_fkey"),
+    (
+        "OrderItems.product_id->products.id",
+        "OrderItems_product_id_fkey",
+    ),
+];
+
+/// The referencing column of the schema `ledger` that has no constraint.
+const UNDECLARED: &str = "statements.account_id->accounts.id";
+
+/// The milliseconds since the Unix epoch now.
+fn now_millis() -> u64 {
+    u64::try_from(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis(),
+    )
+    .unwrap()
+}
+
+/// Runs a `profile` or `discover` command that must succeed without writing to
+/// stderr, and returns its output with the one JSON document of its stdout,
+/// which must end with its only newline.
+fn json_run(args: &[&str], pgpassword: Option<&str>) -> (Output, Value) {
+    let output = noetaxis(args, pgpassword);
+    let stderr = text(&output.stderr);
+    assert_eq!(output.status.code(), Some(0), "{args:?}: {stderr}");
+    assert!(stderr.is_empty(), "{args:?}: {stderr}");
+    let stdout = text(&output.stdout);
+    assert!(stdout.ends_with("}\n"), "{args:?}: {stdout}");
+    assert_eq!(stdout.matches('\n').count(), 1, "{args:?}: {stdout}");
+    let document = serde_json::from_str(&stdout).unwrap();
+    (output, document)
+}
+
+/// Asserts that the object `value` has exactly the keys `expected`.
+fn assert_keys(value: &Value, expected: &[&str]) {
+    let keys: BTreeSet<&str> = value
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    let expected: BTreeSet<&str> = expected.iter().copied().collect();
+    assert_eq!(keys, expected, "{value}");
+}
+
+/// Asserts that every observation of `document` has its fields, and returns
+/// those of `kind` as their schema, table and column.
+fn observations(document: &Value, kind: &str) -> Vec<(String, String, Option<String>)> {
+    let observations = document["observations"].as_array().unwrap();
+    for observation in observations {
+        assert_keys(observation, &OBSERVATION_FIELDS);
+        assert!(observation["reason"].is_string(), "{observation}");
+    }
+    observations
+        .iter()
+        .filter(|observation| observation["kind"] == kind)
+        .map(|observation| {
+            (
+                observation["schema"].as_str().unwrap().to_string(),
+                observation["table"].as_str().unwrap().to_string(),
+                observation["column"].as_str().map(str::to_string),
+            )
+        })
+        .collect()
+}
+
+/// Asserts that `document` reports `ledger.payroll` as the one table the role
+/// may not read, with the server's message.
+fn assert_payroll_unreadable(document: &Value) {
+    assert_eq!(
+        observations(document, "permission-denied"),
+        [("ledger".to_string(), "payroll".to_string(), None)],
+        "{document}"
+    );
+    let reason = document["observations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|observation| observation["kind"] == "permission-denied")
+        .unwrap()["reason"]
+        .as_str()
+        .unwrap();
+    assert!(
+        reason.contains("permission denied for table payroll") && reason.contains("42501"),
+        "{reason}"
+    );
+}
+
+/// Asserts that every table and column of the profile `document` carries its
+/// exactness, and returns its tables by bare name.
+fn profiled_tables(document: &Value) -> Vec<(String, &Value)> {
+    assert_keys(document, &["tables", "observations"]);
+    document["tables"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|table| {
+            assert_keys(table, &TABLE_FIELDS);
+            for column in table["columns"].as_array().unwrap() {
+                assert_keys(&column["exactness"], &COLUMN_STATISTICS);
+            }
+            (table["tableName"].as_str().unwrap().to_string(), table)
+        })
+        .collect()
+}
+
+/// The table `name` of `tables`.
+fn profiled<'a>(tables: &[(String, &'a Value)], name: &str) -> &'a Value {
+    tables
+        .iter()
+        .find(|(found, _)| found == name)
+        .map(|(_, table)| *table)
+        .unwrap_or_else(|| panic!("no table {name}"))
+}
+
+/// Asserts that `table` was read whole: its row count and every statistic
+/// exact, and no sample size.
+fn assert_exact(table: &Value) {
+    assert_eq!(table["rowCountExactness"], "exact", "{table}");
+    assert_eq!(table["sampleSize"], Value::Null, "{table}");
+    for column in table["columns"].as_array().unwrap() {
+        for statistic in COLUMN_STATISTICS {
+            assert_eq!(column["exactness"][statistic], "exact", "{column}");
+        }
+    }
+}
+
+/// Asserts that every relationship of the discover `document` has every
+/// field, that all share one `observedAt` taken between `before` and `after`,
+/// and that no column pair is reported twice, under both kinds or in both
+/// directions; returns the relationships.
+fn discovered(document: &Value, before: u64, after: u64) -> &[Value] {
+    assert_keys(document, &["relationships", "observations"]);
+    let relationships = document["relationships"].as_array().unwrap();
+    assert!(!relationships.is_empty(), "{document}");
+    let mut pairs = BTreeSet::new();
+    for relationship in relationships {
+        assert_keys(relationship, &RELATIONSHIP_FIELDS);
+        assert_keys(&relationship["signals"], &SIGNALS);
+        assert_keys(&relationship["provenance"], &["source", "constraint"]);
+        let observed_at = relationship["observedAt"].as_u64().unwrap();
+        assert!(
+            (before..=after).contains(&observed_at),
+            "{before} {observed_at} {after}"
+        );
+        assert_eq!(
+            relationship["observedAt"], relationships[0]["observedAt"],
+            "{relationship}"
+        );
+        assert!(
+            ["declared", "inferred"].contains(&relationship["kind"].as_str().unwrap()),
+            "{relationship}"
+        );
+        let endpoint = |side: &str| {
+            format!(
+                "{}.{}",
+                relationship[side]["table"].as_str().unwrap(),
+                relationship[side]["column"].as_str().unwrap()
+            )
+        };
+        let (from, to) = (endpoint("from"), endpoint("to"));
+        assert_eq!(relationship["key"], format!("{from}->{to}"));
+        let pair = if from <= to { (from, to) } else { (to, from) };
+        assert!(pairs.insert(pair), "a pair is reported twice: {document}");
+    }
+    relationships
+}
+
+/// The relationship with `key` of `relationships`.
+fn relationship<'a>(relationships: &'a [Value], key: &str) -> &'a Value {
+    relationships
+        .iter()
+        .find(|relationship| relationship["key"] == key)
+        .unwrap_or_else(|| panic!("no relationship {key}: {relationships:?}"))
+}
+
+/// Asserts that the declared foreign keys of the fixture are reported as
+/// declared with their constraint names, and the undeclared
+/// `statements.account_id` as inferred.
+fn assert_declared_and_inferred(relationships: &[Value]) {
+    for (key, constraint) in DECLARED {
+        let declared = relationship(relationships, key);
+        assert_eq!(declared["kind"], "declared", "{declared}");
+        assert_eq!(
+            declared["provenance"],
+            json!({"source": "constraint", "constraint": constraint}),
+            "{declared}"
+        );
+        assert_eq!(declared["confidence"], 100, "{declared}");
+        assert_eq!(declared["cardinality"], "many-to-one", "{declared}");
+    }
+    let inferred = relationship(relationships, UNDECLARED);
+    assert_eq!(inferred["kind"], "inferred", "{inferred}");
+    assert_eq!(
+        inferred["provenance"],
+        json!({"source": "inference", "constraint": null}),
+        "{inferred}"
+    );
+    assert_eq!(inferred["cardinality"], "many-to-one", "{inferred}");
+    assert!(inferred["confidence"].as_u64().unwrap() >= 50, "{inferred}");
+    for relationship in relationships {
+        if relationship["kind"] == "inferred" {
+            assert_ne!(relationship["provenance"]["source"], "constraint");
+        } else {
+            assert_eq!(relationship["provenance"]["source"], "constraint");
+        }
+    }
+}
+
+#[test]
+fn profile_and_discover_print_the_fixture_with_exactness_and_relationship_kinds() {
+    let Some(server) = server() else { return };
+    let with_password = server.admin().build();
+    let without_password = Url {
+        password: None,
+        ..server.admin()
+    }
+    .build();
+    for (url, pgpassword) in [
+        (with_password.as_str(), None),
+        (without_password.as_str(), Some(server.password.as_str())),
+    ] {
+        let case = format!("profile, PGPASSWORD set: {}", pgpassword.is_some());
+        let (output, document) = json_run(&["profile", url], pgpassword);
+        assert_no_password(&output, &server.password, &case);
+        let tables = profiled_tables(&document);
+        let names: BTreeSet<&str> = tables.iter().map(|(name, _)| name.as_str()).collect();
+        let expected: BTreeSet<&str> = [
+            "events",
+            "type_samples",
+            "accounts",
+            "payroll",
+            "statements",
+            "transfers",
+            "OrderItems",
+            "audit_log",
+            "customer_orders",
+            "customers",
+            "orders",
+            "products",
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(names, expected, "{case}");
+        for (_, table) in &tables {
+            assert_exact(table);
+        }
+        assert_eq!(profiled(&tables, "events")["rowCount"], 2500, "{case}");
+        assert_eq!(profiled(&tables, "payroll")["rowCount"], 2, "{case}");
+        // `json` has no equality operator: its column is the one observation.
+        assert_eq!(
+            observations(&document, "column-skipped"),
+            [(
+                "analytics".to_string(),
+                "type_samples".to_string(),
+                Some("doc".to_string())
+            )],
+            "{case}"
+        );
+        assert_eq!(document["observations"].as_array().unwrap().len(), 1);
+
+        let case = format!("discover, PGPASSWORD set: {}", pgpassword.is_some());
+        let before = now_millis();
+        let (output, document) = json_run(&["discover", url], pgpassword);
+        let after = now_millis();
+        assert_no_password(&output, &server.password, &case);
+        let relationships = discovered(&document, before, after);
+        assert_declared_and_inferred(relationships);
+        assert!(
+            observations(&document, "permission-denied").is_empty(),
+            "{case}: {document}"
+        );
+    }
+}
+
+#[test]
+fn the_reader_gets_an_observation_for_the_unreadable_table_and_never_the_password() {
+    let Some(server) = server() else { return };
+    for source in password_sources(server, READER_PASSWORD) {
+        let url = source.url.as_str();
+        let pgpassword = source.pgpassword.as_deref();
+
+        let case = format!("profile with the password in {}", source.case);
+        let (output, document) = json_run(&["profile", url], pgpassword);
+        assert_no_password(&output, READER_PASSWORD, &case);
+        assert_payroll_unreadable(&document);
+        let tables = profiled_tables(&document);
+        assert_eq!(tables.len(), 11, "{case}");
+        assert!(tables.iter().all(|(name, _)| name != "payroll"), "{case}");
+        for (_, table) in &tables {
+            assert_exact(table);
+        }
+        for (name, rows) in [("accounts", 4), ("transfers", 5), ("statements", 4)] {
+            let table = profiled(&tables, name);
+            assert_eq!(table["rowCount"], rows, "{case}: {name}");
+            assert_eq!(
+                table["columnCount"],
+                table["columns"].as_array().unwrap().len(),
+                "{case}: {name}"
+            );
+        }
+
+        let case = format!("discover with the password in {}", source.case);
+        let before = now_millis();
+        let (output, document) = json_run(&["discover", url], pgpassword);
+        let after = now_millis();
+        assert_no_password(&output, READER_PASSWORD, &case);
+        assert_payroll_unreadable(&document);
+        let relationships = discovered(&document, before, after);
+        assert_declared_and_inferred(relationships);
+        for relationship in relationships {
+            for side in ["from", "to"] {
+                assert_ne!(relationship[side]["table"], "payroll", "{case}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_row_budget_below_the_events_table_profiles_it_on_a_sample() {
+    let Some(server) = server() else { return };
+    let url = server.reader().build();
+
+    let (output, document) = json_run(&["profile", "--row-budget", "100", &url], None);
+    assert_no_password(&output, READER_PASSWORD, "profile --row-budget 100");
+    assert_payroll_unreadable(&document);
+    let tables = profiled_tables(&document);
+    let events = profiled(&tables, "events");
+    assert_eq!(events["rowCountExactness"], "estimated", "{events}");
+    assert!(events["rowCount"].as_u64().unwrap() > 100, "{events}");
+    let sample = events["sampleSize"].as_u64().unwrap();
+    assert!((1..=100).contains(&sample), "{events}");
+    let columns = events["columns"].as_array().unwrap();
+    assert_eq!(columns.len(), 4, "{events}");
+    for column in columns {
+        for statistic in COLUMN_STATISTICS {
+            assert_eq!(column["exactness"][statistic], "sampled", "{column}");
+        }
+        assert!(
+            column["nullCount"].as_u64().unwrap() <= sample
+                && column["distinctCount"].as_u64().unwrap() <= sample,
+            "{column}"
+        );
+    }
+    // Every other table is within the budget and read whole.
+    for (name, table) in &tables {
+        if name != "events" {
+            assert_exact(table);
+        }
+    }
+
+    let before = now_millis();
+    let (output, document) = json_run(&["discover", "--row-budget", "100", &url], None);
+    let after = now_millis();
+    assert_no_password(&output, READER_PASSWORD, "discover --row-budget 100");
+    assert_declared_and_inferred(discovered(&document, before, after));
+}
+
+/// A new, empty directory of its own under `CARGO_TARGET_TMPDIR`.
+fn scratch(name: &str) -> PathBuf {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join("postgres-cli")
+        .join(name);
+    if dir.exists() {
+        fs::remove_dir_all(&dir).unwrap();
+    }
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// Checks that `bytes`, the content of `what`, hold `password` in no form of
+/// [`leaks`], nor the fixture's superuser password, searching the raw bytes.
+fn assert_bytes_hold_no_password(bytes: &[u8], password: &str, what: &str) {
+    for leak in leaks(password)
+        .iter()
+        .map(String::as_str)
+        .chain([SUPERUSER_PASSWORD_FRAGMENT])
+    {
+        let leak = leak.as_bytes();
+        assert!(
+            !bytes.windows(leak.len()).any(|window| window == leak),
+            "{what} holds {:?}",
+            String::from_utf8_lossy(leak)
+        );
+    }
+}
+
+#[test]
+fn graph_artifacts_of_a_postgres_source_never_hold_the_password() {
+    let Some(server) = server() else { return };
+    for source in password_sources(server, READER_PASSWORD) {
+        let url = source.url.as_str();
+        let pgpassword = source.pgpassword.as_deref();
+        let dir = scratch(&format!("graph-artifacts-{}", source.case));
+        let graph = dir.join("g.db");
+        let graph_arg = graph.to_str().unwrap();
+
+        let mut stdouts = Vec::new();
+        for args in [
+            vec!["discover", url, "--graph", graph_arg],
+            vec!["graph", "show", "--graph", graph_arg],
+            vec!["graph", "export", "--graph", graph_arg],
+        ] {
+            let case = format!("{} {:?}", source.case, &args[..2]);
+            let output = noetaxis(&args, pgpassword);
+            assert_eq!(
+                output.status.code(),
+                Some(0),
+                "{case}: {}",
+                text(&output.stderr)
+            );
+            assert_no_password(&output, READER_PASSWORD, &case);
+            stdouts.push(text(&output.stdout));
+        }
+
+        // The graph holds what discovery found, so the checks below are not
+        // made on an empty file.
+        assert!(graph.is_file(), "{}: no graph file", source.case);
+        let shown: Value = serde_json::from_str(&stdouts[1]).unwrap();
+        assert!(
+            !shown["relationships"].as_array().unwrap().is_empty(),
+            "{}: {shown}",
+            source.case
+        );
+        let exported = &stdouts[2];
+        assert!(!exported.trim().is_empty(), "{}: empty export", source.case);
+        assert_bytes_hold_no_password(
+            exported.as_bytes(),
+            READER_PASSWORD,
+            &format!("{}: the export", source.case),
+        );
+
+        let mut stored = Vec::new();
+        for name in ["g.db", "g.db-wal", "g.db-shm"] {
+            let path = dir.join(name);
+            if path.exists() {
+                let bytes = fs::read(&path).unwrap();
+                assert_bytes_hold_no_password(
+                    &bytes,
+                    READER_PASSWORD,
+                    &format!("{}: {name}", source.case),
+                );
+                stored.extend(bytes);
+            }
+        }
+        // The search sees the text the graph stores: a table discovery found.
+        assert!(
+            stored.windows(9).any(|window| window == b"customers"),
+            "{}: the graph files hold no table name",
+            source.case
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
 }

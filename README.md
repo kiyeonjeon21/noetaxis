@@ -15,16 +15,31 @@ The full-featured product today is the **QueryPad TypeScript implementation**: t
 The persistent execution host (`noetaxisd`) and the macOS, iOS and iPadOS clients are planned; see [ROADMAP.md](ROADMAP.md) for the phases and [docs/master-prompt.md](docs/master-prompt.md) for the full vision.
 
 The Rust core grows beside it.
-Its foundation (Phase 1) is merged into `main`, and connectivity and execution (Phase 2) are delivered in pull request #31, which passes CI and is not yet merged; see [ROADMAP.md](ROADMAP.md).
-It builds a `noetaxis` binary with two commands:
+Its foundation (Phase 1) and connectivity and execution (Phase 2, pull request #31, which passes CI) are merged into `main`; see [ROADMAP.md](ROADMAP.md).
+Its data intelligence migration (Phase 3) is delivered on its development branch.
+It builds a `noetaxis` binary with fourteen commands, counting each subcommand of `eval` and of `graph` as one command, one per line below:
 
 ```bash
 cargo build
-target/debug/noetaxis schema <SOURCE>                     # every table and view of one source, with columns and constraints
-target/debug/noetaxis query [OPTIONS] <SOURCE>... <SQL>   # one read-only query, printed as tab-separated rows
+target/debug/noetaxis schema <SOURCE>                                  # every table and view of one source, with columns and constraints
+target/debug/noetaxis query [OPTIONS] <SOURCE>... <SQL>                # one read-only query, printed as tab-separated rows
+target/debug/noetaxis profile [OPTIONS] <SOURCE>...                    # the column profiles of every table, as one JSON document
+target/debug/noetaxis discover [OPTIONS] [--graph <FILE>] <SOURCE>...  # the declared and inferred relationships between the tables, as one JSON document; with --graph, also recorded into a graph file
+target/debug/noetaxis model [OPTIONS] <SOURCE>...                      # the semantic model: entities, dimensions, measures and associations, as one JSON document
+target/debug/noetaxis resolve [OPTIONS] --term <TERM> <SOURCE>...      # the entities, columns and measures a business term names, as one JSON document
+target/debug/noetaxis metric [OPTIONS] --metric <NAME> <SOURCE>...     # the SQL a measure compiles to, grouped by each --dimension <NAME>, or a refusal
+target/debug/noetaxis eval engine [OPTIONS]                            # the deterministic engine evaluation of a dataset directory against a case file
+target/debug/noetaxis graph show --graph <FILE>                        # what a graph file knows: its relationships and entities, with status, decision and confidence
+target/debug/noetaxis graph accept --graph <FILE> <KEY>                # record that a relationship of the graph is real
+target/debug/noetaxis graph reject --graph <FILE> <KEY>                # record that a relationship of the graph is wrong
+target/debug/noetaxis graph import-datactx [OPTIONS] --graph <FILE> <DIR>  # bring a .datactx folder written by `querypad inspect` into a graph file, its verdicts as decisions
+target/debug/noetaxis graph export --graph <FILE>                      # the whole graph as one portable, versioned JSON document
+target/debug/noetaxis graph import --graph <FILE> <EXPORT>             # read such a document back into an empty graph file
 ```
 
-A source is a SQLite database, a DuckDB database file, a CSV, Parquet or JSON file, or a `postgres://` or `postgresql://` URL.
+`schema`, `query`, `profile`, `discover`, `model`, `resolve`, `metric` and `eval engine` open sources.
+A source is a SQLite database, a DuckDB database file, a CSV, Parquet or JSON file, or a `postgres://` or `postgresql://` URL; `eval engine` reads the data files of one dataset directory.
+The six `graph` subcommands open no source: they read and write only the graph file named with `--graph`, and the folder or document they import.
 A query runs where its data lives: a SQLite database on SQLite, a PostgreSQL database natively on its server, and a DuckDB database file or one or more data files on embedded DuckDB.
 Several data files are queried together, each as a view named by its file stem, so `users.csv` and `payments.csv` can be joined as `users` and `payments`.
 `noetaxis query --route` prints which engine would run the query, on which sources and why, and exits without running it.
@@ -38,7 +53,20 @@ The exit status is 0 when the query printed its whole result, 1 on an error, 2 o
 
 Its limits are deliberate for now.
 A database is queried alone: a database together with any other source, such as a PostgreSQL URL with a CSV file, is refused, because cross-source execution comes in Phase 8.
-There is no intelligence layer in Rust yet (profiling, relationships, semantic model, `.datactx/`), no agent, no daemon and no MCP server.
+`noetaxis profile`, `discover`, `model`, `resolve`, `metric` and `eval engine` are Phase 3: they port the TypeScript implementation's column profiling, relationship discovery, semantic model, verdicts and glossary curation, term resolution, metric compiler and deterministic engine evaluation, and take the same limit flags as `query`.
+Profiling and discovery run natively on SQLite, DuckDB and PostgreSQL within a row budget (`--row-budget`), mark every statistic exact, sampled or estimated, and report declared foreign keys apart from inferred relationships.
+`model`, `resolve` and `metric` take a verdicts file with `--verdicts` and a glossary file with `--glossary`, and `metric` refuses a request that would fan the measure out or join a table through more than one key.
+`noetaxis eval engine` passes 18/18 cases on `evals/dataset` and 25/25 on `evals/dataset-hard` with its glossary, as [docs/migration/engine-eval.md](docs/migration/engine-eval.md) records.
+
+No command writes to a source.
+What Noetaxis learns about a source is kept only in a graph file you name with `--graph <FILE>`, and without that flag nothing is stored.
+`discover --graph` records each run as a new revision of a Data Context Graph: one SQLite file, at the path you name, of tables, columns, relationships and entities, each with a status such as `inferred` or `approved`.
+`graph accept` and `graph reject` record your decision on one relationship, and later runs keep it, flagging it as stale when the data no longer supports it.
+`graph import-datactx` brings in what `querypad inspect` wrote into a `.datactx/` folder, and `graph export` and `graph import` move a whole graph, with its history, to another file without loss.
+An end-to-end acceptance test, `test/parity/acceptance.test.ts`, runs these steps on `evals/dataset-hard` with the built binary and the TypeScript oracle.
+[docs/capability-matrix.md](docs/capability-matrix.md) names the test behind each Rust capability, and the "Verification" section of [AGENTS.md](AGENTS.md#verification) lists the commands that run them.
+
+The Rust core has no embeddings, agent, daemon or MCP server yet, and does not render the semantic model as YAML, `explain` it or export it to OKF.
 For everything else, the `querypad` TypeScript CLI remains the full-featured implementation.
 
 The TypeScript implementation is the reference implementation and migration oracle for the Rust core.

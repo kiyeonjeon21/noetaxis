@@ -21,6 +21,9 @@ The key paths of each JSON file were listed with `jq '[paths]'` and compared wit
 Fields that the two small datasets never produce (for example `hasOne` entries, a `null` `distinctCount`, or glossary descriptions) are documented from those interfaces and from the code that fills them.
 Edge cases of the curation merge that no test pins down were confirmed with a throwaway `tsx` probe script in the scratch directory, and are marked as such below.
 
+What noetaxis imports from a `.datactx/` folder, and what each file becomes in the Data Context Graph, is recorded in [ADR 0015](../decisions/0015-datactx-import-and-portable-graph-export.md).
+It reads `schema.json`, `relationships.json` and `semantic-model.json`, and `verdicts.json` and `glossary.json` when present, and never opens the derived files.
+
 The in-repository folders were not inspected.
 `fixtures/data/.datactx/` can already exist in a checkout, because the test `runEnrich builds the model, applies extracted terms, and writes glossary.json` in `test/glossary.test.ts` writes `fixtures/data/.datactx/glossary.json` into the working tree.
 That file is curation, so it would change what `ask` and `mcp` derive for `fixtures/data`.

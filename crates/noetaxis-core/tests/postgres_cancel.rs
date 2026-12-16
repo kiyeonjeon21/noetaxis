@@ -32,6 +32,16 @@ const CANCEL_BOUND: Duration = Duration::from_secs(5);
 /// How many cancel requests are sent while the session is idle, per TLS mode.
 const IDLE_CANCELS: usize = 300;
 
+/// How many short queries race the cancel requests at least.
+const RACING_QUERIES: usize = 300;
+
+/// How long the short queries go on past [`RACING_QUERIES`] while no cancel
+/// request has landed on one yet.
+/// Only a few percent of the requests land on a running statement (5 to 11 of
+/// 300 queries on a local run), so a fixed number of rounds can end with none
+/// on a slower host, as it did on a GitHub runner with 147 requests sent.
+const RACING_DEADLINE: Duration = Duration::from_secs(60);
+
 fn connect(url: &Url) -> PostgresConnection {
     PostgresConnector::from_url("fixture", &url.build())
         .unwrap()
@@ -259,15 +269,23 @@ fn cancels_racing_short_queries_never_leave_the_session_unusable() {
     // Cancel requests land on the transaction's start, the statement, a later
     // fetch and the rollback; each query either completes or is cancelled, and
     // never fails because an earlier one left its transaction open.
+    // The queries go on until one was cancelled, so the race is exercised.
     let (outcomes, sent) = while_cancelling(&cancel, || {
-        (0..300)
-            .map(|_| {
+        let started = Instant::now();
+        let mut outcomes = Vec::new();
+        let mut any_cancelled = false;
+        while outcomes.len() < RACING_QUERIES
+            || (!any_cancelled && started.elapsed() < RACING_DEADLINE)
+        {
+            let items =
                 match connection.execute("SELECT n FROM generate_series(1, 5) AS n", &options(2)) {
                     Ok(stream) => stream.collect::<Vec<_>>(),
                     Err(error) => vec![Err(error)],
-                }
-            })
-            .collect::<Vec<_>>()
+                };
+            any_cancelled |= matches!(items.last(), Some(Err(Error::Cancelled)));
+            outcomes.push(items);
+        }
+        outcomes
     });
     let mut cancelled = 0;
     for (round, items) in outcomes.iter().enumerate() {
@@ -284,7 +302,11 @@ fn cancels_racing_short_queries_never_leave_the_session_unusable() {
             _ => panic!("round {round}: {items:?}"),
         }
     }
-    assert!(cancelled > 0, "{sent} sent, none cancelled a query");
+    assert!(
+        cancelled > 0,
+        "{sent} sent over {} queries, none cancelled a query",
+        outcomes.len()
+    );
 
     assert_usable(&mut connection);
 }

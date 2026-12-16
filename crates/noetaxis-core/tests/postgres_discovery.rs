@@ -154,6 +154,57 @@ fn expected() -> SourceMetadata {
                 ],
             },
             SchemaMetadata {
+                id: schema_id("ledger"),
+                tables: vec![
+                    table(
+                        "ledger",
+                        "accounts",
+                        vec![
+                            column(0, "id", "integer", false),
+                            column(1, "holder", "text", false),
+                        ],
+                        vec![primary_key("accounts_pkey", &["id"])],
+                    ),
+                    table(
+                        "ledger",
+                        "payroll",
+                        vec![
+                            column(0, "id", "integer", false),
+                            column(1, "salary", "bigint", false),
+                        ],
+                        vec![primary_key("payroll_pkey", &["id"])],
+                    ),
+                    table(
+                        "ledger",
+                        "statements",
+                        vec![
+                            column(0, "id", "integer", false),
+                            column(1, "account_id", "integer", false),
+                            column(2, "period", "date", false),
+                        ],
+                        vec![primary_key("statements_pkey", &["id"])],
+                    ),
+                    table(
+                        "ledger",
+                        "transfers",
+                        vec![
+                            column(0, "id", "integer", false),
+                            column(1, "payer", "integer", false),
+                            column(2, "cents", "bigint", false),
+                        ],
+                        vec![
+                            primary_key("transfers_pkey", &["id"]),
+                            foreign_key(
+                                "transfers_payer_fkey",
+                                &["payer"],
+                                ("ledger", "accounts"),
+                                &["id"],
+                            ),
+                        ],
+                    ),
+                ],
+            },
+            SchemaMetadata {
                 id: schema_id("public"),
                 tables: Vec::new(),
             },
@@ -266,8 +317,15 @@ fn discovery_matches_the_fixture_exactly() {
 #[test]
 fn discovery_lists_the_same_catalog_for_any_role() {
     let Some(server) = server() else { return };
-    // The catalog lists every relation, not only those the role may read.
-    assert_eq!(discover(&server.admin()), discover(&server.reader()));
+    // The catalog lists every relation, not only those the role may read,
+    // such as `ledger.payroll`, on which the reader has no SELECT.
+    let reader = discover(&server.reader());
+    assert!(
+        reader
+            .table(&schema_id("ledger").table("payroll"))
+            .is_some()
+    );
+    assert_eq!(discover(&server.admin()), reader);
 }
 
 #[test]
@@ -357,7 +415,7 @@ fn system_schemas_are_absent_and_an_empty_schema_is_listed() {
         .iter()
         .map(|schema| schema.id.name())
         .collect();
-    assert_eq!(schemas, ["analytics", "public", "shop"]);
+    assert_eq!(schemas, ["analytics", "ledger", "public", "shop"]);
     for system in ["pg_catalog", "information_schema", "pg_toast"] {
         assert!(!schemas.contains(&system), "{system} in {schemas:?}");
     }

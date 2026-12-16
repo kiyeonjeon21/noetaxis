@@ -70,6 +70,39 @@ pub enum Error {
         source: Option<BoxError>,
     },
 
+    /// A query was refused because the connection's role lacks a privilege it
+    /// needs, such as `SELECT` on a table.
+    ///
+    /// It reads like [`Error::Query`], so a surface that prints it shows the
+    /// same text; code that can work around a missing privilege, such as
+    /// profiling, which reports the table instead of failing, matches it.
+    #[error("query failed: {message}")]
+    PermissionDenied {
+        /// The engine's message, which names the object and the privilege.
+        message: String,
+        /// The underlying cause, when there is one.
+        #[source]
+        source: Option<BoxError>,
+    },
+
+    /// A query was refused because an operation does not apply to the type of
+    /// a value, such as `COUNT(DISTINCT ...)` on a type that has no equality
+    /// operator.
+    ///
+    /// It reads like [`Error::Query`], so a surface that prints it shows the
+    /// same text; code that can work around a column it cannot aggregate, such
+    /// as profiling, which leaves the column out instead of failing, matches it.
+    /// A failure for want of a resource, such as running out of memory, is
+    /// never this variant.
+    #[error("query failed: {message}")]
+    TypeMismatch {
+        /// The engine's message, which names the operation and the type.
+        message: String,
+        /// The underlying cause, when there is one.
+        #[source]
+        source: Option<BoxError>,
+    },
+
     /// A running query was cancelled through its connection's
     /// [`CancelHandle`](crate::CancelHandle).
     #[error("query cancelled")]
@@ -122,6 +155,42 @@ pub enum Error {
         /// The expected and the found kind of value, and how to resolve the mismatch.
         message: String,
     },
+
+    /// A graph file could not be opened, read or written.
+    #[error("graph file {path}: {message}")]
+    GraphStore {
+        /// The path of the graph file, as given.
+        path: String,
+        /// What went wrong.
+        message: String,
+        /// The underlying cause, when there is one.
+        #[source]
+        source: Option<BoxError>,
+    },
+
+    /// A graph file was written by a newer build, with a schema version above
+    /// the highest this build supports; the file is left unchanged.
+    #[error(
+        "graph file {path} has schema version {found}, but this build supports at most version {supported}"
+    )]
+    GraphSchemaVersion {
+        /// The path of the graph file, as given.
+        path: String,
+        /// The schema version the file holds.
+        found: u32,
+        /// The highest schema version this build supports.
+        supported: u32,
+    },
+
+    /// An item, a source or a decision key was refused by the graph before
+    /// anything was written.
+    #[error("refused graph input {item}: {message}")]
+    GraphInput {
+        /// The relationship key, node or edge identifier, or source at fault.
+        item: String,
+        /// Why it was refused.
+        message: String,
+    },
 }
 
 impl Error {
@@ -160,6 +229,14 @@ impl Error {
         Self::Unsupported {
             capability,
             connector: connector.into(),
+        }
+    }
+
+    /// A graph input `item` refused for `message`.
+    pub fn graph_input(item: impl Into<String>, message: impl Into<String>) -> Self {
+        Self::GraphInput {
+            item: item.into(),
+            message: message.into(),
         }
     }
 }
@@ -299,6 +376,62 @@ mod tests {
             source: None,
         };
         assert_eq!(query.to_string(), "query failed: syntax error");
+
+        let denied = Error::PermissionDenied {
+            message: "permission denied for table secrets (SQLSTATE 42501)".into(),
+            source: Some(Box::new(std::io::Error::other("denied"))),
+        };
+        assert_eq!(
+            denied.to_string(),
+            "query failed: permission denied for table secrets (SQLSTATE 42501)"
+        );
+        assert!(denied.source().is_some());
+        assert!(!matches!(denied, Error::Query { .. }));
+
+        let mismatch = Error::TypeMismatch {
+            message: "could not identify an equality operator for type json (SQLSTATE 42883)"
+                .into(),
+            source: Some(Box::new(std::io::Error::other("mismatch"))),
+        };
+        assert_eq!(
+            mismatch.to_string(),
+            "query failed: could not identify an equality operator for type json (SQLSTATE 42883)"
+        );
+        assert!(mismatch.source().is_some());
+        assert!(!matches!(mismatch, Error::Query { .. }));
+    }
+
+    #[test]
+    fn graph_errors_name_the_path_the_versions_and_the_item() {
+        let store = Error::GraphStore {
+            path: "work/graph.db".into(),
+            message: "cannot open the file".into(),
+            source: Some(Box::new(std::io::Error::other("busy"))),
+        };
+        assert_eq!(
+            store.to_string(),
+            "graph file work/graph.db: cannot open the file"
+        );
+        assert!(store.source().is_some());
+
+        let version = Error::GraphSchemaVersion {
+            path: "work/graph.db".into(),
+            found: 9,
+            supported: 2,
+        };
+        assert_eq!(
+            version.to_string(),
+            "graph file work/graph.db has schema version 9, but this build supports at most version 2"
+        );
+
+        let input = Error::graph_input("no.such->thing.here", "no relationship has this key");
+        assert_eq!(
+            input.to_string(),
+            "refused graph input no.such->thing.here: no relationship has this key"
+        );
+        assert!(
+            matches!(input, Error::GraphInput { ref item, .. } if item == "no.such->thing.here")
+        );
     }
 
     #[test]

@@ -46,7 +46,7 @@ jobs:
       - name: Run CLI tests (unit + e2e)
         run: npm run test:cli
 
-      # Deterministic engine evals only — the agent suite costs tokens and is run manually.
+      # Deterministic engine evals only - the agent suite costs tokens and is run manually.
       - name: Run engine evals
         run: npm run eval:engine
 
@@ -113,14 +113,29 @@ jobs:
       - name: Format
         run: cargo fmt --check
 
-      # The CLI enables the sqlite, duckdb and postgres features of the core, so these
-      # two steps build all three connectors together, with DuckDB and the PostgreSQL
-      # driver with aws-lc-sys. CI is set on the runner, so the PostgreSQL tests of the
-      # core and of the CLI fail instead of skipping without the fixture variables,
-      # which point at the service container as in the postgres-only test step below.
+      # The CLI enables the sqlite, duckdb, postgres and graph-store features of the
+      # core, so these two steps build all three connectors and the graph store
+      # together, with DuckDB and the PostgreSQL driver with aws-lc-sys. CI is set on
+      # the runner, so the PostgreSQL tests of the core and of the CLI fail instead of
+      # skipping without the fixture variables, which point at the service container
+      # as in the postgres-only test step below. The Test step also runs the graph
+      # tests that need a connector beside the graph store (graph_discovery.rs,
+      # graph_sqlite.rs and the CLI's tests/graph.rs), and the CLI tests of
+      # graph import-datactx, graph export and graph import on hand-written .datactx
+      # folders and portable documents (the CLI's tests/graph_import.rs).
+      # The Test step also runs the intelligence unit tests, the CLI tests of every
+      # command, among them the Rust engine evaluation on evals/dataset (18/18) and
+      # evals/dataset-hard (25/25) in crates/noetaxis-cli/tests/eval.rs, and the
+      # compiled metrics run on DuckDB in crates/noetaxis-core/tests/duckdb_metric.rs.
       - name: Lint
         run: cargo clippy --all-targets -- -D warnings
 
+      # Among the PostgreSQL tests of the CLI, this step runs the credential test of
+      # the graph artifacts, graph_artifacts_of_a_postgres_source_never_hold_the_password
+      # in crates/noetaxis-cli/tests/postgres.rs: discover --graph, graph show and
+      # graph export on the service container, with no password in their output, in
+      # the graph file and its sidecars, or in the export. With CARGO_BUILD_TARGET
+      # set on the job, this step reuses the DuckDB C++ build of the Lint step.
       - name: Test
         env:
           NOETAXIS_TEST_POSTGRES_URL: postgres://postgres:noetaxis-fixture-password@localhost:5432/noetaxis_test
@@ -156,6 +171,17 @@ jobs:
           NOETAXIS_TEST_POSTGRES_CA: ${{ github.workspace }}/target/postgres-fixture/ca.crt
         run: cargo test -p noetaxis-core --no-default-features --features postgres
 
+      # The graph-store feature on its own, which links SQLite through rusqlite
+      # for the graph store and compiles neither a connector nor DuckDB. Its tests
+      # are graph_store.rs, the .datactx import in graph_datactx.rs and the
+      # portable export and import in graph_portable.rs, which the workspace Test
+      # step above also runs; its tests that also need a connector run only there.
+      - name: Lint core with only the graph-store feature
+        run: cargo clippy -p noetaxis-core --no-default-features --features graph-store --all-targets -- -D warnings
+
+      - name: Test core with only the graph-store feature
+        run: cargo test -p noetaxis-core --no-default-features --features graph-store
+
   # The duckdb feature of the core on its own, without the sqlite and postgres
   # features. It is a job of its own because its build script unit for libduckdb-sys
   # differs from the one of the workspace steps, so in the rust job it would compile
@@ -186,10 +212,23 @@ jobs:
       - name: Test core with only the duckdb feature
         run: cargo test -p noetaxis-core --no-default-features --features duckdb
 
-  # The Rust noetaxis binary against the TypeScript oracle on the CSV fixtures
-  # (test/parity/rust-parity.test.ts). It needs both toolchains, which neither the
-  # verify job (Node only) nor the rust job (Rust only) has, so it is a job of its own.
-  # It needs no PostgreSQL service: the parity check reads local CSV files only.
+  # The Rust noetaxis binary against the TypeScript oracle: schema and query on the
+  # CSV fixtures, and profile, discover and the semantic model of model on
+  # fixtures/data, evals/dataset and evals/dataset-hard
+  # (test/parity/rust-parity.test.ts); and graph import-datactx on the .datactx
+  # folders the oracle's inspect writes for temporary copies of those three
+  # datasets, with verdicts and the committed glossary on evals/dataset-hard
+  # (test/parity/datactx-import.test.ts); and the end-to-end acceptance test on
+  # evals/dataset-hard (test/parity/acceptance.test.ts): profile, discover into a
+  # graph, accept and reject, re-run discover, import the .datactx folder the
+  # oracle's inspect writes for a temporary copy with the same verdicts, and
+  # export and import the graph into an empty one. All three need both
+  # toolchains, which neither the verify job (Node only) nor the rust job (Rust
+  # only) has, so they run in a job of their own, on the one binary that the
+  # "Build the Rust CLI" step, the only cargo invocation of the job, compiles:
+  # each test step only runs node on that binary, so the job still compiles
+  # DuckDB once. No test skips: a missing binary or a failing oracle run fails it.
+  # It needs no PostgreSQL service: the tests read local CSV files only.
   parity:
     runs-on: ubuntu-latest
     # Building the CLI compiles DuckDB from C++ source once, with no cache, and
@@ -224,3 +263,9 @@ jobs:
 
       - name: Run the parity check
         run: node --import tsx --test test/parity/rust-parity.test.ts
+
+      - name: Run the .datactx import check
+        run: node --import tsx --test test/parity/datactx-import.test.ts
+
+      - name: Run the end-to-end acceptance test
+        run: node --import tsx --test test/parity/acceptance.test.ts
