@@ -481,8 +481,10 @@ enum Command {
     },
     /// Talk to a running noetaxisd over its session protocol: list, show,
     /// create and rename workspaces, list, create and close sessions,
-    /// register, list, show, remove and discover sources, attach to a
-    /// session, print a workspace snapshot and follow its events.
+    /// register, list, show, remove and discover sources, create SQL blocks,
+    /// run, show and cancel queries, show, page through and delete
+    /// artifacts, attach to a session, print a workspace snapshot and follow
+    /// its events.
     ///
     /// The daemon's address and local token are read from its state
     /// directory, the same one `noetaxisd` uses.

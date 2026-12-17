@@ -25,6 +25,13 @@
 //! <TYPE> <SUBJECT_ID>`; a registered source is `source <ID> <KIND>
 //! name=<NAME> location=<LOCATION>`, with the password-free location the
 //! daemon keeps.
+//! A query is `query <ID> <STATE> block=<BLOCK_ID> source=<SOURCE_ID>` with
+//! its engine, artifact, table block and error code when it has them, and an
+//! artifact in a snapshot is `artifact <ID> query=<QUERY_ID> rows=<N>
+//! bytes=<N> truncated=<BOOL>`; `artifact show` prints one line per metadata
+//! field and one `column <NAME> <TYPE>` line per schema column.
+//! `artifact page` reads the page as raw bytes, decodes the Arrow IPC stream
+//! and prints its rows as `noetaxis query` does (crate::query).
 //! No line ever holds a password: a PostgreSQL URL is sent as given, and the
 //! daemon answers with its location without one.
 //! Every failure is one `error:` line on stderr, starting with the protocol
@@ -43,6 +50,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use arrow_ipc::reader::StreamReader;
 use clap::{Args, Subcommand};
 use futures_util::{SinkExt, StreamExt};
 use http_body_util::{BodyExt, Full};
@@ -52,7 +60,12 @@ use hyper::header::{AUTHORIZATION, CONTENT_TYPE, HOST, HeaderValue};
 use hyper::{Method, Request, StatusCode};
 use hyper_util::rt::TokioIo;
 use noetaxis_protocol::local::{
-    self, ADDRESS_FILE, IDEMPOTENCY_KEY_HEADER, NEGOTIATE_PATH, TOKEN_FILE, WORKSPACES_PATH,
+    self, ADDRESS_FILE, ARROW_STREAM_CONTENT_TYPE, DEFAULT_PAGE_LIMIT, IDEMPOTENCY_KEY_HEADER,
+    NEGOTIATE_PATH, TOKEN_FILE, WORKSPACES_PATH,
+};
+use noetaxis_protocol::{
+    Artifact, CancelQueryResponse, CreateSqlBlockRequest, CreateSqlBlockResponse,
+    DeleteArtifactResponse, ExecuteBlockResponse, Query, ShowArtifactResponse, ShowQueryResponse,
 };
 use noetaxis_protocol::{
     AttachResponse, ClientMessage, CloseSessionResponse, CreateSessionRequest,
@@ -74,7 +87,7 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 
-use crate::{Failure, source};
+use crate::{Failure, query, source};
 
 /// The environment variable that selects the state directory when
 /// `--state-dir` is absent, the same as the daemon's.
@@ -94,6 +107,9 @@ const GENERATED_KEY_BYTES: usize = 16;
 
 /// The source kinds of protocol version 1.
 const SOURCE_KINDS: [&str; 6] = ["sqlite", "duckdb", "csv", "parquet", "json", "postgres"];
+
+/// The engines an SQL block can be routed to in protocol version 1.
+const ENGINES: [&str; 3] = ["sqlite", "duckdb", "postgres"];
 
 /// The client's options and its command.
 #[derive(Debug, Args)]
@@ -149,6 +165,27 @@ enum DaemonCommand {
     #[command(subcommand)]
     Source(SourceCommand),
 
+    /// Creates the SQL blocks of a session.
+    ///
+    /// An SQL block holds one read-only statement on one registered source,
+    /// with an optional row limit and statement timeout; `query run`
+    /// executes it.
+    #[command(subcommand)]
+    Block(BlockCommand),
+
+    /// Runs SQL blocks as queries, shows them and cancels them.
+    ///
+    /// A query goes from queued to running and ends completed, failed,
+    /// cancelled or interrupted; a completed one keeps its result as an
+    /// artifact.
+    #[command(subcommand)]
+    Query(QueryCommand),
+
+    /// Shows, pages through and deletes the artifacts that keep the results
+    /// of completed queries.
+    #[command(subcommand)]
+    Artifact(ArtifactCommand),
+
     /// Attaches to an open session, prints the snapshot of its workspace with
     /// the sequence number it reflects, and detaches.
     ///
@@ -165,10 +202,12 @@ enum DaemonCommand {
     ///
     /// The first line is `snapshot <WORKSPACE_ID> seq=<N>`, then the
     /// workspace line, `session <ID> <open|closed>` for each session, `block
-    /// <ID> <TYPE> <LIFECYCLE> version=<V>` for each block and `source <ID>
-    /// <KIND> name=<NAME> location=<LOCATION>` for each source, as they stand
-    /// at event N. Following the workspace with `--after N` continues from it
-    /// with no gap.
+    /// <ID> <TYPE> <LIFECYCLE> version=<V>` for each block, `source <ID>
+    /// <KIND> name=<NAME> location=<LOCATION>` for each source, the line of
+    /// `query show` for each query and `artifact <ID> query=<QUERY_ID>
+    /// rows=<N> bytes=<N> truncated=<true|false>` for each artifact not
+    /// deleted, as they stand at event N. Following the workspace with
+    /// `--after N` continues from it with no gap.
     Snapshot {
         /// The workspace ID.
         workspace_id: String,
@@ -334,6 +373,119 @@ enum SourceCommand {
     },
 }
 
+#[derive(Debug, Subcommand)]
+enum BlockCommand {
+    /// Creates an SQL block in an open session and prints `ok <BLOCK_ID>
+    /// seq=<N>`.
+    ///
+    /// The block is created as given; the statement is checked when the
+    /// block runs, so a write statement ends its query failed with the error
+    /// read_only.
+    CreateSql {
+        /// The session ID.
+        session_id: String,
+        /// The registered source of the session's workspace it reads.
+        #[arg(long = "source", value_name = "SOURCE_ID")]
+        source_id: String,
+        /// The statement, one read-only SQL statement.
+        #[arg(long, value_name = "TEXT")]
+        sql: String,
+        /// The engine it has to run on; without it, the daemon routes it to
+        /// the source's engine.
+        #[arg(long, value_name = "ENGINE", value_parser = ENGINES)]
+        route: Option<String>,
+        /// The most rows of its result; a query past it ends failed with the
+        /// error row_limit. Without it, there is no bound.
+        #[arg(long, value_name = "N", value_parser = clap::value_parser!(u64).range(1..))]
+        max_rows: Option<u64>,
+        /// How long its statement may run, in milliseconds; a query past it
+        /// ends failed with the error statement_timeout. Without it, there is
+        /// no bound.
+        #[arg(long, value_name = "N", value_parser = clap::value_parser!(u64).range(1..))]
+        statement_timeout_ms: Option<u64>,
+        #[command(flatten)]
+        key: KeyArg,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum QueryCommand {
+    /// Executes an SQL block as a new query and prints `ok <QUERY_ID>
+    /// seq=<N>`, the sequence number of its query.queued event.
+    ///
+    /// It returns once the query is queued; `query show` tells how it
+    /// ends.
+    Run {
+        /// The SQL block ID.
+        block_id: String,
+        #[command(flatten)]
+        key: KeyArg,
+    },
+    /// Prints `query <ID> <STATE> block=<BLOCK_ID> source=<SOURCE_ID>`,
+    /// followed by ` engine=<ENGINE>` once it is routed, ` artifact=<ID>
+    /// table_block=<ID>` once it completed, and ` error=<CODE>
+    /// message=<MESSAGE>` when it failed.
+    Show {
+        /// The query ID.
+        query_id: String,
+    },
+    /// Cancels a queued or running query and prints `ok <ID> seq=<N>`, or
+    /// `ok <ID> unchanged` when it had already ended.
+    Cancel {
+        /// The query ID.
+        query_id: String,
+        #[command(flatten)]
+        key: KeyArg,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ArtifactCommand {
+    /// Prints the metadata of an artifact, one field per line.
+    ///
+    /// The lines are `artifact <ID>`, `workspace_id <ID>`, `query_id <ID>`,
+    /// `block_id <ID>`, `content_type <TYPE>`, `created_at <MS>`, `source
+    /// <SOURCE_ID> <KIND> name=<NAME> engine=<ENGINE>`, `row_count <N>`,
+    /// `byte_size <N>`, `truncated <true|false>`, `retention <POLICY>`,
+    /// `execution started_at=<MS> finished_at=<MS> duration_ms=<N>
+    /// max_rows=<N|none> statement_timeout_ms=<N|none> row_cap=<N>
+    /// byte_cap=<N>`, then `column <NAME> <TYPE>` for each column of its
+    /// Arrow schema, in order.
+    Show {
+        /// The artifact ID.
+        artifact_id: String,
+    },
+    /// Prints one page of an artifact's rows.
+    ///
+    /// The page is read as an Arrow IPC stream and printed as `noetaxis
+    /// query` prints rows: a header line of the column names, then one line
+    /// per row, the fields separated by a tab. A page past the last row
+    /// prints the header alone.
+    Page {
+        /// The artifact ID.
+        artifact_id: String,
+        /// The index of the page's first row, from 0.
+        #[arg(long, value_name = "N", default_value_t = 0)]
+        offset: u64,
+        /// The most rows of the page.
+        #[arg(
+            long,
+            value_name = "N",
+            default_value_t = DEFAULT_PAGE_LIMIT,
+            value_parser = clap::value_parser!(u64).range(1..)
+        )]
+        limit: u64,
+    },
+    /// Deletes an artifact and its file and prints `ok <ID> seq=<N>`; its
+    /// metadata and pages then answer unknown_artifact.
+    Delete {
+        /// The artifact ID.
+        artifact_id: String,
+        #[command(flatten)]
+        key: KeyArg,
+    },
+}
+
 /// The idempotency key of a mutating command.
 #[derive(Debug, Args)]
 struct KeyArg {
@@ -342,7 +494,7 @@ struct KeyArg {
     /// `idempotency-key <KEY>` before the request; sending the same command
     /// again with that key returns the first result instead of changing
     /// anything again.
-    #[arg(long, value_name = "KEY", value_parser = parse_key)]
+    #[arg(long, alias = "key", value_name = "KEY", value_parser = parse_key)]
     idempotency_key: Option<IdempotencyKey>,
 }
 
@@ -486,6 +638,9 @@ async fn execute(
             writeln!(out, "{}", ok_line(&closed.session.id, Some(closed.seq)))?;
         }
         DaemonCommand::Source(command) => source_command(&mut client, command, out).await?,
+        DaemonCommand::Block(command) => block_command(&mut client, command, out).await?,
+        DaemonCommand::Query(command) => query_command(&mut client, command, out).await?,
+        DaemonCommand::Artifact(command) => artifact_command(&mut client, command, out).await?,
         DaemonCommand::Attach { session_id } => {
             let attached: AttachResponse = client
                 .send(
@@ -590,6 +745,124 @@ async fn source_command(
                 discovered.relationships
             )?;
         }
+    }
+    Ok(())
+}
+
+/// Runs the `block` command `command` on `client`.
+async fn block_command(
+    client: &mut Client,
+    command: BlockCommand,
+    out: &mut impl Write,
+) -> Result<(), Failure> {
+    match command {
+        BlockCommand::CreateSql {
+            session_id,
+            source_id,
+            sql,
+            route,
+            max_rows,
+            statement_timeout_ms,
+            key,
+        } => {
+            let request = CreateSqlBlockRequest {
+                statement: sql,
+                source_id,
+                route,
+                max_rows,
+                statement_timeout_ms,
+            };
+            let key = key.resolve(out)?;
+            let created: CreateSqlBlockResponse = client
+                .post(&local::blocks_path(&session_id), &key, Some(&request))
+                .await?;
+            writeln!(out, "{}", ok_line(&created.block.id, Some(created.seq)))?;
+        }
+    }
+    Ok(())
+}
+
+/// Runs the `query` command `command` on `client`.
+async fn query_command(
+    client: &mut Client,
+    command: QueryCommand,
+    out: &mut impl Write,
+) -> Result<(), Failure> {
+    match command {
+        QueryCommand::Run { block_id, key } => {
+            let key = key.resolve(out)?;
+            let executed: ExecuteBlockResponse = client
+                .post::<(), _>(&local::execute_block_path(&block_id), &key, None)
+                .await?;
+            writeln!(out, "{}", ok_line(&executed.query.id, Some(executed.seq)))?;
+        }
+        QueryCommand::Show { query_id } => {
+            let shown: ShowQueryResponse = client.get(&local::query_path(&query_id)).await?;
+            writeln!(out, "{}", query_line(&shown.query))?;
+        }
+        QueryCommand::Cancel { query_id, key } => {
+            let key = key.resolve(out)?;
+            let cancelled: CancelQueryResponse = client
+                .post::<(), _>(&local::cancel_query_path(&query_id), &key, None)
+                .await?;
+            writeln!(out, "{}", ok_line(&cancelled.query.id, cancelled.seq))?;
+        }
+    }
+    Ok(())
+}
+
+/// Runs the `artifact` command `command` on `client`.
+async fn artifact_command(
+    client: &mut Client,
+    command: ArtifactCommand,
+    out: &mut impl Write,
+) -> Result<(), Failure> {
+    match command {
+        ArtifactCommand::Show { artifact_id } => {
+            let shown: ShowArtifactResponse =
+                client.get(&local::artifact_path(&artifact_id)).await?;
+            write_artifact(out, &shown.artifact)?;
+        }
+        ArtifactCommand::Page {
+            artifact_id,
+            offset,
+            limit,
+        } => {
+            let page = client
+                .get_arrow_stream(&local::artifact_page_uri(&artifact_id, offset, limit))
+                .await?;
+            write_page(out, &artifact_id, page)?;
+        }
+        ArtifactCommand::Delete { artifact_id, key } => {
+            let key = key.resolve(out)?;
+            let deleted: DeleteArtifactResponse = client
+                .post::<(), _>(&local::delete_artifact_path(&artifact_id), &key, None)
+                .await?;
+            writeln!(out, "{}", ok_line(&deleted.artifact_id, Some(deleted.seq)))?;
+        }
+    }
+    Ok(())
+}
+
+/// Decodes `page`, an Arrow IPC stream of the artifact `artifact_id`, and
+/// prints its header line and its rows as `noetaxis query` prints them.
+fn write_page(out: &mut impl Write, artifact_id: &str, page: Bytes) -> Result<(), Failure> {
+    let unreadable = |error: &dyn fmt::Display| {
+        ClientError::Local(format!(
+            "the page of artifact {artifact_id} is not a readable Arrow IPC stream: {error}"
+        ))
+    };
+    let reader =
+        StreamReader::try_new(io::Cursor::new(page), None).map_err(|error| unreadable(&error))?;
+    out.write_all(query::header(&reader.schema()).as_bytes())?;
+    for batch in reader {
+        let batch = batch.map_err(|error| unreadable(&error))?;
+        let rows = query::rows(&batch).map_err(|error| {
+            ClientError::Local(format!(
+                "cannot print the rows of artifact {artifact_id}: {error}"
+            ))
+        })?;
+        out.write_all(rows.as_bytes())?;
     }
     Ok(())
 }
@@ -912,6 +1185,42 @@ impl Client {
         key: Option<&IdempotencyKey>,
         body: Option<Vec<u8>>,
     ) -> Result<T, ClientError> {
+        let (status, _, bytes) = self.exchange(method, path, key, body).await?;
+        if status == StatusCode::OK {
+            serde_json::from_slice(&bytes).map_err(|error| {
+                ClientError::Local(format!(
+                    "the daemon's answer to {path} is not the expected JSON: {error}"
+                ))
+            })
+        } else {
+            Err(refusal(status.as_u16(), &bytes))
+        }
+    }
+
+    /// Gets `path`, which answers an Arrow IPC stream, and returns its raw
+    /// bytes, or the daemon's structured refusal.
+    async fn get_arrow_stream(&mut self, path: &str) -> Result<Bytes, ClientError> {
+        let (status, content_type, bytes) = self.exchange(Method::GET, path, None, None).await?;
+        if status != StatusCode::OK {
+            return Err(refusal(status.as_u16(), &bytes));
+        }
+        if content_type.as_deref() != Some(ARROW_STREAM_CONTENT_TYPE) {
+            return Err(ClientError::Local(format!(
+                "the daemon's answer to {path} is not an Arrow IPC stream ({ARROW_STREAM_CONTENT_TYPE})"
+            )));
+        }
+        Ok(bytes)
+    }
+
+    /// Sends `method path` and returns the status, the content type and the
+    /// body of the answer.
+    async fn exchange(
+        &mut self,
+        method: Method,
+        path: &str,
+        key: Option<&IdempotencyKey>,
+        body: Option<Vec<u8>>,
+    ) -> Result<(StatusCode, Option<String>, Bytes), ClientError> {
         let mut request = Request::builder()
             .method(method)
             .uri(path)
@@ -927,12 +1236,17 @@ impl Client {
             .body(Full::new(Bytes::from(body.unwrap_or_default())))
             .map_err(|error| ClientError::Local(format!("cannot build the request: {error}")))?;
         let sender = &mut self.sender;
-        let (status, bytes) = tokio::time::timeout(REQUEST_TIMEOUT, async {
+        tokio::time::timeout(REQUEST_TIMEOUT, async {
             sender.ready().await?;
             let response = sender.send_request(request).await?;
             let status = response.status();
+            let content_type = response
+                .headers()
+                .get(CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned);
             let bytes = response.into_body().collect().await?.to_bytes();
-            Ok::<_, hyper::Error>((status, bytes))
+            Ok::<_, hyper::Error>((status, content_type, bytes))
         })
         .await
         .map_err(|_| {
@@ -941,16 +1255,7 @@ impl Client {
                 REQUEST_TIMEOUT.as_secs()
             ))
         })?
-        .map_err(|error| ClientError::Local(format!("the request {path} failed: {error}")))?;
-        if status == StatusCode::OK {
-            serde_json::from_slice(&bytes).map_err(|error| {
-                ClientError::Local(format!(
-                    "the daemon's answer to {path} is not the expected JSON: {error}"
-                ))
-            })
-        } else {
-            Err(refusal(status.as_u16(), &bytes))
-        }
+        .map_err(|error| ClientError::Local(format!("the request {path} failed: {error}")))
     }
 }
 
@@ -1186,6 +1491,58 @@ fn write_snapshot(out: &mut impl Write, snapshot: &Snapshot) -> io::Result<()> {
     for source in &snapshot.sources {
         writeln!(out, "{}", source_line(source))?;
     }
+    for query in &snapshot.queries {
+        writeln!(out, "{}", query_line(query))?;
+    }
+    for artifact in &snapshot.artifacts {
+        writeln!(out, "{}", artifact_line(artifact))?;
+    }
+    Ok(())
+}
+
+/// The metadata lines of `artifact`, one per field, then a `column <NAME>
+/// <TYPE>` line for each column of its schema.
+fn write_artifact(out: &mut impl Write, artifact: &Artifact) -> io::Result<()> {
+    let execution = &artifact.execution;
+    let bound = |value: Option<u64>| value.map_or_else(|| "none".to_owned(), |n| n.to_string());
+    writeln!(out, "artifact {}", artifact.id)?;
+    writeln!(out, "workspace_id {}", artifact.workspace_id)?;
+    writeln!(out, "query_id {}", artifact.query_id)?;
+    writeln!(out, "block_id {}", artifact.block_id)?;
+    writeln!(out, "content_type {}", escape(&artifact.content_type))?;
+    writeln!(out, "created_at {}", artifact.created_at)?;
+    writeln!(
+        out,
+        "source {} {} name={} engine={}",
+        artifact.source.source_id,
+        escape(&artifact.source.kind),
+        escape(&artifact.source.name),
+        escape(&artifact.source.engine)
+    )?;
+    writeln!(out, "row_count {}", artifact.row_count)?;
+    writeln!(out, "byte_size {}", artifact.byte_size)?;
+    writeln!(out, "truncated {}", artifact.truncated)?;
+    writeln!(out, "retention {}", escape(&artifact.retention))?;
+    writeln!(
+        out,
+        "execution started_at={} finished_at={} duration_ms={} max_rows={} \
+         statement_timeout_ms={} row_cap={} byte_cap={}",
+        execution.started_at,
+        execution.finished_at,
+        execution.duration_ms,
+        bound(execution.max_rows),
+        bound(execution.statement_timeout_ms),
+        execution.row_cap,
+        execution.byte_cap
+    )?;
+    for column in &artifact.schema {
+        writeln!(
+            out,
+            "column {} {}",
+            escape(&column.name),
+            escape(&column.data_type)
+        )?;
+    }
     Ok(())
 }
 
@@ -1252,6 +1609,45 @@ fn source_line(source: &Source) -> String {
     )
 }
 
+/// `query <ID> <STATE> block=<BLOCK_ID> source=<SOURCE_ID>`, then `
+/// engine=<ENGINE>`, ` artifact=<ID>`, ` table_block=<ID>` and ` error=<CODE>
+/// message=<MESSAGE>` for those it has; the message comes last, as it may
+/// hold spaces.
+fn query_line(query: &Query) -> String {
+    let mut line = format!(
+        "query {} {} block={} source={}",
+        query.id,
+        escape(query.state.as_str()),
+        query.block_id,
+        query.source_id
+    );
+    if let Some(engine) = &query.engine {
+        line.push_str(&format!(" engine={}", escape(engine)));
+    }
+    if let Some(artifact_id) = &query.artifact_id {
+        line.push_str(&format!(" artifact={artifact_id}"));
+    }
+    if let Some(table_block_id) = &query.table_block_id {
+        line.push_str(&format!(" table_block={table_block_id}"));
+    }
+    if let Some(error) = &query.error {
+        line.push_str(&format!(
+            " error={} message={}",
+            error.code,
+            escape(&error.message)
+        ));
+    }
+    line
+}
+
+/// `artifact <ID> query=<QUERY_ID> rows=<N> bytes=<N> truncated=<true|false>`.
+fn artifact_line(artifact: &Artifact) -> String {
+    format!(
+        "artifact {} query={} rows={} bytes={} truncated={}",
+        artifact.id, artifact.query_id, artifact.row_count, artifact.byte_size, artifact.truncated
+    )
+}
+
 /// `credential <env|file|stored> <NAME|PATH|BACKEND>`, or `credential
 /// unknown` for a reference type this client does not know.
 fn credential_line(credential: &CredentialRef) -> String {
@@ -1306,7 +1702,7 @@ fn escape(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use noetaxis_protocol::{ErrorCode, EventType};
+    use noetaxis_protocol::{ErrorCode, EventType, ExecutionState};
     use serde_json::json;
 
     use super::*;
@@ -1656,6 +2052,155 @@ mod tests {
             relationship_line(&declared),
             "relationship payments.user_id->users.id declared declared"
         );
+    }
+
+    #[test]
+    fn query_and_artifact_lines_name_their_ids_states_and_error_code() {
+        let query: Query = serde_json::from_value(json!({
+            "id": "qry_a",
+            "workspace_id": "ws_a",
+            "session_id": "ses_a",
+            "block_id": "blk_a",
+            "source_id": "src_a",
+            "statement": "DELETE FROM t",
+            "state": "failed",
+            "engine": "sqlite",
+            "error": {"code": "read_only", "message": "a write\nstatement"},
+            "created_at": 1,
+            "updated_at": 2,
+        }))
+        .unwrap();
+        assert_eq!(
+            query_line(&query),
+            "query qry_a failed block=blk_a source=src_a engine=sqlite error=read_only \
+             message=a write\\nstatement"
+        );
+        let queued = Query {
+            state: ExecutionState::Queued,
+            engine: None,
+            error: None,
+            ..query.clone()
+        };
+        assert_eq!(
+            query_line(&queued),
+            "query qry_a queued block=blk_a source=src_a"
+        );
+        let completed = Query {
+            state: ExecutionState::Completed,
+            error: None,
+            artifact_id: Some("art_a".to_owned()),
+            table_block_id: Some("blk_t".to_owned()),
+            ..query
+        };
+        assert_eq!(
+            query_line(&completed),
+            "query qry_a completed block=blk_a source=src_a engine=sqlite artifact=art_a \
+             table_block=blk_t"
+        );
+
+        let artifact: Artifact = serde_json::from_value(json!({
+            "id": "art_a",
+            "workspace_id": "ws_a",
+            "query_id": "qry_a",
+            "block_id": "blk_a",
+            "content_type": "application/vnd.apache.arrow.file",
+            "created_at": 3,
+            "source": {"source_id": "src_a", "name": "shop", "kind": "sqlite", "engine": "sqlite"},
+            "schema": [
+                {"name": "id", "data_type": "Int64", "nullable": false},
+                {"name": "two words", "data_type": "Utf8", "nullable": true},
+            ],
+            "row_count": 2,
+            "byte_size": 900,
+            "truncated": true,
+            "execution": {
+                "started_at": 1, "finished_at": 3, "duration_ms": 2, "max_rows": null,
+                "statement_timeout_ms": 500, "row_cap": 2, "byte_cap": 1024,
+            },
+            "retention": "keep_until_deleted",
+        }))
+        .unwrap();
+        assert_eq!(
+            artifact_line(&artifact),
+            "artifact art_a query=qry_a rows=2 bytes=900 truncated=true"
+        );
+        let mut out = Vec::new();
+        write_artifact(&mut out, &artifact).unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "artifact art_a\n\
+             workspace_id ws_a\n\
+             query_id qry_a\n\
+             block_id blk_a\n\
+             content_type application/vnd.apache.arrow.file\n\
+             created_at 3\n\
+             source src_a sqlite name=shop engine=sqlite\n\
+             row_count 2\n\
+             byte_size 900\n\
+             truncated true\n\
+             retention keep_until_deleted\n\
+             execution started_at=1 finished_at=3 duration_ms=2 max_rows=none \
+             statement_timeout_ms=500 row_cap=2 byte_cap=1024\n\
+             column id Int64\n\
+             column two words Utf8\n"
+        );
+    }
+
+    #[test]
+    fn a_page_prints_its_header_and_rows_and_an_unreadable_one_is_an_error() {
+        use std::sync::Arc;
+
+        use arrow_ipc::writer::StreamWriter;
+        use noetaxis_core::arrow::array::{ArrayRef, Int64Array, StringArray};
+        use noetaxis_core::{DataType, Field, RecordBatch, Schema};
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("name", DataType::Utf8, true),
+        ]));
+        let batch = |ids: Vec<i64>, names: Vec<Option<&str>>| {
+            RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    Arc::new(Int64Array::from(ids)) as ArrayRef,
+                    Arc::new(StringArray::from(names)) as ArrayRef,
+                ],
+            )
+            .unwrap()
+        };
+        let mut stream = Vec::new();
+        let mut writer = StreamWriter::try_new(&mut stream, &schema).unwrap();
+        writer
+            .write(&batch(vec![1, 2], vec![Some("a"), None]))
+            .unwrap();
+        writer.write(&batch(vec![3], vec![Some("it's")])).unwrap();
+        writer.finish().unwrap();
+        drop(writer);
+        let mut out = Vec::new();
+        write_page(&mut out, "art_a", Bytes::from(stream)).unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "id\tname\n1\t'a'\n2\tNULL\n3\t'it''s'\n"
+        );
+
+        let mut schema_only = Vec::new();
+        StreamWriter::try_new(&mut schema_only, &schema)
+            .unwrap()
+            .finish()
+            .unwrap();
+        let mut out = Vec::new();
+        write_page(&mut out, "art_a", Bytes::from(schema_only)).unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), "id\tname\n");
+
+        let mut out = Vec::new();
+        let error = write_page(&mut out, "art_a", Bytes::from_static(b"not arrow"))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.starts_with("the page of artifact art_a is not a readable Arrow IPC stream: "),
+            "{error}"
+        );
+        assert!(out.is_empty());
     }
 
     #[test]

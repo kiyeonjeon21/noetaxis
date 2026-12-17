@@ -289,7 +289,17 @@ fn the_help_lists_the_daemon_group_and_its_commands() {
         .unwrap();
     assert_eq!(output.status.code(), Some(0));
     let help = text(&output.stdout);
-    for command in ["workspace", "session", "attach", "snapshot", "follow"] {
+    for command in [
+        "workspace",
+        "session",
+        "source",
+        "block",
+        "query",
+        "artifact",
+        "attach",
+        "snapshot",
+        "follow",
+    ] {
         assert!(help.contains(command), "{command}: {help}");
     }
     for flag in ["--state-dir", "--address", "--token-file"] {
