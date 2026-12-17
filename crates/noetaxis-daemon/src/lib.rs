@@ -6,6 +6,11 @@
 //!
 //! - [`execution`]: runs routed read-only queries for async callers, with the
 //!   synchronous core connectors on blocking threads.
+//! - [`state_dir`]: where the daemon keeps its state, created owner-only, and
+//!   the lock one daemon holds on it.
+//! - [`id`]: the prefixed, opaque IDs the daemon mints for what it stores.
+//! - [`store`]: the workspace store, one SQLite database in WAL mode in the
+//!   state directory, with its versioned migrations.
 
 #![cfg_attr(
     not(test),
@@ -20,3 +25,6 @@
 )]
 
 pub mod execution;
+pub mod id;
+pub mod state_dir;
+pub mod store;

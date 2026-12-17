@@ -13,7 +13,10 @@ path = "src/main.rs"
 
 [dependencies]
 clap.workspace = true
+getrandom.workspace = true
 noetaxis-core = { path = "../noetaxis-core", features = ["sqlite", "duckdb", "postgres"] }
+rusqlite.workspace = true
+thiserror.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "sync", "macros"] }
 
 # The PostgreSQL tests load the fixture with the shared support module of the

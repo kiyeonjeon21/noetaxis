@@ -1060,7 +1060,10 @@ name = "noetaxis-daemon"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "getrandom 0.4.4",
  "noetaxis-core",
+ "rusqlite",
+ "thiserror",
  "tokio",
  "tokio-postgres",
 ]
