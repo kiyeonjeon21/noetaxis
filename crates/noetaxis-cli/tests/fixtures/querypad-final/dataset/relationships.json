@@ -1,0 +1,131 @@
+{
+  "generatedAt": 1797516250136,
+  "relationships": [
+    {
+      "from": {
+        "table": "order_items",
+        "column": "product_id"
+      },
+      "to": {
+        "table": "products",
+        "column": "id"
+      },
+      "confidence": 100,
+      "cardinality": "many-to-one",
+      "signals": {
+        "valueOverlap": 1,
+        "nameSimilarity": 1,
+        "typeMatch": 1,
+        "cardinalityShape": 1
+      }
+    },
+    {
+      "from": {
+        "table": "products",
+        "column": "category_id"
+      },
+      "to": {
+        "table": "categories",
+        "column": "id"
+      },
+      "confidence": 100,
+      "cardinality": "many-to-one",
+      "signals": {
+        "valueOverlap": 1,
+        "nameSimilarity": 1,
+        "typeMatch": 1,
+        "cardinalityShape": 1
+      }
+    },
+    {
+      "from": {
+        "table": "order_items",
+        "column": "order_id"
+      },
+      "to": {
+        "table": "orders",
+        "column": "id"
+      },
+      "confidence": 100,
+      "cardinality": "many-to-one",
+      "signals": {
+        "valueOverlap": 1,
+        "nameSimilarity": 1,
+        "typeMatch": 1,
+        "cardinalityShape": 1
+      }
+    },
+    {
+      "from": {
+        "table": "orders",
+        "column": "customer_id"
+      },
+      "to": {
+        "table": "customers",
+        "column": "id"
+      },
+      "confidence": 100,
+      "cardinality": "many-to-one",
+      "signals": {
+        "valueOverlap": 1,
+        "nameSimilarity": 1,
+        "typeMatch": 1,
+        "cardinalityShape": 1
+      }
+    },
+    {
+      "from": {
+        "table": "support_tickets",
+        "column": "customer_id"
+      },
+      "to": {
+        "table": "customers",
+        "column": "id"
+      },
+      "confidence": 100,
+      "cardinality": "many-to-one",
+      "signals": {
+        "valueOverlap": 1,
+        "nameSimilarity": 1,
+        "typeMatch": 1,
+        "cardinalityShape": 1
+      }
+    },
+    {
+      "from": {
+        "table": "orders",
+        "column": "billing_region_id"
+      },
+      "to": {
+        "table": "regions",
+        "column": "id"
+      },
+      "confidence": 93,
+      "cardinality": "many-to-one",
+      "signals": {
+        "valueOverlap": 1,
+        "nameSimilarity": 0.7,
+        "typeMatch": 1,
+        "cardinalityShape": 1
+      }
+    },
+    {
+      "from": {
+        "table": "orders",
+        "column": "shipping_region_id"
+      },
+      "to": {
+        "table": "regions",
+        "column": "id"
+      },
+      "confidence": 93,
+      "cardinality": "many-to-one",
+      "signals": {
+        "valueOverlap": 1,
+        "nameSimilarity": 0.7,
+        "typeMatch": 1,
+        "cardinalityShape": 1
+      }
+    }
+  ]
+}

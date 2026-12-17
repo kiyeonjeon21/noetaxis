@@ -1,0 +1,68 @@
+# QueryPad semantic model
+generated_at: 2026-12-17T14:04:10.136Z
+entities:
+  - name: Category
+    table: categories
+    synonyms: [categories, category]
+    measures:
+      - {name: categories_count, agg: count}
+    has_many:
+      - Product
+  - name: Customer
+    table: customers
+    synonyms: [customers, customer]
+    dimensions:
+      - {name: plan, column: plan, kind: categorical, values: [starter, enterprise, pro]}
+      - {name: signup_date, column: signup_date, kind: time, grain: day}
+    measures:
+      - {name: customers_count, agg: count}
+    has_many:
+      - Order
+      - SupportTicket
+  - name: OrderItem
+    table: order_items
+    synonyms: [order_items, order_item, order items]
+    measures:
+      - {name: order_items_count, agg: count}
+      - {name: sum_quantity, agg: sum, column: quantity}
+    belongs_to:
+      - Product
+      - Order
+  - name: Order
+    table: orders
+    synonyms: [orders, order]
+    dimensions:
+      - {name: ordered_on, column: ordered_on, kind: time, grain: day}
+    measures:
+      - {name: orders_count, agg: count}
+    belongs_to:
+      - Customer
+      - Region
+    has_many:
+      - OrderItem
+  - name: Product
+    table: products
+    synonyms: [products, product]
+    measures:
+      - {name: products_count, agg: count}
+      - {name: sum_unit_price, agg: sum, column: unit_price}
+    belongs_to:
+      - Category
+    has_many:
+      - OrderItem
+  - name: Region
+    table: regions
+    synonyms: [regions, region]
+    measures:
+      - {name: regions_count, agg: count}
+    has_many:
+      - Order
+  - name: SupportTicket
+    table: support_tickets
+    synonyms: [support_tickets, support_ticket, support tickets]
+    dimensions:
+      - {name: severity, column: severity, kind: categorical, values: [low, high, medium]}
+    measures:
+      - {name: support_tickets_count, agg: count}
+    belongs_to:
+      - Customer

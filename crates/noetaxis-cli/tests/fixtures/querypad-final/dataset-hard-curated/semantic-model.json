@@ -1,0 +1,360 @@
+{
+  "generatedAt": 1797516251471,
+  "entities": [
+    {
+      "name": "Acct",
+      "table": "acct",
+      "synonyms": [
+        "acct"
+      ],
+      "dimensions": [
+        {
+          "name": "is_active",
+          "column": "is_active",
+          "kind": "categorical",
+          "values": [
+            "true",
+            "false"
+          ]
+        }
+      ],
+      "measures": [
+        {
+          "name": "acct_count",
+          "agg": "count",
+          "grain": "acct"
+        }
+      ],
+      "belongsTo": [
+        "Region",
+        "CustMaster"
+      ],
+      "hasMany": [
+        "Inv"
+      ],
+      "hasOne": [
+        "InvStaging"
+      ]
+    },
+    {
+      "name": "CustMaster",
+      "table": "cust_master",
+      "synonyms": [
+        "cust_master",
+        "cust master"
+      ],
+      "dimensions": [
+        {
+          "name": "is_active",
+          "column": "is_active",
+          "kind": "categorical",
+          "values": [
+            "true",
+            "false"
+          ]
+        },
+        {
+          "name": "signed_on",
+          "column": "signed_on",
+          "kind": "time",
+          "grain": "day"
+        }
+      ],
+      "measures": [
+        {
+          "name": "cust_master_count",
+          "agg": "count",
+          "grain": "cust_master"
+        }
+      ],
+      "belongsTo": [
+        "PlanRef"
+      ],
+      "hasMany": [
+        "Acct"
+      ],
+      "hasOne": []
+    },
+    {
+      "name": "Inv",
+      "table": "inv",
+      "synonyms": [
+        "inv"
+      ],
+      "dimensions": [
+        {
+          "name": "status",
+          "column": "status",
+          "kind": "categorical",
+          "values": [
+            "paid",
+            "open",
+            "void"
+          ]
+        },
+        {
+          "name": "issued_on",
+          "column": "issued_on",
+          "kind": "time",
+          "grain": "day"
+        }
+      ],
+      "measures": [
+        {
+          "name": "inv_count",
+          "agg": "count",
+          "grain": "inv"
+        },
+        {
+          "name": "inv_sum_net_amt",
+          "agg": "sum",
+          "column": "net_amt",
+          "grain": "inv"
+        }
+      ],
+      "belongsTo": [
+        "Acct"
+      ],
+      "hasMany": [
+        "InvLine"
+      ],
+      "hasOne": [
+        "Pay"
+      ]
+    },
+    {
+      "name": "InvLine",
+      "table": "inv_line",
+      "synonyms": [
+        "inv_line",
+        "inv line"
+      ],
+      "dimensions": [],
+      "measures": [
+        {
+          "name": "inv_line_count",
+          "agg": "count",
+          "grain": "inv_line"
+        },
+        {
+          "name": "sum_qty",
+          "agg": "sum",
+          "column": "qty",
+          "grain": "inv_line"
+        },
+        {
+          "name": "sum_unit_amt",
+          "agg": "sum",
+          "column": "unit_amt",
+          "grain": "inv_line"
+        }
+      ],
+      "belongsTo": [
+        "Inv",
+        "Prod"
+      ],
+      "hasMany": [],
+      "hasOne": []
+    },
+    {
+      "name": "InvStaging",
+      "table": "inv_staging",
+      "synonyms": [
+        "inv_staging",
+        "inv staging"
+      ],
+      "dimensions": [
+        {
+          "name": "status",
+          "column": "status",
+          "kind": "categorical",
+          "values": [
+            "paid"
+          ]
+        },
+        {
+          "name": "issued_on",
+          "column": "issued_on",
+          "kind": "time",
+          "grain": "day"
+        }
+      ],
+      "measures": [
+        {
+          "name": "inv_staging_count",
+          "agg": "count",
+          "grain": "inv_staging"
+        },
+        {
+          "name": "inv_staging_sum_net_amt",
+          "agg": "sum",
+          "column": "net_amt",
+          "grain": "inv_staging"
+        }
+      ],
+      "belongsTo": [
+        "Acct"
+      ],
+      "hasMany": [],
+      "hasOne": []
+    },
+    {
+      "name": "Pay",
+      "table": "pay",
+      "synonyms": [
+        "pay"
+      ],
+      "dimensions": [
+        {
+          "name": "paid_on",
+          "column": "paid_on",
+          "kind": "time",
+          "grain": "day"
+        }
+      ],
+      "measures": [
+        {
+          "name": "pay_count",
+          "agg": "count",
+          "grain": "pay"
+        },
+        {
+          "name": "sum_amt",
+          "agg": "sum",
+          "column": "amt",
+          "grain": "pay"
+        }
+      ],
+      "belongsTo": [
+        "Inv"
+      ],
+      "hasMany": [],
+      "hasOne": []
+    },
+    {
+      "name": "PlanRef",
+      "table": "plan_ref",
+      "synonyms": [
+        "plan_ref",
+        "plan ref"
+      ],
+      "dimensions": [],
+      "measures": [
+        {
+          "name": "plan_ref_count",
+          "agg": "count",
+          "grain": "plan_ref"
+        },
+        {
+          "name": "sum_mrr",
+          "agg": "sum",
+          "column": "mrr",
+          "grain": "plan_ref"
+        }
+      ],
+      "belongsTo": [],
+      "hasMany": [
+        "CustMaster"
+      ],
+      "hasOne": []
+    },
+    {
+      "name": "Prod",
+      "table": "prod",
+      "synonyms": [
+        "prod"
+      ],
+      "dimensions": [],
+      "measures": [
+        {
+          "name": "prod_count",
+          "agg": "count",
+          "grain": "prod"
+        },
+        {
+          "name": "sum_list_amt",
+          "agg": "sum",
+          "column": "list_amt",
+          "grain": "prod"
+        }
+      ],
+      "belongsTo": [
+        "ProdCat"
+      ],
+      "hasMany": [
+        "InvLine"
+      ],
+      "hasOne": []
+    },
+    {
+      "name": "ProdCat",
+      "table": "prod_cat",
+      "synonyms": [
+        "prod_cat",
+        "prod cat"
+      ],
+      "dimensions": [],
+      "measures": [
+        {
+          "name": "prod_cat_count",
+          "agg": "count",
+          "grain": "prod_cat"
+        }
+      ],
+      "belongsTo": [],
+      "hasMany": [
+        "Prod"
+      ],
+      "hasOne": []
+    },
+    {
+      "name": "Region",
+      "table": "region",
+      "synonyms": [
+        "region"
+      ],
+      "dimensions": [],
+      "measures": [
+        {
+          "name": "region_count",
+          "agg": "count",
+          "grain": "region"
+        }
+      ],
+      "belongsTo": [],
+      "hasMany": [
+        "Acct"
+      ],
+      "hasOne": []
+    },
+    {
+      "name": "Tkt",
+      "table": "tkt",
+      "synonyms": [
+        "tkt"
+      ],
+      "dimensions": [
+        {
+          "name": "sev",
+          "column": "sev",
+          "kind": "categorical",
+          "values": [
+            "low",
+            "medium",
+            "high"
+          ]
+        }
+      ],
+      "measures": [
+        {
+          "name": "tkt_count",
+          "agg": "count",
+          "grain": "tkt"
+        }
+      ],
+      "belongsTo": [],
+      "hasMany": [],
+      "hasOne": []
+    }
+  ]
+}

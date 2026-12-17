@@ -1,0 +1,208 @@
+{
+  "generatedAt": 1797516250136,
+  "entities": [
+    {
+      "name": "Category",
+      "table": "categories",
+      "synonyms": [
+        "categories",
+        "category"
+      ],
+      "dimensions": [],
+      "measures": [
+        {
+          "name": "categories_count",
+          "agg": "count",
+          "grain": "categories"
+        }
+      ],
+      "belongsTo": [],
+      "hasMany": [
+        "Product"
+      ],
+      "hasOne": []
+    },
+    {
+      "name": "Customer",
+      "table": "customers",
+      "synonyms": [
+        "customers",
+        "customer"
+      ],
+      "dimensions": [
+        {
+          "name": "plan",
+          "column": "plan",
+          "kind": "categorical",
+          "values": [
+            "starter",
+            "enterprise",
+            "pro"
+          ]
+        },
+        {
+          "name": "signup_date",
+          "column": "signup_date",
+          "kind": "time",
+          "grain": "day"
+        }
+      ],
+      "measures": [
+        {
+          "name": "customers_count",
+          "agg": "count",
+          "grain": "customers"
+        }
+      ],
+      "belongsTo": [],
+      "hasMany": [
+        "Order",
+        "SupportTicket"
+      ],
+      "hasOne": []
+    },
+    {
+      "name": "OrderItem",
+      "table": "order_items",
+      "synonyms": [
+        "order_items",
+        "order_item",
+        "order items"
+      ],
+      "dimensions": [],
+      "measures": [
+        {
+          "name": "order_items_count",
+          "agg": "count",
+          "grain": "order_items"
+        },
+        {
+          "name": "sum_quantity",
+          "agg": "sum",
+          "column": "quantity",
+          "grain": "order_items"
+        }
+      ],
+      "belongsTo": [
+        "Product",
+        "Order"
+      ],
+      "hasMany": [],
+      "hasOne": []
+    },
+    {
+      "name": "Order",
+      "table": "orders",
+      "synonyms": [
+        "orders",
+        "order"
+      ],
+      "dimensions": [
+        {
+          "name": "ordered_on",
+          "column": "ordered_on",
+          "kind": "time",
+          "grain": "day"
+        }
+      ],
+      "measures": [
+        {
+          "name": "orders_count",
+          "agg": "count",
+          "grain": "orders"
+        }
+      ],
+      "belongsTo": [
+        "Customer",
+        "Region"
+      ],
+      "hasMany": [
+        "OrderItem"
+      ],
+      "hasOne": []
+    },
+    {
+      "name": "Product",
+      "table": "products",
+      "synonyms": [
+        "products",
+        "product"
+      ],
+      "dimensions": [],
+      "measures": [
+        {
+          "name": "products_count",
+          "agg": "count",
+          "grain": "products"
+        },
+        {
+          "name": "sum_unit_price",
+          "agg": "sum",
+          "column": "unit_price",
+          "grain": "products"
+        }
+      ],
+      "belongsTo": [
+        "Category"
+      ],
+      "hasMany": [
+        "OrderItem"
+      ],
+      "hasOne": []
+    },
+    {
+      "name": "Region",
+      "table": "regions",
+      "synonyms": [
+        "regions",
+        "region"
+      ],
+      "dimensions": [],
+      "measures": [
+        {
+          "name": "regions_count",
+          "agg": "count",
+          "grain": "regions"
+        }
+      ],
+      "belongsTo": [],
+      "hasMany": [
+        "Order"
+      ],
+      "hasOne": []
+    },
+    {
+      "name": "SupportTicket",
+      "table": "support_tickets",
+      "synonyms": [
+        "support_tickets",
+        "support_ticket",
+        "support tickets"
+      ],
+      "dimensions": [
+        {
+          "name": "severity",
+          "column": "severity",
+          "kind": "categorical",
+          "values": [
+            "low",
+            "high",
+            "medium"
+          ]
+        }
+      ],
+      "measures": [
+        {
+          "name": "support_tickets_count",
+          "agg": "count",
+          "grain": "support_tickets"
+        }
+      ],
+      "belongsTo": [
+        "Customer"
+      ],
+      "hasMany": [],
+      "hasOne": []
+    }
+  ]
+}

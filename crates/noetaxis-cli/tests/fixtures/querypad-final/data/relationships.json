@@ -1,0 +1,41 @@
+{
+  "generatedAt": 1797516249682,
+  "relationships": [
+    {
+      "from": {
+        "table": "payments",
+        "column": "user_id"
+      },
+      "to": {
+        "table": "users",
+        "column": "id"
+      },
+      "confidence": 100,
+      "cardinality": "many-to-one",
+      "signals": {
+        "valueOverlap": 1,
+        "nameSimilarity": 1,
+        "typeMatch": 1,
+        "cardinalityShape": 1
+      }
+    },
+    {
+      "from": {
+        "table": "events",
+        "column": "user_id"
+      },
+      "to": {
+        "table": "users",
+        "column": "id"
+      },
+      "confidence": 100,
+      "cardinality": "many-to-one",
+      "signals": {
+        "valueOverlap": 1,
+        "nameSimilarity": 1,
+        "typeMatch": 1,
+        "cardinalityShape": 1
+      }
+    }
+  ]
+}

@@ -1,0 +1,380 @@
+{
+  "tables": [
+    {
+      "name": "events",
+      "columns": [
+        {
+          "name": "id",
+          "type": "BIGINT"
+        },
+        {
+          "name": "user_id",
+          "type": "BIGINT"
+        },
+        {
+          "name": "event_type",
+          "type": "VARCHAR"
+        }
+      ]
+    },
+    {
+      "name": "payments",
+      "columns": [
+        {
+          "name": "id",
+          "type": "BIGINT"
+        },
+        {
+          "name": "user_id",
+          "type": "BIGINT"
+        },
+        {
+          "name": "amount",
+          "type": "DOUBLE"
+        }
+      ]
+    },
+    {
+      "name": "users",
+      "columns": [
+        {
+          "name": "id",
+          "type": "BIGINT"
+        },
+        {
+          "name": "name",
+          "type": "VARCHAR"
+        },
+        {
+          "name": "plan",
+          "type": "VARCHAR"
+        }
+      ]
+    }
+  ],
+  "queries": [
+    {
+      "name": "users-every-row",
+      "sql": "SELECT id, name, plan FROM users ORDER BY id",
+      "ordered": true,
+      "columns": [
+        "id",
+        "name",
+        "plan"
+      ],
+      "rows": [
+        [
+          {
+            "int": "1"
+          },
+          "Alice",
+          "paid"
+        ],
+        [
+          {
+            "int": "2"
+          },
+          "Bob",
+          "free"
+        ],
+        [
+          {
+            "int": "3"
+          },
+          "Carol",
+          "paid"
+        ],
+        [
+          {
+            "int": "4"
+          },
+          "Dan",
+          "free"
+        ],
+        [
+          {
+            "int": "5"
+          },
+          "Erin",
+          "paid"
+        ]
+      ]
+    },
+    {
+      "name": "payments-every-row",
+      "sql": "SELECT id, user_id, amount FROM payments ORDER BY id",
+      "ordered": true,
+      "columns": [
+        "id",
+        "user_id",
+        "amount"
+      ],
+      "rows": [
+        [
+          {
+            "int": "1"
+          },
+          {
+            "int": "1"
+          },
+          {
+            "real": 42
+          }
+        ],
+        [
+          {
+            "int": "2"
+          },
+          {
+            "int": "1"
+          },
+          {
+            "real": 18.5
+          }
+        ],
+        [
+          {
+            "int": "3"
+          },
+          {
+            "int": "3"
+          },
+          {
+            "real": 99.99
+          }
+        ],
+        [
+          {
+            "int": "4"
+          },
+          {
+            "int": "3"
+          },
+          {
+            "real": 12
+          }
+        ],
+        [
+          {
+            "int": "5"
+          },
+          {
+            "int": "5"
+          },
+          {
+            "real": 7.25
+          }
+        ],
+        [
+          {
+            "int": "6"
+          },
+          {
+            "int": "5"
+          },
+          {
+            "real": 55
+          }
+        ],
+        [
+          {
+            "int": "7"
+          },
+          {
+            "int": "1"
+          },
+          {
+            "real": 30
+          }
+        ],
+        [
+          {
+            "int": "8"
+          },
+          {
+            "int": "3"
+          },
+          {
+            "real": 21
+          }
+        ]
+      ]
+    },
+    {
+      "name": "events-per-type",
+      "sql": "SELECT event_type, count(*) AS n FROM events GROUP BY event_type ORDER BY event_type",
+      "ordered": true,
+      "columns": [
+        "event_type",
+        "n"
+      ],
+      "rows": [
+        [
+          "login",
+          {
+            "int": "4"
+          }
+        ],
+        [
+          "logout",
+          {
+            "int": "1"
+          }
+        ],
+        [
+          "purchase",
+          {
+            "int": "2"
+          }
+        ],
+        [
+          "view",
+          {
+            "int": "3"
+          }
+        ]
+      ]
+    },
+    {
+      "name": "users-unordered",
+      "sql": "SELECT plan, name FROM users",
+      "ordered": false,
+      "columns": [
+        "plan",
+        "name"
+      ],
+      "rows": [
+        [
+          "paid",
+          "Alice"
+        ],
+        [
+          "free",
+          "Bob"
+        ],
+        [
+          "paid",
+          "Carol"
+        ],
+        [
+          "free",
+          "Dan"
+        ],
+        [
+          "paid",
+          "Erin"
+        ]
+      ]
+    },
+    {
+      "name": "total-per-user",
+      "sql": "SELECT u.name, count(*) AS payments, sum(p.amount) AS total, max(p.amount) AS largest FROM users u JOIN payments p ON p.user_id = u.id GROUP BY u.name ORDER BY u.name",
+      "ordered": true,
+      "columns": [
+        "name",
+        "payments",
+        "total",
+        "largest"
+      ],
+      "rows": [
+        [
+          "Alice",
+          {
+            "int": "3"
+          },
+          {
+            "real": 90.5
+          },
+          {
+            "real": 42
+          }
+        ],
+        [
+          "Carol",
+          {
+            "int": "3"
+          },
+          {
+            "real": 132.99
+          },
+          {
+            "real": 99.99
+          }
+        ],
+        [
+          "Erin",
+          {
+            "int": "2"
+          },
+          {
+            "real": 62.25
+          },
+          {
+            "real": 55
+          }
+        ]
+      ]
+    },
+    {
+      "name": "events-per-plan-and-type",
+      "sql": "SELECT u.plan, e.event_type, count(*) AS n FROM events e JOIN users u ON u.id = e.user_id GROUP BY u.plan, e.event_type ORDER BY u.plan, e.event_type",
+      "ordered": true,
+      "columns": [
+        "plan",
+        "event_type",
+        "n"
+      ],
+      "rows": [
+        [
+          "free",
+          "login",
+          {
+            "int": "1"
+          }
+        ],
+        [
+          "free",
+          "purchase",
+          {
+            "int": "1"
+          }
+        ],
+        [
+          "free",
+          "view",
+          {
+            "int": "1"
+          }
+        ],
+        [
+          "paid",
+          "login",
+          {
+            "int": "3"
+          }
+        ],
+        [
+          "paid",
+          "logout",
+          {
+            "int": "1"
+          }
+        ],
+        [
+          "paid",
+          "purchase",
+          {
+            "int": "1"
+          }
+        ],
+        [
+          "paid",
+          "view",
+          {
+            "int": "2"
+          }
+        ]
+      ]
+    }
+  ]
+}

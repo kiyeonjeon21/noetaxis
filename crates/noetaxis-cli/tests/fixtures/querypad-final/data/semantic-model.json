@@ -1,0 +1,97 @@
+{
+  "generatedAt": 1797516249682,
+  "entities": [
+    {
+      "name": "Event",
+      "table": "events",
+      "synonyms": [
+        "events",
+        "event"
+      ],
+      "dimensions": [
+        {
+          "name": "event_type",
+          "column": "event_type",
+          "kind": "categorical",
+          "values": [
+            "login",
+            "view",
+            "purchase",
+            "logout"
+          ]
+        }
+      ],
+      "measures": [
+        {
+          "name": "events_count",
+          "agg": "count",
+          "grain": "events"
+        }
+      ],
+      "belongsTo": [
+        "User"
+      ],
+      "hasMany": [],
+      "hasOne": []
+    },
+    {
+      "name": "Payment",
+      "table": "payments",
+      "synonyms": [
+        "payments",
+        "payment"
+      ],
+      "dimensions": [],
+      "measures": [
+        {
+          "name": "payments_count",
+          "agg": "count",
+          "grain": "payments"
+        },
+        {
+          "name": "sum_amount",
+          "agg": "sum",
+          "column": "amount",
+          "grain": "payments"
+        }
+      ],
+      "belongsTo": [
+        "User"
+      ],
+      "hasMany": [],
+      "hasOne": []
+    },
+    {
+      "name": "User",
+      "table": "users",
+      "synonyms": [
+        "users",
+        "user"
+      ],
+      "dimensions": [
+        {
+          "name": "plan",
+          "column": "plan",
+          "kind": "categorical",
+          "values": [
+            "paid",
+            "free"
+          ]
+        }
+      ],
+      "measures": [
+        {
+          "name": "users_count",
+          "agg": "count",
+          "grain": "users"
+        }
+      ],
+      "belongsTo": [],
+      "hasMany": [
+        "Payment",
+        "Event"
+      ],
+      "hasOne": []
+    }
+  ]
+}

@@ -1,0 +1,7 @@
+{
+  "verdicts": {
+    "acct.cust_id->cust_master.id": "accepted",
+    "tkt.cust_id->cust_master.id": "rejected"
+  },
+  "overrides": []
+}

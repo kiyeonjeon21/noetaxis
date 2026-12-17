@@ -1,0 +1,114 @@
+# QueryPad semantic model
+generated_at: 2026-12-17T14:04:11.471Z
+entities:
+  - name: Acct
+    table: acct
+    synonyms: [acct]
+    dimensions:
+      - {name: is_active, column: is_active, kind: categorical, values: [true, false]}
+    measures:
+      - {name: acct_count, agg: count}
+    belongs_to:
+      - Region
+      - CustMaster
+    has_many:
+      - Inv
+    has_one:
+      - InvStaging
+  - name: CustMaster
+    table: cust_master
+    synonyms: [cust_master, cust master]
+    dimensions:
+      - {name: is_active, column: is_active, kind: categorical, values: [true, false]}
+      - {name: signed_on, column: signed_on, kind: time, grain: day}
+    measures:
+      - {name: cust_master_count, agg: count}
+    belongs_to:
+      - PlanRef
+    has_many:
+      - Acct
+  - name: Inv
+    table: inv
+    synonyms: [inv]
+    dimensions:
+      - {name: status, column: status, kind: categorical, values: [paid, open, void]}
+      - {name: issued_on, column: issued_on, kind: time, grain: day}
+    measures:
+      - {name: inv_count, agg: count}
+      - {name: inv_sum_net_amt, agg: sum, column: net_amt}
+    belongs_to:
+      - Acct
+    has_many:
+      - InvLine
+    has_one:
+      - Pay
+  - name: InvLine
+    table: inv_line
+    synonyms: [inv_line, inv line]
+    measures:
+      - {name: inv_line_count, agg: count}
+      - {name: sum_qty, agg: sum, column: qty}
+      - {name: sum_unit_amt, agg: sum, column: unit_amt}
+    belongs_to:
+      - Inv
+      - Prod
+  - name: InvStaging
+    table: inv_staging
+    synonyms: [inv_staging, inv staging]
+    dimensions:
+      - {name: status, column: status, kind: categorical, values: [paid]}
+      - {name: issued_on, column: issued_on, kind: time, grain: day}
+    measures:
+      - {name: inv_staging_count, agg: count}
+      - {name: inv_staging_sum_net_amt, agg: sum, column: net_amt}
+    belongs_to:
+      - Acct
+  - name: Pay
+    table: pay
+    synonyms: [pay]
+    dimensions:
+      - {name: paid_on, column: paid_on, kind: time, grain: day}
+    measures:
+      - {name: pay_count, agg: count}
+      - {name: sum_amt, agg: sum, column: amt}
+    belongs_to:
+      - Inv
+  - name: PlanRef
+    table: plan_ref
+    synonyms: [plan_ref, plan ref]
+    measures:
+      - {name: plan_ref_count, agg: count}
+      - {name: sum_mrr, agg: sum, column: mrr}
+    has_many:
+      - CustMaster
+  - name: Prod
+    table: prod
+    synonyms: [prod]
+    measures:
+      - {name: prod_count, agg: count}
+      - {name: sum_list_amt, agg: sum, column: list_amt}
+    belongs_to:
+      - ProdCat
+    has_many:
+      - InvLine
+  - name: ProdCat
+    table: prod_cat
+    synonyms: [prod_cat, prod cat]
+    measures:
+      - {name: prod_cat_count, agg: count}
+    has_many:
+      - Prod
+  - name: Region
+    table: region
+    synonyms: [region]
+    measures:
+      - {name: region_count, agg: count}
+    has_many:
+      - Acct
+  - name: Tkt
+    table: tkt
+    synonyms: [tkt]
+    dimensions:
+      - {name: sev, column: sev, kind: categorical, values: [low, medium, high]}
+    measures:
+      - {name: tkt_count, agg: count}

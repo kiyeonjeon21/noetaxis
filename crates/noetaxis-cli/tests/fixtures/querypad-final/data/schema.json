@@ -1,0 +1,184 @@
+{
+  "generatedAt": 1797516249682,
+  "tables": [
+    {
+      "tableName": "events",
+      "rowCount": 10,
+      "columnCount": 3,
+      "generatedAt": 1797516249682,
+      "columns": [
+        {
+          "name": "id",
+          "type": "BIGINT",
+          "kind": "numeric",
+          "nullCount": 0,
+          "nullPercent": 0,
+          "distinctCount": 10,
+          "min": 1,
+          "max": 10,
+          "avg": 5.5,
+          "topValues": []
+        },
+        {
+          "name": "user_id",
+          "type": "BIGINT",
+          "kind": "numeric",
+          "nullCount": 0,
+          "nullPercent": 0,
+          "distinctCount": 5,
+          "min": 1,
+          "max": 5,
+          "avg": 2.7,
+          "topValues": []
+        },
+        {
+          "name": "event_type",
+          "type": "VARCHAR",
+          "kind": "text",
+          "nullCount": 0,
+          "nullPercent": 0,
+          "distinctCount": 4,
+          "min": null,
+          "max": null,
+          "avg": null,
+          "topValues": [
+            {
+              "value": "login",
+              "count": 4
+            },
+            {
+              "value": "view",
+              "count": 3
+            },
+            {
+              "value": "purchase",
+              "count": 2
+            },
+            {
+              "value": "logout",
+              "count": 1
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "tableName": "payments",
+      "rowCount": 8,
+      "columnCount": 3,
+      "generatedAt": 1797516249682,
+      "columns": [
+        {
+          "name": "id",
+          "type": "BIGINT",
+          "kind": "numeric",
+          "nullCount": 0,
+          "nullPercent": 0,
+          "distinctCount": 8,
+          "min": 1,
+          "max": 8,
+          "avg": 4.5,
+          "topValues": []
+        },
+        {
+          "name": "user_id",
+          "type": "BIGINT",
+          "kind": "numeric",
+          "nullCount": 0,
+          "nullPercent": 0,
+          "distinctCount": 3,
+          "min": 1,
+          "max": 5,
+          "avg": 2.75,
+          "topValues": []
+        },
+        {
+          "name": "amount",
+          "type": "DOUBLE",
+          "kind": "numeric",
+          "nullCount": 0,
+          "nullPercent": 0,
+          "distinctCount": 8,
+          "min": 7.25,
+          "max": 99.99,
+          "avg": 35.7175,
+          "topValues": []
+        }
+      ]
+    },
+    {
+      "tableName": "users",
+      "rowCount": 5,
+      "columnCount": 3,
+      "generatedAt": 1797516249682,
+      "columns": [
+        {
+          "name": "id",
+          "type": "BIGINT",
+          "kind": "numeric",
+          "nullCount": 0,
+          "nullPercent": 0,
+          "distinctCount": 5,
+          "min": 1,
+          "max": 5,
+          "avg": 3,
+          "topValues": []
+        },
+        {
+          "name": "name",
+          "type": "VARCHAR",
+          "kind": "text",
+          "nullCount": 0,
+          "nullPercent": 0,
+          "distinctCount": 5,
+          "min": null,
+          "max": null,
+          "avg": null,
+          "topValues": [
+            {
+              "value": "Alice",
+              "count": 1
+            },
+            {
+              "value": "Bob",
+              "count": 1
+            },
+            {
+              "value": "Carol",
+              "count": 1
+            },
+            {
+              "value": "Dan",
+              "count": 1
+            },
+            {
+              "value": "Erin",
+              "count": 1
+            }
+          ]
+        },
+        {
+          "name": "plan",
+          "type": "VARCHAR",
+          "kind": "text",
+          "nullCount": 0,
+          "nullPercent": 0,
+          "distinctCount": 2,
+          "min": null,
+          "max": null,
+          "avg": null,
+          "topValues": [
+            {
+              "value": "paid",
+              "count": 3
+            },
+            {
+              "value": "free",
+              "count": 2
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

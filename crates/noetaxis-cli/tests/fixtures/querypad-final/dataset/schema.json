@@ -1,0 +1,456 @@
+{
+  "generatedAt": 1797516250136,
+  "tables": [
+    {
+      "tableName": "categories",
+      "rowCount": 2,
+      "columnCount": 2,
+      "generatedAt": 1797516250136,
+      "columns": [
+        {
+          "name": "id",
+          "type": "BIGINT",
+          "kind": "numeric",
+          "nullCount": 0,
+          "nullPercent": 0,
+          "distinctCount": 2,
+          "min": 1,
+          "max": 2,
+          "avg": 1.5,
+          "topValues": []
+        },
+        {
+          "name": "name",
+          "type": "VARCHAR",
+          "kind": "text",
+          "nullCount": 0,
+          "nullPercent": 0,
+          "distinctCount": 2,
+          "min": null,
+          "max": null,
+          "avg": null,
+          "topValues": [
+            {
+              "value": "Hardware",
+              "count": 1
+            },
+            {
+              "value": "Software",
+              "count": 1
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "tableName": "customers",
+      "rowCount": 12,
+      "columnCount": 4,
+      "generatedAt": 1797516250136,
+      "columns": [
+        {
+          "name": "id",
+          "type": "BIGINT",
+          "kind": "numeric",
+          "nullCount": 0,
+          "nullPercent": 0,
+          "distinctCount": 12,
+          "min": 1,
+          "max": 12,
+          "avg": 6.5,
+          "topValues": []
+        },
+        {
+          "name": "name",
+          "type": "VARCHAR",
+          "kind": "text",
+          "nullCount": 0,
+          "nullPercent": 0,
+          "distinctCount": 12,
+          "min": null,
+          "max": null,
+          "avg": null,
+          "topValues": [
+            {
+              "value": "Alice",
+              "count": 1
+            },
+            {
+              "value": "Bob",
+              "count": 1
+            },
+            {
+              "value": "Carol",
+              "count": 1
+            },
+            {
+              "value": "Dave",
+              "count": 1
+            },
+            {
+              "value": "Erin",
+              "count": 1
+            }
+          ]
+        },
+        {
+          "name": "plan",
+          "type": "VARCHAR",
+          "kind": "text",
+          "nullCount": 0,
+          "nullPercent": 0,
+          "distinctCount": 3,
+          "min": null,
+          "max": null,
+          "avg": null,
+          "topValues": [
+            {
+              "value": "starter",
+              "count": 5
+            },
+            {
+              "value": "enterprise",
+              "count": 4
+            },
+            {
+              "value": "pro",
+              "count": 3
+            }
+          ]
+        },
+        {
+          "name": "signup_date",
+          "type": "DATE",
+          "kind": "date",
+          "nullCount": 0,
+          "nullPercent": 0,
+          "distinctCount": 12,
+          "min": "2025-01-15",
+          "max": "2025-05-09",
+          "avg": null,
+          "topValues": []
+        }
+      ]
+    },
+    {
+      "tableName": "order_items",
+      "rowCount": 16,
+      "columnCount": 4,
+      "generatedAt": 1797516250136,
+      "columns": [
+        {
+          "name": "id",
+          "type": "BIGINT",
+          "kind": "numeric",
+          "nullCount": 0,
+          "nullPercent": 0,
+          "distinctCount": 16,
+          "min": 1,
+          "max": 16,
+          "avg": 8.5,
+          "topValues": []
+        },
+        {
+          "name": "order_id",
+          "type": "BIGINT",
+          "kind": "numeric",
+          "nullCount": 0,
+          "nullPercent": 0,
+          "distinctCount": 11,
+          "min": 1,
+          "max": 11,
+          "avg": 6.25,
+          "topValues": []
+        },
+        {
+          "name": "product_id",
+          "type": "BIGINT",
+          "kind": "numeric",
+          "nullCount": 0,
+          "nullPercent": 0,
+          "distinctCount": 4,
+          "min": 1,
+          "max": 4,
+          "avg": 2.5,
+          "topValues": []
+        },
+        {
+          "name": "quantity",
+          "type": "BIGINT",
+          "kind": "numeric",
+          "nullCount": 0,
+          "nullPercent": 0,
+          "distinctCount": 4,
+          "min": 1,
+          "max": 4,
+          "avg": 1.625,
+          "topValues": []
+        }
+      ]
+    },
+    {
+      "tableName": "orders",
+      "rowCount": 12,
+      "columnCount": 5,
+      "generatedAt": 1797516250136,
+      "columns": [
+        {
+          "name": "id",
+          "type": "BIGINT",
+          "kind": "numeric",
+          "nullCount": 0,
+          "nullPercent": 0,
+          "distinctCount": 12,
+          "min": 1,
+          "max": 12,
+          "avg": 6.5,
+          "topValues": []
+        },
+        {
+          "name": "customer_id",
+          "type": "BIGINT",
+          "kind": "numeric",
+          "nullCount": 0,
+          "nullPercent": 0,
+          "distinctCount": 9,
+          "min": 1,
+          "max": 12,
+          "avg": 4.75,
+          "topValues": []
+        },
+        {
+          "name": "billing_region_id",
+          "type": "BIGINT",
+          "kind": "numeric",
+          "nullCount": 0,
+          "nullPercent": 0,
+          "distinctCount": 3,
+          "min": 1,
+          "max": 3,
+          "avg": 1.6666666666666667,
+          "topValues": []
+        },
+        {
+          "name": "shipping_region_id",
+          "type": "BIGINT",
+          "kind": "numeric",
+          "nullCount": 0,
+          "nullPercent": 0,
+          "distinctCount": 3,
+          "min": 1,
+          "max": 3,
+          "avg": 1.8333333333333333,
+          "topValues": []
+        },
+        {
+          "name": "ordered_on",
+          "type": "DATE",
+          "kind": "date",
+          "nullCount": 0,
+          "nullPercent": 0,
+          "distinctCount": 12,
+          "min": "2025-04-01",
+          "max": "2025-05-20",
+          "avg": null,
+          "topValues": []
+        }
+      ]
+    },
+    {
+      "tableName": "products",
+      "rowCount": 4,
+      "columnCount": 4,
+      "generatedAt": 1797516250136,
+      "columns": [
+        {
+          "name": "id",
+          "type": "BIGINT",
+          "kind": "numeric",
+          "nullCount": 0,
+          "nullPercent": 0,
+          "distinctCount": 4,
+          "min": 1,
+          "max": 4,
+          "avg": 2.5,
+          "topValues": []
+        },
+        {
+          "name": "name",
+          "type": "VARCHAR",
+          "kind": "text",
+          "nullCount": 0,
+          "nullPercent": 0,
+          "distinctCount": 4,
+          "min": null,
+          "max": null,
+          "avg": null,
+          "topValues": [
+            {
+              "value": "Cloud Seat",
+              "count": 1
+            },
+            {
+              "value": "IDE License",
+              "count": 1
+            },
+            {
+              "value": "Laptop",
+              "count": 1
+            },
+            {
+              "value": "Monitor",
+              "count": 1
+            }
+          ]
+        },
+        {
+          "name": "category_id",
+          "type": "BIGINT",
+          "kind": "numeric",
+          "nullCount": 0,
+          "nullPercent": 0,
+          "distinctCount": 2,
+          "min": 1,
+          "max": 2,
+          "avg": 1.5,
+          "topValues": []
+        },
+        {
+          "name": "unit_price",
+          "type": "DOUBLE",
+          "kind": "numeric",
+          "nullCount": 0,
+          "nullPercent": 0,
+          "distinctCount": 4,
+          "min": 50,
+          "max": 1200,
+          "avg": 425,
+          "topValues": []
+        }
+      ]
+    },
+    {
+      "tableName": "regions",
+      "rowCount": 3,
+      "columnCount": 3,
+      "generatedAt": 1797516250136,
+      "columns": [
+        {
+          "name": "id",
+          "type": "BIGINT",
+          "kind": "numeric",
+          "nullCount": 0,
+          "nullPercent": 0,
+          "distinctCount": 3,
+          "min": 1,
+          "max": 3,
+          "avg": 2,
+          "topValues": []
+        },
+        {
+          "name": "name",
+          "type": "VARCHAR",
+          "kind": "text",
+          "nullCount": 0,
+          "nullPercent": 0,
+          "distinctCount": 3,
+          "min": null,
+          "max": null,
+          "avg": null,
+          "topValues": [
+            {
+              "value": "EMEA",
+              "count": 1
+            },
+            {
+              "value": "East",
+              "count": 1
+            },
+            {
+              "value": "West",
+              "count": 1
+            }
+          ]
+        },
+        {
+          "name": "country",
+          "type": "VARCHAR",
+          "kind": "text",
+          "nullCount": 0,
+          "nullPercent": 0,
+          "distinctCount": 2,
+          "min": null,
+          "max": null,
+          "avg": null,
+          "topValues": [
+            {
+              "value": "US",
+              "count": 2
+            },
+            {
+              "value": "DE",
+              "count": 1
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "tableName": "support_tickets",
+      "rowCount": 9,
+      "columnCount": 3,
+      "generatedAt": 1797516250136,
+      "columns": [
+        {
+          "name": "id",
+          "type": "BIGINT",
+          "kind": "numeric",
+          "nullCount": 0,
+          "nullPercent": 0,
+          "distinctCount": 9,
+          "min": 1,
+          "max": 9,
+          "avg": 5,
+          "topValues": []
+        },
+        {
+          "name": "customer_id",
+          "type": "BIGINT",
+          "kind": "numeric",
+          "nullCount": 0,
+          "nullPercent": 0,
+          "distinctCount": 7,
+          "min": 1,
+          "max": 12,
+          "avg": 5.222222222222222,
+          "topValues": []
+        },
+        {
+          "name": "severity",
+          "type": "VARCHAR",
+          "kind": "text",
+          "nullCount": 0,
+          "nullPercent": 0,
+          "distinctCount": 3,
+          "min": null,
+          "max": null,
+          "avg": null,
+          "topValues": [
+            {
+              "value": "low",
+              "count": 4
+            },
+            {
+              "value": "high",
+              "count": 3
+            },
+            {
+              "value": "medium",
+              "count": 2
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}
