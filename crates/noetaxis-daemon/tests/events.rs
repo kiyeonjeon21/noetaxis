@@ -24,10 +24,14 @@ use std::sync::Arc;
 use std::sync::mpsc;
 use std::thread;
 
+use noetaxis_daemon::artifact::{ArtifactDir, Caps, DEFAULT_WORKSPACE_QUOTA_BYTES};
+use noetaxis_daemon::execution::{ExecutionHost, Limits};
 use noetaxis_daemon::id::WorkspaceId;
 use noetaxis_daemon::logging::Redactor;
 use noetaxis_daemon::secret::{self, BackendKind, Resolver};
-use noetaxis_daemon::service::{Next, Service, SourceHost, SubscribeAnswer, protocol_event};
+use noetaxis_daemon::service::{
+    Next, QueryHost, Service, SourceHost, SubscribeAnswer, protocol_event,
+};
 use noetaxis_daemon::store::Store;
 use noetaxis_protocol::local::{self, AUTHORIZATION_HEADER, WORKSPACES_PATH, bearer};
 use noetaxis_protocol::{
@@ -904,6 +908,12 @@ async fn a_write_that_fails_before_its_commit_sends_no_event_to_a_subscription()
     let service = Service::new(
         Arc::clone(&store),
         SourceHost::new(secrets, redactor, &state_dir),
+        QueryHost::new(
+            ExecutionHost::new(Limits::default(), tokio::runtime::Handle::current()),
+            ArtifactDir::open(&state_dir).unwrap(),
+            Caps::default(),
+            DEFAULT_WORKSPACE_QUOTA_BYTES,
+        ),
     );
     let key = |text: &str| IdempotencyKey::new(text).unwrap();
     let workspace = service

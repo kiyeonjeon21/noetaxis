@@ -17,7 +17,9 @@
 //! A daemon is killed and waited for when it is dropped.
 //!
 //! [`Client`] is one HTTP/1.1 connection to the daemon, kept open across its
-//! requests until it is dropped, which drops the connection.
+//! requests until it is dropped, which drops the connection; its
+//! [`Client::send_raw`] answers the body as bytes, for the pages of an
+//! artifact, which are Arrow IPC and not text.
 //! [`websocket_handshake`] attempts the WebSocket upgrade of the event
 //! stream, with the headers a client chooses.
 //!
@@ -26,6 +28,9 @@
 //! includes `capture.rs` beside this file, which sends its requests through
 //! a [`Client`]; it is a module of its own so that the binaries that do not
 //! capture need not use it.
+//! A test of queries and artifacts likewise includes `queries.rs` beside this
+//! file, the helpers that create blocks, run queries, wait for their states,
+//! follow events and decode pages.
 
 use std::fs;
 use std::io::{BufRead, BufReader, Read};
@@ -92,6 +97,9 @@ impl Daemon {
             .env_remove("NOETAXIS_EVENT_RETENTION")
             .env_remove("NOETAXIS_EVENT_BUFFER")
             .env_remove("NOETAXIS_LOG_LEVEL")
+            .env_remove("NOETAXIS_ARTIFACT_MAX_ROWS")
+            .env_remove("NOETAXIS_ARTIFACT_MAX_BYTES")
+            .env_remove("NOETAXIS_WORKSPACE_QUOTA_BYTES")
             .env("NOETAXIS_SECRET_BACKEND", "file")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -238,6 +246,17 @@ impl Reply {
     }
 }
 
+/// The status, the content type and the body of a response, as bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawReply {
+    /// The HTTP status.
+    pub status: u16,
+    /// The `Content-Type` header, if any.
+    pub content_type: Option<String>,
+    /// The body.
+    pub body: Vec<u8>,
+}
+
 /// One HTTP/1.1 connection to a daemon.
 pub struct Client {
     runtime: Runtime,
@@ -298,7 +317,7 @@ impl Client {
     }
 
     /// `method path` with the extra headers `headers` and the JSON body
-    /// `body`, if any.
+    /// `body`, if any, whose response body must be text.
     pub fn send(
         &mut self,
         method: &str,
@@ -306,6 +325,26 @@ impl Client {
         headers: &[(&str, &str)],
         body: Option<&str>,
     ) -> Reply {
+        let RawReply {
+            status,
+            content_type,
+            body,
+        } = self.send_raw(method, path, headers, body);
+        let body = String::from_utf8(body).unwrap_or_else(|_| {
+            panic!("the {content_type:?} body of {method} {path} is not text; use send_raw")
+        });
+        Reply { status, body }
+    }
+
+    /// `method path` with the extra headers `headers` and the JSON body
+    /// `body`, if any, answered with the body as bytes.
+    pub fn send_raw(
+        &mut self,
+        method: &str,
+        path: &str,
+        headers: &[(&str, &str)],
+        body: Option<&str>,
+    ) -> RawReply {
         let mut request = Request::builder()
             .method(method)
             .uri(path)
@@ -328,10 +367,15 @@ impl Client {
                 sender.ready().await.unwrap();
                 let response = sender.send_request(request).await.unwrap();
                 let status = response.status().as_u16();
+                let content_type = response
+                    .headers()
+                    .get("content-type")
+                    .map(|value| value.to_str().unwrap().to_owned());
                 let body = response.into_body().collect().await.unwrap().to_bytes();
-                Reply {
+                RawReply {
                     status,
-                    body: String::from_utf8(body.to_vec()).unwrap(),
+                    content_type,
+                    body: body.to_vec(),
                 }
             })
             .await

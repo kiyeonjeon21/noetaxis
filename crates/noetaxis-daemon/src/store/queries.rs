@@ -29,10 +29,11 @@
 //!
 //! Completing a query ([`Store::complete_query`]) is the one write with three
 //! state changes, each with its event, in one transaction and with
-//! consecutive sequence numbers: the query completes (`query.completed`),
-//! its artifact is recorded (`artifact.created`) and a Table block that
-//! shows the artifact is created in the session of the SQL block
-//! (`block.created`).
+//! consecutive sequence numbers: the query completes (`query.completed`)
+//! and keeps the IDs of its artifact and Table block, also after the
+//! artifact is deleted, its artifact is recorded (`artifact.created`) and a
+//! Table block that shows the artifact is created in the session of the SQL
+//! block (`block.created`).
 //! It checks the workspace's artifact quota inside the same transaction, so
 //! two completions cannot both pass a check that only one of them fits.
 //!
@@ -322,6 +323,8 @@ fn insert_query(
         statement_timeout_ms: sql.limits.statement_timeout_ms,
         state: ExecutionState::Queued,
         error: None,
+        artifact_id: None,
+        table_block_id: None,
         created_at: now,
         started_at: None,
         finished_at: None,
@@ -331,7 +334,8 @@ fn insert_query(
         .execute(
             &format!(
                 "INSERT INTO queries ({QUERY_COLUMNS}) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL, ?11, NULL, NULL, ?11)"
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL, NULL, NULL, ?11, NULL, \
+                 NULL, ?11)"
             ),
             params![
                 query.id.as_str(),
@@ -452,10 +456,6 @@ fn insert_completion(
     }
 
     let now = unix_millis();
-    query.state = to;
-    query.finished_at = Some(now);
-    query.updated_at = now;
-    update_query(transaction, path, &query)?;
     let block_version = move_block(transaction, path, &query.block_id, to, now)?;
 
     let row_count = new.row_count();
@@ -474,6 +474,12 @@ fn insert_completion(
         BlockLifecycle::Completed,
         now,
     )?;
+    query.state = to;
+    query.artifact_id = Some(artifact_id.clone());
+    query.table_block_id = Some(table_block.id.clone());
+    query.finished_at = Some(now);
+    query.updated_at = now;
+    update_query(transaction, path, &query)?;
     let artifact = Artifact {
         id: artifact_id,
         workspace_id: query.workspace_id.clone(),
@@ -612,12 +618,15 @@ fn delete_artifact(
 fn update_query(transaction: &Connection, path: &Path, query: &Query) -> Result<(), StoreError> {
     transaction
         .execute(
-            "UPDATE queries SET execution_state = ?2, error = ?3, started_at = ?4, \
-             finished_at = ?5, updated_at = ?6 WHERE id = ?1",
+            "UPDATE queries SET execution_state = ?2, error = ?3, artifact_id = ?4, \
+             table_block_id = ?5, started_at = ?6, finished_at = ?7, updated_at = ?8 \
+             WHERE id = ?1",
             params![
                 query.id.as_str(),
                 query.state.as_str(),
                 query.error.as_ref().map(QueryError::to_json),
+                query.artifact_id.as_ref().map(ArtifactId::as_str),
+                query.table_block_id.as_ref().map(BlockId::as_str),
                 query.started_at,
                 query.finished_at,
                 query.updated_at
@@ -760,7 +769,8 @@ fn to_stored(value: u64) -> i64 {
 
 const QUERY_COLUMNS: &str = "id, workspace_id, session_id, block_id, source_id, statement, \
                              route, max_rows, statement_timeout_ms, execution_state, error, \
-                             created_at, started_at, finished_at, updated_at";
+                             artifact_id, table_block_id, created_at, started_at, finished_at, \
+                             updated_at";
 
 struct QueryRow {
     id: String,
@@ -774,6 +784,8 @@ struct QueryRow {
     statement_timeout_ms: Option<i64>,
     state: String,
     error: Option<String>,
+    artifact_id: Option<String>,
+    table_block_id: Option<String>,
     created_at: i64,
     started_at: Option<i64>,
     finished_at: Option<i64>,
@@ -793,10 +805,12 @@ fn query_row(row: &Row<'_>) -> rusqlite::Result<QueryRow> {
         statement_timeout_ms: row.get(8)?,
         state: row.get(9)?,
         error: row.get(10)?,
-        created_at: row.get(11)?,
-        started_at: row.get(12)?,
-        finished_at: row.get(13)?,
-        updated_at: row.get(14)?,
+        artifact_id: row.get(11)?,
+        table_block_id: row.get(12)?,
+        created_at: row.get(13)?,
+        started_at: row.get(14)?,
+        finished_at: row.get(15)?,
+        updated_at: row.get(16)?,
     })
 }
 
@@ -838,6 +852,11 @@ fn query_from(path: &Path, row: QueryRow) -> Result<Query, StoreError> {
             ExecutionState::parse,
         )?,
         error,
+        artifact_id: row.artifact_id.map(|id| stored_id(path, &id)).transpose()?,
+        table_block_id: row
+            .table_block_id
+            .map(|id| stored_id(path, &id))
+            .transpose()?,
         created_at: row.created_at,
         started_at: row.started_at,
         finished_at: row.finished_at,

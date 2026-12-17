@@ -23,14 +23,18 @@ use std::sync::Arc;
 use std::thread;
 
 use clap::{CommandFactory, Parser, Subcommand};
+use noetaxis_daemon::artifact::{
+    self, ArtifactDir, Caps, MAX_BYTES_VAR, MAX_ROWS_VAR, WORKSPACE_QUOTA_VAR,
+};
 use noetaxis_daemon::control::{self, Command};
+use noetaxis_daemon::execution::{ExecutionHost, Limits};
 use noetaxis_daemon::id::{SessionId, WorkspaceId};
 use noetaxis_daemon::local_auth::{self, LocalToken};
 use noetaxis_daemon::logging::{self, LOG_LEVEL_VAR, LogLevel, Redactor};
 use noetaxis_daemon::secret::{self, BackendKind, Resolver, SECRET_BACKEND_VAR};
 use noetaxis_daemon::service::{
-    DEFAULT_EVENT_RETENTION, EVENT_BUFFER, EVENT_BUFFER_VAR, EVENT_RETENTION_VAR, Service,
-    SourceHost, Swept,
+    DEFAULT_EVENT_RETENTION, EVENT_BUFFER, EVENT_BUFFER_VAR, EVENT_RETENTION_VAR, QueryHost,
+    Service, SourceHost, Swept,
 };
 use noetaxis_daemon::state_dir::{self, Environment, Platform, StateDirLock};
 use noetaxis_daemon::store::Store;
@@ -129,6 +133,33 @@ enum Commands {
         /// startup.
         #[arg(long, value_name = "BACKEND")]
         secret_backend: Option<BackendKind>,
+
+        /// The most rows the daemon keeps of one query result.
+        ///
+        /// A result with more rows is kept up to this many and its artifact
+        /// is marked truncated. Without this flag, the
+        /// NOETAXIS_ARTIFACT_MAX_ROWS environment variable sets it; the
+        /// default is 10000000.
+        #[arg(long, value_name = "N")]
+        artifact_max_rows: Option<NonZeroU64>,
+
+        /// The most bytes the file of one query result takes.
+        ///
+        /// A larger result is kept up to the rows that fit and its artifact
+        /// is marked truncated. Without this flag, the
+        /// NOETAXIS_ARTIFACT_MAX_BYTES environment variable sets it; the
+        /// default is 1073741824 (1 GiB).
+        #[arg(long, value_name = "BYTES")]
+        artifact_max_bytes: Option<NonZeroU64>,
+
+        /// The most bytes the artifacts of one workspace take together.
+        ///
+        /// A query whose artifact would pass it fails with quota_exceeded
+        /// and keeps nothing; deleting an artifact frees its bytes. Without
+        /// this flag, the NOETAXIS_WORKSPACE_QUOTA_BYTES environment
+        /// variable sets it; the default is 10737418240 (10 GiB).
+        #[arg(long, value_name = "BYTES")]
+        workspace_quota_bytes: Option<NonZeroU64>,
     },
 
     /// Prints the state directory and exits, without creating it or starting
@@ -232,8 +263,12 @@ fn execute(flag: Option<&Path>, command: Commands) -> Result<(), Failure> {
             event_buffer,
             log_level,
             secret_backend,
+            artifact_max_rows,
+            artifact_max_bytes,
+            workspace_quota_bytes,
         } => {
             const POSITIVE: &str = "a positive integer";
+            let positive = |value: u64| NonZeroU64::new(value).unwrap_or(NonZeroU64::MIN);
             let settings = Settings {
                 listen,
                 event_retention: setting(
@@ -255,6 +290,29 @@ fn execute(flag: Option<&Path>, command: Commands) -> Result<(), Failure> {
                     BackendKind::platform_default(),
                     "keychain or file",
                 )?,
+                caps: Caps {
+                    max_rows: setting(
+                        artifact_max_rows,
+                        MAX_ROWS_VAR,
+                        positive(artifact::DEFAULT_MAX_ROWS),
+                        POSITIVE,
+                    )?
+                    .get(),
+                    max_bytes: setting(
+                        artifact_max_bytes,
+                        MAX_BYTES_VAR,
+                        positive(artifact::DEFAULT_MAX_BYTES),
+                        POSITIVE,
+                    )?
+                    .get(),
+                },
+                workspace_quota: setting(
+                    workspace_quota_bytes,
+                    WORKSPACE_QUOTA_VAR,
+                    positive(artifact::DEFAULT_WORKSPACE_QUOTA_BYTES),
+                    POSITIVE,
+                )?
+                .get(),
             };
             run(&state_dir, &settings)
         }
@@ -275,6 +333,8 @@ struct Settings {
     event_buffer: NonZeroUsize,
     log_level: LogLevel,
     secret_backend: BackendKind,
+    caps: Caps,
+    workspace_quota: u64,
 }
 
 /// The value of a setting: the flag's `flag`, else the environment
@@ -328,9 +388,7 @@ fn run(state_dir: &Path, settings: &Settings) -> Result<(), Failure> {
             "files of removed sources deleted"
         );
     }
-    let service = Arc::new(
-        Service::new(Arc::clone(&store), sources).with_event_buffer(settings.event_buffer),
-    );
+    let artifacts = ArtifactDir::open(state_dir)?;
     let token = Arc::new(LocalToken::mint(&redactor)?);
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -338,6 +396,15 @@ fn run(state_dir: &Path, settings: &Settings) -> Result<(), Failure> {
         .enable_all()
         .build()
         .map_err(|error| format!("cannot start the async runtime: {error}"))?;
+    let queries = QueryHost::new(
+        ExecutionHost::new(Limits::default(), runtime.handle().clone()),
+        artifacts,
+        settings.caps,
+        settings.workspace_quota,
+    );
+    let service = Arc::new(
+        Service::new(Arc::clone(&store), sources, queries).with_event_buffer(settings.event_buffer),
+    );
     let (bound, address) = oneshot::channel();
     let server_service = Arc::clone(&service);
     let server_token = Arc::clone(&token);

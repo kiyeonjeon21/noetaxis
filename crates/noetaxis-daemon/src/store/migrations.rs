@@ -258,8 +258,10 @@ END;
 ///   session of its block, with the statement, source, `route` (the engine
 ///   name) and limits copied from the block when it was queued, its
 ///   `execution_state`, its `error` as the JSON object `{code, message}` or
-///   `NULL`, and when it was queued, `started_at` when it started running
-///   and `finished_at` when it reached a terminal state.
+///   `NULL`, the `artifact_id` and `table_block_id` a completed query
+///   produced, kept after the artifact is deleted, and when it was queued,
+///   `started_at` when it started running and `finished_at` when it reached
+///   a terminal state.
 ///   Rows are never deleted; the state moves only as the transition table
 ///   of the store's query writes allows.
 /// - `artifacts`: one row per artifact a query completed with, at most one
@@ -292,6 +294,8 @@ CREATE TABLE queries (
     error TEXT CHECK (error IS NULL OR (json_valid(error)
         AND json_type(error, '$.code') IS 'text'
         AND json_type(error, '$.message') IS 'text')),
+    artifact_id TEXT,
+    table_block_id TEXT,
     created_at INTEGER NOT NULL,
     started_at INTEGER,
     finished_at INTEGER,

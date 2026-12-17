@@ -225,6 +225,36 @@ impl SourceHost {
     fn forget(&self, id: &SourceId) {
         lock(&self.locks).remove(id);
     }
+
+    /// The resolver of the credentials of the sources.
+    pub(super) fn secrets(&self) -> Resolver {
+        self.secrets.clone()
+    }
+}
+
+/// The core configurations that open the registered source `source`, its
+/// credential read through `secrets`, as discovery opens it; a file kind's
+/// directory is read now, so this runs on a blocking thread.
+pub(super) fn source_configs(
+    secrets: &Resolver,
+    source: &store::Source,
+) -> Result<Vec<SourceConfig>, ErrorBody> {
+    let secret = reference(source)
+        .map(|reference| secrets.resolve(&reference).map_err(secret_error))
+        .transpose()?;
+    Target::of(source).configs(secret)
+}
+
+/// The engine a source of `kind` runs on: SQLite and PostgreSQL natively,
+/// every other kind in embedded DuckDB.
+pub(super) fn engine_of(kind: SourceKind) -> Engine {
+    match kind {
+        SourceKind::Sqlite => Engine::Sqlite,
+        SourceKind::Postgres => Engine::Postgres,
+        SourceKind::DuckDb | SourceKind::Csv | SourceKind::Parquet | SourceKind::Json => {
+            Engine::DuckDb
+        }
+    }
 }
 
 /// The names of the entries of the directory `dir`; a name that is not UTF-8

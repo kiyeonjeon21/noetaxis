@@ -7,28 +7,38 @@
 //! request without a valid `Idempotency-Key` header is
 //! `missing_idempotency_key`, and a path or a method the protocol does not
 //! define is `not_found`, so every refusal is a structured error.
+//!
+//! The page of an artifact is the one answer that is not JSON: its body is
+//! the Arrow IPC stream the service read, with the content type
+//! [`ARROW_STREAM_CONTENT_TYPE`]; its refusals are JSON like every other.
+//! Its `offset` and `limit` query parameters must be whole numbers; absent,
+//! they are 0 and [`DEFAULT_PAGE_LIMIT`].
 
 use axum::body::Bytes;
 use axum::extract::rejection::{BytesRejection, PathRejection};
-use axum::extract::{Path, State};
-use axum::http::header::WWW_AUTHENTICATE;
+use axum::extract::{Path, RawQuery, State};
+use axum::http::header::{CONTENT_TYPE, WWW_AUTHENTICATE};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use noetaxis_protocol::local::{
-    ATTACH_SESSION_PATH, BEARER_SCHEME, CLOSE_SESSION_PATH, DETACH_SESSION_PATH,
-    DISCOVER_SOURCE_PATH, EVENTS_PATH, IDEMPOTENCY_KEY_HEADER, NEGOTIATE_PATH, REMOVE_SOURCE_PATH,
-    RENAME_WORKSPACE_PATH, SESSIONS_PATH, SNAPSHOT_PATH, SOURCE_PATH, SOURCES_PATH, WORKSPACE_PATH,
-    WORKSPACES_PATH,
+    ARROW_STREAM_CONTENT_TYPE, ARTIFACT_PAGE_PATH, ARTIFACT_PATH, ATTACH_SESSION_PATH,
+    BEARER_SCHEME, BLOCKS_PATH, CANCEL_QUERY_PATH, CLOSE_SESSION_PATH, DEFAULT_PAGE_LIMIT,
+    DELETE_ARTIFACT_PATH, DETACH_SESSION_PATH, DISCOVER_SOURCE_PATH, EVENTS_PATH,
+    EXECUTE_BLOCK_PATH, IDEMPOTENCY_KEY_HEADER, NEGOTIATE_PATH, PAGE_LIMIT_PARAM,
+    PAGE_OFFSET_PARAM, QUERY_PATH, REMOVE_SOURCE_PATH, RENAME_WORKSPACE_PATH, SESSIONS_PATH,
+    SNAPSHOT_PATH, SOURCE_PATH, SOURCES_PATH, WORKSPACE_PATH, WORKSPACES_PATH,
 };
 use noetaxis_protocol::{
-    AttachResponse, CloseSessionResponse, CreateSessionRequest, CreateSessionResponse,
-    CreateWorkspaceRequest, CreateWorkspaceResponse, DetachResponse, DiscoverSourceRequest,
-    DiscoverSourceResponse, ErrorBody, ErrorCode, IdempotencyKey, ListSessionsResponse,
-    ListSourcesResponse, ListWorkspacesResponse, NegotiateRequest, NegotiateResponse,
-    RegisterSourceRequest, RegisterSourceResponse, RemoveSourceResponse, RenameWorkspaceRequest,
-    RenameWorkspaceResponse, ShowSourceResponse, ShowWorkspaceResponse, Snapshot,
+    AttachResponse, CancelQueryResponse, CloseSessionResponse, CreateSessionRequest,
+    CreateSessionResponse, CreateSqlBlockRequest, CreateSqlBlockResponse, CreateWorkspaceRequest,
+    CreateWorkspaceResponse, DeleteArtifactResponse, DetachResponse, DiscoverSourceRequest,
+    DiscoverSourceResponse, ErrorBody, ErrorCode, ExecuteBlockResponse, IdempotencyKey,
+    ListSessionsResponse, ListSourcesResponse, ListWorkspacesResponse, NegotiateRequest,
+    NegotiateResponse, RegisterSourceRequest, RegisterSourceResponse, RemoveSourceResponse,
+    RenameWorkspaceRequest, RenameWorkspaceResponse, ShowArtifactResponse, ShowQueryResponse,
+    ShowSourceResponse, ShowWorkspaceResponse, Snapshot,
 };
 use serde::de::DeserializeOwned;
 
@@ -81,6 +91,13 @@ pub(super) fn router() -> Router<Connection> {
         .route(SOURCE_PATH, get(show_source))
         .route(REMOVE_SOURCE_PATH, post(remove_source))
         .route(DISCOVER_SOURCE_PATH, post(discover_source))
+        .route(BLOCKS_PATH, post(create_sql_block))
+        .route(EXECUTE_BLOCK_PATH, post(execute_block))
+        .route(QUERY_PATH, get(show_query))
+        .route(CANCEL_QUERY_PATH, post(cancel_query))
+        .route(ARTIFACT_PATH, get(show_artifact))
+        .route(ARTIFACT_PAGE_PATH, get(artifact_page))
+        .route(DELETE_ARTIFACT_PATH, post(delete_artifact))
         .fallback(not_found)
         .method_not_allowed_fallback(not_found)
 }
@@ -264,6 +281,118 @@ async fn discover_source(
     ))
 }
 
+async fn create_sql_block(
+    State(connection): State<Connection>,
+    id: Result<Path<String>, PathRejection>,
+    headers: HeaderMap,
+    body: Result<Bytes, BytesRejection>,
+) -> Reply<CreateSqlBlockResponse> {
+    let id = path_id(id)?;
+    let key = idempotency_key(&headers)?;
+    let request: CreateSqlBlockRequest = parse_body(body)?;
+    Ok(Json(
+        connection
+            .service
+            .create_sql_block(&id, &key, request)
+            .await?,
+    ))
+}
+
+async fn execute_block(
+    State(connection): State<Connection>,
+    id: Result<Path<String>, PathRejection>,
+    headers: HeaderMap,
+) -> Reply<ExecuteBlockResponse> {
+    let id = path_id(id)?;
+    let key = idempotency_key(&headers)?;
+    Ok(Json(connection.service.execute_block(&id, &key).await?))
+}
+
+async fn show_query(
+    State(connection): State<Connection>,
+    id: Result<Path<String>, PathRejection>,
+) -> Reply<ShowQueryResponse> {
+    let id = path_id(id)?;
+    Ok(Json(connection.service.show_query(&id).await?))
+}
+
+async fn cancel_query(
+    State(connection): State<Connection>,
+    id: Result<Path<String>, PathRejection>,
+    headers: HeaderMap,
+) -> Reply<CancelQueryResponse> {
+    let id = path_id(id)?;
+    let key = idempotency_key(&headers)?;
+    Ok(Json(connection.service.cancel_query(&id, &key).await?))
+}
+
+async fn show_artifact(
+    State(connection): State<Connection>,
+    id: Result<Path<String>, PathRejection>,
+) -> Reply<ShowArtifactResponse> {
+    let id = path_id(id)?;
+    Ok(Json(connection.service.show_artifact(&id).await?))
+}
+
+async fn artifact_page(
+    State(connection): State<Connection>,
+    id: Result<Path<String>, PathRejection>,
+    RawQuery(query): RawQuery,
+) -> Result<Response, Refusal> {
+    let id = path_id(id)?;
+    let (offset, limit) = page_range(query.as_deref())?;
+    let page = connection.service.artifact_page(&id, offset, limit).await?;
+    Ok((
+        [(
+            CONTENT_TYPE,
+            HeaderValue::from_static(ARROW_STREAM_CONTENT_TYPE),
+        )],
+        page,
+    )
+        .into_response())
+}
+
+async fn delete_artifact(
+    State(connection): State<Connection>,
+    id: Result<Path<String>, PathRejection>,
+    headers: HeaderMap,
+) -> Reply<DeleteArtifactResponse> {
+    let id = path_id(id)?;
+    let key = idempotency_key(&headers)?;
+    Ok(Json(connection.service.delete_artifact(&id, &key).await?))
+}
+
+/// The `offset` and `limit` of a page request's query string, each a whole
+/// number when present, else 0 and [`DEFAULT_PAGE_LIMIT`]; other parameters
+/// are ignored.
+fn page_range(query: Option<&str>) -> Result<(u64, u64), Refusal> {
+    let mut offset = 0;
+    let mut limit = DEFAULT_PAGE_LIMIT;
+    for pair in query.unwrap_or_default().split('&') {
+        let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
+        let target = match name {
+            PAGE_OFFSET_PARAM => &mut offset,
+            PAGE_LIMIT_PARAM => &mut limit,
+            _ => continue,
+        };
+        *target = whole_number(value).ok_or_else(|| {
+            Refusal(ErrorBody::new(
+                ErrorCode::InvalidRequest,
+                format!("the {name} of a page must be a whole number"),
+            ))
+        })?;
+    }
+    Ok((offset, limit))
+}
+
+/// `text` as a whole number written with decimal digits only.
+fn whole_number(text: &str) -> Option<u64> {
+    if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    text.parse().ok()
+}
+
 /// The one ID of the path.
 pub(super) fn path_id(id: Result<Path<String>, PathRejection>) -> Result<String, Refusal> {
     id.map(|Path(id)| id).map_err(|rejection| {
@@ -303,4 +432,32 @@ fn parse_body<T: DeserializeOwned>(body: Result<Bytes, BytesRejection>) -> Resul
             format!("the body is not the expected JSON: {error}"),
         ))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_page_range_takes_whole_numbers_and_defaults() {
+        assert_eq!(page_range(None).unwrap(), (0, DEFAULT_PAGE_LIMIT));
+        assert_eq!(page_range(Some("")).unwrap(), (0, DEFAULT_PAGE_LIMIT));
+        assert_eq!(
+            page_range(Some("offset=16384&limit=100")).unwrap(),
+            (16384, 100)
+        );
+        assert_eq!(page_range(Some("limit=7&other=x")).unwrap(), (0, 7));
+        assert_eq!(page_range(Some("limit=0")).unwrap(), (0, 0));
+        for query in [
+            "offset=-1",
+            "limit=",
+            "limit=1.5",
+            "offset=+3",
+            "limit=ten",
+            "offset",
+        ] {
+            let Refusal(refusal) = page_range(Some(query)).unwrap_err();
+            assert_eq!(refusal.code, ErrorCode::InvalidRequest, "{query}");
+        }
+    }
 }

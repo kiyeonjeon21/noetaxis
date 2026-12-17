@@ -65,6 +65,8 @@
 //! Routing, opening and query errors pass through unchanged as
 //! [`noetaxis_core::Error`], shared behind an [`Arc`] by the state and the
 //! batch stream.
+//! A PostgreSQL source opens with the password of its configuration or none:
+//! the daemon's own `PGPASSWORD` is never read.
 //! The core never formats a credential into an error, and this module adds
 //! none: a connector that panics ends [`ExecutionState::Failed`] with a fixed
 //! message that does not include the panic payload.
@@ -689,7 +691,7 @@ fn produce(
     let finished = match route(&sources).map(|decision| decision.engine()) {
         Ok(Engine::Sqlite) => SqliteConnector::from_configs(sources).and_then(|c| run.on(c)),
         Ok(Engine::DuckDb) => DuckDbConnector::from_configs(sources).and_then(|c| run.on(c)),
-        Ok(Engine::Postgres) => PostgresConnector::from_configs(sources).and_then(|c| run.on(c)),
+        Ok(Engine::Postgres) => postgres(sources).and_then(|c| run.on(c)),
         Err(error) => Err(error),
     };
     match finished {
@@ -732,6 +734,21 @@ impl Run<'_> {
             }
         }
         Ok(Finish::Completed)
+    }
+}
+
+/// The PostgreSQL connector of the one source of `sources`, whose password
+/// is the configuration's credential or none: the daemon's own environment,
+/// `PGPASSWORD` included, never supplies one.
+fn postgres(sources: Vec<SourceConfig>) -> Result<PostgresConnector> {
+    let count = sources.len();
+    let mut sources = sources.into_iter();
+    match (sources.next(), sources.next()) {
+        (Some(source), None) => PostgresConnector::from_config_with_env(source, |_| None),
+        _ => Err(Error::config(
+            "sources",
+            format!("the postgres connector opens exactly one source, but {count} were given"),
+        )),
     }
 }
 

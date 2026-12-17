@@ -22,9 +22,12 @@
 //!   negotiation, workspaces, sessions, snapshots, attach and detach, with
 //!   idempotency keys and the per-workspace signal that events committed,
 //!   the event stream subscriptions that replay and follow a workspace from
-//!   the store, and the sources of a workspace, opened read-only, with their
+//!   the store, the sources of a workspace, opened read-only, with their
 //!   credentials behind the secret backend and one graph file each in the
-//!   state directory; it knows no transport.
+//!   state directory, and the SQL blocks, queries and artifacts of a
+//!   workspace, each query run by a driver of its own on the execution host
+//!   to one terminal state and a completed result kept as an artifact file;
+//!   it knows no transport.
 //! - [`local_auth`]: the local token and the owner-only files in the state
 //!   directory through which a local client finds and authenticates to the
 //!   daemon.

@@ -4,8 +4,11 @@
 //! [`Service`] answers every request of protocol version 1: negotiation,
 //! listing, showing, creating and renaming workspaces, listing, creating and
 //! closing sessions, snapshots, attach and detach, in [`stream`], the
-//! subscriptions of the event stream, and, in [`sources`], registering,
-//! listing, showing, removing and discovering the sources of a workspace.
+//! subscriptions of the event stream, in [`sources`], registering,
+//! listing, showing, removing and discovering the sources of a workspace,
+//! in [`queries`], creating SQL blocks, executing them and showing and
+//! cancelling their queries, and, in [`artifacts`], showing, paging and
+//! deleting the artifacts that completed queries keep.
 //! It takes and returns the types of `noetaxis-protocol` and refuses with
 //! its structured [`ErrorBody`]; the transport only carries them.
 //!
@@ -42,11 +45,14 @@
 //! process committed for it and wakes its watchers when it rises
 //! ([`Service::watch_advanced`]).
 //! It is raised after a commit, never before, by every mutation of this
-//! service and by the control lines of `noetaxisd run`
-//! ([`Service::advanced`]); it carries no event, so a watcher reads the
-//! events from the store, where they already are.
+//! service, by the driver of each query after each of its transitions, and
+//! by the control lines of `noetaxisd run` ([`Service::advanced`]); it
+//! carries no event, so a watcher reads the events from the store, where
+//! they already are.
 //! The feeders of [`stream`] are its watchers.
 
+pub mod artifacts;
+pub mod queries;
 pub mod sources;
 pub mod stream;
 
@@ -71,6 +77,7 @@ use tokio::task;
 use crate::id::{SessionId, WorkspaceId};
 use crate::store::{self, Committed, KeyedWrite, SessionState, Store, StoreError};
 
+pub use queries::{QueryHost, RETENTION};
 pub use sources::{ITEM_PREFIX, PrepareError, SourceHost, Swept};
 pub use stream::{
     DEFAULT_EVENT_RETENTION, EVENT_BUFFER, EVENT_BUFFER_VAR, EVENT_RETENTION_VAR,
@@ -81,10 +88,37 @@ pub use stream::{
 #[derive(Debug)]
 pub struct Service {
     store: Arc<Store>,
-    advanced: Mutex<HashMap<WorkspaceId, watch::Sender<u64>>>,
+    advanced: Signals,
     presence: Arc<Presence>,
     event_buffer: NonZeroUsize,
     sources: SourceHost,
+    queries: QueryHost,
+}
+
+/// The advanced signal of every workspace, shared by the service and the
+/// drivers of its queries.
+#[derive(Debug, Clone, Default)]
+struct Signals(Arc<Mutex<HashMap<WorkspaceId, watch::Sender<u64>>>>);
+
+impl Signals {
+    /// Raises the signal of `workspace_id` to `seq`; see
+    /// [`Service::advanced`].
+    fn raise(&self, workspace_id: &WorkspaceId, seq: u64) {
+        let mut signals = lock(&self.0);
+        let signal = signals
+            .entry(workspace_id.clone())
+            .or_insert_with(|| watch::channel(0).0);
+        raise(signal, seq);
+    }
+
+    /// A watcher of the signal of `workspace_id`; see
+    /// [`Service::watch_advanced`].
+    fn watch(&self, workspace_id: &WorkspaceId) -> watch::Receiver<u64> {
+        lock(&self.0)
+            .entry(workspace_id.clone())
+            .or_insert_with(|| watch::channel(0).0)
+            .subscribe()
+    }
 }
 
 /// Which client connections are attached to which sessions.
@@ -141,15 +175,17 @@ impl Drop for ClientConnection {
 
 impl Service {
     /// The service over `store`, whose sources open, keep their secrets and
-    /// record their graphs through `sources`, and whose subscriptions queue at
+    /// record their graphs through `sources`, whose queries run and keep
+    /// their artifacts through `queries`, and whose subscriptions queue at
     /// most [`EVENT_BUFFER`] events.
-    pub fn new(store: Arc<Store>, sources: SourceHost) -> Self {
+    pub fn new(store: Arc<Store>, sources: SourceHost, queries: QueryHost) -> Self {
         Self {
             store,
-            advanced: Mutex::new(HashMap::new()),
+            advanced: Signals::default(),
             presence: Arc::new(Presence::default()),
             event_buffer: EVENT_BUFFER,
             sources,
+            queries,
         }
     }
 
@@ -182,11 +218,7 @@ impl Service {
     /// the sequence number of an event that has committed; a lower or equal
     /// number than the signal holds changes nothing.
     pub fn advanced(&self, workspace_id: &WorkspaceId, seq: u64) {
-        let mut signals = lock(&self.advanced);
-        let signal = signals
-            .entry(workspace_id.clone())
-            .or_insert_with(|| watch::channel(0).0);
-        raise(signal, seq);
+        self.advanced.raise(workspace_id, seq);
     }
 
     /// A watcher of the advanced signal of the workspace `workspace_id`: it
@@ -194,10 +226,7 @@ impl Service {
     /// workspace, and its value is the highest such sequence number, 0 for
     /// none yet.
     pub fn watch_advanced(&self, workspace_id: &WorkspaceId) -> watch::Receiver<u64> {
-        lock(&self.advanced)
-            .entry(workspace_id.clone())
-            .or_insert_with(|| watch::channel(0).0)
-            .subscribe()
+        self.advanced.watch(workspace_id)
     }
 
     /// Chooses the protocol version for the client's offer, or refuses an
@@ -360,7 +389,7 @@ impl Service {
         let id = parse_workspace_id(workspace_id)?;
         self.blocking(move |store| {
             let snapshot = store.snapshot(&id).map_err(store_error)?;
-            Ok(protocol_snapshot(&snapshot))
+            protocol_snapshot(&snapshot)
         })
         .await
     }
@@ -399,11 +428,12 @@ impl Service {
                 ),
             ));
         }
-        connection.attach(&attached.id);
-        Ok(AttachResponse {
+        let response = AttachResponse {
             session: session(attached),
-            snapshot: protocol_snapshot(&snapshot),
-        })
+            snapshot: protocol_snapshot(&snapshot)?,
+        };
+        connection.attach(&attached.id);
+        Ok(response)
     }
 
     /// Detaches `connection` from the session `session_id`, open or closed,
@@ -469,9 +499,28 @@ pub fn protocol_event(event: &store::Event) -> protocol::Event {
     }
 }
 
-/// The protocol form of a store snapshot.
-pub fn protocol_snapshot(snapshot: &store::Snapshot) -> protocol::Snapshot {
-    protocol::Snapshot {
+/// The protocol form of a store snapshot, or [`ErrorCode::Internal`] when
+/// the JSON the store keeps for an artifact is not of its shape.
+pub fn protocol_snapshot(snapshot: &store::Snapshot) -> Result<protocol::Snapshot, ErrorBody> {
+    let sql_blocks: HashMap<&str, &str> = snapshot
+        .queries
+        .iter()
+        .map(|query| (query.id.as_str(), query.block_id.as_str()))
+        .collect();
+    let artifacts = snapshot
+        .artifacts
+        .iter()
+        .map(|artifact| {
+            let sql_block = sql_blocks.get(artifact.query_id.as_str()).ok_or_else(|| {
+                internal(format!(
+                    "artifact {} names query {}, which is not in its workspace",
+                    artifact.id, artifact.query_id
+                ))
+            })?;
+            artifacts::protocol_artifact(artifact, sql_block)
+        })
+        .collect::<Result<_, _>>()?;
+    Ok(protocol::Snapshot {
         seq: snapshot.seq(),
         workspace: workspace(&snapshot.workspace),
         sessions: snapshot.sessions.iter().map(session).collect(),
@@ -481,9 +530,13 @@ pub fn protocol_snapshot(snapshot: &store::Snapshot) -> protocol::Snapshot {
             .iter()
             .map(sources::protocol_source)
             .collect(),
-        queries: Vec::new(),
-        artifacts: Vec::new(),
-    }
+        queries: snapshot
+            .queries
+            .iter()
+            .map(queries::protocol_query)
+            .collect(),
+        artifacts,
+    })
 }
 
 fn workspace(record: &store::Workspace) -> protocol::Workspace {
@@ -535,6 +588,13 @@ fn store_error(error: StoreError) -> ErrorBody {
         StoreError::EmptySourceName => ErrorCode::InvalidRequest,
         StoreError::UnknownSource { .. } => ErrorCode::UnknownSource,
         StoreError::SourceNameTaken { .. } => ErrorCode::SourceNameTaken,
+        StoreError::UnknownBlock { .. } => ErrorCode::UnknownBlock,
+        StoreError::BlockNotSql { .. } | StoreError::SqlBlockWithoutSource => {
+            ErrorCode::InvalidRequest
+        }
+        StoreError::UnknownQuery { .. } => ErrorCode::UnknownQuery,
+        StoreError::UnknownArtifact { .. } => ErrorCode::UnknownArtifact,
+        StoreError::QuotaExceeded { .. } => ErrorCode::QuotaExceeded,
         _ => ErrorCode::Internal,
     };
     ErrorBody::new(code, error.to_string())
@@ -714,6 +774,49 @@ mod tests {
                 StoreError::MintExhausted {
                     kind: crate::id::IdKind::Workspace,
                     attempts: 8,
+                },
+                ErrorCode::Internal,
+            ),
+            (
+                StoreError::UnknownBlock {
+                    id: crate::id::BlockId::mint().unwrap(),
+                },
+                ErrorCode::UnknownBlock,
+            ),
+            (
+                StoreError::BlockNotSql {
+                    id: crate::id::BlockId::mint().unwrap(),
+                    block_type: store::BlockType::Table,
+                },
+                ErrorCode::InvalidRequest,
+            ),
+            (StoreError::SqlBlockWithoutSource, ErrorCode::InvalidRequest),
+            (
+                StoreError::UnknownQuery {
+                    id: crate::id::QueryId::mint().unwrap(),
+                },
+                ErrorCode::UnknownQuery,
+            ),
+            (
+                StoreError::UnknownArtifact {
+                    id: crate::id::ArtifactId::mint().unwrap(),
+                },
+                ErrorCode::UnknownArtifact,
+            ),
+            (
+                StoreError::QuotaExceeded {
+                    workspace: WorkspaceId::mint().unwrap(),
+                    quota: 10,
+                    used: 8,
+                    needed: 4,
+                },
+                ErrorCode::QuotaExceeded,
+            ),
+            (
+                StoreError::IllegalTransition {
+                    id: crate::id::QueryId::mint().unwrap(),
+                    from: store::ExecutionState::Completed,
+                    to: store::ExecutionState::Running,
                 },
                 ErrorCode::Internal,
             ),

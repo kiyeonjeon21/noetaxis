@@ -644,6 +644,8 @@ fn the_queries_and_artifacts_tables_hold_what_their_records_need() {
             ("statement_timeout_ms", "INTEGER", false),
             ("execution_state", "TEXT", true),
             ("error", "TEXT", false),
+            ("artifact_id", "TEXT", false),
+            ("table_block_id", "TEXT", false),
             ("created_at", "INTEGER", true),
             ("started_at", "INTEGER", false),
             ("finished_at", "INTEGER", false),

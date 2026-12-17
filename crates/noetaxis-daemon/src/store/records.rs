@@ -624,6 +624,10 @@ pub struct Query {
     pub state: ExecutionState,
     /// Why it did not complete, if that was recorded.
     pub error: Option<QueryError>,
+    /// The artifact it completed with, kept after the artifact is deleted.
+    pub artifact_id: Option<ArtifactId>,
+    /// The Table block it completed with.
+    pub table_block_id: Option<BlockId>,
     /// When it was queued, in Unix milliseconds.
     pub created_at: i64,
     /// When it started running, in Unix milliseconds, if it did.
