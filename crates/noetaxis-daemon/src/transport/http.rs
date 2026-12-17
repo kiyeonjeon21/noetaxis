@@ -17,16 +17,18 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use noetaxis_protocol::local::{
-    ATTACH_SESSION_PATH, BEARER_SCHEME, CLOSE_SESSION_PATH, DETACH_SESSION_PATH, EVENTS_PATH,
-    IDEMPOTENCY_KEY_HEADER, NEGOTIATE_PATH, RENAME_WORKSPACE_PATH, SESSIONS_PATH, SNAPSHOT_PATH,
-    WORKSPACE_PATH, WORKSPACES_PATH,
+    ATTACH_SESSION_PATH, BEARER_SCHEME, CLOSE_SESSION_PATH, DETACH_SESSION_PATH,
+    DISCOVER_SOURCE_PATH, EVENTS_PATH, IDEMPOTENCY_KEY_HEADER, NEGOTIATE_PATH, REMOVE_SOURCE_PATH,
+    RENAME_WORKSPACE_PATH, SESSIONS_PATH, SNAPSHOT_PATH, SOURCE_PATH, SOURCES_PATH, WORKSPACE_PATH,
+    WORKSPACES_PATH,
 };
 use noetaxis_protocol::{
     AttachResponse, CloseSessionResponse, CreateSessionRequest, CreateSessionResponse,
-    CreateWorkspaceRequest, CreateWorkspaceResponse, DetachResponse, ErrorBody, ErrorCode,
-    IdempotencyKey, ListSessionsResponse, ListWorkspacesResponse, NegotiateRequest,
-    NegotiateResponse, RenameWorkspaceRequest, RenameWorkspaceResponse, ShowWorkspaceResponse,
-    Snapshot,
+    CreateWorkspaceRequest, CreateWorkspaceResponse, DetachResponse, DiscoverSourceRequest,
+    DiscoverSourceResponse, ErrorBody, ErrorCode, IdempotencyKey, ListSessionsResponse,
+    ListSourcesResponse, ListWorkspacesResponse, NegotiateRequest, NegotiateResponse,
+    RegisterSourceRequest, RegisterSourceResponse, RemoveSourceResponse, RenameWorkspaceRequest,
+    RenameWorkspaceResponse, ShowSourceResponse, ShowWorkspaceResponse, Snapshot,
 };
 use serde::de::DeserializeOwned;
 
@@ -75,6 +77,10 @@ pub(super) fn router() -> Router<Connection> {
         .route(CLOSE_SESSION_PATH, post(close_session))
         .route(ATTACH_SESSION_PATH, post(attach))
         .route(DETACH_SESSION_PATH, post(detach))
+        .route(SOURCES_PATH, get(list_sources).post(register_source))
+        .route(SOURCE_PATH, get(show_source))
+        .route(REMOVE_SOURCE_PATH, post(remove_source))
+        .route(DISCOVER_SOURCE_PATH, post(discover_source))
         .fallback(not_found)
         .method_not_allowed_fallback(not_found)
 }
@@ -195,6 +201,66 @@ async fn detach(
     let id = path_id(id)?;
     Ok(Json(
         connection.service.detach(&connection.client, &id).await?,
+    ))
+}
+
+async fn list_sources(
+    State(connection): State<Connection>,
+    id: Result<Path<String>, PathRejection>,
+) -> Reply<ListSourcesResponse> {
+    let id = path_id(id)?;
+    Ok(Json(connection.service.list_sources(&id).await?))
+}
+
+async fn register_source(
+    State(connection): State<Connection>,
+    id: Result<Path<String>, PathRejection>,
+    headers: HeaderMap,
+    body: Result<Bytes, BytesRejection>,
+) -> Reply<RegisterSourceResponse> {
+    let id = path_id(id)?;
+    let key = idempotency_key(&headers)?;
+    let request: RegisterSourceRequest = parse_body(body)?;
+    Ok(Json(
+        connection
+            .service
+            .register_source(&id, &key, request)
+            .await?,
+    ))
+}
+
+async fn show_source(
+    State(connection): State<Connection>,
+    id: Result<Path<String>, PathRejection>,
+) -> Reply<ShowSourceResponse> {
+    let id = path_id(id)?;
+    Ok(Json(connection.service.show_source(&id).await?))
+}
+
+async fn remove_source(
+    State(connection): State<Connection>,
+    id: Result<Path<String>, PathRejection>,
+    headers: HeaderMap,
+) -> Reply<RemoveSourceResponse> {
+    let id = path_id(id)?;
+    let key = idempotency_key(&headers)?;
+    Ok(Json(connection.service.remove_source(&id, &key).await?))
+}
+
+async fn discover_source(
+    State(connection): State<Connection>,
+    id: Result<Path<String>, PathRejection>,
+    headers: HeaderMap,
+    body: Result<Bytes, BytesRejection>,
+) -> Reply<DiscoverSourceResponse> {
+    let id = path_id(id)?;
+    let key = idempotency_key(&headers)?;
+    let request: DiscoverSourceRequest = parse_body(body)?;
+    Ok(Json(
+        connection
+            .service
+            .discover_source(&id, &key, request)
+            .await?,
     ))
 }
 

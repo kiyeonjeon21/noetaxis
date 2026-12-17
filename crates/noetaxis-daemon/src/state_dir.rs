@@ -1,7 +1,8 @@
 //! The daemon's state directory: where it is, how it is created and who may
 //! use it.
 //!
-//! The state directory holds the workspace store and the daemon lock.
+//! The state directory holds the workspace store and the daemon lock, and
+//! the [`GRAPHS_DIR`] directory of the graph files of registered sources.
 //! It is chosen, first match wins, by:
 //!
 //! 1. the `--state-dir` flag of `noetaxisd`;
@@ -43,6 +44,10 @@ pub const DIR_MODE: u32 = 0o700;
 
 /// The mode of every file in the state directory: owner read and write only.
 pub const FILE_MODE: u32 = 0o600;
+
+/// The directory of the source graphs in the state directory: one graph
+/// file per registered source, named `<SOURCE_ID>.sqlite3`.
+pub const GRAPHS_DIR: &str = "graphs";
 
 /// Everything that can go wrong with the state directory.
 #[derive(Debug, thiserror::Error)]
@@ -170,6 +175,29 @@ pub fn create(path: &Path) -> Result<(), StateDirError> {
         .map_err(|source| io_error("create the state directory", path, source))?;
     fs::set_permissions(path, Permissions::from_mode(DIR_MODE))
         .map_err(|source| io_error("set the mode of the state directory", path, source))
+}
+
+/// Creates the directory `path` inside an existing directory, or keeps the
+/// existing one, and sets its mode to [`DIR_MODE`].
+///
+/// A path that exists and is not a directory is refused.
+pub fn create_private_dir(path: &Path) -> Result<(), StateDirError> {
+    match DirBuilder::new().mode(DIR_MODE).create(path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(source) => return Err(io_error("create the directory", path, source)),
+    }
+    let metadata = fs::symlink_metadata(path)
+        .map_err(|source| io_error("read the metadata of", path, source))?;
+    if !metadata.is_dir() {
+        return Err(io_error(
+            "use the directory",
+            path,
+            io::Error::new(io::ErrorKind::NotADirectory, "not a directory"),
+        ));
+    }
+    fs::set_permissions(path, Permissions::from_mode(DIR_MODE))
+        .map_err(|source| io_error("set the mode of", path, source))
 }
 
 /// Opens the file at `path` for reading and writing, creating it empty when

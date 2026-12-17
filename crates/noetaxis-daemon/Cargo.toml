@@ -17,7 +17,10 @@ clap.workspace = true
 getrandom.workspace = true
 hyper = { workspace = true, features = ["server", "http1"] }
 hyper-util = { workspace = true, features = ["tokio", "service"] }
-noetaxis-core = { path = "../noetaxis-core", features = ["sqlite", "duckdb", "postgres"] }
+# The same core features as the CLI: the three connectors, and graph-store for
+# the graph file of each registered source, so the workspace builds the core
+# once, with one SQLite and one DuckDB.
+noetaxis-core = { path = "../noetaxis-core", features = ["sqlite", "duckdb", "postgres", "graph-store"] }
 noetaxis-protocol = { path = "../noetaxis-protocol" }
 rusqlite.workspace = true
 serde.workspace = true

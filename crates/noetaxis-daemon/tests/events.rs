@@ -25,7 +25,9 @@ use std::sync::mpsc;
 use std::thread;
 
 use noetaxis_daemon::id::WorkspaceId;
-use noetaxis_daemon::service::{Next, Service, SubscribeAnswer, protocol_event};
+use noetaxis_daemon::logging::Redactor;
+use noetaxis_daemon::secret::{self, BackendKind, Resolver};
+use noetaxis_daemon::service::{Next, Service, SourceHost, SubscribeAnswer, protocol_event};
 use noetaxis_daemon::store::Store;
 use noetaxis_protocol::local::{self, AUTHORIZATION_HEADER, WORKSPACES_PATH, bearer};
 use noetaxis_protocol::{
@@ -892,8 +894,17 @@ fn run_refuses_event_settings_that_are_not_positive_integers_before_it_starts() 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_write_that_fails_before_its_commit_sends_no_event_to_a_subscription() {
     let dir = scratch("failed-commit");
-    let store = Arc::new(Store::open(&dir.join("state")).unwrap());
-    let service = Service::new(Arc::clone(&store));
+    let state_dir = dir.join("state");
+    let store = Arc::new(Store::open(&state_dir).unwrap());
+    let redactor = Redactor::new();
+    let secrets = Resolver::new(
+        secret::open(BackendKind::File, &state_dir).unwrap(),
+        redactor.clone(),
+    );
+    let service = Service::new(
+        Arc::clone(&store),
+        SourceHost::new(secrets, redactor, &state_dir),
+    );
     let key = |text: &str| IdempotencyKey::new(text).unwrap();
     let workspace = service
         .create_workspace(

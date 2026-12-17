@@ -18,8 +18,10 @@
 //! - [`service`]: the operations of the session protocol over the store,
 //!   negotiation, workspaces, sessions, snapshots, attach and detach, with
 //!   idempotency keys and the per-workspace signal that events committed,
-//!   and the event stream subscriptions that replay and follow a workspace
-//!   from the store; it knows no transport.
+//!   the event stream subscriptions that replay and follow a workspace from
+//!   the store, and the sources of a workspace, opened read-only, with their
+//!   credentials behind the secret backend and one graph file each in the
+//!   state directory; it knows no transport.
 //! - [`local_auth`]: the local token and the owner-only files in the state
 //!   directory through which a local client finds and authenticates to the
 //!   daemon.

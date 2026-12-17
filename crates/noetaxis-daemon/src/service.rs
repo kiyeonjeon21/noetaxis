@@ -3,8 +3,9 @@
 //!
 //! [`Service`] answers every request of protocol version 1: negotiation,
 //! listing, showing, creating and renaming workspaces, listing, creating and
-//! closing sessions, snapshots, attach and detach, and, in [`stream`], the
-//! subscriptions of the event stream.
+//! closing sessions, snapshots, attach and detach, in [`stream`], the
+//! subscriptions of the event stream, and, in [`sources`], registering,
+//! listing, showing, removing and discovering the sources of a workspace.
 //! It takes and returns the types of `noetaxis-protocol` and refuses with
 //! its structured [`ErrorBody`]; the transport only carries them.
 //!
@@ -46,6 +47,7 @@
 //! events from the store, where they already are.
 //! The feeders of [`stream`] are its watchers.
 
+pub mod sources;
 pub mod stream;
 
 use std::collections::{HashMap, HashSet};
@@ -69,6 +71,7 @@ use tokio::task;
 use crate::id::{SessionId, WorkspaceId};
 use crate::store::{self, Committed, KeyedWrite, SessionState, Store, StoreError};
 
+pub use sources::{ITEM_PREFIX, PrepareError, SourceHost, Swept};
 pub use stream::{
     DEFAULT_EVENT_RETENTION, EVENT_BUFFER, EVENT_BUFFER_VAR, EVENT_RETENTION_VAR,
     EXTERNAL_COMMIT_CHECK, Next, StreamEnd, SubscribeAnswer, Subscription,
@@ -81,6 +84,7 @@ pub struct Service {
     advanced: Mutex<HashMap<WorkspaceId, watch::Sender<u64>>>,
     presence: Arc<Presence>,
     event_buffer: NonZeroUsize,
+    sources: SourceHost,
 }
 
 /// Which client connections are attached to which sessions.
@@ -136,14 +140,16 @@ impl Drop for ClientConnection {
 }
 
 impl Service {
-    /// The service over `store`, whose subscriptions queue at most
-    /// [`EVENT_BUFFER`] events.
-    pub fn new(store: Arc<Store>) -> Self {
+    /// The service over `store`, whose sources open, keep their secrets and
+    /// record their graphs through `sources`, and whose subscriptions queue at
+    /// most [`EVENT_BUFFER`] events.
+    pub fn new(store: Arc<Store>, sources: SourceHost) -> Self {
         Self {
             store,
             advanced: Mutex::new(HashMap::new()),
             presence: Arc::new(Presence::default()),
             event_buffer: EVENT_BUFFER,
+            sources,
         }
     }
 
@@ -441,9 +447,14 @@ impl Service {
         {
             self.advanced(&event.workspace_id, event.seq);
         }
-        serde_json::from_str(written.response())
-            .map_err(|error| internal(format!("the stored response does not parse: {error}")))
+        parse_response(written.response())
     }
+}
+
+/// The response stored under an idempotency key, as `R`.
+fn parse_response<R: DeserializeOwned>(response: &str) -> Result<R, ErrorBody> {
+    serde_json::from_str(response)
+        .map_err(|error| internal(format!("the stored response does not parse: {error}")))
 }
 
 /// The protocol form of a store event.
@@ -465,7 +476,11 @@ pub fn protocol_snapshot(snapshot: &store::Snapshot) -> protocol::Snapshot {
         workspace: workspace(&snapshot.workspace),
         sessions: snapshot.sessions.iter().map(session).collect(),
         blocks: snapshot.blocks.iter().map(block).collect(),
-        sources: Vec::new(),
+        sources: snapshot
+            .sources
+            .iter()
+            .map(sources::protocol_source)
+            .collect(),
     }
 }
 
@@ -515,6 +530,9 @@ fn store_error(error: StoreError) -> ErrorBody {
         StoreError::UnknownSession { .. } => ErrorCode::UnknownSession,
         StoreError::SessionClosed { .. } => ErrorCode::SessionClosed,
         StoreError::IdempotencyKeyReused { .. } => ErrorCode::IdempotencyKeyReused,
+        StoreError::EmptySourceName => ErrorCode::InvalidRequest,
+        StoreError::UnknownSource { .. } => ErrorCode::UnknownSource,
+        StoreError::SourceNameTaken { .. } => ErrorCode::SourceNameTaken,
         _ => ErrorCode::Internal,
     };
     ErrorBody::new(code, error.to_string())
@@ -676,6 +694,20 @@ mod tests {
                 },
                 ErrorCode::IdempotencyKeyReused,
             ),
+            (StoreError::EmptySourceName, ErrorCode::InvalidRequest),
+            (
+                StoreError::UnknownSource {
+                    id: crate::id::SourceId::mint().unwrap(),
+                },
+                ErrorCode::UnknownSource,
+            ),
+            (
+                StoreError::SourceNameTaken {
+                    workspace: WorkspaceId::mint().unwrap(),
+                    name: "ledger".to_owned(),
+                },
+                ErrorCode::SourceNameTaken,
+            ),
             (
                 StoreError::MintExhausted {
                     kind: crate::id::IdKind::Workspace,
@@ -693,6 +725,10 @@ mod tests {
         assert_eq!(
             parse_session_id("ws_nope").unwrap_err().code,
             ErrorCode::UnknownSession
+        );
+        assert_eq!(
+            sources::parse_source_id("ses_nope").unwrap_err().code,
+            ErrorCode::UnknownSource
         );
     }
 

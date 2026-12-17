@@ -30,6 +30,7 @@ use noetaxis_daemon::logging::{self, LOG_LEVEL_VAR, LogLevel, Redactor};
 use noetaxis_daemon::secret::{self, BackendKind, Resolver, SECRET_BACKEND_VAR};
 use noetaxis_daemon::service::{
     DEFAULT_EVENT_RETENTION, EVENT_BUFFER, EVENT_BUFFER_VAR, EVENT_RETENTION_VAR, Service,
+    SourceHost, Swept,
 };
 use noetaxis_daemon::state_dir::{self, Environment, Platform, StateDirLock};
 use noetaxis_daemon::store::Store;
@@ -312,11 +313,24 @@ fn run(state_dir: &Path, settings: &Settings) -> Result<(), Failure> {
         backend = settings.secret_backend.as_str(),
         "secret backend selected"
     );
-    // The resolver lives as long as the daemon, so every value it resolves
-    // stays registered with the redactor.
-    let _secrets = Resolver::new(backend, redactor.clone());
-    let service =
-        Arc::new(Service::new(Arc::clone(&store)).with_event_buffer(settings.event_buffer));
+    // The redactor lives as long as the daemon, so every value the resolver
+    // resolves or stores stays registered with it.
+    let sources = SourceHost::new(
+        Resolver::new(backend, redactor.clone()),
+        redactor.clone(),
+        state_dir,
+    );
+    let swept = sources.prepare(&store)?;
+    if swept != Swept::default() {
+        tracing::info!(
+            graph_files = swept.graph_files,
+            secret_files = swept.secret_files,
+            "files of removed sources deleted"
+        );
+    }
+    let service = Arc::new(
+        Service::new(Arc::clone(&store), sources).with_event_buffer(settings.event_buffer),
+    );
     let token = Arc::new(LocalToken::mint(&redactor)?);
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
