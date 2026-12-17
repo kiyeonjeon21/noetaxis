@@ -153,6 +153,7 @@ Each of the seven items, in the order ADR 0006 lists them, with its outcome:
    Decided here, in "Session close and retention".
 6. **Ownership and access boundaries between users and devices.**
    Deferred to the Phase 4 milestone "Introduce secure local and remote authentication", because no client, listener or enrolled device exists yet; the `devices` and `enrollment_tokens` tables exist unused.
+   [ADR 0025](0025-remote-transport-and-device-authentication.md) later decides device enrollment, authentication and revocation, and mints `dev_` and `enr_` IDs.
    Until then the only boundary is the operating system user who owns the 0700 state directory.
 7. **Whether a library user that embeds the core without the daemon gets durable workspace identity, and who mints it.**
    Decided: no.
@@ -170,6 +171,7 @@ Retaining every closed session and every event keeps history complete, with stor
 
 - Uniqueness across state directories, and between a restored backup and the store it came from once both mint again, is probabilistic, from 80 random bits per millisecond.
 - The `qry`, `dev` and `enr` kinds have a prefix and a ledger kind but no typed ID yet; the milestones that use them add one.
+  `DeviceId` and `EnrollmentTokenId` are added with [ADR 0025](0025-remote-transport-and-device-authentication.md).
 - The event schema is that of the store; no wire schema, snapshot, replay cursor or broadcast exists yet.
 - Block lifecycle states are recorded without an enforced order, and no command-line surface for blocks exists.
 - No retention policy exists for closed sessions or events.

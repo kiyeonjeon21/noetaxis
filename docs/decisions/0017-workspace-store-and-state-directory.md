@@ -258,6 +258,7 @@ Creating the schema of every entity in version 1 means later milestones change u
 - The store and the state directory are Unix only: they use `std::os::unix` modes, and Windows is not a target.
 - The daemon has no graceful shutdown: SIGTERM and SIGINT end it without closing the store, which then recovers as after a crash.
 - The `sources`, `queries`, `artifacts`, `devices` and `enrollment_tokens` tables exist and are unused.
+  [ADR 0025](0025-remote-transport-and-device-authentication.md) later puts the `devices` and `enrollment_tokens` tables to use, with the secret digest column of migration step 5.
 - Events are kept forever; no retention policy exists yet.
 - The WAL bound holds after a write made while no reader holds an old snapshot; while one does, the WAL is unbounded.
 

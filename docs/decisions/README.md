@@ -29,3 +29,4 @@ Upstream facts in these records come from [technology-evaluation.md](../architec
 | [0022](0022-workspace-graph-location.md) | Workspace graph location | Accepted (2026-12-17), amends 0013 |
 | [0023](0023-artifact-storage-and-portable-export.md) | Artifact storage and portable export | Accepted (2026-12-17) |
 | [0024](0024-execution-states-recovery-and-shutdown.md) | Execution states, recovery and shutdown | Accepted (2026-12-17), amends 0018 and 0020 |
+| [0025](0025-remote-transport-and-device-authentication.md) | Remote transport and device authentication | Accepted (2026-12-17) |

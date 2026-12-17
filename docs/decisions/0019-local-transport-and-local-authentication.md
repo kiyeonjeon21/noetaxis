@@ -11,6 +11,7 @@ Until now the daemon took commands only as lines on its standard input, which on
 This milestone lets a client on the same machine list, create, rename and close workspaces and sessions, attach and detach, and take snapshots, and the next decision record, ADR 0020, adds the event stream on the same listener.
 So the daemon needs a listener that a local client can find, a wire for requests and responses and for a live stream, and a way to refuse every client that is not its owner's.
 Remote access, with TLS, device enrollment and revocation, is a later milestone and is out of scope here.
+[ADR 0025](0025-remote-transport-and-device-authentication.md) later decides it, with a second listener that speaks only TLS; the local listener stays as this record decides.
 
 The wire types are those of the `noetaxis-protocol` crate, and [docs/protocol/v1.md](../protocol/v1.md) specifies them with examples.
 This record states why the transport and the authentication are what they are; the code is `crates/noetaxis-daemon/src/transport.rs`, `src/transport/`, `src/local_auth.rs` and `src/service.rs`.
@@ -139,6 +140,7 @@ A new token per run means a long-lived client must reread the token after a daem
 - The address and token files of a daemon that stopped stay in place until the next run replaces them, so a client can find a stale address and has to handle a refused connection.
 - Only HTTP/1.1 is served; HTTP/2 is not enabled.
 - No TLS: remote mode, with certificates, enrollment and revocation, is a later milestone.
+  It is the remote listener of [ADR 0025](0025-remote-transport-and-device-authentication.md), which the local listener's token is not accepted on.
 
 ## Reversibility
 

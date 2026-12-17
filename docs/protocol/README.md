@@ -1,6 +1,7 @@
 # The noetaxis session protocol
 
 The session protocol is how a client talks to the noetaxis daemon, `noetaxisd`: it negotiates a version, lists, creates, renames and closes workspaces and sessions, attaches to a session, registers, lists, shows, discovers and removes the data sources of a workspace, creates SQL blocks and executes them, shows and cancels queries, shows, reads by pages and deletes the artifacts that hold their results, takes a snapshot of a workspace and follows the workspace's events.
+The daemon serves it on its local listener and, when it is started with one, on its remote listener, over TLS only, to devices on other machines that enrolled with a single-use token; the daemon's owner lists and revokes those devices.
 The wire types live in the `noetaxis-protocol` crate (`crates/noetaxis-protocol`), which the daemon and every client share and which holds no daemon internals.
 The minimal client is the `noetaxis daemon` group of subcommands of the `noetaxis` binary.
 
@@ -31,6 +32,7 @@ The test `crates/noetaxis-protocol/tests/doc_examples.rs` reads every document i
 A marker that ends in `, unknown fields` only has to parse; it marks the examples that show what a reader ignores or skips.
 This index is the only document the test allows to hold no example.
 No example holds a password: the protocol carries one only in a client's registration request, which the documents describe in prose.
+The enrollment token and the device secret in the examples of "Devices" are made-up values of the right shape, not credentials of any daemon.
 
 ## Decisions
 
@@ -40,3 +42,6 @@ No example holds a password: the protocol carries one only in a client's registr
 - [ADR 0020](../decisions/0020-event-stream-snapshot-replay-idempotency-and-retention.md): the event stream, snapshot, replay, idempotency and retention.
 - [ADR 0023](../decisions/0023-artifact-storage-and-portable-export.md): how artifacts are kept, capped, paged, deleted and exported.
 - [ADR 0024](../decisions/0024-execution-states-recovery-and-shutdown.md): the execution states and their transitions, the recovery at startup and the graceful shutdown.
+- [ADR 0025](../decisions/0025-remote-transport-and-device-authentication.md): the remote transport over TLS with a pinned certificate fingerprint, device enrollment, device authentication and revocation.
+
+The [threat model](../security/threat-model.md) lists what the transports and the device authentication defend against in Phase 4, with the test that covers each mitigation, and what they do not.

@@ -809,6 +809,65 @@ Sources:
 
 10. `~/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/{arrow-ipc-60.2.0,flatbuffers-25.12.19,rustc_version-0.4.1,semver-1.0.28,signal-hook-registry-1.4.9}/Cargo.toml`, fields `license` and `rust-version`, and the `[features]` table of `arrow-ipc` (checked 2026-12-17)
 
+### The remote access milestone: TLS and device secrets (2026-12-17)
+
+The sixth Phase 4 milestone gives `noetaxisd` a remote listener that speaks only TLS, device enrollment, device authentication and revocation, and gives the `noetaxis daemon` client a TLS connection pinned to the daemon's certificate fingerprint; [ADR 0025](../decisions/0025-remote-transport-and-device-authentication.md) records the decisions and [the threat model](../security/threat-model.md) what they defend against.
+It pins three crates once in the root `[workspace.dependencies]` and uses two pins that already existed, at the versions `Cargo.lock` resolves:
+
+| Crate | Version | Released | License | MSRV | Source | Checked |
+| --- | --- | --- | --- | --- | --- | --- |
+| `rustls` | 0.23.49 | not verified | Apache-2.0 OR ISC OR MIT [11] | 1.71 [11] | crates.io | 2026-12-17 |
+| `tokio-rustls` | 0.26.6 | not verified | MIT OR Apache-2.0 [11] | 1.71 [11] | crates.io | 2026-12-17 |
+| `rcgen` | 0.14.12 | not verified | MIT OR Apache-2.0 [11] | 1.88 [11] | crates.io | 2026-12-17 |
+| `sha2` | 0.11.3 | not verified | MIT OR Apache-2.0 [11] | 1.88, edition 2024 [11] | crates.io | 2026-12-17 |
+| `subtle` | 2.6.1 | 2024-06-24 [6] | BSD-3-Clause [7] | not declared, edition 2018 [7] | crates.io | 2026-12-17 |
+
+`rustls` was already pinned, for the PostgreSQL connector, with `default-features = false` and `aws_lc_rs`, `std` and `tls12`, and `subtle` by the session protocol milestone; `tokio-rustls` and `sha2` were already in `Cargo.lock` at these versions through the PostgreSQL driver, so their pins add no package.
+`rcgen` is pinned with `default-features = false` and the features `aws_lc_rs` and `pem` only, so it generates keys through `aws-lc-rs` 1.20.0 (ISC AND (Apache-2.0 OR ISC), MSRV 1.71 [11]), the provider `rustls` already uses; its default `ring` feature is off, and `cargo tree -i ring --target all -e normal` prints nothing.
+It compiles `pem` 4.0.1 (MIT, MSRV 1.71.0), `yasna` 0.6.0 (MIT OR Apache-2.0, MSRV 1.60) and `time` 0.3.55 (MIT OR Apache-2.0, MSRV 1.88.0) with `deranged` 0.5.9, `num-conv` 0.2.2, `powerfmt` 0.2.1 and `time-core` 0.1.9 (each MIT OR Apache-2.0, MSRV at most 1.88.0) [11]; their release dates were not read.
+`Cargo.lock` also gained `x509-parser` 0.18.1 and the crates it depends on, `asn1-rs`, `der-parser`, `oid-registry`, `nom` and others, for `rcgen`'s optional `x509-parser` feature, which the pin leaves off: `cargo tree -i x509-parser --target all -e all` prints nothing, so none of them is compiled.
+`Cargo.lock` still holds exactly one `rustls`.
+None of the MSRVs is above the workspace's 1.89, so `rust-version` stays 1.89.
+
+Where each is used, with the features its manifest entry enables:
+
+- `rustls`: the daemon, for the remote listener's `ServerConfig`, and the CLI, for the `ClientConfig` with the pinning verifier.
+- `tokio-rustls`: the daemon's `TlsAcceptor` and the CLI's `TlsConnector`, with `default-features = false`.
+- `rcgen`: the daemon, to generate its key pair and self-signed certificate (`src/tls_identity.rs`), and the CLI's tests, as a dev-dependency, to make a server with another certificate.
+- `sha2`: the daemon, for the digests of enrollment tokens and device secrets and the certificate fingerprint, and the CLI, for the fingerprint of the certificate it is shown; with `default-features = false`, without `alloc` and `oid`.
+- `subtle`: the daemon, for the comparison of digests, and the CLI, for the comparison of fingerprints.
+- The CLI still does not depend on `noetaxis-daemon`; the payload grammar, the paths and the credential scheme it shares with the daemon are in `noetaxis_protocol::remote`, which depends on no TLS crate.
+
+Each capability ADR 0025 relies on, with the evidence on each line.
+Crate source paths are relative to `~/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/`.
+Test names are tests of `noetaxis-daemon`, run with `cargo test -p noetaxis-daemon`, unless they name `noetaxis-cli`, whose tests run with `cargo test --workspace`.
+
+- `ServerConfig::builder_with_provider` (`rustls-0.23.49/src/server/server_conn.rs`, line 513) takes the `aws-lc-rs` provider, `with_safe_default_protocol_versions` (`src/builder.rs`, line 200) enables `DEFAULT_VERSIONS`, which is `ALL_VERSIONS`, TLS 1.3 and TLS 1.2 with the `tls12` feature (`src/versions.rs`, line 46), `with_no_client_auth` (`src/server/builder.rs`, line 32) asks for no client certificate, and `with_single_cert` (line 65) serves one certificate chain with its key.
+  The daemon builds the remote listener's configuration so in `transport::server_config`; `a_device_enrolls_over_tls_and_then_lists_attaches_and_follows_as_itself` (`tests/remote.rs`) completes handshakes against it.
+- A `ServerConfig` built this way has `max_early_data_size: 0` (`rustls-0.23.49/src/server/builder.rs`, line 121), so the server accepts no TLS 1.3 early data unless it sets the field, and the daemon does not; no test sends early data.
+- `TlsAcceptor::accept` (`tokio-rustls-0.26.6/src/server.rs`, line 37) runs the server handshake over any stream, and its documentation recommends wrapping it in a timeout (line 32).
+  The daemon runs each handshake in a task of its own under `tokio::time::timeout` with `HANDSHAKE_TIMEOUT`; `stalled_connections_that_never_start_tls_hold_back_no_other_client` and `plain_http_with_a_valid_credential_on_the_remote_port_gets_no_http_answer_and_changes_nothing` (`tests/remote.rs`) show stalled and plain-text connections hold back no other client and never reach a route.
+- `ClientConfig::builder_with_provider(...).dangerous()` (`rustls-0.23.49/src/client/builder.rs`, line 85) and `with_custom_certificate_verifier` (line 107) replace the web PKI verifier with the CLI's `PinnedCertificate`, which delegates the handshake signatures to `verify_tls12_signature` and `verify_tls13_signature` (`src/webpki/verify.rs`, lines 155 and 192) with the provider's algorithms.
+  `noetaxis-cli` `daemon_remote::tests::the_verifier_accepts_exactly_the_certificate_with_the_pinned_fingerprint`, `daemon_remote::tests::the_verifier_reports_the_providers_schemes`, and `noetaxis-cli` `tests/daemon_remote.rs` `a_server_with_another_certificate_sees_no_completed_handshake_and_no_request` and `a_credential_file_with_another_fingerprint_fails_before_any_request` exercise it.
+- `KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)` (`rcgen-0.14.12/src/key_pair.rs`, line 96) generates the key, `CertificateParams::new` (`src/certificate.rs`, line 111) takes the subject alternative names, `self_signed` (line 154) signs the certificate with its own key, and `KeyPair::serialize_pem` (`src/key_pair.rs`, line 446) and `Certificate::pem` (`src/certificate.rs`, line 41) give their PEM; with `aws_lc_rs` and without `ring`, `src/ring_like.rs` (lines 1 to 4) takes its primitives from `aws-lc-rs`.
+  `device_token_prints_one_payload_line_with_the_fingerprint_of_the_persisted_certificate`, `two_device_token_processes_on_a_fresh_state_directory_print_the_same_fingerprint` and `a_certificate_without_its_key_is_an_error_and_a_lone_key_is_replaced` (`tests/devices_admin.rs`) generate, persist and read back the identity.
+- `Sha256` (`sha2-0.11.3/src/lib.rs`, line 36) implements `Digest`, whose `digest` (`digest-0.11.3/src/digest.rs`, line 56) hashes one input in a call.
+  `device_auth::tests::the_hash_is_sha256_of_the_text` and `tls_identity::tests::the_fingerprint_is_sha256_in_lowercase_hex` check it against known digests.
+- `subtle`'s `ConstantTimeEq for [T]` (`subtle-2.6.1/src/lib.rs`, line 289), whose reading the session protocol milestone above records, compares the 32-byte digests of tokens and secrets and the 32 bytes of a fingerprint.
+  `device_auth::tests::only_the_stored_hash_matches` and `a_wrong_secret_and_an_unknown_or_malformed_id_are_refused_alike` (`tests/store_devices.rs`) exercise the store's comparison.
+- `getrandom::fill`, whose reading the store milestone above records, draws the 32 bytes of each enrollment token and device secret; `device_auth::tests::random_hex_is_256_fresh_bits_in_lowercase_hex` exercises it.
+
+Not added in this milestone, so this subsection records no version, license or MSRV for them:
+
+- `ring`, as `rcgen`'s or `rustls`' provider: `aws-lc-rs` is already the provider of the PostgreSQL connector's TLS, and one provider keeps one set of primitives to audit.
+- `rustls-webpki`'s client certificate verifier, for mutual TLS: ADR 0025 rejects mutual TLS for this milestone.
+- `argon2`, `scrypt` and `bcrypt`, for the stored secrets: ADR 0025 explains why a password hash adds nothing for 256-bit random secrets.
+- `rustls-pemfile`: `rustls::pki_types::pem::PemObject` reads the key and certificate files.
+
+Sources:
+
+11. `~/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/{rustls-0.23.49,tokio-rustls-0.26.6,rcgen-0.14.12,sha2-0.11.3,aws-lc-rs-1.20.0,pem-4.0.1,yasna-0.6.0,time-0.3.55,deranged-0.5.9,num-conv-0.2.2,powerfmt-0.2.1,time-core-0.1.9,x509-parser-0.18.1}/Cargo.toml`, fields `license`, `rust-version` and `edition`, and the `[features]` table of `rcgen` (checked 2026-12-17)
+
 ## Arrow version compatibility
 
 Latest release of each crate and the arrow-rs major it depends on:
