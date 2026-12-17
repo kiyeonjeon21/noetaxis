@@ -139,6 +139,7 @@ fn a_device_enrolls_over_tls_and_then_lists_attaches_and_follows_as_itself() {
     assert_eq!(local_follower.event(), live);
 }
 
+/// Section 9 case: expired and reused enrollment tokens.
 /// Section 9 label: state recovery.
 #[test]
 fn a_used_an_expired_or_an_invalid_token_is_refused_with_its_code_and_enrolls_nothing() {

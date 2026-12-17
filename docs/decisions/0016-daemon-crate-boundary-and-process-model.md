@@ -219,7 +219,7 @@ The machine was not idle, with a load average between about 25 and 50, so these 
 | `bash scripts/postgres-fixture.sh run cargo test --workspace --test daemon_client --test daemon_source --test daemon_query --test daemon_remote --test daemon_slice` | 6 s |
 
 The two whole commands were measured on the same 10-core Apple M5 at commit f0e96e2 on 2026-12-18, each once, with the test executables already built (cargo reported them fresh in under 0.3 s) and the PostgreSQL fixture running.
-The wall clock is the time between the creation and the last write of each run's output file, and every test executable of both runs passed.
+The wall clock is the time between the creation and the last write of each run's output file.
 The machine's load during these runs was not recorded:
 
 | Command | Wall clock |
