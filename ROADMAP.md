@@ -69,7 +69,7 @@ Security, verification and an early cross-device prototype are not deferred to t
 | 1 | Rust foundation: workspace, core types, connector and Arrow interfaces, CLI, CI | Delivered and merged into `main` (PR #30); the Rust CI job passes on GitHub |
 | 2 | Connectivity and execution: PostgreSQL, DuckDB and local files, execution routing | Delivered and merged into `main` (PR #31); its CI jobs pass on GitHub |
 | 3 | Data intelligence migration: profiling, relationships, Data Context Graph, `.datactx` migration | Delivered and merged into `main` (PR #32); its CI jobs pass on GitHub. Profiling, relationship discovery, the semantic model, curation, term resolution, the metric compiler and the engine evaluation are ported, and profiling and discovery run natively on SQLite, DuckDB and PostgreSQL within a row budget; a versioned Data Context Graph keeps statuses, revisions and decisions; `.datactx` folders import into it, and a graph exports and imports as one portable document |
-| 4 | Persistent daemon and session protocol: workspaces, sessions, events, replay | Delivered on the run branch `areteloop/20261217-022059-73c9`, not merged into `main` and with no CI run on GitHub yet: `noetaxisd` keeps workspaces, sessions, sources, queries, artifacts and a sequenced event log, recovers after a restart and enrolls devices over TLS, with session protocol version 1 and the `noetaxis daemon` client on it; vertical slice steps 1 to 8 and 11 to 18 are covered by `the_vertical_slice_runs_on_two_clients_against_postgres_and_a_local_dataset` in `crates/noetaxis-cli/tests/daemon_slice.rs`, and steps 9 and 10, the MCP agent, are Phase 5 |
+| 4 | Persistent daemon and session protocol: workspaces, sessions, events, replay | Delivered in [pull request #34](https://github.com/kiyeonjeon21/noetaxis/pull/34): `noetaxisd` keeps workspaces, sessions, sources, queries, artifacts and a sequenced event log, recovers after a restart and enrolls devices over TLS, with session protocol version 1 and the `noetaxis daemon` client on it; vertical slice steps 1 to 8 and 11 to 18 are covered by `the_vertical_slice_runs_on_two_clients_against_postgres_and_a_local_dataset` in `crates/noetaxis-cli/tests/daemon_slice.rs`, and steps 9 and 10, the MCP agent, are Phase 5 |
 | 5 | Agent and terminal integration: MCP, PTY sessions, structured artifacts, approvals | Planned |
 | 6 | Native macOS workspace | Planned |
 | 7 | Mobile continuity: iOS and iPadOS clients, device enrollment | Planned |
@@ -183,8 +183,7 @@ Not delivered in Phase 3: YAML rendering of the semantic model, `explain`, the O
 
 ### Phase 4 - Persistent daemon and session protocol
 
-Status: delivered on the run branch `areteloop/20261217-022059-73c9`.
-It is not merged into `main`, and no CI job has run on it on GitHub yet, so no CI result exists for it.
+Status: delivered in [pull request #34](https://github.com/kiyeonjeon21/noetaxis/pull/34).
 It adds two crates, `crates/noetaxis-daemon` with the binary `noetaxisd` and `crates/noetaxis-protocol`, and the `noetaxis daemon` group of subcommands to the CLI, and its decisions are ADRs 0016 to 0025, indexed in [`docs/decisions/README.md`](docs/decisions/README.md).
 [`docs/capability-matrix.md`](docs/capability-matrix.md) names the tests of each deliverable, and a test, `crates/noetaxis-daemon/tests/capability_matrix.rs`, fails when a test a Phase 4 row cites does not exist.
 

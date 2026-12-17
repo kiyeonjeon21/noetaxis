@@ -8,7 +8,7 @@ Phase 3, merged into `main` in pull request #32, adds an engine-agnostic intelli
 Profiling and relationship discovery run natively on SQLite, DuckDB and PostgreSQL, in the SQL dialect each connection reports, within a row budget, and report unreadable tables and columns as observations and declared foreign keys apart from inferred relationships.
 The core also holds the Data Context Graph, which records discovery run after run in a graph file, keeps an explicit status for every item and the user's decisions on relationships, imports a `.datactx` folder the oracle wrote, and exports and imports a whole graph as one portable, versioned JSON document.
 An end-to-end acceptance test, `test/parity/acceptance.test.ts`, runs the built `noetaxis` binary on `evals/dataset-hard` through profiling, discovery into a graph, an accepted and a rejected relationship kept across a second run, the import of the `.datactx` folder the oracle's `inspect` writes with the same verdicts and a byte-equal export and import round trip.
-Phase 4, delivered on the run branch `areteloop/20261217-022059-73c9` and not merged into `main`, adds the daemon crate `noetaxis-daemon` with its binary `noetaxisd`, and session protocol version 1 with its crate `noetaxis-protocol`.
+Phase 4, delivered in [pull request #34](https://github.com/kiyeonjeon21/noetaxis/pull/34), adds the daemon crate `noetaxis-daemon` with its binary `noetaxisd`, and session protocol version 1 with its crate `noetaxis-protocol`.
 `noetaxisd` is the persistent execution host: it keeps workspaces, sessions, sources, SQL blocks, queries, result artifacts and a sequenced event log in a workspace store, runs and cancels queries, recovers after a restart, stops gracefully, backs up, exports and restores its state directory, and serves the protocol on an authenticated loopback listener and, for enrolled devices, on a remote TLS listener.
 The `noetaxis daemon` subcommands of the CLI are its minimal client.
 Where this document describes those, it uses the present tense.
@@ -20,7 +20,7 @@ What it does today is recorded in [docs/migration/audit.md](../migration/audit.m
 
 The phases table in [ROADMAP.md](../../ROADMAP.md) lists Phase 0 as delivered and Phase 1 as delivered and merged into `main` in pull request #30, with its Rust CI job passing on GitHub.
 It lists Phase 2 as delivered and merged into `main` in pull request #31 (merge commit e76aafb), with its CI jobs passing on GitHub.
-It lists Phase 3 as delivered and merged into `main` in pull request #32 (merge commit a112f58), with its CI jobs passing on GitHub, Phase 4 as delivered on the run branch, not merged into `main` and with no CI run on GitHub yet, and Phases 5 to 9 as planned.
+It lists Phase 3 as delivered and merged into `main` in pull request #32 (merge commit a112f58), with its CI jobs passing on GitHub, Phase 4 as delivered in pull request #34, and Phases 5 to 9 as planned.
 This document does not change any of those statuses.
 
 The architecture follows [docs/master-prompt.md](../master-prompt.md) sections 4 (architectural principles), 5 (high-level system architecture) and 23 (repository architecture).
@@ -157,7 +157,7 @@ Workspace and session metadata are persisted in SQLite in WAL mode ([ADR 0005](.
 Must not own: data intelligence, connector code or routing logic, which it consumes from the layers below.
 It must not require a GUI on the execution host, and it must not become a prerequisite for embedding libnoetaxis.
 
-Phase: Phase 4, delivered on the run branch.
+Phase: Phase 4, delivered in pull request #34.
 It exists as `crates/noetaxis-daemon`, a library and the binary `noetaxisd` ([ADR 0016](../decisions/0016-daemon-crate-boundary-and-process-model.md)), and [docs/guides/operator.md](../guides/operator.md) shows how to run it.
 
 - Lifecycle.

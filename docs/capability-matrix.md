@@ -9,7 +9,7 @@ Phase 3 is merged into `main` (pull request #32): the core holds an engine-agnos
 The CLI also imports a `.datactx` folder the oracle wrote into a Data Context Graph file with `graph import-datactx`, and carries a graph out of its file and back as a portable, versioned JSON document with `graph export` and `graph import` ([ADR 0015](decisions/0015-datactx-import-and-portable-graph-export.md)).
 An end-to-end acceptance test runs the whole scenario with the built binary and the oracle's `inspect`.
 Profiling and relationship discovery run natively on SQLite, DuckDB and PostgreSQL in each engine's SQL dialect, within a row budget with exactness markers, report what they cannot read as observations, and report declared foreign keys apart from inferred relationships ([ADR 0012](decisions/0012-profiling-dialect-layer-and-resource-budget.md)).
-Phase 4 is delivered on the run branch and not merged into `main`.
+Phase 4 is delivered in [pull request #34](https://github.com/kiyeonjeon21/noetaxis/pull/34).
 It adds the `noetaxis-protocol` crate with session protocol version 1 ([docs/protocol/v1.md](protocol/v1.md)), the daemon `noetaxisd` of the `noetaxis-daemon` crate with its workspace store, source registry, query execution, result artifacts, local authentication and a TLS listener for enrolled devices, and the `noetaxis daemon` client group of the CLI.
 Its rows in the last table carry `ROADMAP Phase 4` in their notes, and each names at least one test file under `crates/` and the test functions that run it.
 `noetaxis-daemon/tests/capability_matrix.rs` checks that every test those rows cite in backticks is a test function under `crates/` that is not ignored, and that every test file they cite exists.

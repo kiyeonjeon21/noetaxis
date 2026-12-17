@@ -79,10 +79,9 @@ jobs:
     # step 11 min 43 s and the job 16 min 34 s.
     # The workspace steps also build noetaxis-daemon, which enables the same core
     # features as the CLI (sqlite, duckdb, postgres and graph-store), so they still
-    # compile DuckDB once. The job with the daemon and its tests, the cross-device
-    # tests included, is not measured on the runner yet: a labeled estimate, based on
-    # local runs of the daemon and workspace tests at commit f0e96e2, puts it at about
-    # 21 to 26 minutes, which the first run of this job with them replaces
+    # compile DuckDB once. On the first run with the daemon and its tests that passed
+    # (pull request #34, commit 5ad627b) the Lint step took 10 min 27 s, the Test step
+    # 4 min 32 s and the job 16 min 55 s
     # (docs/decisions/0016-daemon-crate-boundary-and-process-model.md, "CI").
     timeout-minutes: 30
 

@@ -229,18 +229,12 @@ The machine's load during these runs was not recorded:
 
 Both include the cross-device tests; the workspace command also includes the vertical slice.
 The plan of the milestone measured the same commands at about 60 s and 226 s at the base commit 01473a8, before the cross-device tests.
-The milestone only adds tests, so the difference most likely comes from the machine's load rather than from a faster suite; the estimate below uses the figures measured with the M7 tests.
+The milestone only adds tests, so the difference most likely comes from the machine's load rather than from a faster suite.
 
-Estimate of the CI `rust` job, not a measurement, which the first CI run of this change replaces.
-The last measured run, on pull request #33 at commit f56b433 and before the daemon existed, took 16 min 34 s: the `Lint` step 11 min 43 s, the `Test` step 2 min 58 s and the other steps 1 min 53 s.
-The daemon, the protocol crate and their tests, the cross-device ones included, add to it, on the assumptions below:
-
-- to the `Lint` step, checking the Rust crates of the daemon and the protocol crate and their new dependencies, up to 2 minutes, since DuckDB's C++ compile, which dominates the step, is unchanged;
-- to the `Test` step, compiling and linking the daemon, the protocol crate and their about 35 test executables, 3 to 5 minutes;
-- to the `Test` step, running the daemon's tests and the CLI's `daemon_*` files, about 26 s locally (the daemon's 20 s from the table, `cross_device.rs` included, and the CLI's 6 s from the table above it), assumed 2 to 4 times as long on the runner, so 1 to 2 minutes.
-
-That puts the job at about 21 to 26 minutes, under its 30-minute timeout with a margin of at least 4 minutes; the runner itself has varied by more than 3 minutes between runs of the same `Lint` step ([ADR 0007](0007-embedded-duckdb.md), "Build time").
-The timeout stays 30 minutes until the first run measures the job.
+On the first CI run with the daemon that passed, on pull request #34 at commit 5ad627b, the `rust` job took 16 min 55 s: the `Lint` step 10 min 27 s, the `Test` step 4 min 32 s and the other steps 1 min 56 s.
+The last run before the daemon existed, on pull request #33 at commit f56b433, took 16 min 34 s, with a `Lint` step of 11 min 43 s and a `Test` step of 2 min 58 s.
+The daemon, the protocol crate and their tests therefore lengthened the `Test` step by about a minute and a half; the `Lint` step, which DuckDB's C++ compile dominates, varies by more than that between runs ([ADR 0007](0007-embedded-duckdb.md), "Build time").
+The timeout stays 30 minutes, which leaves a margin of about 13 minutes.
 
 ## Trade-offs
 

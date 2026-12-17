@@ -16,7 +16,7 @@ The macOS, iOS and iPadOS clients are planned; see [ROADMAP.md](ROADMAP.md) for 
 
 The Rust core grows beside it.
 Its foundation (Phase 1), connectivity and execution (Phase 2, pull request #31) and data intelligence migration (Phase 3, pull request #32) are merged into `main`, each after its CI jobs passed; see [ROADMAP.md](ROADMAP.md).
-Its persistent daemon and session protocol (Phase 4) are delivered on the run branch `areteloop/20261217-022059-73c9`; they are not merged into `main`, and no CI job has run on them on GitHub yet.
+Its persistent daemon and session protocol (Phase 4) are delivered in [pull request #34](https://github.com/kiyeonjeon21/noetaxis/pull/34).
 It builds two binaries, `noetaxis` and the daemon `noetaxisd`.
 `noetaxis` has thirty-seven commands, counting each subcommand of `eval`, `graph` and `daemon` as one command: the fourteen below, one per line, and the twenty-three of its `daemon` group, the client of `noetaxisd` described further down.
 
