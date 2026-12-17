@@ -207,6 +207,33 @@ Both workspace steps now also compile `tokio-macros`, Tokio once more with the d
 Locally, on a 10-core Apple M5, the daemon's SQLite and DuckDB execution tests finish in 0.31 s and its PostgreSQL tests against the fixture in 0.40 s of test time; no test sleeps to prove a state, and the longest deliberate wait in them is the 300 ms a cancel test gives a statement to reach the engine.
 The runner's numbers for the `Lint` and `Test` steps with the daemon are not measured yet; they are deferred to the first CI run of this change, and the job keeps its 30-minute timeout until then.
 
+Note of 2026-12-17, for the cross-device milestone of Phase 4: it adds the daemon's `tests/cross_device.rs` and the CLI's `tests/daemon_slice.rs` ([docs/cross-device-tests.md](../cross-device-tests.md)), which the existing `Test` step runs through `cargo test --workspace`, so again no job, no step and no DuckDB compile is added.
+The vertical slice needs the step's PostgreSQL service and the sibling `noetaxisd` the same step builds, and fails rather than skips under `CI` without either.
+Measured locally on the 10-core Apple M5 at commit f771962 on 2026-12-17, each command once, with the test executables already built by `cargo test --workspace --no-run` and the PostgreSQL fixture running.
+The machine was not idle, with a load average between about 25 and 50, so these wall-clock times are upper bounds:
+
+| Command | Wall clock |
+| --- | --- |
+| `cargo test -p noetaxis-daemon --test cross_device` | 4 s |
+| `bash scripts/postgres-fixture.sh run cargo test --workspace --test daemon_slice` | 5 s |
+| `bash scripts/postgres-fixture.sh run cargo test --workspace --test daemon_client --test daemon_source --test daemon_query --test daemon_remote --test daemon_slice` | 6 s |
+
+The whole `bash scripts/postgres-fixture.sh run cargo test -p noetaxis-daemon` and `bash scripts/postgres-fixture.sh run cargo test --workspace` were not timed for this note.
+The plan of the milestone measured them at about 60 s and 226 s at the base commit 01473a8, before the cross-device tests.
+Cargo runs test executables one after the other, so the new files add about their own time to those figures: `cross_device.rs` to both, `daemon_slice.rs` to the workspace command, and the few tests added to existing daemon files run beside the other tests of their executable.
+To replace these figures with measured ones, run both commands once each, in that order, after `cargo test --workspace --no-run`.
+
+Estimate of the CI `rust` job, not a measurement, which the first CI run of this change replaces.
+The last measured run, on pull request #33 at commit f56b433 and before the daemon existed, took 16 min 34 s: the `Lint` step 11 min 43 s, the `Test` step 2 min 58 s and the other steps 1 min 53 s.
+The daemon, the protocol crate and their tests, the cross-device ones included, add to it, on the assumptions below:
+
+- to the `Lint` step, checking the Rust crates of the daemon and the protocol crate and their new dependencies, up to 2 minutes, since DuckDB's C++ compile, which dominates the step, is unchanged;
+- to the `Test` step, compiling and linking the daemon, the protocol crate and their about 35 test executables, 3 to 5 minutes;
+- to the `Test` step, running the daemon's tests and the CLI's `daemon_*` files, about 70 s locally (the daemon's 60 s, the CLI's 6 s and `cross_device.rs`'s 4 s), assumed 2 to 4 times as long on the runner, so 2.5 to 5 minutes.
+
+That puts the job at about 22 to 29 minutes, under its 30-minute timeout, though with a thin margin at the upper end; the runner itself has varied by more than 3 minutes between runs of the same `Lint` step ([ADR 0007](0007-embedded-duckdb.md), "Build time").
+The timeout stays 30 minutes until the first run measures the job.
+
 ## Trade-offs
 
 A blocking-pool thread per running execution is simple and keeps every engine on the synchronous API it has, at the cost of one thread per running query; the per-daemon limit, 8 by default, keeps that far below the pool's 512 threads.

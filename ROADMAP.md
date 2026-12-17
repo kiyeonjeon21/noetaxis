@@ -189,6 +189,11 @@ Each gets its own milestone plan, with acceptance criteria, when it starts.
 The first end-to-end product demonstration is the vertical slice in section 28 of the same document: one PostgreSQL source and one local dataset, queried through the daemon by an agent over MCP, with a second client reattaching to the same session and seeing the same results.
 It matters more than connector breadth or desktop polish.
 
+In Phase 4, before MCP exists, the daemon is tested against that slice without the agent.
+`the_vertical_slice_runs_on_two_clients_against_postgres_and_a_local_dataset` in `crates/noetaxis-cli/tests/daemon_slice.rs` covers steps 1 to 8 and 11 to 18 with two `noetaxis daemon` clients, one local and one enrolled as the device `mobile` over pinned TLS, against the PostgreSQL fixture and a local CSV dataset.
+Steps 9 and 10, an agent connected over MCP requesting a query, are stood in for by the client.
+The cross-device suite gives each case of the master prompt's "Cross-device evaluation" (section 26), as the Phase 4 scope lists them in its section 9, a named test against a real `noetaxisd` over real sockets, and [docs/cross-device-tests.md](docs/cross-device-tests.md) maps each case to its test and to "state recovery" or "continuation of running work".
+
 ## Principles
 
 - **Use DuckDB, but not as a gateway.**

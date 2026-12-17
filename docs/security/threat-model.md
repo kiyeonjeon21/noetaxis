@@ -80,7 +80,7 @@ Tests:
 Not mitigated in Phase 4:
 
 - Until the owner notices the theft and revokes the device, the thief is the device: device credentials do not expire, and nothing detects their use from an unusual place.
-  Until then it can also read the daemon's store by registering it as a source, as "Credential theft" describes.
+  Until then it can read every workspace, artifact and source the daemon serves, though not the daemon's state directory through a source ("Credential theft").
 - The secret is protected on the device by the file's mode alone, not by an operating system keychain or a hardware-bound key, so a copy of the file works from any machine.
 - A request that passed the device check before the revocation committed completes.
 
@@ -101,6 +101,12 @@ Mitigation in Phase 4:
   So a source registration from the remote listener with such a credential is refused with `invalid_request` before the idempotency key is looked up, before anything is read and before any connection is attempted.
   Whether a request comes from a device is decided by the listener that accepted its connection, not by anything in the request.
   A device gives a source password itself, with a `password` credential or in the URL; a local client may still name the daemon's environment and files.
+- No source can read the daemon's state directory, whoever registers or opens it, a local client or an enrolled device.
+  Each path a source would read, its location and each data file of a `csv`, `parquet` or `json` directory, is canonicalized and compared component by component with the canonicalized state directory (`service::sources::resolves_into`), so a symbolic link or a `..` segment counts by where it leads, and a sibling such as `state-other` is outside.
+  A state directory that cannot be canonicalized counts every existing path as inside, so the check fails closed.
+  A registration whose location or one of whose data files resolves into the state directory, the state directory itself or one of its subdirectories as a directory source included, is refused with `invalid_request` before the idempotency key is looked up and before anything is opened or stored, and the refusal names neither the location nor anything of the directory's files.
+  The same check runs again each time a registered source opens, on the shared path that builds its connector configurations (`Target::configs`), for discovery and for a query, so a source whose link was retargeted into the state directory after its registration is refused with `source_unavailable`: discovery records nothing, and its query ends `failed` from `queued` with no artifact.
+  So no client reads the store, the graph files, the artifact files, the file backend's secret items, the TLS key or the local token through a source.
 
 Tests:
 
@@ -109,7 +115,9 @@ Tests:
 - `crates/noetaxis-cli/tests/daemon_remote.rs`: `a_server_with_another_certificate_sees_no_completed_handshake_and_no_request`, `a_credential_file_with_another_fingerprint_fails_before_any_request` and `enrollment_refuses_an_existing_file_a_used_or_expired_payload_and_another_certificate`.
 - `crates/noetaxis-daemon/tests/remote.rs`: `the_fingerprint_and_a_device_credential_survive_a_restart_with_the_key_owner_only` and `a_device_registering_a_source_with_an_env_or_file_credential_is_refused_without_connecting`, whose test server receives no connection for an `env` credential naming a variable of the daemon or a `file` credential naming its TLS key or its local token; `crates/noetaxis-daemon/tests/devices_admin.rs`: `the_identity_debug_form_shows_the_fingerprint_and_never_the_key` and `an_invalid_key_file_is_refused_without_quoting_it`.
 - `crates/noetaxis-daemon/tests/protocol.rs`: `the_local_token_appears_in_no_output_and_no_response_body`; `crates/noetaxis-daemon/tests/logging.rs`: `the_most_verbose_level_writes_json_records_without_the_token`.
-- Unit tests: `daemon_remote::tests::the_verifier_accepts_exactly_the_certificate_with_the_pinned_fingerprint` and `daemon_remote::tests::an_invalid_credential_file_is_refused_without_quoting_the_secret` in `crates/noetaxis-cli/src`; `device_auth::tests::a_token_names_its_id_and_hides_its_text` and `device_auth::tests::a_device_secret_hides_its_text` in `crates/noetaxis-daemon/src`; `message::tests::debug_never_shows_an_enrollment_token_or_a_device_secret` and `remote::tests::enrollment_payload_debug_never_shows_the_token` in `crates/noetaxis-protocol/src`.
+- `crates/noetaxis-daemon/tests/remote.rs`: `a_local_client_cannot_register_a_source_that_resolves_into_the_state_directory` and `an_enrolled_device_cannot_register_a_source_that_resolves_into_the_state_directory`, which register, against a real `noetaxisd`, the store file, the store through a link outside the state directory, a `..` path into it, the state directory and its graph directory as `csv` directories, and a directory outside holding a `.csv` link into it, and find each refused with `invalid_request` without the location or any content of the state directory in the answer, with no source and no event recorded.
+- `crates/noetaxis-daemon/tests/queries.rs`: `a_source_retargeted_into_the_state_directory_is_refused_by_discovery_and_its_query_fails`, which retargets the links of an SQLite source, a `csv` directory source and a data file of another `csv` directory into the state directory after registration, and finds discovery refused with `source_unavailable` recording nothing and each query `failed` from `queued` with no artifact.
+- Unit tests: `daemon_remote::tests::the_verifier_accepts_exactly_the_certificate_with_the_pinned_fingerprint` and `daemon_remote::tests::an_invalid_credential_file_is_refused_without_quoting_the_secret` in `crates/noetaxis-cli/src`; `device_auth::tests::a_token_names_its_id_and_hides_its_text`, `device_auth::tests::a_device_secret_hides_its_text`, `service::sources::tests::the_state_directory_and_every_path_under_it_resolve_into_it`, `service::sources::tests::a_path_outside_a_sibling_with_a_common_prefix_and_a_missing_path_do_not_resolve_into_it` and `service::sources::tests::a_directory_source_reaches_the_state_directory_through_a_data_file_link` in `crates/noetaxis-daemon/src`; `message::tests::debug_never_shows_an_enrollment_token_or_a_device_secret` and `remote::tests::enrollment_payload_debug_never_shows_the_token` in `crates/noetaxis-protocol/src`.
 
 Not mitigated in Phase 4:
 
@@ -117,12 +125,11 @@ Not mitigated in Phase 4:
   The owner sees such a device in `noetaxisd device list` and can revoke it, and the real device's enrollment is then refused with `enrollment_token_used`.
 - The digests in a store copy, a backup or an export allow an offline check of a guessed secret; with 256-bit random secrets this is infeasible, which is why the digest has no salt and no slow hash (ADR 0025).
 - The TLS key and the credential files are protected by file modes alone; the operating system user who owns them is trusted.
-- An enrolled device can still read files of the state directory by registering them as sources, within what a source kind opens.
-  The store, `store.sqlite3`, opens as a `sqlite` source, and so does each graph file under `graphs/`.
-  Through the store a device reads every workspace, session and event, every query's statement and error, the artifacts' metadata, the responses kept for idempotency keys, each source's location without its password and its credential reference (a variable name, a file path or a stored item's ID, never the password), and each device's ID, name and times with the SHA-256 digests of the device secrets and enrollment tokens.
-  The digests do not authenticate, since the daemon hashes what a client presents, and a 256-bit random value cannot feasibly be found from its digest (see the item on digests above).
-  The TLS key (`tls-key.pem`), the certificate, the local token (`local-token`), the address files and the file backend's secret items under `secrets/` do not open as any source: none is a SQLite or DuckDB database, and none has the `.csv`, `.parquet` or `.json` extension a file source needs, and DuckDB's containment refuses a statement that reads another file.
-  Neither does an artifact file, which the device reads through the protocol anyway.
+- The state directory check and the opening of the files are two steps: the check runs when a source is registered and each time its configurations are built, and the engine opens the files afterwards, for a query on its execution thread.
+  A local process that retargets a symbolic link, or replaces a directory, on the source's path between the check and the open can make that one opening read the state directory; the next opening is checked again.
+  Only a process on the daemon's machine that can change an entry on that path can do this, and the scope trusts every process of the owner's user ("Scope and assumptions"); an enrolled device has no operation that writes a file or a link.
+  A source whose path passes through a directory another local user can write gives that user the same window, so a source belongs at a path only the owner can change.
+- Only the daemon's own state directory is contained: a source may still name any other file or directory of a source kind that the daemon's user can read, such as another database in the owner's home directory, as "Remote command execution" says.
 
 ## Replay
 
@@ -166,7 +173,7 @@ Tests:
 Not mitigated in Phase 4:
 
 - A PostgreSQL source runs as the role its registration names, and what that role may do beyond writing, such as calling a function with effects outside the database, is limited by the role's privileges and the server's read-only transaction, not by the daemon.
-- An enrolled device can register as a source any database file, or file or directory of a source kind's extension, that the daemon's user can read, the daemon's own store included ("Credential theft"), and any PostgreSQL server the daemon's machine can reach, and query it; there is no allowlist of locations.
+- An enrolled device can register as a source any database file, or file or directory of a source kind's extension, that the daemon's user can read outside the daemon's state directory, which no source may resolve into ("Credential theft"), and any PostgreSQL server the daemon's machine can reach, and query it; there is no allowlist of locations.
 
 ## Artifact leakage
 
@@ -202,6 +209,8 @@ Mitigation in Phase 4:
 - A client that does not read its event stream is closed as `slow_consumer` once its bounded buffer fills with live events, and the other streams go on.
 - Queries run within a per-daemon and a per-source concurrency limit, the block's row limit and statement timeout, and the artifact caps, and a workspace's artifacts within its quota.
 - The store keeps a bounded number of events per workspace, and a client message on the event stream is bounded in size.
+- A refused enrollment takes no write lock: the token is checked first in a read transaction, which refuses an invalid, unknown, used or expired token with its code, and only a token that passed takes the store's `BEGIN IMMEDIATE` write, where it is checked again with the same constant-time comparison before it is used.
+  So a stream of enrollments with bad tokens neither waits for nor holds up the writes of queries, events and other clients.
 
 Tests:
 
@@ -210,6 +219,7 @@ Tests:
 - `crates/noetaxis-daemon/tests/execution.rs`: `the_daemon_limit_queues_an_execution_until_a_slot_frees` and `the_source_limit_queues_only_executions_on_the_busy_source`; `crates/noetaxis-daemon/tests/queries.rs`: `a_result_past_the_row_limit_ends_failed_with_row_limit_and_keeps_nothing` and `a_statement_past_its_timeout_ends_failed_with_statement_timeout_not_cancelled`.
 - `crates/noetaxis-daemon/tests/artifacts.rs`: `a_low_row_cap_and_a_low_byte_cap_truncate_within_the_cap_and_a_small_result_is_whole` and `a_low_quota_fails_with_quota_exceeded_and_keeps_nothing_until_an_artifact_is_deleted`.
 - `crates/noetaxis-daemon/tests/store.rs`: `retention_keeps_the_last_events_and_answers_an_older_cursor_as_too_old`.
+- `crates/noetaxis-daemon/tests/store_devices.rs`: `refused_enrollments_are_answered_while_another_connection_holds_the_write_transaction`, which refuses a wrong, an unknown, a used and an expired token within the busy timeout while another connection holds the write transaction, and `two_concurrent_enrollments_with_one_token_enroll_exactly_one_device`.
 
 Not mitigated in Phase 4:
 

@@ -79,8 +79,9 @@ jobs:
     # step 11 min 43 s and the job 16 min 34 s.
     # The workspace steps also build noetaxis-daemon, which enables the same core
     # features as the CLI (sqlite, duckdb, postgres and graph-store), so they still
-    # compile DuckDB once; the runner time the daemon adds is not measured yet and is
-    # recorded after its first run
+    # compile DuckDB once. The job with the daemon and its tests, the cross-device
+    # tests included, is not measured on the runner yet: a labeled estimate puts it
+    # at about 22 to 29 minutes, which the first run of this job with them replaces
     # (docs/decisions/0016-daemon-crate-boundary-and-process-model.md, "CI").
     timeout-minutes: 30
 
@@ -169,10 +170,24 @@ jobs:
       # The protocol crate, noetaxis-protocol, is a workspace member too, so both steps
       # also cover it, the parse of every example of docs/protocol/ in its
       # tests/doc_examples.rs included. The Test step builds noetaxisd beside the
-      # noetaxis binary, so the CLI's tests/daemon_client.rs, daemon_source.rs and
-      # daemon_query.rs drive noetaxis daemon, its source, block, query and artifact
-      # commands included, against it; without that sibling binary they fail under
-      # CI instead of skipping.
+      # noetaxis binary, so the CLI's tests/daemon_client.rs, daemon_source.rs,
+      # daemon_query.rs and daemon_remote.rs drive noetaxis daemon, its source, block,
+      # query, artifact and enroll commands and --device included, against it; without
+      # that sibling binary they fail under CI instead of skipping.
+      # The Test step also runs the device and remote listener tests of the daemon
+      # (tests/store_devices.rs, devices_admin.rs, remote.rs, remote_revocation.rs and
+      # remote_secrets.rs), among them the state directory containment tests in
+      # remote.rs, which refuse a source that resolves into the daemon's state directory
+      # for a local client and for an enrolled device, and the one in queries.rs, which
+      # refuses a source retargeted into it after registration at discovery and at
+      # query time; the threat model check (tests/threat_model.rs); and the
+      # cross-device suite, tests/cross_device.rs, the section 9 cases against a real
+      # noetaxisd over real sockets (docs/cross-device-tests.md maps each case to its
+      # test). It also runs the CLI's tests/daemon_slice.rs, the vertical slice of
+      # master prompt section 28, steps 1 to 8 and 11 to 18, on two noetaxis daemon
+      # clients, one local and one enrolled device over TLS. The slice needs the
+      # PostgreSQL service with both fixture variables and the sibling noetaxisd, and
+      # with CI set it fails instead of skipping when either is missing.
       - name: Lint
         run: cargo clippy --all-targets -- -D warnings
 
