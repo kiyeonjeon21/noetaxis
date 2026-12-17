@@ -237,6 +237,8 @@ fn a_query_running_at_sigkill_is_interrupted_once_at_the_next_start_and_never_ru
     assert_eq!(event.subject_id, long.id);
     assert_eq!(event.seq, seq + 1);
     assert_eq!(event.payload["from"], json!("running"));
+    // The query is its block's most recent one, so the block ends with it.
+    assert_eq!(event.payload["block_lifecycle"], json!("interrupted"));
     // Cancelling an interrupted query changes nothing.
     let cancel: CancelQueryResponse = desk.cancel_with(&long.id, &key("cancel")).json();
     assert_eq!((cancel.query, cancel.seq), (interrupted.clone(), None));

@@ -554,6 +554,49 @@ fn write_statements_are_refused_as_read_only() {
 }
 
 #[test]
+fn check_statement_refuses_what_execute_refuses_and_runs_nothing() {
+    let before = fs::read(fixture()).unwrap();
+    let attached = scratch("checked-attached.db");
+    let mut connection = connect(&fixture());
+
+    let attach = format!("ATTACH DATABASE '{}' AS x", attached.display());
+    for sql in WRITES
+        .into_iter()
+        .chain(["SELECT 1; DELETE FROM Customers", "PRAGMA user_version = 7"])
+        .chain([attach.as_str()])
+    {
+        match connection.check_statement(sql) {
+            Err(error @ Error::ReadOnly { .. }) => {
+                assert!(error.to_string().contains("read-only"), "{error}");
+            }
+            other => panic!("expected a read-only error for {sql}, got {other:?}"),
+        }
+    }
+    // SQL SQLite cannot prepare is a query error, as from execute.
+    assert!(matches!(
+        connection.check_statement("SELECT * FROM no_such_table"),
+        Err(Error::Query { .. })
+    ));
+    assert!(
+        connection
+            .check_statement("SELECT count(*) FROM Customers")
+            .is_ok()
+    );
+
+    // Nothing ran: the connection still reads, and no file was made.
+    let (_, batches) = run(
+        &mut connection,
+        "SELECT count(*) FROM Customers",
+        &QueryOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(ints(&batches[0], 0).value(0), 4);
+    drop(connection);
+    assert!(!attached.exists(), "ATTACH created {}", attached.display());
+    assert_fixture_untouched(&before);
+}
+
+#[test]
 fn statements_that_change_files_or_the_connection_are_refused() {
     let before = fs::read(fixture()).unwrap();
     let attached = scratch("attached.db");

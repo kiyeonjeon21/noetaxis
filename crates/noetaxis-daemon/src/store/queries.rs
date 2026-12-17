@@ -20,12 +20,29 @@
 //! two causes race to end a query (a completion and a cancel, say) exactly
 //! one terminal state is recorded.
 //!
-//! Each move is one `BEGIN IMMEDIATE` transaction that updates the query,
-//! moves its SQL block to the lifecycle state of the same name with its
-//! version advanced by one, and records one event of the query
-//! (`query.queued`, `query.running`, `query.failed`, `query.cancelled` or
-//! `query.interrupted`), whose payload carries the block's new version; the
-//! block's change has no event of its own.
+//! Each move is one `BEGIN IMMEDIATE` transaction that updates the query and
+//! records one event of the query (`query.queued`, `query.running`,
+//! `query.failed`, `query.cancelled` or `query.interrupted`).
+//!
+//! # The block follows its most recent query
+//!
+//! An SQL block's lifecycle is the state of its most recently created query,
+//! the latest by `created_at` and then by insertion order, the order in which
+//! the store lists queries.
+//! A move of that query, queueing a new one included, moves the block in the
+//! same transaction to the lifecycle state of the same name, with its version
+//! advanced by one.
+//! A move of an older query of the block leaves the block as it is, its
+//! lifecycle and its version: an older query that is cancelled, fails,
+//! completes or is interrupted after a newer one was queued never overwrites
+//! the newer one's state, so a block whose latest query waits behind an older
+//! one stays `queued`, and one whose latest query completed stays
+//! `completed`.
+//! Every query event's payload carries `block_lifecycle` and
+//! `block_version`, the block's lifecycle and version after the transaction,
+//! moved or not; the block's change has no event of its own.
+//!
+//! # Completions and artifacts
 //!
 //! Completing a query ([`Store::complete_query`]) is the one write with three
 //! state changes, each with its event, in one transaction and with
@@ -139,7 +156,9 @@ impl Store {
 
     /// Moves the query `id` to `to`, recording `error` with it when given,
     /// moves its SQL block to the lifecycle state of the same name with its
-    /// version advanced, and records the query's one event.
+    /// version advanced when the query is the block's most recent one, and
+    /// records the query's one event; see "The block follows its most recent
+    /// query" in the module documentation.
     ///
     /// It serves [`ExecutionState::Running`], [`ExecutionState::Failed`],
     /// [`ExecutionState::Cancelled`] and [`ExecutionState::Interrupted`]; a
@@ -236,6 +255,10 @@ impl Store {
     /// one event, and returns what each move committed, in the order the
     /// queries were queued.
     ///
+    /// Each move follows the rule of [`Store::transition_query`], so an SQL
+    /// block ends `interrupted` only when its most recent query was
+    /// unfinished, and keeps the state of a most recent query that had
+    /// already ended.
     /// A query that reached a terminal state meanwhile is left as it is.
     /// Nothing is run again.
     pub fn interrupt_unfinished(&self) -> Result<Vec<Committed<Query>>, StoreError> {
@@ -290,9 +313,9 @@ impl Store {
     }
 }
 
-/// Inserts a queued query of the SQL block `block_id`, moves the block to
-/// [`BlockLifecycle::Queued`] and inserts the [`EventKind::QueryQueued`]
-/// event.
+/// Inserts a queued query of the SQL block `block_id`, which becomes its
+/// most recent query, moves the block to [`BlockLifecycle::Queued`] and
+/// inserts the [`EventKind::QueryQueued`] event.
 fn insert_query(
     transaction: &Connection,
     path: &Path,
@@ -352,7 +375,7 @@ fn insert_query(
             ],
         )
         .map_err(at(path, "insert the query"))?;
-    let block_version = move_block(transaction, path, &block.id, query.state, now)?;
+    let (block_version, block_lifecycle) = move_block(transaction, path, &query, now)?;
     let event = record_event(
         transaction,
         path,
@@ -363,6 +386,7 @@ fn insert_query(
             "block_id": query.block_id.as_str(),
             "session_id": query.session_id.as_str(),
             "state": query.state.as_str(),
+            "block_lifecycle": block_lifecycle.as_str(),
             "block_version": block_version,
         }),
         now,
@@ -370,9 +394,10 @@ fn insert_query(
     Ok(Committed::one(query, event))
 }
 
-/// Moves the query `id` to `to` with `error`, and its SQL block with it,
-/// and inserts the query's event; see "Execution states" in the module
-/// documentation.
+/// Moves the query `id` to `to` with `error`, and its SQL block with it
+/// when it is the block's most recent query, and inserts the query's event;
+/// see "Execution states" and "The block follows its most recent query" in
+/// the module documentation.
 fn move_query(
     transaction: &Connection,
     path: &Path,
@@ -402,11 +427,12 @@ fn move_query(
     }
     query.updated_at = now;
     update_query(transaction, path, &query)?;
-    let block_version = move_block(transaction, path, &query.block_id, to, now)?;
+    let (block_version, block_lifecycle) = move_block(transaction, path, &query, now)?;
     let mut payload = json!({
         "block_id": query.block_id.as_str(),
         "from": from.as_str(),
         "state": to.as_str(),
+        "block_lifecycle": block_lifecycle.as_str(),
         "block_version": block_version,
     });
     if let (Some(error), Some(object)) = (&query.error, payload.as_object_mut()) {
@@ -456,7 +482,8 @@ fn insert_completion(
     }
 
     let now = unix_millis();
-    let block_version = move_block(transaction, path, &query.block_id, to, now)?;
+    query.state = to;
+    let (block_version, block_lifecycle) = move_block(transaction, path, &query, now)?;
 
     let row_count = new.row_count();
     let artifact_id: ArtifactId = mint(transaction, path, IdKind::Artifact, now)?;
@@ -474,7 +501,6 @@ fn insert_completion(
         BlockLifecycle::Completed,
         now,
     )?;
-    query.state = to;
     query.artifact_id = Some(artifact_id.clone());
     query.table_block_id = Some(table_block.id.clone());
     query.finished_at = Some(now);
@@ -534,6 +560,7 @@ fn insert_completion(
             "block_id": query.block_id.as_str(),
             "from": from.as_str(),
             "state": to.as_str(),
+            "block_lifecycle": block_lifecycle.as_str(),
             "block_version": block_version,
             "artifact_id": artifact.id.as_str(),
             "table_block_id": table_block.id.as_str(),
@@ -636,22 +663,40 @@ fn update_query(transaction: &Connection, path: &Path, query: &Query) -> Result<
     Ok(())
 }
 
-/// Moves the SQL block `id` to the lifecycle state of its query's `state`,
-/// advancing its version, and returns the new version.
+/// Moves the SQL block of `query` to the lifecycle state of the query's
+/// state, advancing its version, when `query` is the block's most recent
+/// query, and returns the block's version and lifecycle state after that;
+/// the block of an older query is left as it is and returned as it stands.
+///
+/// See "The block follows its most recent query" in the module
+/// documentation.
 fn move_block(
     transaction: &Connection,
     path: &Path,
-    id: &BlockId,
-    state: ExecutionState,
+    query: &Query,
     now: i64,
-) -> Result<u64, StoreError> {
-    advance_block(
+) -> Result<(u64, BlockLifecycle), StoreError> {
+    let latest: String = transaction
+        .query_row(
+            "SELECT id FROM queries WHERE workspace_id = ?1 AND block_id = ?2 \
+             ORDER BY created_at DESC, rowid DESC LIMIT 1",
+            params![query.workspace_id.as_str(), query.block_id.as_str()],
+            |row| row.get(0),
+        )
+        .map_err(at(path, "read the most recent query of the block"))?;
+    if latest != query.id.as_str() {
+        let block = require_block(transaction, path, &query.block_id)?;
+        return Ok((block.version, block.lifecycle));
+    }
+    let lifecycle = query.state.block_lifecycle();
+    let version = advance_block(
         transaction,
         path,
         "UPDATE blocks SET lifecycle = ?2, version = version + 1, updated_at = ?3 \
          WHERE id = ?1 RETURNING version",
-        params![id.as_str(), state.block_lifecycle().as_str(), now],
-    )
+        params![query.block_id.as_str(), lifecycle.as_str(), now],
+    )?;
+    Ok((version, lifecycle))
 }
 
 /// The source `id`, which must be registered in the workspace

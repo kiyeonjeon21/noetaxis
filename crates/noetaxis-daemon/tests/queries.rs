@@ -2,10 +2,14 @@
 //! `noetaxisd run` over real sockets: a DuckDB query over the CSV fixtures
 //! and an SQLite query that complete with an artifact, a Table block and the
 //! full metadata; the events of a query on the stream and in replay; write
-//! statements refused as read-only; the block's row limit and statement
-//! timeout; cancelling a running query on SQLite and on DuckDB; cancelling a
-//! query that already ended; a query that waits on the per-source limit;
-//! retried idempotency keys; and the refusals of the new routes.
+//! statements refused as read-only; a query refused before its statement
+//! runs (a write on SQLite or on a DuckDB-routed file, a source file removed
+//! after registration) going from `queued` to `failed` with no `running`
+//! state; the block's row limit and statement timeout, which fail a query
+//! that ran; cancelling a running query on SQLite and on DuckDB; cancelling a
+//! query that already ended; a query that waits on the per-source limit; an
+//! SQL block whose older query is cancelled behind a newer one following the
+//! newer one; retried idempotency keys; and the refusals of the new routes.
 //! The PostgreSQL queries are covered by `tests/queries_postgres.rs`, the
 //! pages, caps and quota by `tests/artifacts.rs`.
 //!
@@ -186,6 +190,26 @@ fn artifact_file(query_id: &str) -> String {
 fn snapshot(desk: &mut Desk) -> Snapshot {
     let path = local::snapshot_path(&desk.workspace_id);
     desk.client.get(&path).json()
+}
+
+/// The types of the events of the query `query_id` after the cursor
+/// `after`, in order.
+fn query_event_types(daemon: &Daemon, desk: &Desk, after: u64, query_id: &str) -> Vec<EventType> {
+    replay(daemon, &desk.workspace_id, after)
+        .into_iter()
+        .filter(|event| event.subject_id == query_id)
+        .map(|event| event.event_type)
+        .collect()
+}
+
+/// The lifecycle state of the block `block_id` in a snapshot.
+fn block_lifecycle(desk: &mut Desk, block_id: &str) -> String {
+    snapshot(desk)
+        .blocks
+        .into_iter()
+        .find(|block| block.id == block_id)
+        .unwrap()
+        .lifecycle
 }
 
 /// Checks a completed query against its artifact, its Table block and the
@@ -442,6 +466,8 @@ fn write_statements_end_failed_read_only_and_change_neither_the_source_nor_the_a
             error.message
         );
         assert_eq!((query.artifact_id, query.table_block_id), (None, None));
+        // Refused before it ran: it never started.
+        assert_eq!(query.started_at, None, "{statement}");
     }
     assert_eq!(fs::read(&database).unwrap(), before);
     assert_eq!(entries(&state_dir.join("artifacts")), Vec::<String>::new());
@@ -456,6 +482,66 @@ fn write_statements_end_failed_read_only_and_change_neither_the_source_nor_the_a
 }
 
 #[test]
+fn a_query_refused_before_its_statement_runs_goes_from_queued_to_failed_without_running() {
+    let dir = scratch("refused-before-running");
+    let state_dir = dir.join("state");
+    let database = sample_copy(&dir);
+    let removed = dir.join("removed.db");
+    fs::copy(sample_db(), &removed).unwrap();
+    let daemon = Daemon::start(&state_dir);
+    let mut desk = Desk::open(&daemon, "refused-before-running");
+    let shop = sqlite_source(&mut desk, "shop", &database);
+    let activity = csv_source(&mut desk, "activity");
+    let gone = sqlite_source(&mut desk, "gone", &removed);
+    // The source's file goes away after its registration, so the source no
+    // longer opens.
+    fs::remove_file(&removed).unwrap();
+
+    for (source_id, statement, code) in [
+        (&shop, "DELETE FROM Customers", ErrorCode::ReadOnly),
+        (
+            &shop,
+            "SELECT 1; DELETE FROM Customers",
+            ErrorCode::ReadOnly,
+        ),
+        (
+            &activity,
+            "CREATE TABLE probe AS SELECT 1 AS a",
+            ErrorCode::ReadOnly,
+        ),
+        (&activity, "SELECT 1; SELECT 2", ErrorCode::ReadOnly),
+        (&gone, "SELECT 1 AS one", ErrorCode::SourceUnavailable),
+    ] {
+        let cursor = desk.last_seq();
+        let query = desk.run(source_id, statement, &json!({}));
+        assert_eq!(query.state, ExecutionState::Failed, "{statement}");
+        let error = query.error.clone().unwrap();
+        assert_eq!(error.code, code, "{statement}: {}", error.message);
+        assert_eq!(query.started_at, None, "{statement}");
+        assert!(query.finished_at.is_some(), "{statement}");
+        assert_eq!((&query.artifact_id, &query.table_block_id), (&None, &None));
+
+        // Exactly two events: queued, then failed from queued.
+        let events: Vec<Event> = replay(&daemon, &desk.workspace_id, cursor)
+            .into_iter()
+            .filter(|event| event.subject_id == query.id)
+            .collect();
+        let types: Vec<EventType> = events.iter().map(|e| e.event_type.clone()).collect();
+        assert_eq!(
+            types,
+            [EventType::QueryQueued, EventType::QueryFailed],
+            "{statement}"
+        );
+        assert_eq!(events[1].payload["from"], json!("queued"), "{statement}");
+        assert_eq!(events[1].payload["error_code"], json!(code.as_str()));
+        assert_eq!(events[1].payload["block_lifecycle"], json!("failed"));
+        assert_eq!(block_lifecycle(&mut desk, &query.block_id), "failed");
+        assert_eq!(desk.show(&query.id), query);
+    }
+    assert_eq!(entries(&state_dir.join("artifacts")), Vec::<String>::new());
+}
+
+#[test]
 fn a_result_past_the_row_limit_ends_failed_with_row_limit_and_keeps_nothing() {
     let dir = scratch("row-limit");
     let state_dir = dir.join("state");
@@ -464,10 +550,21 @@ fn a_result_past_the_row_limit_ends_failed_with_row_limit_and_keeps_nothing() {
     let shop = sqlite_source(&mut desk, "shop", &sample_db());
     let counting = "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n WHERE x < 10) \
                     SELECT x FROM n";
+    let cursor = desk.last_seq();
     let limited = desk.run(&shop, counting, &json!({ "max_rows": 3 }));
     assert_eq!(limited.state, ExecutionState::Failed);
     assert_eq!(limited.error.unwrap().code, ErrorCode::RowLimit);
     assert_eq!(limited.artifact_id, None);
+    // The limit failed a statement that ran.
+    assert!(limited.started_at.is_some());
+    assert_eq!(
+        query_event_types(&daemon, &desk, cursor, &limited.id),
+        [
+            EventType::QueryQueued,
+            EventType::QueryRunning,
+            EventType::QueryFailed
+        ]
+    );
     assert_eq!(entries(&state_dir.join("artifacts")), Vec::<String>::new());
 
     // A result within the limit is not limited.
@@ -491,13 +588,9 @@ fn a_statement_past_its_timeout_ends_failed_with_statement_timeout_not_cancelled
     let error = query.error.unwrap();
     assert_eq!(error.code, ErrorCode::StatementTimeout, "{}", error.message);
     assert_ne!(error.code, ErrorCode::Unknown("cancelled".to_owned()));
-    let types: Vec<EventType> = replay(&daemon, &desk.workspace_id, cursor)
-        .into_iter()
-        .filter(|event| event.subject_id == query.id)
-        .map(|event| event.event_type)
-        .collect();
+    assert!(query.started_at.is_some());
     assert_eq!(
-        types,
+        query_event_types(&daemon, &desk, cursor, &query.id),
         [
             EventType::QueryQueued,
             EventType::QueryRunning,
@@ -641,6 +734,105 @@ fn a_query_waiting_on_the_per_source_limit_stays_queued_until_a_slot_frees() {
         assert_eq!(answer.query.state, ExecutionState::Cancelled);
     }
     wait_for_artifact_files(&state_dir, &[]);
+}
+
+/// Writes an SQLite database at `path` whose table `knob` holds the one
+/// `value` `n`, by a rename, so a connection open on the file `path` named
+/// before keeps reading the old one.
+fn knob_database(path: &Path, n: i64) {
+    let written = path.with_extension("next");
+    let _ = fs::remove_file(&written);
+    let connection = rusqlite::Connection::open(&written).unwrap();
+    connection
+        .execute_batch(&format!(
+            "CREATE TABLE knob (value INTEGER); INSERT INTO knob VALUES ({n});"
+        ))
+        .unwrap();
+    drop(connection);
+    fs::rename(&written, path).unwrap();
+}
+
+#[test]
+fn an_older_query_cancelled_behind_a_newer_one_leaves_the_block_to_the_newer_query() {
+    let dir = scratch("older-cancelled");
+    let state_dir = dir.join("state");
+    let knob = dir.join("knob.db");
+    // The block counts to the knob's value: a billion, minutes of engine
+    // work, until the file is replaced below.
+    knob_database(&knob, 1_000_000_000);
+    let daemon = Daemon::start(&state_dir);
+    let mut desk = Desk::open(&daemon, "older-cancelled");
+    let source = sqlite_source(&mut desk, "knob", &knob);
+
+    // The source allows four queries at once; three long queries of another
+    // block take three slots, so the block's queries share the one left: a
+    // per-source limit of 1 for them.
+    let other = desk.sql_block(&source, SQLITE_LONG, &json!({}));
+    let others: Vec<Query> = (0..3)
+        .map(|_| {
+            let query = desk.execute(&other.id);
+            desk.wait_for(&query.id, ExecutionState::Running)
+        })
+        .collect();
+    let block = desk.sql_block(
+        &source,
+        "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n \
+         WHERE x < (SELECT value FROM knob)) SELECT count(*) AS n FROM n",
+        &json!({}),
+    );
+    let cursor = desk.last_seq();
+    let older = desk.execute(&block.id);
+    desk.wait_for(&older.id, ExecutionState::Running);
+    let newer = desk.execute(&block.id);
+    assert_eq!(desk.show(&newer.id).state, ExecutionState::Queued);
+    assert_eq!(block_lifecycle(&mut desk, &block.id), "queued");
+    // The newer query opens the file once it gets the slot, and then
+    // counts to ten.
+    knob_database(&knob, 10);
+
+    let cancelled: CancelQueryResponse = desk.cancel_with(&older.id, &key("cancel")).json();
+    assert_eq!(cancelled.query.state, ExecutionState::Cancelled);
+    // The cancel ended the older query and left the block to the newer one,
+    // which was still queued behind it.
+    let event = &replay(&daemon, &desk.workspace_id, cancelled.seq.unwrap() - 1)[0];
+    assert_eq!(event.event_type, EventType::QueryCancelled);
+    assert_eq!(event.subject_id, older.id);
+    assert_eq!(event.payload["block_lifecycle"], json!("queued"));
+    assert_ne!(block_lifecycle(&mut desk, &block.id), "cancelled");
+
+    let completed = desk.wait_for(&newer.id, ExecutionState::Completed);
+    assert_eq!(block_lifecycle(&mut desk, &block.id), "completed");
+    assert_eq!(desk.show(&older.id).state, ExecutionState::Cancelled);
+    let artifact = desk.artifact(&completed.artifact_id.clone().unwrap());
+    assert_eq!(artifact.row_count, 1);
+
+    // No event of the block's queries ever showed the block cancelled, and
+    // the last one shows it completed at the version the snapshot holds.
+    let events: Vec<Event> = replay(&daemon, &desk.workspace_id, cursor)
+        .into_iter()
+        .filter(|event| event.payload["block_id"] == json!(block.id))
+        .collect();
+    assert!(
+        events
+            .iter()
+            .all(|event| event.payload["block_lifecycle"] != json!("cancelled")),
+        "{events:?}"
+    );
+    let shown = snapshot(&mut desk)
+        .blocks
+        .into_iter()
+        .find(|shown| shown.id == block.id)
+        .unwrap();
+    let last = events.last().unwrap();
+    assert_eq!(last.event_type, EventType::QueryCompleted);
+    assert_eq!(last.payload["block_lifecycle"], json!("completed"));
+    assert_eq!(last.payload["block_version"], json!(shown.version));
+
+    for query in &others {
+        let answer: CancelQueryResponse = desk.cancel_with(&query.id, &key("cancel")).json();
+        assert_eq!(answer.query.state, ExecutionState::Cancelled);
+    }
+    wait_for_artifact_files(&state_dir, &[artifact_file(&newer.id)]);
 }
 
 #[test]

@@ -694,7 +694,7 @@ fn a_write_statement_shows_the_read_only_code_and_bad_requests_are_refused() {
     let shop = desk.register("shop", &database, &[]);
 
     let (block, _) = desk.sql_block(&shop, "DELETE FROM Customers", &["--route", "sqlite"]);
-    let (query, _) = desk.run(&block);
+    let (query, queued) = desk.run(&block);
     let shown = desk.wait_for(&query, "failed");
     assert!(
         shown.starts_with(&format!(
@@ -703,6 +703,9 @@ fn a_write_statement_shows_the_read_only_code_and_bad_requests_are_refused() {
         )),
         "{shown}"
     );
+    // Refused before it ran: query.failed follows query.queued, with no
+    // query.running between them.
+    assert_eq!(desk.last_seq(), queued + 1);
     assert_eq!(field(&shown, "artifact"), None, "{shown}");
     assert_eq!(fs::read(&database).unwrap(), before);
     assert!(

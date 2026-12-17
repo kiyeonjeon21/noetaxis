@@ -133,6 +133,8 @@
 //! is not a SELECT are [`Error::ReadOnly`]; a syntax error is [`Error::Query`].
 //! The check comes before `prepare` because the `duckdb` crate's `prepare` runs
 //! every statement but the last of a multi-statement string.
+//! [`Connection::check_statement`] makes the same check on its own, without
+//! preparing or running anything.
 //!
 //! The engine's parser is used instead of a keyword allowlist or a hand-written
 //! scan for `;`, because the parser already knows the whole grammar: a `;` inside
@@ -213,7 +215,8 @@
 //! [`Connection::cancel_handle`] returns a handle that marks the connection's
 //! cancellation as requested and then interrupts DuckDB through the `duckdb`
 //! crate's `interrupt_handle()`, which fails the running query.
-//! `execute` clears the request before it starts, and an engine failure seen
+//! `execute` and `check_statement` clear the request before they start, and an
+//! engine failure seen
 //! while the request is set, from the read-only check to the last chunk of the
 //! stream, is [`Error::Cancelled`]; the verdict of the read-only check itself,
 //! [`Error::ReadOnly`], is never replaced.
@@ -925,6 +928,18 @@ impl Connection for DuckDbConnection {
             Some(max_rows) => Box::new(RowLimitStream::new(stream, max_rows)),
             None => Box::new(stream),
         })
+    }
+
+    /// Judges `sql` with DuckDB's parser as [`execute`](Self::execute) does
+    /// before anything is prepared: more than one statement, no statement or
+    /// a statement that is not a SELECT is [`Error::ReadOnly`], and a syntax
+    /// error is [`Error::Query`].
+    /// Nothing is prepared or run, and no file is read.
+    /// A parse interrupted by the cancel handle is [`Error::Cancelled`].
+    fn check_statement(&self, sql: &str) -> Result<()> {
+        self.cancel_requested.store(false, Ordering::SeqCst);
+        let interrupts = Interrupts::new(Arc::clone(&self.cancel_requested), None);
+        ensure_single_select(&self.db, sql).map_err(|error| interrupts.explain(error))
     }
 
     /// A handle that requests cancellation and interrupts the query DuckDB is

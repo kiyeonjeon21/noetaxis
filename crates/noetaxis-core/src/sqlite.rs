@@ -9,7 +9,9 @@
 //!    filenames allowed and without SQLite's own per-connection mutex.
 //!    It is never opened read-write and never created, so nothing run on the
 //!    connection can modify the file or leave a journal beside it.
-//! 2. [`Connection::execute`] checks the prepared statement before stepping it.
+//! 2. [`Connection::execute`] checks the prepared statement before stepping it,
+//!    and [`Connection::check_statement`] makes the same check on its own,
+//!    preparing the statement without stepping it.
 //!    The SQL must hold exactly one statement, SQLite must report that statement
 //!    as read-only (`sqlite3_stmt_readonly`), and it must return at least one
 //!    result column.
@@ -279,6 +281,23 @@ fn ensure_read_only(statement: &rusqlite::Statement<'_>, sql: &str) -> Result<()
     }))
 }
 
+/// Prepares the one statement of `sql` on `db` and runs the statement-level
+/// read-only check on it, before anything is stepped.
+///
+/// rusqlite prepares the first statement and refuses any that follows, so
+/// trailing SQL is never run; that refusal is [`Error::ReadOnly`].
+fn prepare_read_only<'db>(
+    db: &'db rusqlite::Connection,
+    sql: &str,
+) -> Result<rusqlite::Statement<'db>> {
+    let statement = db.prepare(sql).map_err(|error| match error {
+        rusqlite::Error::MultipleStatement => Error::read_only("only a single statement can run"),
+        error => query_error(error),
+    })?;
+    ensure_read_only(&statement, sql)?;
+    Ok(statement)
+}
+
 /// The pragma `sql` runs, if it is a PRAGMA statement: the name after the keyword,
 /// without a schema prefix such as `main.`.
 fn pragma_name(sql: &str) -> Option<&str> {
@@ -445,15 +464,7 @@ impl Connection for SqliteConnection {
         sql: &str,
         options: &QueryOptions,
     ) -> Result<Box<dyn RecordBatchStream + '_>> {
-        let statement = self.db.prepare(sql).map_err(|error| match error {
-            // rusqlite prepares the first statement and refuses any that follows,
-            // so trailing SQL is never run.
-            rusqlite::Error::MultipleStatement => {
-                Error::read_only("only a single statement can run")
-            }
-            error => query_error(error),
-        })?;
-        ensure_read_only(&statement, sql)?;
+        let statement = prepare_read_only(&self.db, sql)?;
         let timer = options
             .statement_timeout
             .map(|timeout| {
@@ -463,6 +474,15 @@ impl Connection for SqliteConnection {
             })
             .transpose()?;
         Ok(Box::new(SqliteStream::start(statement, options, timer)?))
+    }
+
+    /// Prepares `sql` without stepping it and refuses it as
+    /// [`execute`](Self::execute) does before anything runs: more than one
+    /// statement, or a statement that could write or change the connection,
+    /// is [`Error::ReadOnly`], and SQL SQLite cannot prepare, such as a
+    /// syntax error or an unknown table, is [`Error::Query`].
+    fn check_statement(&self, sql: &str) -> Result<()> {
+        prepare_read_only(&self.db, sql).map(drop)
     }
 
     /// A handle around SQLite's interrupt for this connection.

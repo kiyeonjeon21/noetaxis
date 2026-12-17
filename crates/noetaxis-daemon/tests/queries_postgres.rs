@@ -1,7 +1,9 @@
 //! Queries on a PostgreSQL source over protocol version 1 against a real
 //! `noetaxisd run` and the fixture server: a native query that completes
 //! with its artifact and metadata, a cancelled `pg_sleep` after which a
-//! later query completes, the marker test that looks for the reader's
+//! later query completes, a write the client-side check refuses going from
+//! `queued` to `failed` without `running` while a write only the server's
+//! read-only transaction refuses runs first, the marker test that looks for the reader's
 //! password in every query record, artifact, event, error and log line the
 //! daemon answers or writes, and the export test that looks for it, and for
 //! the local token and the secret items, in every file of a portable export.
@@ -38,8 +40,8 @@ use noetaxis_core::postgres::PostgresConnector;
 use noetaxis_core::{Connection, Connector, QueryOptions, RecordBatch};
 use noetaxis_protocol::local::{self, ADDRESS_FILE, TOKEN_FILE};
 use noetaxis_protocol::{
-    ArtifactSource, CancelQueryResponse, DeleteArtifactResponse, ErrorCode, ExecutionState,
-    Snapshot,
+    ArtifactSource, CancelQueryResponse, DeleteArtifactResponse, ErrorCode, EventType,
+    ExecutionState, Snapshot,
 };
 use serde::Serialize;
 use serde_json::json;
@@ -278,6 +280,57 @@ fn cancel_ends_a_running_pg_sleep_cancelled_and_a_later_query_completes() {
 }
 
 #[test]
+fn a_write_refused_by_the_client_check_never_runs_and_a_write_the_server_refuses_ran() {
+    let Some(server) = server() else { return };
+    let dir = scratch("refused");
+    let state_dir = dir.join("state");
+    let daemon = Daemon::start(&state_dir);
+    let mut desk = Desk::open(&daemon, "refused");
+    let source_id = inline(&mut desk, server);
+    for (statement, ran) in [
+        // The client-side check refuses it before anything is sent.
+        ("DELETE FROM shop.customers", false),
+        ("SELECT 1; DELETE FROM shop.customers", false),
+        // The check lets a write through a function pass; the server's
+        // read-only transaction refuses it once it runs (SQLSTATE 25006).
+        (
+            "SELECT shop.record_audit('written through a function')",
+            true,
+        ),
+    ] {
+        let cursor = desk.last_seq();
+        let failed = desk.run(&source_id, statement, &json!({}));
+        assert_eq!(failed.state, ExecutionState::Failed, "{statement}");
+        let error = failed.error.clone().unwrap();
+        assert_eq!(
+            error.code,
+            ErrorCode::ReadOnly,
+            "{statement}: {}",
+            error.message
+        );
+        assert_eq!(failed.started_at.is_some(), ran, "{statement}");
+        let types: Vec<EventType> = replay(&daemon, &desk.workspace_id, cursor)
+            .into_iter()
+            .filter(|event| event.subject_id == failed.id)
+            .map(|event| event.event_type)
+            .collect();
+        let expected = if ran {
+            vec![
+                EventType::QueryQueued,
+                EventType::QueryRunning,
+                EventType::QueryFailed,
+            ]
+        } else {
+            vec![EventType::QueryQueued, EventType::QueryFailed]
+        };
+        assert_eq!(types, expected, "{statement}");
+    }
+    // A query that reads still runs.
+    let completed = desk.run(&source_id, CUSTOMERS, &json!({}));
+    assert_eq!(completed.state, ExecutionState::Completed, "{completed:?}");
+}
+
+#[test]
 fn the_marker_password_is_in_no_query_record_artifact_event_error_or_log() {
     let Some(server) = server() else { return };
     let dir = scratch("marker");
@@ -313,6 +366,13 @@ fn the_marker_password_is_in_no_query_record_artifact_event_error_or_log() {
             assert_eq!(failed.state, ExecutionState::Failed);
             let error = failed.error.clone().unwrap();
             assert_eq!(error.code, code, "{}", error.message);
+            // The write never reached the server; the read of a table the
+            // reader may not read did.
+            assert_eq!(
+                failed.started_at.is_some(),
+                code != ErrorCode::ReadOnly,
+                "{statement}"
+            );
             record("a failed query", text_of(&failed));
         }
 

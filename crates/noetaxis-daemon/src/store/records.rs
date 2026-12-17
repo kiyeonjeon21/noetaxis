@@ -750,10 +750,13 @@ pub enum EventKind {
     /// `relationships`.
     SourceDiscovered,
     /// A query was queued on an SQL block; its payload has its `block_id`,
-    /// `session_id`, `state` and the block's new `block_version`.
+    /// `session_id` and `state`, and the block's `block_lifecycle` and
+    /// `block_version` after the transaction.
     QueryQueued,
     /// A query started running; its payload has its `block_id`, the state
-    /// `from` and the new `state`, and the block's new `block_version`.
+    /// `from` and the new `state`, and the block's `block_lifecycle` and
+    /// `block_version` after the transaction, which only the block's most
+    /// recent query moves.
     QueryRunning,
     /// A query completed; its payload has what [`EventKind::QueryRunning`]
     /// has, plus the `artifact_id` and `table_block_id` it produced and the

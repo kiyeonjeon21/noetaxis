@@ -7,7 +7,8 @@
 //! # Threads
 //!
 //! Every connector call of an execution, routing, building the connector,
-//! `connect`, `cancel_handle`, `execute` and reading the batches, runs inside one
+//! `connect`, `cancel_handle`, `check_statement`, `execute` and reading the
+//! batches, runs inside one
 //! [`tokio::task::spawn_blocking`] closure, so it never blocks an async worker
 //! thread and never starts a runtime inside one.
 //! The connection and its stream stay on that thread from open to close: a
@@ -30,6 +31,23 @@
 //! on each semaphore.
 //! The permits are released when the blocking closure ends, on every path,
 //! before the execution reaches its terminal state.
+//!
+//! # Executing
+//!
+//! [`ExecutionState::Running`] means the execution holds its slots, not that
+//! its statement runs: the blocking closure first routes the request, opens
+//! the source and asks the connector to check the statement
+//! ([`Connection::check_statement`]), which refuses a write or several
+//! statements before anything runs.
+//! Only once the check accepted it does the execution mark itself executing
+//! and hand the statement to the connector's `execute`.
+//! [`Execution::executing`] waits for that mark or for a terminal state, and
+//! [`Execution::executed`] tells which one came, so a caller can tell a
+//! query refused before its statement reached the engine (by routing, by a
+//! source that does not open, or by the connector's check) from one that
+//! failed or was cancelled while it executed.
+//! The mark is sticky: an execution that executed stays marked after it
+//! ended.
 //!
 //! # Hand-off
 //!
@@ -283,6 +301,7 @@ impl ExecutionHost {
         };
         let (progress, watcher) = watch::channel(Progress {
             state,
+            executing: false,
             schema: None,
         });
         let (batches, handoff) = mpsc::channel(HANDOFF_BATCHES);
@@ -332,6 +351,32 @@ impl Execution {
     pub async fn started(&self) -> ExecutionState {
         self.wait(|state| !matches!(state, ExecutionState::Queued))
             .await
+    }
+
+    /// Waits until the execution was marked executing, its statement handed
+    /// to the engine, or reached a terminal state without that, and returns
+    /// its state then; see "Executing" in the module documentation.
+    ///
+    /// [`executed`](Self::executed) tells, once this returned, which of the
+    /// two came: the state alone cannot, as an execution that executed can
+    /// have ended by then.
+    pub async fn executing(&self) -> ExecutionState {
+        let mut progress = self.progress.clone();
+        let state = progress
+            .wait_for(|progress| progress.executing || progress.state.is_terminal())
+            .await
+            .map(|progress| progress.state.clone());
+        // The sender lives as long as this execution, so the wait only ends
+        // with the state it waited for.
+        state.unwrap_or_else(|_| progress.borrow().state.clone())
+    }
+
+    /// Whether the statement was handed to the engine: the source opened, the
+    /// connector's check accepted the statement and `execute` was called.
+    ///
+    /// It stays true once it is, also after the execution ended.
+    pub fn executed(&self) -> bool {
+        self.progress.borrow().executing
     }
 
     /// Waits until the execution reached a terminal state and returns it.
@@ -422,10 +467,13 @@ impl ExecutionCancel {
     }
 }
 
-/// The state of an execution and its result schema, once known.
+/// The state of an execution, whether it was marked executing, and its
+/// result schema, once known.
 #[derive(Debug, Clone)]
 struct Progress {
     state: ExecutionState,
+    /// Set once, right before the statement is handed to `execute`.
+    executing: bool,
     schema: Option<SchemaRef>,
 }
 
@@ -711,7 +759,8 @@ struct Run<'a> {
 }
 
 impl Run<'_> {
-    /// Opens `connector`, runs the query and hands over its batches.
+    /// Opens `connector`, checks the statement, marks the execution
+    /// executing, runs the query and hands over its batches.
     fn on<C: Connector>(&self, connector: C) -> Result<Finish> {
         if self.shared.is_cancelled() {
             return Ok(Finish::Cancelled);
@@ -721,6 +770,10 @@ impl Run<'_> {
         if self.shared.is_cancelled() {
             return Ok(Finish::Cancelled);
         }
+        connection.check_statement(self.sql)?;
+        self.shared
+            .progress
+            .send_modify(|progress| progress.executing = true);
         let stream = connection.execute(self.sql, self.options)?;
         let schema = stream.schema();
         self.shared

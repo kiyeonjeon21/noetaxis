@@ -1,7 +1,11 @@
 //! The execution host on SQLite and DuckDB, inside a multi-thread Tokio
 //! runtime: running a query to completion, streaming it in several batches,
 //! cancelling it, the per-daemon and per-source limits with their queued state,
-//! the read-only refusal, routing errors and dropped executions.
+//! the read-only refusal, routing errors and dropped executions, and the
+//! executing mark: set for a statement handed to the engine, whether it then
+//! completes, fails or is cancelled, and never for one refused before it runs
+//! (a write, several statements, a source that does not open, a routing
+//! error) or cancelled while it waits for a slot.
 //!
 //! Every test goes through `ExecutionHost` and the router, never a connector.
 //! The core fixtures are opened read-only by path and compared before and
@@ -673,4 +677,118 @@ async fn a_failed_connection_never_shows_the_credential() {
     ] {
         assert!(!text.contains(PASSWORD), "{text}");
     }
+}
+
+/// Waits until `execution` is marked executing or ended, and answers the
+/// state then and whether it executed.
+async fn reach_executing(execution: &Execution) -> (ExecutionState, bool) {
+    let state = within("executing or the end", execution.executing()).await;
+    (state, execution.executed())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_statement_refused_before_it_runs_ends_without_executing() {
+    let missing = scratch("never-opened.db");
+    let host = host(2, 2);
+    for (sources, sql) in [
+        (vec![sample("shop")], "DELETE FROM Orders"),
+        (vec![sample("shop")], "SELECT 1; SELECT 2"),
+        (vec![warehouse()], "CREATE TABLE probe (a INTEGER)"),
+        (vec![orders_file()], "SELECT 1; SELECT 2"),
+    ] {
+        let execution = host.submit(request(sources, sql));
+        let (state, executed) = reach_executing(&execution).await;
+        let ExecutionState::Failed(error) = &state else {
+            panic!("{sql}: expected a failure, got {state:?}");
+        };
+        assert!(
+            matches!(**error, Error::ReadOnly { .. }),
+            "{sql}: {error:?}"
+        );
+        assert!(!executed, "{sql}");
+    }
+
+    // A source that does not open and a request no engine routes are
+    // refused before anything executes too.
+    let execution = host.submit(request(
+        vec![source("missing", SourceKind::Sqlite, &missing)],
+        "SELECT 1",
+    ));
+    let (state, executed) = reach_executing(&execution).await;
+    assert!(
+        matches!(&state, ExecutionState::Failed(error) if matches!(**error, Error::Connection { .. })),
+        "{state:?}"
+    );
+    assert!(!executed);
+    let execution = host.submit(request(vec![sample("shop"), orders_file()], "SELECT 1"));
+    let (state, executed) = reach_executing(&execution).await;
+    assert!(
+        matches!(&state, ExecutionState::Failed(error) if matches!(**error, Error::Routing { .. })),
+        "{state:?}"
+    );
+    assert!(!executed);
+
+    assert_host_runs(&host).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_statement_that_fails_or_is_cancelled_while_it_runs_was_executing() {
+    let host = host(2, 2);
+
+    // A long statement is marked executing while it still runs, and stays
+    // marked once it is cancelled.
+    let mut execution = host.submit(request(vec![sample("shop")], SQLITE_LONG));
+    let (state, executed) = reach_executing(&execution).await;
+    assert!(matches!(state, ExecutionState::Running), "{state:?}");
+    assert!(executed);
+    execution.cancel();
+    assert_cancelled(&drain(&mut execution).await);
+    assert!(execution.executed());
+
+    // A row limit and a statement timeout fail the statement once it runs.
+    let counting =
+        request(vec![sample("shop")], COUNTING).with_options(rows(10).max_rows(limit(3)));
+    let mut execution = host.submit(counting);
+    let outcome = drain(&mut execution).await;
+    assert!(matches!(*failure(&outcome), Error::RowLimit { .. }));
+    assert!(execution.executed());
+    let timed = request(vec![sample("shop")], SQLITE_LONG)
+        .with_options(QueryOptions::default().statement_timeout(Duration::from_millis(100)));
+    let mut execution = host.submit(timed);
+    let outcome = drain(&mut execution).await;
+    assert!(matches!(*failure(&outcome), Error::Timeout { .. }));
+    assert!(execution.executed());
+
+    // A read that completes was executing too, on both engines.
+    for (source, sql) in [
+        (sample("shop"), "SELECT count(*) FROM Orders"),
+        (warehouse(), "SELECT count(*) FROM orders"),
+    ] {
+        let mut execution = host.submit(request(vec![source], sql));
+        let (state, executed) = reach_executing(&execution).await;
+        assert!(
+            matches!(state, ExecutionState::Running | ExecutionState::Completed),
+            "{sql}: {state:?}"
+        );
+        assert!(executed, "{sql}");
+        assert_completed(&drain(&mut execution).await);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_queued_execution_cancelled_before_it_starts_never_executes() {
+    let host = host(1, 1);
+    let held = hold(&host, "shop").await;
+    assert!(held.executed());
+
+    let queued = host.submit(request(vec![sample("shop")], "SELECT 1"));
+    assert!(matches!(queued.state(), ExecutionState::Queued));
+    assert!(!queued.executed());
+    queued.cancel();
+    let (state, executed) = reach_executing(&queued).await;
+    assert!(matches!(state, ExecutionState::Cancelled), "{state:?}");
+    assert!(!executed);
+
+    drop(held);
+    assert_host_runs(&host).await;
 }

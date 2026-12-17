@@ -20,6 +20,10 @@
 //! a completion recording its three events atomically, the artifact quota,
 //! artifact deletion freeing it, startup interruption of queued and running
 //! queries only, keyed replays, and the queries and artifacts of a snapshot.
+//! An SQL block follows its most recent query: an older query that ends in
+//! any terminal state after a newer one was queued leaves the block, its
+//! version and the lifecycle its event reports to the newer one, also when
+//! startup recovery interrupts two unfinished queries of one block.
 //!
 //! Deleted and corrupted records are made by hand with `rusqlite`, since the
 //! store offers no delete.
@@ -1256,12 +1260,14 @@ fn project_events(events: &[Event]) -> Projection {
                         .unwrap();
                     query.1 = state;
                 }
+                // The SQL block is as the event says it is after the
+                // transaction, which only its most recent query moves.
                 let block = projection
                     .blocks
                     .iter_mut()
                     .find(|(id, _, _)| *id == text("block_id"))
                     .unwrap();
-                block.1 = state.block_lifecycle();
+                block.1 = BlockLifecycle::parse(&text("block_lifecycle")).unwrap();
                 block.2 = event.payload["block_version"].as_u64().unwrap();
             }
             EventKind::ArtifactCreated => projection.artifacts.push(event.subject_id.clone()),
@@ -2402,6 +2408,7 @@ fn a_queued_query_copies_its_block_and_moves_the_block_with_one_event() {
             "block_id": setup.block.id.as_str(),
             "session_id": setup.session.id.as_str(),
             "state": "queued",
+            "block_lifecycle": "queued",
             "block_version": 2,
         })
     );
@@ -2487,11 +2494,13 @@ fn every_allowed_query_transition_is_accepted_with_one_event() {
                 .and_then(|code| code.as_str()),
             error.as_ref().map(|error| error.code.as_str())
         );
-        // The SQL block follows its query, with its new version in the
-        // event; it records no event of its own.
+        // The SQL block follows its query, its most recent one, with its new
+        // lifecycle and version in the event; it records no event of its
+        // own.
         let block = store.block(&setup.block.id).unwrap();
         assert_eq!(block.lifecycle, to.block_lifecycle());
         assert_eq!(block.version, block_before.version + 1);
+        assert_eq!(event.payload["block_lifecycle"], block.lifecycle.as_str());
         assert_eq!(event.payload["block_version"], block.version);
         assert_eq!(
             store.events(&setup.workspace.id).unwrap(),
@@ -2691,6 +2700,7 @@ fn a_completion_records_its_three_events_atomically_with_consecutive_numbers() {
             "block_id": setup.block.id.as_str(),
             "from": "running",
             "state": "completed",
+            "block_lifecycle": "completed",
             "block_version": 4,
             "artifact_id": completion.artifact.id.as_str(),
             "table_block_id": completion.table_block.id.as_str(),
@@ -2969,6 +2979,10 @@ fn interrupting_unfinished_queries_touches_only_queued_and_running_ones() {
         assert_eq!(event.kind, EventKind::QueryInterrupted);
         assert_eq!(event.seq, last_seq + 1 + u64::try_from(index).unwrap());
         assert_eq!(event.payload["from"], queries[index].state.as_str());
+        // Both are older than the block's most recent query, which had
+        // ended, so the block keeps that query's state and its version.
+        assert_eq!(event.payload["block_lifecycle"], "interrupted");
+        assert_eq!(event.payload["block_version"], block_version);
         assert!(committed.record.finished_at.is_some());
     }
     for query in &queries[2..] {
@@ -2981,7 +2995,7 @@ fn interrupting_unfinished_queries_touches_only_queued_and_running_ones() {
     let block = store.block(&setup.block.id).unwrap();
     assert_eq!(
         (block.lifecycle, block.version),
-        (BlockLifecycle::Interrupted, block_version + 2)
+        (BlockLifecycle::Interrupted, block_version)
     );
 
     // Nothing is left to interrupt.
@@ -3115,4 +3129,183 @@ fn keyed_block_query_and_cancel_writes_replay_their_first_response() {
         })
     ));
     assert!(store.artifacts().unwrap().is_empty());
+}
+
+/// Another keyed SQL block on the source of `setup`, in its session.
+fn another_block(setup: &QuerySetup, key: &str) -> Block {
+    applied(
+        setup
+            .store
+            .create_block_keyed(
+                &setup.session.id,
+                sql_on(&setup.source.id, "SELECT id FROM users"),
+                key,
+                key,
+                render_block,
+            )
+            .unwrap(),
+    )
+    .0
+    .record
+}
+
+/// Ends the running query `query` in the terminal state `to` and returns
+/// the query's event.
+fn end_running(store: &Store, query: &Query, to: ExecutionState) -> Event {
+    let committed = if to == ExecutionState::Completed {
+        let committed = store
+            .complete_query(&query.id, new_artifact(&query.id, 10), None)
+            .unwrap();
+        Committed {
+            event: committed.event,
+            events: committed.events,
+            record: committed.record.query,
+        }
+    } else {
+        let error = (to == ExecutionState::Failed).then(|| QueryError {
+            code: "query_failed".to_owned(),
+            message: "no such table".to_owned(),
+        });
+        store.transition_query(&query.id, to, error).unwrap()
+    };
+    assert_eq!(committed.record.state, to);
+    let event = committed.events[0].clone();
+    assert_eq!(event.kind, EventKind::of_query_state(to));
+    assert_eq!(event.subject_id, query.id.as_str());
+    event
+}
+
+/// Asserts that the SQL block `block` of the workspace of `setup` stands
+/// at `lifecycle` and `version` in the store and in a snapshot, and that
+/// the workspace's events replay to the snapshot.
+#[track_caller]
+fn assert_block_stands(
+    setup: &QuerySetup,
+    block: &BlockId,
+    lifecycle: BlockLifecycle,
+    version: u64,
+) {
+    let stored = setup.store.block(block).unwrap();
+    assert_eq!((stored.lifecycle, stored.version), (lifecycle, version));
+    let snapshot = setup.store.snapshot(&setup.workspace.id).unwrap();
+    let shown = snapshot
+        .blocks
+        .iter()
+        .find(|shown| shown.id == *block)
+        .unwrap();
+    assert_eq!((shown.lifecycle, shown.version), (lifecycle, version));
+    assert_eq!(
+        project_snapshot(&snapshot),
+        project_events(&setup.store.events(&setup.workspace.id).unwrap())
+    );
+}
+
+#[test]
+fn an_older_query_that_ends_after_a_newer_one_was_queued_never_moves_the_block() {
+    use ExecutionState::{Cancelled, Completed, Failed, Interrupted, Queued, Running};
+    let dir = scratch("query-older-ends");
+    let setup = query_setup(&dir);
+    let store = &setup.store;
+    let mut case = 0;
+    for older_end in [Completed, Failed, Cancelled, Interrupted] {
+        for newer_state in [Queued, Running, Completed, Failed, Cancelled, Interrupted] {
+            case += 1;
+            let block = another_block(&setup, &format!("block-{case}"));
+            // The older query runs, and the newer one is queued behind it,
+            // runs beside it or already ended.
+            let older = query_in(store, &block.id, Running);
+            let newer = query_in(store, &block.id, newer_state);
+            let lifecycle = newer_state.block_lifecycle();
+            let version = store.block(&block.id).unwrap().version;
+            assert_block_stands(&setup, &block.id, lifecycle, version);
+
+            let event = end_running(store, &older, older_end);
+            let what = format!("older {older_end}, newer {newer_state}");
+            assert_eq!(event.payload["from"], "running", "{what}");
+            assert_eq!(event.payload["state"], older_end.as_str(), "{what}");
+            assert_eq!(
+                event.payload["block_lifecycle"],
+                lifecycle.as_str(),
+                "{what}"
+            );
+            assert_eq!(event.payload["block_version"], version, "{what}");
+            assert_eq!(store.query(&older.id).unwrap().state, older_end, "{what}");
+            assert_eq!(store.query(&newer.id).unwrap().state, newer_state, "{what}");
+            assert_block_stands(&setup, &block.id, lifecycle, version);
+
+            // The newer query still moves the block when it moves on.
+            if newer_state == Queued || newer_state == Running {
+                let mut version = version;
+                if newer_state == Queued {
+                    let running = store.transition_query(&newer.id, Running, None).unwrap();
+                    version += 1;
+                    let payload = &running.event.unwrap().payload;
+                    assert_eq!(payload["block_lifecycle"], "running", "{what}");
+                    assert_eq!(payload["block_version"], version, "{what}");
+                    assert_block_stands(&setup, &block.id, BlockLifecycle::Running, version);
+                }
+                let event = end_running(store, &newer, Completed);
+                assert_eq!(event.payload["block_lifecycle"], "completed", "{what}");
+                assert_eq!(event.payload["block_version"], version + 1, "{what}");
+                assert_block_stands(&setup, &block.id, BlockLifecycle::Completed, version + 1);
+            }
+        }
+    }
+}
+
+#[test]
+fn recovery_interrupts_two_unfinished_queries_of_one_block_and_leaves_it_to_the_newer() {
+    let dir = scratch("query-interrupt-two");
+    let setup = query_setup(&dir);
+    let store = &setup.store;
+
+    // Two unfinished queries of one block: the older running, the newer
+    // queued behind it.
+    let both = another_block(&setup, "both-unfinished");
+    let running = query_in(store, &both.id, ExecutionState::Running);
+    let queued = query_in(store, &both.id, ExecutionState::Queued);
+    let both_version = store.block(&both.id).unwrap().version;
+    // A finished newer query and an unfinished older one.
+    let one = another_block(&setup, "one-unfinished");
+    let unfinished = query_in(store, &one.id, ExecutionState::Running);
+    let completed = query_in(store, &one.id, ExecutionState::Completed);
+    let one_version = store.block(&one.id).unwrap().version;
+    assert_block_stands(&setup, &both.id, BlockLifecycle::Queued, both_version);
+    assert_block_stands(&setup, &one.id, BlockLifecycle::Completed, one_version);
+
+    let interrupted = store.interrupt_unfinished().unwrap();
+    let moved: Vec<(&QueryId, &str, &str, u64)> = interrupted
+        .iter()
+        .map(|committed| {
+            let event = committed.event.as_ref().unwrap();
+            assert_eq!(event.kind, EventKind::QueryInterrupted);
+            assert_eq!(committed.record.state, ExecutionState::Interrupted);
+            (
+                &committed.record.id,
+                event.payload["from"].as_str().unwrap(),
+                event.payload["block_lifecycle"].as_str().unwrap(),
+                event.payload["block_version"].as_u64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        moved,
+        [
+            // The older query leaves the block queued for the newer one,
+            (&running.id, "running", "queued", both_version),
+            // which then ends it interrupted.
+            (&queued.id, "queued", "interrupted", both_version + 1),
+            // The block of a newer completed query stays completed.
+            (&unfinished.id, "running", "completed", one_version),
+        ]
+    );
+    assert_block_stands(
+        &setup,
+        &both.id,
+        BlockLifecycle::Interrupted,
+        both_version + 1,
+    );
+    assert_block_stands(&setup, &one.id, BlockLifecycle::Completed, one_version);
+    assert_eq!(store.query(&completed.id).unwrap(), completed);
+    assert!(store.interrupt_unfinished().unwrap().is_empty());
 }

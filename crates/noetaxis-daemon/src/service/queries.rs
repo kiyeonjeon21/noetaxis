@@ -19,8 +19,23 @@
 //! [`QueryOptions`] to the [`ExecutionHost`].
 //! A source that cannot be resolved ends the query `failed` with
 //! `source_unavailable` or `secret_unavailable`.
-//! Once the host reports that the execution left its queue, the driver
-//! records `running`; it then pulls the batches with
+//!
+//! The driver records `running` only once the host reports that the
+//! statement was handed to the engine ([`Execution::executing`]): the
+//! execution left its queue, the source opened and the connector's check
+//! accepted the statement.
+//! An execution that ends before that never ran its statement, and its query
+//! goes from `queued` straight to its terminal state, with no `running`
+//! state, no `query.running` event and no `started_at`: `failed` with
+//! `source_unavailable` for a source that does not open, `read_only` for a
+//! write or several statements, or `query_failed` for a statement the
+//! connector cannot parse or prepare, or for routing; `cancelled` or
+//! `interrupted` for a cancel or a shutdown, by the stop reason.
+//! A refusal that only the engine makes while the statement executes, such
+//! as PostgreSQL's read-only transaction refusing a write the client-side
+//! check let through, still passes through `running`.
+//!
+//! Once `running` is recorded, the driver pulls the batches with
 //! [`Execution::next_batch`] and writes each through an [`ArtifactWriter`]
 //! on a blocking thread, so no connector call and no file write runs on an
 //! async worker thread.
@@ -101,7 +116,7 @@ use super::{
 use crate::artifact::{
     ArtifactDir, ArtifactError, ArtifactWriter, Caps, FILE_CONTENT_TYPE, FinishedArtifact,
 };
-use crate::execution::{Execution, ExecutionCancel, ExecutionHost, ExecutionState, QueryRequest};
+use crate::execution::{Execution, ExecutionCancel, ExecutionHost, QueryRequest};
 use crate::id::{BlockId, QueryId};
 use crate::secret::Resolver;
 use crate::store::{
@@ -515,8 +530,10 @@ impl Driver {
         }
     }
 
-    /// Follows `execution` to its end, recording `running` on the way, and
-    /// writes its result to an artifact file.
+    /// Follows `execution` to its end, recording `running` once its
+    /// statement was handed to the engine, and writes its result to an
+    /// artifact file; an execution that ended before that ends the query
+    /// from `queued`.
     ///
     /// Every wait on the execution ends at once, with [`Stop::Shutdown`],
     /// when the service stops serving.
@@ -529,13 +546,19 @@ impl Driver {
         stop: &OnceLock<Stop>,
     ) -> End {
         let mut phase = self.phase.clone();
-        let started = tokio::select! {
+        let reached = tokio::select! {
             biased;
             () = shutting_down(&mut phase) => return End::Stopped(Stop::Shutdown),
-            started = execution.started() => started,
+            reached = execution.executing() => reached,
         };
-        if let ExecutionState::Cancelled = started {
-            return End::Stopped(stop.get().copied().unwrap_or(Stop::Cancelled));
+        if !execution.executed() {
+            // A terminal state, reached before the statement ran.
+            return match reached.error() {
+                Some(error) => ended_by(&error, stop),
+                None => End::Failed(internal_error(
+                    "the execution ended without running its statement",
+                )),
+            };
         }
         let Some(running) = self.transition(query, QueryState::Running, None).await else {
             return End::Settled;
