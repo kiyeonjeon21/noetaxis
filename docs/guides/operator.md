@@ -95,7 +95,7 @@ At the default level, `warn`, a run that hits no warning writes nothing there; `
 ## Work with a workspace
 
 Each `noetaxis daemon` command below is one client invocation against the running daemon.
-A command that changes something first prints the idempotency key it sent, then its result:
+A command that changes something first prints the idempotency key it generated and sent, then its result:
 
 ```bash
 target/release/noetaxis daemon --state-dir <STATE_DIR> workspace create demo
@@ -107,6 +107,15 @@ ok <WORKSPACE_ID> seq=1
 ```
 
 Sending the same command again with `--idempotency-key <KEY>` returns the first result instead of changing anything again, also after the daemon restarted.
+A command given `--idempotency-key` prints no `idempotency-key` line, only its result:
+
+```bash
+target/release/noetaxis daemon --state-dir <STATE_DIR> workspace create demo --idempotency-key <KEY>
+```
+
+```text
+ok <WORKSPACE_ID> seq=1
+```
 
 Create a session in the workspace, and register a data source, here a CSV file of the repository:
 
