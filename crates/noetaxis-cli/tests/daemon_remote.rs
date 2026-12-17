@@ -646,6 +646,8 @@ fn enrollment_refuses_an_existing_file_a_used_or_expired_payload_and_another_cer
 
     // An expired payload is refused with its code and leaves no file.
     let short = daemon.token("1");
+    // A deliberate wall-clock wait past the token's one-second lifetime,
+    // which only the clock ends; it waits for no state of the daemon.
     thread::sleep(Duration::from_millis(1500));
     let late = dir.join("late.json");
     let error = failure(&device_args(&late, &["enroll", &short]));

@@ -575,6 +575,10 @@ impl Lure {
                     Ok(_) => {
                         counted.fetch_add(1, Ordering::SeqCst);
                     }
+                    // The poll interval of a loop that ends when the lure
+                    // is dropped; the daemon's connection waits in the
+                    // listener's backlog until it is accepted and counted,
+                    // so no assertion depends on how long this sleeps.
                     Err(error) if error.kind() == ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(5));
                     }

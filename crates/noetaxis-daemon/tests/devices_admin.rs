@@ -267,7 +267,12 @@ fn device_token_leaves_out_a_wildcard_remote_address_with_a_note() {
         let payload = EnrollmentPayload::parse(lines[0]).unwrap();
         assert_eq!(payload.address(), None, "{address}: {stdout}");
         assert_eq!(payload.encode(), lines[0]);
-        assert!(!stdout.contains(port), "{address}: {stdout}");
+        // With its colon, since the random token and the fingerprint are
+        // hexadecimal and base32 and hold the bare digits now and then.
+        assert!(
+            !stdout.contains(&format!(":{port}")),
+            "{address}: the payload names the port"
+        );
         // One note says why and how the device gives the address.
         assert_eq!(stderr.lines().count(), 1, "{address}: {stderr}");
         assert!(stderr.starts_with("note: "), "{address}: {stderr}");

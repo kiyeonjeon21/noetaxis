@@ -11,6 +11,9 @@
 //!
 //! Every path a test creates lives in its own directory under
 //! `CARGO_TARGET_TMPDIR`.
+//! No fixed sleep gates an assertion: the two sleeps are deliberate
+//! wall-clock delays, one past a token's lifetime and one between two
+//! revokes, each documented where it is.
 
 mod scratch_support;
 
@@ -175,6 +178,9 @@ fn an_expired_token_is_refused_and_creates_no_device() {
         .issue_enrollment_token(Duration::from_millis(50))
         .unwrap();
     assert_eq!(short.expires_at, short.created_at + 50);
+    // A deliberate wall-clock wait past the short token's 50 ms lifetime,
+    // which only the clock ends; it waits for no state of the store, and a
+    // sleep never ends early, so a loaded machine only makes it longer.
     thread::sleep(Duration::from_millis(120));
 
     for issued in [&zero, &short] {
@@ -367,14 +373,16 @@ fn refused_enrollments_are_answered_while_another_connection_holds_the_write_tra
     let holder = Connection::open(store.database_path()).unwrap();
     holder.execute_batch("BEGIN IMMEDIATE").unwrap();
 
-    // Each refusal comes well within the busy timeout, so it did not wait
-    // for the write lock.
+    // Each refusal comes before the busy timeout, so it did not wait for the
+    // write lock: a wait for it ends only when the timeout passes, with a
+    // busy error. The bound is the whole timeout rather than a fraction of
+    // it, so a loaded machine that slows the read does not fail the test.
     let refuse = |label: &str, presented: &str| -> StoreError {
         let started = Instant::now();
         let error = store.enroll_device(presented, "intruder").unwrap_err();
         let elapsed = started.elapsed();
         assert!(
-            elapsed < busy_timeout / 2,
+            elapsed < busy_timeout,
             "{label}: refused after {elapsed:?}, busy timeout {busy_timeout:?}"
         );
         error
@@ -474,6 +482,9 @@ fn a_revoke_keeps_its_first_time_and_a_revoked_device_is_told_apart_only_with_it
             ..revoked.device.clone()
         }
     );
+    // A deliberate wall-clock delay, so a second revoke that wrongly wrote
+    // its own time would show a later one; the assertion below holds without
+    // it and depends on no state the delay waits for.
     thread::sleep(Duration::from_millis(5));
     // A second revoke changes nothing and answers the device as it stands.
     assert_eq!(store.revoke_device(&revoked.device.id).unwrap(), first);
