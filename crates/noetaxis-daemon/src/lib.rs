@@ -10,7 +10,9 @@
 //!   the lock one daemon holds on it.
 //! - [`id`]: the prefixed, opaque IDs the daemon mints for what it stores.
 //! - [`store`]: the workspace store, one SQLite database in WAL mode in the
-//!   state directory, with its versioned migrations.
+//!   state directory, with its versioned migrations, that keeps workspaces,
+//!   sessions, blocks and their per-workspace sequenced events, and writes
+//!   online backups.
 
 #![cfg_attr(
     not(test),

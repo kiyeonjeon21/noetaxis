@@ -24,18 +24,72 @@
 //!
 //! A store holds one writer connection and one read-only connection, each
 //! behind its own lock, so a read never waits for a write of this store.
+//!
+//! # Writes
+//!
+//! Every write is one `BEGIN IMMEDIATE` transaction on the writer
+//! connection that mints the IDs it needs into the `minted_ids` ledger,
+//! changes the state, adds one to the workspace's `last_seq` and inserts
+//! exactly one event with that sequence number, then commits.
+//! The sequence number is read and written inside the immediate transaction,
+//! which holds SQLite's write lock, so it rises by one per event of a
+//! workspace across threads and across processes, and each workspace has its
+//! own sequence.
+//! A write that changes nothing, such as a rename to the same name, commits
+//! nothing and records no event ([`Committed::event`] is `None`).
+//! A write that fails at any point before its commit, its event included,
+//! rolls back as a whole.
+//!
+//! A minted ID is drawn again when the ledger already holds it, and ledger
+//! rows are never deleted, so no ID is minted twice, not even the ID of a
+//! record that was deleted.
+//!
+//! # Checkpoints
+//!
+//! Besides SQLite's passive autocheckpoint, a write that leaves the WAL file
+//! larger than [`WAL_TRUNCATE_THRESHOLD_BYTES`] attempts a
+//! `wal_checkpoint(TRUNCATE)` without waiting: when a reader still uses the
+//! WAL, the attempt gives up at once instead of stalling the writer, and a
+//! later write tries again.
+//! So the WAL file is at most [`WAL_SIZE_BOUND_BYTES`] after a write made
+//! while no reader holds an old snapshot; while one does, it grows by what is
+//! committed meanwhile, and shrinks back after the reader releases it.
+//!
+//! # Reads
+//!
+//! Every read runs in one read transaction of the read-only connection, so it
+//! sees one committed state and never waits for a write.
+//!
+//! # Backup
+//!
+//! [`Store::backup`] writes a consistent copy of the database with
+//! `VACUUM INTO` from its own read-only connection, so it neither blocks nor
+//! waits for writes.
 
 mod migrations;
+mod records;
 
+use std::fmt;
+use std::fs::{self, File, OpenOptions};
+use std::io;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rusqlite::config::DbConfig;
-use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
+use rusqlite::{
+    Connection, OpenFlags, OptionalExtension, Params, Row, Transaction, TransactionBehavior, params,
+};
+use serde_json::{Value, json};
 
 pub use migrations::{MIGRATIONS, Migration, SCHEMA_VERSION};
+pub use records::{
+    Block, BlockConfig, BlockLifecycle, BlockLimits, BlockType, Committed, Event, EventKind,
+    Session, SessionState, SqlBlock, TableBlock, TableColumn, Workspace,
+};
 
+use crate::id::{self, BlockId, EventId, IdError, IdKind, SessionId, WorkspaceId};
 use crate::state_dir::{self, StateDirError};
 
 /// The name of the database file in the state directory.
@@ -54,6 +108,23 @@ pub const WAL_AUTOCHECKPOINT_PAGES: i64 = 1000;
 /// The size, in bytes, the WAL file is truncated to when it is reset after a
 /// checkpoint.
 pub const JOURNAL_SIZE_LIMIT_BYTES: i64 = 8 * 1024 * 1024;
+
+/// The WAL file size, in bytes, past which a write attempts a
+/// `wal_checkpoint(TRUNCATE)` that does not wait for readers.
+pub const WAL_TRUNCATE_THRESHOLD_BYTES: u64 = 4 * 1024 * 1024;
+
+/// The bound on the WAL file size, in bytes, after a write made while no
+/// reader holds an old snapshot: [`JOURNAL_SIZE_LIMIT_BYTES`].
+///
+/// Such a write leaves the WAL at most [`WAL_TRUNCATE_THRESHOLD_BYTES`],
+/// below this bound; the bound is also the size SQLite truncates the WAL
+/// file to whenever it restarts it, so a WAL that grew while a reader held a
+/// snapshot shrinks back to it even when no truncating checkpoint runs.
+pub const WAL_SIZE_BOUND_BYTES: u64 = JOURNAL_SIZE_LIMIT_BYTES as u64;
+
+/// How many times a mint is drawn again when the ledger already holds the
+/// drawn ID.
+const MINT_ATTEMPTS: u32 = 8;
 
 /// Everything that can go wrong with the store.
 #[derive(Debug, thiserror::Error)]
@@ -119,6 +190,134 @@ pub enum StoreError {
         /// The database file.
         path: PathBuf,
     },
+
+    /// A new ID could not be minted.
+    #[error(transparent)]
+    Id(#[from] IdError),
+
+    /// Every ID drawn for a new record was already in the ledger.
+    #[error("cannot mint a new {kind} ID: {attempts} drawn IDs were all minted before")]
+    MintExhausted {
+        /// The kind of ID.
+        kind: IdKind,
+        /// How many IDs were drawn.
+        attempts: u32,
+    },
+
+    /// A workspace name is empty.
+    #[error("a workspace name cannot be empty")]
+    EmptyName,
+
+    /// No workspace has the ID.
+    #[error("no workspace has the ID {id}")]
+    UnknownWorkspace {
+        /// The ID that was asked for.
+        id: WorkspaceId,
+    },
+
+    /// No session has the ID.
+    #[error("no session has the ID {id}")]
+    UnknownSession {
+        /// The ID that was asked for.
+        id: SessionId,
+    },
+
+    /// The session is closed.
+    #[error("session {id} is already closed")]
+    SessionClosed {
+        /// The closed session.
+        id: SessionId,
+    },
+
+    /// A block was to be created in a session of another workspace.
+    #[error("session {session} belongs to workspace {actual}, not to workspace {workspace}")]
+    SessionInOtherWorkspace {
+        /// The session.
+        session: SessionId,
+        /// The workspace that was named.
+        workspace: WorkspaceId,
+        /// The workspace the session belongs to.
+        actual: WorkspaceId,
+    },
+
+    /// No block has the ID.
+    #[error("no block has the ID {id}")]
+    UnknownBlock {
+        /// The ID that was asked for.
+        id: BlockId,
+    },
+
+    /// A block's configuration was to be replaced by one of another type.
+    #[error(
+        "block {id} is a {stored} block and stays one; it cannot take a {requested} configuration"
+    )]
+    BlockTypeFixed {
+        /// The block.
+        id: BlockId,
+        /// Its type.
+        stored: BlockType,
+        /// The type of the configuration that was given.
+        requested: BlockType,
+    },
+
+    /// A stored value is not one the store writes.
+    #[error("store {} is corrupt: {what}", path.display())]
+    Corrupt {
+        /// The database file.
+        path: PathBuf,
+        /// What is wrong.
+        what: String,
+    },
+
+    /// A check run before commit failed the write, which was rolled back.
+    #[error("store {}: the write was rolled back before its commit: {reason}", path.display())]
+    RolledBack {
+        /// The database file.
+        path: PathBuf,
+        /// Why the check failed the write.
+        reason: String,
+    },
+
+    /// The backup destination exists and is not empty; it was left as it was.
+    #[error("the backup destination {} exists and is not empty", path.display())]
+    BackupExists {
+        /// The destination.
+        path: PathBuf,
+    },
+
+    /// The backup destination could not be created, checked or synced.
+    #[error("cannot {action} the backup {}: {source}", path.display())]
+    Backup {
+        /// What was being done.
+        action: &'static str,
+        /// The destination.
+        path: PathBuf,
+        /// The underlying cause.
+        #[source]
+        source: io::Error,
+    },
+}
+
+/// A check a write runs inside its transaction after its event is inserted
+/// and before it commits; an `Err` rolls the write back with
+/// [`StoreError::RolledBack`].
+///
+/// It exists so tests can fail a write at its last moment and look at the
+/// transaction's own view; the daemon never sets one.
+#[doc(hidden)]
+pub type BeforeCommit = Box<dyn FnMut(&Connection) -> Result<(), String> + Send>;
+
+/// The [`BeforeCommit`] check of a store, if one is set.
+#[derive(Default)]
+struct BeforeCommitSlot(Mutex<Option<BeforeCommit>>);
+
+impl fmt::Debug for BeforeCommitSlot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let set = self.0.lock().map(|slot| slot.is_some()).unwrap_or(true);
+        f.debug_struct("BeforeCommitSlot")
+            .field("set", &set)
+            .finish()
+    }
 }
 
 /// A migration step as the store recorded it.
@@ -137,6 +336,7 @@ pub struct Store {
     path: PathBuf,
     writer: Mutex<Connection>,
     reader: Mutex<Connection>,
+    before_commit: BeforeCommitSlot,
 }
 
 impl Store {
@@ -184,9 +384,7 @@ impl Store {
         configure(&writer, &path)?;
         migrate(&mut writer, &path, found)?;
         for suffix in ["-wal", "-shm"] {
-            let mut side = path.clone().into_os_string();
-            side.push(suffix);
-            let side = PathBuf::from(side);
+            let side = side_file(&path, suffix);
             if side.exists() {
                 state_dir::restrict(&side)?;
             }
@@ -206,6 +404,7 @@ impl Store {
             path,
             writer: Mutex::new(writer),
             reader: Mutex::new(reader),
+            before_commit: BeforeCommitSlot::default(),
         })
     }
 
@@ -286,6 +485,562 @@ impl Store {
     /// The `journal_size_limit` setting of the writer connection, in bytes.
     pub fn journal_size_limit(&self) -> Result<i64, StoreError> {
         self.writer_pragma("journal_size_limit")
+    }
+
+    /// Creates a workspace named `name` and records its
+    /// [`EventKind::WorkspaceCreated`] event, sequence number 1.
+    ///
+    /// Names need not be unique, and the minted ID does not depend on the
+    /// name.
+    pub fn create_workspace(&self, name: &str) -> Result<Committed<Workspace>, StoreError> {
+        check_name(name)?;
+        self.write(|transaction, path| {
+            let now = unix_millis();
+            let id: WorkspaceId = mint(transaction, path, IdKind::Workspace, now)?;
+            transaction
+                .execute(
+                    "INSERT INTO workspaces (id, name, created_at, updated_at, last_seq) \
+                     VALUES (?1, ?2, ?3, ?3, 0)",
+                    params![id.as_str(), name, now],
+                )
+                .map_err(at(path, "insert the workspace"))?;
+            let event = record_event(
+                transaction,
+                path,
+                &id,
+                EventKind::WorkspaceCreated,
+                id.as_str(),
+                json!({ "name": name }),
+                now,
+            )?;
+            Ok(Committed {
+                record: Workspace {
+                    id,
+                    name: name.to_owned(),
+                    created_at: now,
+                    updated_at: now,
+                    last_seq: event.seq,
+                },
+                event: Some(event),
+            })
+        })
+    }
+
+    /// Renames the workspace `id` to `name`, keeping its ID, and records its
+    /// [`EventKind::WorkspaceRenamed`] event; renaming it to the name it has
+    /// changes nothing.
+    pub fn rename_workspace(
+        &self,
+        id: &WorkspaceId,
+        name: &str,
+    ) -> Result<Committed<Workspace>, StoreError> {
+        check_name(name)?;
+        self.write(|transaction, path| {
+            let mut workspace = require_workspace(transaction, path, id)?;
+            if workspace.name == name {
+                return Ok(Committed {
+                    record: workspace,
+                    event: None,
+                });
+            }
+            let now = unix_millis();
+            transaction
+                .execute(
+                    "UPDATE workspaces SET name = ?2, updated_at = ?3 WHERE id = ?1",
+                    params![id.as_str(), name, now],
+                )
+                .map_err(at(path, "rename the workspace"))?;
+            let event = record_event(
+                transaction,
+                path,
+                id,
+                EventKind::WorkspaceRenamed,
+                id.as_str(),
+                json!({ "from": workspace.name, "to": name }),
+                now,
+            )?;
+            workspace.name = name.to_owned();
+            workspace.updated_at = now;
+            workspace.last_seq = event.seq;
+            Ok(Committed {
+                record: workspace,
+                event: Some(event),
+            })
+        })
+    }
+
+    /// Every workspace, in the order they were created.
+    pub fn workspaces(&self) -> Result<Vec<Workspace>, StoreError> {
+        self.read(|connection, path| {
+            query_rows(
+                connection,
+                path,
+                "read the workspaces",
+                &format!("SELECT {WORKSPACE_COLUMNS} FROM workspaces ORDER BY created_at, rowid"),
+                [],
+                workspace_row,
+                workspace_from,
+            )
+        })
+    }
+
+    /// The workspace `id`.
+    pub fn workspace(&self, id: &WorkspaceId) -> Result<Workspace, StoreError> {
+        self.read(|connection, path| require_workspace(connection, path, id))
+    }
+
+    /// Creates an open session in the workspace `workspace_id` and records its
+    /// [`EventKind::SessionCreated`] event.
+    pub fn create_session(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> Result<Committed<Session>, StoreError> {
+        self.write(|transaction, path| {
+            require_workspace(transaction, path, workspace_id)?;
+            let now = unix_millis();
+            let id: SessionId = mint(transaction, path, IdKind::Session, now)?;
+            transaction
+                .execute(
+                    "INSERT INTO sessions (id, workspace_id, state, created_at, closed_at) \
+                     VALUES (?1, ?2, ?3, ?4, NULL)",
+                    params![
+                        id.as_str(),
+                        workspace_id.as_str(),
+                        SessionState::Open.as_str(),
+                        now
+                    ],
+                )
+                .map_err(at(path, "insert the session"))?;
+            let event = record_event(
+                transaction,
+                path,
+                workspace_id,
+                EventKind::SessionCreated,
+                id.as_str(),
+                json!({}),
+                now,
+            )?;
+            Ok(Committed {
+                record: Session {
+                    id,
+                    workspace_id: workspace_id.clone(),
+                    state: SessionState::Open,
+                    created_at: now,
+                    closed_at: None,
+                },
+                event: Some(event),
+            })
+        })
+    }
+
+    /// Closes the open session `id` and records its
+    /// [`EventKind::SessionClosed`] event.
+    ///
+    /// The session stays recorded as closed, with when it closed; it is
+    /// never deleted.
+    pub fn close_session(&self, id: &SessionId) -> Result<Committed<Session>, StoreError> {
+        self.write(|transaction, path| {
+            let mut session = require_session(transaction, path, id)?;
+            if session.state == SessionState::Closed {
+                return Err(StoreError::SessionClosed { id: id.clone() });
+            }
+            let now = unix_millis();
+            transaction
+                .execute(
+                    "UPDATE sessions SET state = ?2, closed_at = ?3 WHERE id = ?1",
+                    params![id.as_str(), SessionState::Closed.as_str(), now],
+                )
+                .map_err(at(path, "close the session"))?;
+            let event = record_event(
+                transaction,
+                path,
+                &session.workspace_id,
+                EventKind::SessionClosed,
+                id.as_str(),
+                json!({}),
+                now,
+            )?;
+            session.state = SessionState::Closed;
+            session.closed_at = Some(now);
+            Ok(Committed {
+                record: session,
+                event: Some(event),
+            })
+        })
+    }
+
+    /// Every session of the workspace `workspace_id`, open and closed, in the
+    /// order they were created.
+    pub fn sessions(&self, workspace_id: &WorkspaceId) -> Result<Vec<Session>, StoreError> {
+        self.read(|connection, path| {
+            require_workspace(connection, path, workspace_id)?;
+            query_rows(
+                connection,
+                path,
+                "read the sessions",
+                &format!(
+                    "SELECT {SESSION_COLUMNS} FROM sessions \
+                     WHERE workspace_id = ?1 ORDER BY created_at, rowid"
+                ),
+                [workspace_id.as_str()],
+                session_row,
+                session_from,
+            )
+        })
+    }
+
+    /// The session `id`.
+    pub fn session(&self, id: &SessionId) -> Result<Session, StoreError> {
+        self.read(|connection, path| require_session(connection, path, id))
+    }
+
+    /// Creates a block with `config`, whose variant fixes the block's type
+    /// for good, in the open session `session_id` of the workspace
+    /// `workspace_id`, and records its [`EventKind::BlockCreated`] event.
+    ///
+    /// The block starts [`BlockLifecycle::Draft`] at version 1.
+    pub fn create_block(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &SessionId,
+        config: BlockConfig,
+    ) -> Result<Committed<Block>, StoreError> {
+        self.write(|transaction, path| {
+            require_workspace(transaction, path, workspace_id)?;
+            let session = require_session(transaction, path, session_id)?;
+            if session.workspace_id != *workspace_id {
+                return Err(StoreError::SessionInOtherWorkspace {
+                    session: session.id,
+                    workspace: workspace_id.clone(),
+                    actual: session.workspace_id,
+                });
+            }
+            if session.state == SessionState::Closed {
+                return Err(StoreError::SessionClosed { id: session.id });
+            }
+            let now = unix_millis();
+            let id: BlockId = mint(transaction, path, IdKind::Block, now)?;
+            let lifecycle = BlockLifecycle::Draft;
+            transaction
+                .execute(
+                    "INSERT INTO blocks (id, workspace_id, session_id, block_type, lifecycle, \
+                     version, config, source_id, artifact_id, created_at, updated_at) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6, ?7, ?8, ?9, ?9)",
+                    params![
+                        id.as_str(),
+                        workspace_id.as_str(),
+                        session_id.as_str(),
+                        config.block_type().as_str(),
+                        lifecycle.as_str(),
+                        config.to_json(),
+                        config.source_id(),
+                        config.artifact_id(),
+                        now
+                    ],
+                )
+                .map_err(at(path, "insert the block"))?;
+            let event = record_event(
+                transaction,
+                path,
+                workspace_id,
+                EventKind::BlockCreated,
+                id.as_str(),
+                json!({
+                    "session_id": session_id.as_str(),
+                    "block_type": config.block_type().as_str(),
+                    "lifecycle": lifecycle.as_str(),
+                    "version": 1,
+                }),
+                now,
+            )?;
+            Ok(Committed {
+                record: Block {
+                    id,
+                    workspace_id: workspace_id.clone(),
+                    session_id: session_id.clone(),
+                    config,
+                    lifecycle,
+                    version: 1,
+                    created_at: now,
+                    updated_at: now,
+                },
+                event: Some(event),
+            })
+        })
+    }
+
+    /// Replaces the configuration of the block `id` with `config`, which must
+    /// be of the block's type, advances its version by one and records its
+    /// [`EventKind::BlockConfigUpdated`] event; an equal configuration
+    /// changes nothing.
+    pub fn update_block_config(
+        &self,
+        id: &BlockId,
+        config: BlockConfig,
+    ) -> Result<Committed<Block>, StoreError> {
+        self.write(|transaction, path| {
+            let mut block = require_block(transaction, path, id)?;
+            if block.block_type() != config.block_type() {
+                return Err(StoreError::BlockTypeFixed {
+                    id: id.clone(),
+                    stored: block.block_type(),
+                    requested: config.block_type(),
+                });
+            }
+            if block.config == config {
+                return Ok(Committed {
+                    record: block,
+                    event: None,
+                });
+            }
+            let now = unix_millis();
+            let version = advance_block(
+                transaction,
+                path,
+                "UPDATE blocks SET config = ?2, source_id = ?3, artifact_id = ?4, \
+                 version = version + 1, updated_at = ?5 WHERE id = ?1 RETURNING version",
+                params![
+                    id.as_str(),
+                    config.to_json(),
+                    config.source_id(),
+                    config.artifact_id(),
+                    now
+                ],
+            )?;
+            let event = record_event(
+                transaction,
+                path,
+                &block.workspace_id,
+                EventKind::BlockConfigUpdated,
+                id.as_str(),
+                json!({ "version": version }),
+                now,
+            )?;
+            block.config = config;
+            block.version = version;
+            block.updated_at = now;
+            Ok(Committed {
+                record: block,
+                event: Some(event),
+            })
+        })
+    }
+
+    /// Moves the block `id` to the lifecycle state `lifecycle`, advances its
+    /// version by one and records its [`EventKind::BlockStateChanged`] event;
+    /// the state it is in changes nothing.
+    pub fn set_block_state(
+        &self,
+        id: &BlockId,
+        lifecycle: BlockLifecycle,
+    ) -> Result<Committed<Block>, StoreError> {
+        self.write(|transaction, path| {
+            let mut block = require_block(transaction, path, id)?;
+            if block.lifecycle == lifecycle {
+                return Ok(Committed {
+                    record: block,
+                    event: None,
+                });
+            }
+            let now = unix_millis();
+            let version = advance_block(
+                transaction,
+                path,
+                "UPDATE blocks SET lifecycle = ?2, version = version + 1, updated_at = ?3 \
+                 WHERE id = ?1 RETURNING version",
+                params![id.as_str(), lifecycle.as_str(), now],
+            )?;
+            let event = record_event(
+                transaction,
+                path,
+                &block.workspace_id,
+                EventKind::BlockStateChanged,
+                id.as_str(),
+                json!({
+                    "from": block.lifecycle.as_str(),
+                    "to": lifecycle.as_str(),
+                    "version": version,
+                }),
+                now,
+            )?;
+            block.lifecycle = lifecycle;
+            block.version = version;
+            block.updated_at = now;
+            Ok(Committed {
+                record: block,
+                event: Some(event),
+            })
+        })
+    }
+
+    /// Every block of the workspace `workspace_id`, in the order they were
+    /// created.
+    pub fn blocks(&self, workspace_id: &WorkspaceId) -> Result<Vec<Block>, StoreError> {
+        self.read(|connection, path| {
+            require_workspace(connection, path, workspace_id)?;
+            query_rows(
+                connection,
+                path,
+                "read the blocks",
+                &format!(
+                    "SELECT {BLOCK_COLUMNS} FROM blocks \
+                     WHERE workspace_id = ?1 ORDER BY created_at, rowid"
+                ),
+                [workspace_id.as_str()],
+                block_row,
+                block_from,
+            )
+        })
+    }
+
+    /// The block `id`.
+    pub fn block(&self, id: &BlockId) -> Result<Block, StoreError> {
+        self.read(|connection, path| require_block(connection, path, id))
+    }
+
+    /// Every event of the workspace `workspace_id`, by sequence number.
+    pub fn events(&self, workspace_id: &WorkspaceId) -> Result<Vec<Event>, StoreError> {
+        self.read(|connection, path| {
+            require_workspace(connection, path, workspace_id)?;
+            query_rows(
+                connection,
+                path,
+                "read the events",
+                &format!("SELECT {EVENT_COLUMNS} FROM events WHERE workspace_id = ?1 ORDER BY seq"),
+                [workspace_id.as_str()],
+                event_row,
+                event_from,
+            )
+        })
+    }
+
+    /// Writes a consistent copy of the store to the new file `destination`,
+    /// with mode 0600, while the store stays in use.
+    ///
+    /// The destination is created with mode 0600 before anything is written
+    /// to it; an existing empty file is narrowed to 0600 and used, and an
+    /// existing file with content is refused with
+    /// [`StoreError::BackupExists`] and left as it was.
+    /// The copy holds every write committed before it started and none
+    /// committed after; a failed copy is removed.
+    /// The copy is a store database: placed as [`DATABASE_FILE`] in a state
+    /// directory, it opens with [`Store::open`].
+    pub fn backup(&self, destination: &Path) -> Result<(), StoreError> {
+        let backup_error = |action, source| StoreError::Backup {
+            action,
+            path: destination.to_path_buf(),
+            source,
+        };
+        let file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(state_dir::FILE_MODE)
+            .open(destination)
+            .map_err(|source| backup_error("create", source))?;
+        let length = file
+            .metadata()
+            .map_err(|source| backup_error("check", source))?
+            .len();
+        if length > 0 {
+            return Err(StoreError::BackupExists {
+                path: destination.to_path_buf(),
+            });
+        }
+        state_dir::restrict(destination)?;
+        drop(file);
+
+        if let Err(error) = self.vacuum_into(destination) {
+            // The copy is incomplete; a backup that failed leaves no file
+            // that could be taken for one.
+            if let Err(source) = fs::remove_file(destination) {
+                return Err(backup_error("remove the failed", source));
+            }
+            return Err(error);
+        }
+        File::open(destination)
+            .and_then(|file| file.sync_all())
+            .map_err(|source| backup_error("sync", source))
+    }
+
+    /// Sets, or clears with `None`, the [`BeforeCommit`] check every write
+    /// runs after its event is inserted and before it commits.
+    ///
+    /// For tests only: it lets them fail a write at its last moment.
+    #[doc(hidden)]
+    pub fn set_before_commit(&self, check: Option<BeforeCommit>) -> Result<(), StoreError> {
+        *self.before_commit.0.lock().map_err(|_| self.poisoned())? = check;
+        Ok(())
+    }
+
+    /// Runs `change` in one immediate transaction of the writer connection
+    /// and commits it when it recorded an event; see "Writes" in the module
+    /// documentation.
+    fn write<T>(
+        &self,
+        change: impl FnOnce(&Transaction<'_>, &Path) -> Result<Committed<T>, StoreError>,
+    ) -> Result<Committed<T>, StoreError> {
+        let mut writer = self.writer()?;
+        // A checkpoint attempt after the previous write may have left the
+        // busy timeout unset.
+        writer
+            .busy_timeout(BUSY_TIMEOUT)
+            .map_err(at(&self.path, "set the busy timeout"))?;
+        let transaction = writer
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(at(&self.path, "begin a write"))?;
+        let committed = change(&transaction, &self.path)?;
+        if committed.event.is_none() {
+            // Nothing changed: the transaction rolls back when dropped.
+            return Ok(committed);
+        }
+        {
+            let mut check = self.before_commit.0.lock().map_err(|_| self.poisoned())?;
+            if let Some(check) = check.as_mut() {
+                check(&transaction).map_err(|reason| StoreError::RolledBack {
+                    path: self.path.clone(),
+                    reason,
+                })?;
+            }
+        }
+        transaction
+            .commit()
+            .map_err(at(&self.path, "commit a write"))?;
+        truncate_large_wal(&writer, &self.path);
+        Ok(committed)
+    }
+
+    /// Runs `read` in one read transaction of the read-only connection.
+    fn read<T>(
+        &self,
+        read: impl FnOnce(&Connection, &Path) -> Result<T, StoreError>,
+    ) -> Result<T, StoreError> {
+        let mut reader = self.reader()?;
+        let transaction = reader
+            .transaction()
+            .map_err(at(&self.path, "begin a read"))?;
+        read(&transaction, &self.path)
+    }
+
+    /// `VACUUM INTO destination` from a read-only connection of its own.
+    fn vacuum_into(&self, destination: &Path) -> Result<(), StoreError> {
+        let target = destination.to_str().ok_or_else(|| StoreError::Backup {
+            action: "name",
+            path: destination.to_path_buf(),
+            source: io::Error::new(io::ErrorKind::InvalidInput, "the path is not UTF-8"),
+        })?;
+        let connection = Connection::open_with_flags(
+            &self.path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(at(&self.path, "open the backup connection"))?;
+        connection
+            .busy_timeout(BUSY_TIMEOUT)
+            .map_err(at(&self.path, "set the busy timeout"))?;
+        connection
+            .execute("VACUUM INTO ?1", [target])
+            .map_err(at(&self.path, "copy the database into the backup"))?;
+        Ok(())
     }
 
     fn writer_pragma<T: rusqlite::types::FromSql>(&self, name: &str) -> Result<T, StoreError> {
@@ -426,5 +1181,383 @@ fn sqlite_error(path: &Path, action: impl Into<String>, source: rusqlite::Error)
         action: action.into(),
         path: path.to_path_buf(),
         source,
+    }
+}
+
+/// `action` failed in SQLite, as a [`StoreError::Sqlite`].
+fn at<'a>(path: &'a Path, action: &'a str) -> impl FnOnce(rusqlite::Error) -> StoreError + 'a {
+    move |source| sqlite_error(path, action, source)
+}
+
+/// The file SQLite keeps beside the database `path` with `suffix`, such as
+/// `-wal`.
+fn side_file(path: &Path, suffix: &str) -> PathBuf {
+    let mut side = path.as_os_str().to_owned();
+    side.push(suffix);
+    PathBuf::from(side)
+}
+
+/// Attempts a `wal_checkpoint(TRUNCATE)` when the WAL file of the database
+/// `path` is larger than [`WAL_TRUNCATE_THRESHOLD_BYTES`], without waiting
+/// for a reader or another writer.
+///
+/// The write before it is committed, so nothing here can fail it: an attempt
+/// that cannot run now, or that fails, is made again after a later write.
+fn truncate_large_wal(connection: &Connection, path: &Path) {
+    let size = fs::metadata(side_file(path, "-wal")).map_or(0, |metadata| metadata.len());
+    if size <= WAL_TRUNCATE_THRESHOLD_BYTES {
+        return;
+    }
+    if connection.busy_timeout(Duration::ZERO).is_ok() {
+        let _busy = connection.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+            row.get::<_, i64>(0)
+        });
+    }
+    // The next write sets the timeout again before it begins, should this
+    // fail.
+    let _restored = connection.busy_timeout(BUSY_TIMEOUT);
+}
+
+/// Refuses an empty or blank workspace name.
+fn check_name(name: &str) -> Result<(), StoreError> {
+    if name.trim().is_empty() {
+        return Err(StoreError::EmptyName);
+    }
+    Ok(())
+}
+
+/// Mints an ID of `kind` and records it in the ledger, drawing again while
+/// the ledger already holds the drawn ID.
+fn mint<T: std::str::FromStr<Err = IdError>>(
+    transaction: &Connection,
+    path: &Path,
+    kind: IdKind,
+    now: i64,
+) -> Result<T, StoreError> {
+    for _ in 0..MINT_ATTEMPTS {
+        let text = id::mint(kind)?;
+        let recorded = transaction
+            .execute(
+                "INSERT INTO minted_ids (id, kind, minted_at) VALUES (?1, ?2, ?3) \
+                 ON CONFLICT (id) DO NOTHING",
+                params![text, kind.prefix(), now],
+            )
+            .map_err(at(path, "record a minted ID"))?;
+        if recorded == 1 {
+            return Ok(text.parse()?);
+        }
+    }
+    Err(StoreError::MintExhausted {
+        kind,
+        attempts: MINT_ATTEMPTS,
+    })
+}
+
+/// Advances the event sequence of the workspace `workspace_id` by one and
+/// inserts the event of a transition with that sequence number.
+fn record_event(
+    transaction: &Connection,
+    path: &Path,
+    workspace_id: &WorkspaceId,
+    kind: EventKind,
+    subject_id: &str,
+    payload: Value,
+    now: i64,
+) -> Result<Event, StoreError> {
+    let seq: i64 = transaction
+        .query_row(
+            "UPDATE workspaces SET last_seq = last_seq + 1 WHERE id = ?1 RETURNING last_seq",
+            [workspace_id.as_str()],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(at(path, "advance the event sequence"))?
+        .ok_or_else(|| StoreError::UnknownWorkspace {
+            id: workspace_id.clone(),
+        })?;
+    let id: EventId = mint(transaction, path, IdKind::Event, now)?;
+    transaction
+        .execute(
+            "INSERT INTO events (id, workspace_id, seq, kind, subject_id, payload, recorded_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                id.as_str(),
+                workspace_id.as_str(),
+                seq,
+                kind.as_str(),
+                subject_id,
+                payload.to_string(),
+                now
+            ],
+        )
+        .map_err(at(path, "insert the event"))?;
+    Ok(Event {
+        id,
+        workspace_id: workspace_id.clone(),
+        seq: stored_count(path, "an event sequence number", seq)?,
+        kind,
+        subject_id: subject_id.to_owned(),
+        payload,
+        recorded_at: now,
+    })
+}
+
+/// Runs the block update `sql`, which returns the block's new version.
+fn advance_block(
+    transaction: &Connection,
+    path: &Path,
+    sql: &str,
+    params: impl Params,
+) -> Result<u64, StoreError> {
+    let version: i64 = transaction
+        .query_row(sql, params, |row| row.get(0))
+        .map_err(at(path, "update the block"))?;
+    stored_count(path, "a block version", version)
+}
+
+/// Runs `sql` and converts each row read by `row` with `convert`.
+fn query_rows<R, T>(
+    connection: &Connection,
+    path: &Path,
+    action: &str,
+    sql: &str,
+    params: impl Params,
+    row: impl FnMut(&Row<'_>) -> rusqlite::Result<R>,
+    convert: impl Fn(&Path, R) -> Result<T, StoreError>,
+) -> Result<Vec<T>, StoreError> {
+    let read = || -> rusqlite::Result<Vec<R>> {
+        let mut statement = connection.prepare(sql)?;
+        statement.query_map(params, row)?.collect()
+    };
+    read()
+        .map_err(at(path, action))?
+        .into_iter()
+        .map(|raw| convert(path, raw))
+        .collect()
+}
+
+const WORKSPACE_COLUMNS: &str = "id, name, created_at, updated_at, last_seq";
+
+type WorkspaceRow = (String, String, i64, i64, i64);
+
+fn workspace_row(row: &Row<'_>) -> rusqlite::Result<WorkspaceRow> {
+    Ok((
+        row.get(0)?,
+        row.get(1)?,
+        row.get(2)?,
+        row.get(3)?,
+        row.get(4)?,
+    ))
+}
+
+fn workspace_from(path: &Path, row: WorkspaceRow) -> Result<Workspace, StoreError> {
+    let (id, name, created_at, updated_at, last_seq) = row;
+    Ok(Workspace {
+        id: stored_id(path, &id)?,
+        name,
+        created_at,
+        updated_at,
+        last_seq: stored_count(path, "a workspace sequence number", last_seq)?,
+    })
+}
+
+fn require_workspace(
+    connection: &Connection,
+    path: &Path,
+    id: &WorkspaceId,
+) -> Result<Workspace, StoreError> {
+    query_rows(
+        connection,
+        path,
+        "read the workspace",
+        &format!("SELECT {WORKSPACE_COLUMNS} FROM workspaces WHERE id = ?1"),
+        [id.as_str()],
+        workspace_row,
+        workspace_from,
+    )?
+    .into_iter()
+    .next()
+    .ok_or_else(|| StoreError::UnknownWorkspace { id: id.clone() })
+}
+
+const SESSION_COLUMNS: &str = "id, workspace_id, state, created_at, closed_at";
+
+type SessionRow = (String, String, String, i64, Option<i64>);
+
+fn session_row(row: &Row<'_>) -> rusqlite::Result<SessionRow> {
+    Ok((
+        row.get(0)?,
+        row.get(1)?,
+        row.get(2)?,
+        row.get(3)?,
+        row.get(4)?,
+    ))
+}
+
+fn session_from(path: &Path, row: SessionRow) -> Result<Session, StoreError> {
+    let (id, workspace_id, state, created_at, closed_at) = row;
+    Ok(Session {
+        id: stored_id(path, &id)?,
+        workspace_id: stored_id(path, &workspace_id)?,
+        state: stored_name(path, "session state", &state, SessionState::parse)?,
+        created_at,
+        closed_at,
+    })
+}
+
+fn require_session(
+    connection: &Connection,
+    path: &Path,
+    id: &SessionId,
+) -> Result<Session, StoreError> {
+    query_rows(
+        connection,
+        path,
+        "read the session",
+        &format!("SELECT {SESSION_COLUMNS} FROM sessions WHERE id = ?1"),
+        [id.as_str()],
+        session_row,
+        session_from,
+    )?
+    .into_iter()
+    .next()
+    .ok_or_else(|| StoreError::UnknownSession { id: id.clone() })
+}
+
+const BLOCK_COLUMNS: &str = "id, workspace_id, session_id, block_type, lifecycle, version, \
+                             config, created_at, updated_at";
+
+struct BlockRow {
+    id: String,
+    workspace_id: String,
+    session_id: String,
+    block_type: String,
+    lifecycle: String,
+    version: i64,
+    config: String,
+    created_at: i64,
+    updated_at: i64,
+}
+
+fn block_row(row: &Row<'_>) -> rusqlite::Result<BlockRow> {
+    Ok(BlockRow {
+        id: row.get(0)?,
+        workspace_id: row.get(1)?,
+        session_id: row.get(2)?,
+        block_type: row.get(3)?,
+        lifecycle: row.get(4)?,
+        version: row.get(5)?,
+        config: row.get(6)?,
+        created_at: row.get(7)?,
+        updated_at: row.get(8)?,
+    })
+}
+
+fn block_from(path: &Path, row: BlockRow) -> Result<Block, StoreError> {
+    let block_type = stored_name(path, "block type", &row.block_type, BlockType::parse)?;
+    let config = BlockConfig::from_json(block_type, &row.config).map_err(|reason| {
+        corrupt(
+            path,
+            format!(
+                "block {} has an invalid {block_type} configuration: {reason}",
+                row.id
+            ),
+        )
+    })?;
+    Ok(Block {
+        id: stored_id(path, &row.id)?,
+        workspace_id: stored_id(path, &row.workspace_id)?,
+        session_id: stored_id(path, &row.session_id)?,
+        config,
+        lifecycle: stored_name(
+            path,
+            "block lifecycle state",
+            &row.lifecycle,
+            BlockLifecycle::parse,
+        )?,
+        version: stored_count(path, "a block version", row.version)?,
+        created_at: row.created_at,
+        updated_at: row.updated_at,
+    })
+}
+
+fn require_block(connection: &Connection, path: &Path, id: &BlockId) -> Result<Block, StoreError> {
+    query_rows(
+        connection,
+        path,
+        "read the block",
+        &format!("SELECT {BLOCK_COLUMNS} FROM blocks WHERE id = ?1"),
+        [id.as_str()],
+        block_row,
+        block_from,
+    )?
+    .into_iter()
+    .next()
+    .ok_or_else(|| StoreError::UnknownBlock { id: id.clone() })
+}
+
+const EVENT_COLUMNS: &str = "id, workspace_id, seq, kind, subject_id, payload, recorded_at";
+
+type EventRow = (String, String, i64, String, String, String, i64);
+
+fn event_row(row: &Row<'_>) -> rusqlite::Result<EventRow> {
+    Ok((
+        row.get(0)?,
+        row.get(1)?,
+        row.get(2)?,
+        row.get(3)?,
+        row.get(4)?,
+        row.get(5)?,
+        row.get(6)?,
+    ))
+}
+
+fn event_from(path: &Path, row: EventRow) -> Result<Event, StoreError> {
+    let (id, workspace_id, seq, kind, subject_id, payload, recorded_at) = row;
+    let payload = serde_json::from_str(&payload).map_err(|error| {
+        corrupt(
+            path,
+            format!("event {id} has a payload that is not JSON: {error}"),
+        )
+    })?;
+    Ok(Event {
+        id: stored_id(path, &id)?,
+        workspace_id: stored_id(path, &workspace_id)?,
+        seq: stored_count(path, "an event sequence number", seq)?,
+        kind: stored_name(path, "event kind", &kind, EventKind::parse)?,
+        subject_id,
+        payload,
+        recorded_at,
+    })
+}
+
+/// A stored ID, which must parse as an ID of its kind.
+fn stored_id<T: std::str::FromStr<Err = IdError>>(
+    path: &Path,
+    text: &str,
+) -> Result<T, StoreError> {
+    text.parse()
+        .map_err(|error: IdError| corrupt(path, format!("a stored ID is invalid: {error}")))
+}
+
+/// A stored name of an enum, which `parse` must know.
+fn stored_name<T>(
+    path: &Path,
+    what: &str,
+    text: &str,
+    parse: impl Fn(&str) -> Option<T>,
+) -> Result<T, StoreError> {
+    parse(text).ok_or_else(|| corrupt(path, format!("the {what} `{text}` is unknown")))
+}
+
+/// A stored count, which must not be negative.
+fn stored_count(path: &Path, what: &str, value: i64) -> Result<u64, StoreError> {
+    u64::try_from(value).map_err(|_| corrupt(path, format!("{what} is negative: {value}")))
+}
+
+fn corrupt(path: &Path, what: String) -> StoreError {
+    StoreError::Corrupt {
+        path: path.to_path_buf(),
+        what,
     }
 }

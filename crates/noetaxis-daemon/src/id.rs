@@ -254,6 +254,19 @@ entity_id!(
     EventId,
     IdKind::Event
 );
+entity_id!(
+    /// The ID of a data source the daemon registered, `src_...`.
+    ///
+    /// It names a registered source, unlike the source-qualified identifiers
+    /// of `noetaxis_core::ident`, which spell a source's name.
+    SourceId,
+    IdKind::Source
+);
+entity_id!(
+    /// The ID of an artifact, `art_...`.
+    ArtifactId,
+    IdKind::Artifact
+);
 
 #[cfg(test)]
 mod tests {
@@ -280,6 +293,8 @@ mod tests {
         assert!(SessionId::mint().unwrap().as_str().starts_with("ses_"));
         assert!(BlockId::mint().unwrap().as_str().starts_with("blk_"));
         assert!(EventId::mint().unwrap().as_str().starts_with("evt_"));
+        assert!(SourceId::mint().unwrap().as_str().starts_with("src_"));
+        assert!(ArtifactId::mint().unwrap().as_str().starts_with("art_"));
     }
 
     #[test]
