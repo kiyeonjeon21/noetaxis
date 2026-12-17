@@ -753,6 +753,62 @@ Sources:
 8. https://crates.io/api/v1/crates/tracing/0.1.44, .../tracing-subscriber/0.3.23, .../tracing-core/0.1.36, .../sharded-slab/0.1.7, .../thread_local/1.1.10, .../lazy_static/1.5.1, .../security-framework/3.7.0, .../security-framework-sys/2.17.0 and .../core-foundation/0.10.1, fields `created_at`, `license` and `rust_version` (checked 2026-12-17)
 9. `~/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/{tracing-0.1.44,tracing-core-0.1.36,tracing-subscriber-0.3.23,sharded-slab-0.1.7,thread_local-1.1.10,lazy_static-1.5.1,security-framework-3.7.0,security-framework-sys-2.17.0,core-foundation-0.10.1}/Cargo.toml`, fields `license`, `rust-version` and `edition` (checked 2026-12-17)
 
+### The query milestone: Arrow IPC artifacts and signals (2026-12-17)
+
+The fifth Phase 4 milestone runs SQL blocks through `noetaxisd`, keeps each completed result as an Arrow IPC file, serves it by pages and stops gracefully on SIGTERM and SIGINT; [ADR 0023](../decisions/0023-artifact-storage-and-portable-export.md) and [ADR 0024](../decisions/0024-execution-states-recovery-and-shutdown.md) record the decisions.
+It pins one crate once in the root `[workspace.dependencies]`, at the version `Cargo.lock` resolves, on the workspace's Arrow major 60:
+
+| Crate | Version | Released | License | MSRV | Source | Checked |
+| --- | --- | --- | --- | --- | --- | --- |
+| `arrow-ipc` | 60.2.0 | 2026-11-21 (section 1) | Apache-2.0 [10] | 1.88 [10] | crates.io | 2026-12-17 |
+
+It brings in one crate that is not pinned on its own, `flatbuffers` 25.12.19 (Apache-2.0, MSRV 1.51 [10]), whose build script brings in `rustc_version` 0.4.1 (MIT OR Apache-2.0, MSRV 1.32 [10]) and `semver` 1.0.28 (MIT OR Apache-2.0, MSRV 1.68 [10]) as build dependencies; their release dates were not read.
+`arrow-array`, `arrow-buffer`, `arrow-data`, `arrow-schema` and `arrow-select` were already in `Cargo.lock` at 60.2.0, so `Cargo.lock` still holds one version of each arrow crate.
+The daemon also enables Tokio's `signal` feature in its own manifest entry, beside `rt-multi-thread`, `sync` and `macros`; the feature brings in `signal-hook-registry` 1.4.9 (MIT OR Apache-2.0, MSRV 1.26 [10]) on Unix (`tokio-1.54.2/Cargo.toml`, the `signal` feature at line 122 and the dependency at line 1019).
+`libc` and `mio` were already in `Cargo.lock`.
+None of the MSRVs is above the workspace's 1.89, so `rust-version` stays 1.89.
+
+Where each is used, with the features its manifest entry enables:
+
+- `arrow-ipc`: the daemon, for the artifact files and their pages, and the CLI, to decode the pages `noetaxis daemon artifact page` prints, with `default-features = false`.
+  Its default feature set is empty, and the reduced build leaves out its optional `lz4` feature (`lz4_flex`) and the implicit `zstd` feature of its optional `zstd` dependency (`arrow-ipc-60.2.0/Cargo.toml`, the `[features]` table and the `lz4_flex` and `zstd` dependencies), so artifacts and pages are uncompressed and no compression library is compiled.
+- Tokio's `signal` feature: the daemon only; the root pin keeps `rt`, `net` and `time`, so the core and the CLI do not compile it.
+
+Each capability ADR 0023 and ADR 0024 rely on, with the evidence on each line.
+Crate source paths are relative to `~/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/`; the module documentation of `crates/noetaxis-daemon/src/artifact.rs`, "What the Arrow IPC crate was verified to do", lists the same reading.
+Test names are tests of `noetaxis-daemon`, run with `cargo test -p noetaxis-daemon`, unless they name `noetaxis-cli`.
+
+- `FileWriter::try_new_with_options` writes the magic and the schema message when it is created (`arrow-ipc-60.2.0/src/writer.rs`, lines 1695 to 1715) and tracks dictionaries with `DictionaryTracker::new(true)` (line 1709), so a dictionary that changes between batches is refused, the file format allowing one dictionary per field.
+  `FileWriter::write` (line 1737) writes a batch's new dictionaries and its record batch message and records a footer block for each.
+  `FileWriter::finish` (line 1774) writes the end-of-stream marker, the footer flatbuffer with the schema, the dictionary blocks and the record batch blocks, its length and the closing magic, then flushes the writer (line 1813); it does not sync, which is why the daemon syncs the file itself.
+  `a_multi_batch_table_round_trips_with_its_batch_rows`, `dictionary_and_nested_columns_from_duckdb_over_fixture_data_survive_the_round_trip` and `an_aborted_or_dropped_writer_leaves_no_file` (`tests/artifact_files.rs`) exercise it.
+- `StreamEncoder::encode` (`arrow-ipc-60.2.0/src/writer.rs`, line 1944; the struct at line 1899) encodes the schema message on its first call, then the batch's dictionaries and record batch, with the same default options as `FileWriter`; the artifact writer measures each batch with a fresh one before writing it, so its byte cap is never passed.
+  `a_low_byte_cap_truncates_within_the_cap`, `a_byte_cap_below_an_empty_result_is_refused_and_leaves_no_file` (`tests/artifact_files.rs`) and `a_low_row_cap_and_a_low_byte_cap_truncate_within_the_cap_and_a_small_result_is_whole` (`tests/artifacts.rs`) check every kept file within the cap.
+- `FileReaderBuilder::build` (`arrow-ipc-60.2.0/src/reader.rs`, line 1318) reads the last ten bytes, the footer and every dictionary block, and no record batch; `FileReader::try_new` (line 1500) goes through it.
+  `FileReader::num_batches` (line 1514) answers the footer's count of batches, and `FileReader::set_index` (line 1526) sets the current block, which `maybe_next` (line 1538) then reads alone, so a page reads no batch before its first one.
+  `pages_smaller_than_a_batch_and_across_batch_boundaries_equal_the_whole` and `a_page_of_a_file_that_does_not_match_its_record_is_refused` (`tests/artifact_files.rs`), and `a_large_result_read_by_pages_smaller_than_the_artifact_equals_the_direct_result` (`tests/artifacts.rs`), exercise it.
+- `StreamWriter::try_new_with_options` writes the schema message when it is created (`arrow-ipc-60.2.0/src/writer.rs`, lines 2104 to 2120), `write` (line 2132) writes each batch, and `finish` (line 2150) writes the end-of-stream marker and flushes (line 2158), so every page is a whole stream with the schema first, and a page with no batch is the schema alone.
+  `a_page_past_the_end_is_a_schema_only_stream` (`tests/artifact_files.rs`) and `a_page_at_or_past_the_end_is_a_schema_only_stream` (`tests/artifacts.rs`) decode such pages.
+- `StreamReader::try_new` (`arrow-ipc-60.2.0/src/reader.rs`, line 1683) reads the schema message before any batch; the daemon's tests decode every page with it, and so does the CLI (`noetaxis-cli` unit test `daemon_client::tests::a_page_prints_its_header_and_rows_and_an_unreadable_one_is_an_error`).
+- Schema and field custom metadata are written to the IPC schema by `IpcSchemaEncoder::schema_to_fb_offset` and `build_field` (`arrow-ipc-60.2.0/src/convert.rs`, lines 94 and 605) and read back by `try_fb_to_schema` (line 198), so `noetaxis.postgres.type` survives a round trip, as do dictionary and nested types: `field_and_schema_metadata_survive_the_round_trip` and `dictionary_and_nested_columns_from_duckdb_over_fixture_data_survive_the_round_trip` (`tests/artifact_files.rs`).
+- `std::fs::File::sync_all` is `fcntl(F_FULLFSYNC)` on Apple targets and `fsync` elsewhere (`File::fsync` in `library/std/src/sys/fs/unix.rs` of the local rustc 1.94.1 toolchain, read in its rendered form, `share/doc/rust/html/src/std/sys/fs/unix.rs.html`, lines 1381 to 1393; the plain `std` source is not installed locally).
+  The artifact writer, the deletion and the export sync files and directories with it; that a synced file survives a host power loss is not verified.
+- `tokio::signal::unix::signal` (`tokio-1.54.2/src/signal/unix.rs`, line 398) registers the process's handler through `signal_hook_registry::register` (line 286) the first time a kind is asked for, and its documentation states that the handler is never unregistered once registered (lines 379 and 380) and that it panics without a current reactor (lines 395 and 396); `noetaxisd run` creates both streams inside `Runtime::enter` (`tokio-1.54.2/src/runtime/runtime.rs`, line 424) before its readiness line.
+  `Signal::recv` (line 448) completes for each received signal.
+  `sigterm_interrupts_the_running_query_closes_the_stream_going_away_and_exits_0`, `sigint_interrupts_the_running_query_closes_the_stream_going_away_and_exits_0` and `a_second_signal_during_the_shutdown_keeps_the_exit_status_0` (`tests/shutdown.rs`) send the signals to a real `noetaxisd run` with the system's `kill`.
+- `Runtime::shutdown_timeout` (`tokio-1.54.2/src/runtime/runtime.rs`, line 457) shuts the workers down and waits at most the given time for the blocking pool (`src/runtime/blocking/pool.rs`, line 314), so a blocking closure that does not end cannot hold the exit back; `noetaxisd run` gives it 5 s after the service shut down, having received the shutdown task's `oneshot` with `blocking_recv` (`tokio-1.54.2/src/sync/oneshot.rs`, line 1240) on its main thread.
+  The shutdown tests above assert the exit status 0.
+
+Not added in this milestone, so this subsection records no version, license or MSRV for them:
+
+- `parquet`, for Parquet artifacts: a non-goal of this milestone, and ADR 0023 keeps the engines' batches as they are in the IPC file format.
+- `signal-hook` and `ctrlc`, for signals: Tokio's `signal` feature gives both signals as streams on the daemon's runtime, without `unsafe` in the daemon.
+- The `lz4` and `zstd` features of `arrow-ipc`, for compressed artifacts: they would compile a compression library for files that stay on the local disk.
+
+Sources:
+
+10. `~/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/{arrow-ipc-60.2.0,flatbuffers-25.12.19,rustc_version-0.4.1,semver-1.0.28,signal-hook-registry-1.4.9}/Cargo.toml`, fields `license` and `rust-version`, and the `[features]` table of `arrow-ipc` (checked 2026-12-17)
+
 ## Arrow version compatibility
 
 Latest release of each crate and the arrow-rs major it depends on:

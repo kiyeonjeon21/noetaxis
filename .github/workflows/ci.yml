@@ -150,9 +150,13 @@ jobs:
       # loopback sockets on ports the operating system chooses (tests/protocol.rs and
       # events.rs, which ADRs 0019 and 0020 name in "Evidence"), the source registry,
       # logging and file secret backend tests (tests/sources.rs, logging.rs and
-      # secret_file.rs, which ADRs 0021 and 0022 name in "Evidence"), and its
-      # PostgreSQL tests (tests/postgres.rs, and sources_postgres.rs with the inline
-      # password and marker tests of ADR 0021), which use the same two fixture
+      # secret_file.rs, which ADRs 0021 and 0022 name in "Evidence"), the query,
+      # artifact, recovery, shutdown and export tests (tests/queries.rs,
+      # artifacts.rs, artifact_files.rs, recovery.rs, shutdown.rs and export.rs,
+      # which ADRs 0023 and 0024 name in "Evidence"), and its PostgreSQL tests
+      # (tests/postgres.rs, sources_postgres.rs with the inline password and marker
+      # tests of ADR 0021, and queries_postgres.rs with the query, cancel, marker
+      # and export tests of ADRs 0023 and 0024), which use the same two fixture
       # variables against the service container and fail under CI without them.
       # Every daemon these tests start uses the file secret backend, so no test
       # touches an OS keyring; the macOS Keychain test (tests/secret_keychain.rs) is
@@ -165,9 +169,10 @@ jobs:
       # The protocol crate, noetaxis-protocol, is a workspace member too, so both steps
       # also cover it, the parse of every example of docs/protocol/ in its
       # tests/doc_examples.rs included. The Test step builds noetaxisd beside the
-      # noetaxis binary, so the CLI's tests/daemon_client.rs and daemon_source.rs
-      # drive noetaxis daemon, its source commands included, against it; without that
-      # sibling binary they fail under CI instead of skipping.
+      # noetaxis binary, so the CLI's tests/daemon_client.rs, daemon_source.rs and
+      # daemon_query.rs drive noetaxis daemon, its source, block, query and artifact
+      # commands included, against it; without that sibling binary they fail under
+      # CI instead of skipping.
       - name: Lint
         run: cargo clippy --all-targets -- -D warnings
 
@@ -179,8 +184,11 @@ jobs:
       # it runs the inline password and marker tests of
       # crates/noetaxis-daemon/tests/sources_postgres.rs, which look for the fixture
       # reader's password on every surface noetaxisd writes or sends, at the default
-      # and the most verbose log level. With CARGO_BUILD_TARGET set on the job, this
-      # step reuses the DuckDB C++ build of the Lint step.
+      # and the most verbose log level, and the tests of
+      # crates/noetaxis-daemon/tests/queries_postgres.rs, which look for it in every
+      # query record, artifact, event, error and log line and in every file of a
+      # portable export. With CARGO_BUILD_TARGET set on the job, this step reuses the
+      # DuckDB C++ build of the Lint step.
       - name: Test
         env:
           NOETAXIS_TEST_POSTGRES_URL: postgres://postgres:noetaxis-fixture-password@localhost:5432/noetaxis_test

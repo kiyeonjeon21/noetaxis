@@ -27,3 +27,5 @@ Upstream facts in these records come from [technology-evaluation.md](../architec
 | [0020](0020-event-stream-snapshot-replay-idempotency-and-retention.md) | Event stream, snapshot, replay, idempotency and retention | Accepted (2026-12-17) |
 | [0021](0021-credentials-and-secret-storage.md) | Credentials and secret storage | Accepted (2026-12-17) |
 | [0022](0022-workspace-graph-location.md) | Workspace graph location | Accepted (2026-12-17), amends 0013 |
+| [0023](0023-artifact-storage-and-portable-export.md) | Artifact storage and portable export | Accepted (2026-12-17) |
+| [0024](0024-execution-states-recovery-and-shutdown.md) | Execution states, recovery and shutdown | Accepted (2026-12-17), amends 0018 and 0020 |

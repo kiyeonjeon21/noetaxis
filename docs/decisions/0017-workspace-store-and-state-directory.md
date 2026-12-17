@@ -211,6 +211,7 @@ The copy holds every write committed before it started and none committed after.
 SQLite refuses an output file that is not empty (lines 166077 to 166084), which is why `DEST` is created empty, and lets a read-only connection create and write the output (lines 166025 to 166027).
 To restore, copy the backup as `store.sqlite3` into an empty state directory and start `noetaxisd run` on it, or run any command on it; it opens as a store with the same IDs and sequence numbers.
 This is a backup of the store only; a portable workspace export with artifact files is a later milestone.
+That export is `noetaxisd export` and `noetaxisd restore`, decided in [ADR 0023](0023-artifact-storage-and-portable-export.md).
 
 ### The foreground run and its control input
 
@@ -221,6 +222,7 @@ noetaxisd ready state-dir=<DIR>
 ```
 
 It then runs until it is terminated; it has no signal handling yet, so SIGTERM and SIGINT end it as SIGKILL does, which the store and the lock are built to survive.
+[ADR 0024](0024-execution-states-recovery-and-shutdown.md) later adds a graceful shutdown on SIGTERM and SIGINT.
 While it runs, it reads one command per line on its standard input, a local pipe of the process that started it, on a plain thread, and answers each on stdout after the store returned:
 
 ```text
