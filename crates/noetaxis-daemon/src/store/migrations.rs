@@ -27,6 +27,10 @@ pub const MIGRATIONS: &[Migration] = &[
         version: 3,
         sql: MIGRATION_3,
     },
+    Migration {
+        version: 4,
+        sql: MIGRATION_4,
+    },
 ];
 
 /// The schema version this binary writes and the newest it opens.
@@ -241,6 +245,87 @@ CREATE TRIGGER sources_keep_their_workspace BEFORE UPDATE OF workspace_id ON sou
 WHEN NEW.workspace_id IS NOT OLD.workspace_id
 BEGIN
     SELECT RAISE(ABORT, 'a source belongs to one workspace for its whole life');
+END;
+";
+
+/// Version 4: the queries and artifacts of a workspace.
+///
+/// - `artifacts` and `queries` are replaced. The tables of step 1 lacked
+///   what a query and an artifact record need, and no release ever wrote a
+///   row to them, so they are dropped rather than carried, `artifacts` first
+///   since it references `queries`.
+/// - `queries`: one row per execution of an SQL block, in the workspace and
+///   session of its block, with the statement, source, `route` (the engine
+///   name) and limits copied from the block when it was queued, its
+///   `execution_state`, its `error` as the JSON object `{code, message}` or
+///   `NULL`, and when it was queued, `started_at` when it started running
+///   and `finished_at` when it reached a terminal state.
+///   Rows are never deleted; the state moves only as the transition table
+///   of the store's query writes allows.
+/// - `artifacts`: one row per artifact a query completed with, at most one
+///   per query, with the Table block that shows it, the `content_type` and
+///   the `relative_path` of its file under the state directory (unique),
+///   its `schema` as JSON, `row_count`, `byte_size`, `batch_rows` (the row
+///   count of each record batch, a JSON array), whether it is `truncated`,
+///   its `retention` policy, its `provenance` as JSON without any
+///   credential, and its `execution` metadata as JSON.
+///   A deleted artifact's row is deleted; its ID stays in `minted_ids`.
+///
+/// Times are Unix milliseconds.
+const MIGRATION_4: &str = "
+DROP TABLE artifacts;
+DROP TABLE queries;
+
+CREATE TABLE queries (
+    id TEXT PRIMARY KEY REFERENCES minted_ids (id),
+    workspace_id TEXT NOT NULL REFERENCES workspaces (id),
+    session_id TEXT NOT NULL REFERENCES sessions (id),
+    block_id TEXT NOT NULL REFERENCES blocks (id),
+    source_id TEXT,
+    statement TEXT NOT NULL,
+    route TEXT CHECK (route IS NULL OR route IN ('sqlite', 'duckdb', 'postgres')),
+    max_rows INTEGER CHECK (max_rows IS NULL OR max_rows >= 0),
+    statement_timeout_ms INTEGER
+        CHECK (statement_timeout_ms IS NULL OR statement_timeout_ms >= 0),
+    execution_state TEXT NOT NULL CHECK (execution_state IN
+        ('queued', 'running', 'completed', 'failed', 'cancelled', 'interrupted')),
+    error TEXT CHECK (error IS NULL OR (json_valid(error)
+        AND json_type(error, '$.code') IS 'text'
+        AND json_type(error, '$.message') IS 'text')),
+    created_at INTEGER NOT NULL,
+    started_at INTEGER,
+    finished_at INTEGER,
+    updated_at INTEGER NOT NULL
+) STRICT;
+CREATE INDEX queries_by_workspace ON queries (workspace_id, created_at);
+CREATE INDEX queries_by_execution_state ON queries (execution_state);
+CREATE TRIGGER queries_keep_their_workspace BEFORE UPDATE OF workspace_id ON queries
+WHEN NEW.workspace_id IS NOT OLD.workspace_id
+BEGIN
+    SELECT RAISE(ABORT, 'a query belongs to one workspace for its whole life');
+END;
+
+CREATE TABLE artifacts (
+    id TEXT PRIMARY KEY REFERENCES minted_ids (id),
+    workspace_id TEXT NOT NULL REFERENCES workspaces (id),
+    query_id TEXT NOT NULL UNIQUE REFERENCES queries (id),
+    block_id TEXT NOT NULL REFERENCES blocks (id),
+    content_type TEXT NOT NULL CHECK (length(content_type) > 0),
+    relative_path TEXT NOT NULL UNIQUE CHECK (length(relative_path) > 0),
+    schema TEXT NOT NULL CHECK (json_valid(schema)),
+    row_count INTEGER NOT NULL CHECK (row_count >= 0),
+    byte_size INTEGER NOT NULL CHECK (byte_size >= 0),
+    batch_rows TEXT NOT NULL CHECK (json_valid(batch_rows) AND json_type(batch_rows) IS 'array'),
+    truncated INTEGER NOT NULL CHECK (truncated IN (0, 1)),
+    retention TEXT NOT NULL CHECK (length(retention) > 0),
+    provenance TEXT NOT NULL CHECK (json_valid(provenance)),
+    execution TEXT NOT NULL CHECK (json_valid(execution)),
+    created_at INTEGER NOT NULL
+) STRICT;
+CREATE INDEX artifacts_by_workspace ON artifacts (workspace_id, created_at);
+CREATE TRIGGER artifacts_are_not_changed BEFORE UPDATE ON artifacts
+BEGIN
+    SELECT RAISE(ABORT, 'artifacts are never changed; a deleted artifact is removed');
 END;
 ";
 

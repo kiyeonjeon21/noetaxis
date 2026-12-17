@@ -1,10 +1,11 @@
-//! The records the store keeps, workspaces, sessions, blocks, sources and
-//! events, and how a block's configuration is written as JSON in the
-//! `config` column and read back.
+//! The records the store keeps, workspaces, sessions, blocks, sources,
+//! queries, artifacts and events, and how a block's configuration is written
+//! as JSON in the `config` column and read back.
 //!
 //! Every text a record is stored as is checked when it is read: an unknown
-//! block type, lifecycle state, session state, source kind or event kind, a
-//! malformed ID, a source credential reference that is not JSON or a
+//! block type, lifecycle state, session state, source kind, execution state
+//! or event kind, a malformed ID, a source credential reference, a query
+//! error or an artifact's JSON column that is not JSON of its shape, or a
 //! configuration that does not fit the block's type is reported as a corrupt
 //! store, never guessed at.
 
@@ -13,7 +14,7 @@ use std::fmt;
 use noetaxis_core::Engine;
 use serde_json::{Map, Value, json};
 
-use crate::id::{ArtifactId, BlockId, EventId, SessionId, SourceId, WorkspaceId};
+use crate::id::{ArtifactId, BlockId, EventId, QueryId, SessionId, SourceId, WorkspaceId};
 
 /// A workspace.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -211,6 +212,11 @@ pub struct TableBlock {
     pub schema: Vec<TableColumn>,
     /// How many rows it has, when known.
     pub row_count: Option<u64>,
+    /// Whether its artifact can still be read: `false` once the artifact
+    /// was deleted.
+    /// A stored configuration without the field was written before
+    /// artifacts could be deleted and reads as `true`.
+    pub artifact_available: bool,
 }
 
 /// The configuration of a block; its variant is the block's type.
@@ -272,6 +278,7 @@ impl BlockConfig {
                     .map(|column| json!({"name": column.name, "data_type": column.data_type}))
                     .collect::<Vec<_>>(),
                 "row_count": table.row_count,
+                "artifact_available": table.artifact_available,
             }),
         }
     }
@@ -326,6 +333,8 @@ impl BlockConfig {
                         .map_err(|error| error.to_string())?,
                     schema,
                     row_count: optional_u64(object, "row_count")?,
+                    artifact_available: optional_bool(object, "artifact_available")?
+                        .unwrap_or(true),
                 }))
             }
         }
@@ -459,6 +468,256 @@ pub struct SourceDiscovery {
     pub relationships: u64,
 }
 
+/// The execution state of a query.
+///
+/// A query starts [`ExecutionState::Queued`] and moves only as
+/// [`ExecutionState::can_move_to`] allows; the transition table is in the
+/// documentation of the store's query writes (`store/queries.rs`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ExecutionState {
+    /// Recorded and waiting for the execution host to run it.
+    Queued,
+    /// Running on its engine.
+    Running,
+    /// Ran to completion; its result is an artifact.
+    Completed,
+    /// Ended with an error, recorded with the query.
+    Failed,
+    /// Cancelled before it completed.
+    Cancelled,
+    /// Queued or running when the daemon stopped; never run again.
+    Interrupted,
+}
+
+impl ExecutionState {
+    /// Every state, in declaration order.
+    pub const ALL: [Self; 6] = [
+        Self::Queued,
+        Self::Running,
+        Self::Completed,
+        Self::Failed,
+        Self::Cancelled,
+        Self::Interrupted,
+    ];
+
+    /// The state as the store writes it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Queued => "queued",
+            Self::Running => "running",
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+            Self::Interrupted => "interrupted",
+        }
+    }
+
+    /// The state the store wrote as `text`.
+    pub fn parse(text: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|state| state.as_str() == text)
+    }
+
+    /// Whether the state is final: no transition leaves it.
+    pub fn is_terminal(self) -> bool {
+        matches!(
+            self,
+            Self::Completed | Self::Failed | Self::Cancelled | Self::Interrupted
+        )
+    }
+
+    /// Whether a query in this state may move to `to`: queued to running,
+    /// failed, cancelled or interrupted, and running to completed, failed,
+    /// cancelled or interrupted; every other pair, staying in a state
+    /// included, is illegal.
+    pub fn can_move_to(self, to: Self) -> bool {
+        match self {
+            Self::Queued => matches!(
+                to,
+                Self::Running | Self::Failed | Self::Cancelled | Self::Interrupted
+            ),
+            Self::Running => matches!(
+                to,
+                Self::Completed | Self::Failed | Self::Cancelled | Self::Interrupted
+            ),
+            Self::Completed | Self::Failed | Self::Cancelled | Self::Interrupted => false,
+        }
+    }
+
+    /// The block lifecycle state an SQL block takes when its query enters
+    /// this state.
+    pub fn block_lifecycle(self) -> BlockLifecycle {
+        match self {
+            Self::Queued => BlockLifecycle::Queued,
+            Self::Running => BlockLifecycle::Running,
+            Self::Completed => BlockLifecycle::Completed,
+            Self::Failed => BlockLifecycle::Failed,
+            Self::Cancelled => BlockLifecycle::Cancelled,
+            Self::Interrupted => BlockLifecycle::Interrupted,
+        }
+    }
+}
+
+impl fmt::Display for ExecutionState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Why a query did not complete, as it is recorded with the query: a stable
+/// code and a message, neither holding a credential.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueryError {
+    /// The stable code, such as `read_only` or `statement_timeout`.
+    pub code: String,
+    /// What went wrong, for a person.
+    pub message: String,
+}
+
+impl QueryError {
+    /// The error as the JSON text of the `error` column.
+    pub(super) fn to_json(&self) -> String {
+        json!({ "code": self.code, "message": self.message }).to_string()
+    }
+
+    /// Reads the error from the JSON text of the `error` column, or says
+    /// what is wrong with it.
+    pub(super) fn from_json(text: &str) -> Result<Self, String> {
+        let value: Value = serde_json::from_str(text)
+            .map_err(|error| format!("the query error is not JSON: {error}"))?;
+        let object = value
+            .as_object()
+            .ok_or("the query error is not a JSON object")?;
+        Ok(Self {
+            code: required_string(object, "code")?.to_owned(),
+            message: required_string(object, "message")?.to_owned(),
+        })
+    }
+}
+
+/// One execution of an SQL block.
+///
+/// The statement, source, route and limits are copied from the block when
+/// the query is queued, so the record keeps what ran even after the block
+/// changes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Query {
+    /// Its ID, minted when it was queued and never changed.
+    pub id: QueryId,
+    /// The workspace it belongs to.
+    pub workspace_id: WorkspaceId,
+    /// The session of the SQL block it runs.
+    pub session_id: SessionId,
+    /// The SQL block it runs.
+    pub block_id: BlockId,
+    /// The registered source it reads, if the block named one.
+    pub source_id: Option<SourceId>,
+    /// The statement.
+    pub statement: String,
+    /// The engine it runs on, if one was chosen.
+    pub route: Option<Engine>,
+    /// The most rows of its result, if the block set a limit.
+    pub max_rows: Option<u64>,
+    /// How long its statement may run, in milliseconds, if the block set a
+    /// limit.
+    pub statement_timeout_ms: Option<u64>,
+    /// Its execution state.
+    pub state: ExecutionState,
+    /// Why it did not complete, if that was recorded.
+    pub error: Option<QueryError>,
+    /// When it was queued, in Unix milliseconds.
+    pub created_at: i64,
+    /// When it started running, in Unix milliseconds, if it did.
+    pub started_at: Option<i64>,
+    /// When it reached a terminal state, in Unix milliseconds, if it did.
+    pub finished_at: Option<i64>,
+    /// When its state last changed, in Unix milliseconds.
+    pub updated_at: i64,
+}
+
+/// The result of a query, kept as a file outside the database and recorded
+/// here with its metadata.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Artifact {
+    /// Its ID, minted when it was recorded and never reused.
+    pub id: ArtifactId,
+    /// The workspace it belongs to.
+    pub workspace_id: WorkspaceId,
+    /// The query that produced it.
+    pub query_id: QueryId,
+    /// The Table block that shows it.
+    pub block_id: BlockId,
+    /// The media type of its file.
+    pub content_type: String,
+    /// Where its file is, relative to the state directory.
+    pub relative_path: String,
+    /// Its schema, as the JSON the daemon described it with.
+    pub schema: Value,
+    /// How many rows it holds: the sum of `batch_rows`.
+    pub row_count: u64,
+    /// The size of its file in bytes.
+    pub byte_size: u64,
+    /// How many rows each record batch of its file holds, in file order.
+    pub batch_rows: Vec<u64>,
+    /// Whether a cap stopped the result before its end.
+    pub truncated: bool,
+    /// Its retention policy.
+    pub retention: String,
+    /// Where its rows came from, without any credential.
+    pub provenance: Value,
+    /// How the query that produced it ran.
+    pub execution: Value,
+    /// When it was recorded, in Unix milliseconds.
+    pub created_at: i64,
+}
+
+/// An artifact to record with the completion of its query: its file is
+/// written, synced and renamed into place before.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewArtifact {
+    /// The media type of its file.
+    pub content_type: String,
+    /// Where its file is, relative to the state directory; no other artifact
+    /// may have it.
+    pub relative_path: String,
+    /// Its schema, as JSON.
+    pub schema: Value,
+    /// Its columns, in order, as the Table block shows them.
+    pub columns: Vec<TableColumn>,
+    /// The size of its file in bytes.
+    pub byte_size: u64,
+    /// How many rows each record batch of its file holds, in file order.
+    pub batch_rows: Vec<u64>,
+    /// Whether a cap stopped the result before its end.
+    pub truncated: bool,
+    /// Its retention policy.
+    pub retention: String,
+    /// Where its rows came from, without any credential.
+    pub provenance: Value,
+    /// How the query that produced it ran.
+    pub execution: Value,
+}
+
+impl NewArtifact {
+    /// How many rows it holds: the sum of `batch_rows`.
+    pub fn row_count(&self) -> u64 {
+        self.batch_rows
+            .iter()
+            .fold(0_u64, |total, rows| total.saturating_add(*rows))
+    }
+}
+
+/// What completing a query committed: the query, completed, the artifact it
+/// produced and the Table block that shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueryCompletion {
+    /// The query, in [`ExecutionState::Completed`].
+    pub query: Query,
+    /// The artifact of its result.
+    pub artifact: Artifact,
+    /// The new Table block that shows the artifact.
+    pub table_block: Block,
+}
+
 /// What a state transition did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum EventKind {
@@ -486,11 +745,38 @@ pub enum EventKind {
     /// `revision` it recorded and the counts of `tables` and
     /// `relationships`.
     SourceDiscovered,
+    /// A query was queued on an SQL block; its payload has its `block_id`,
+    /// `session_id`, `state` and the block's new `block_version`.
+    QueryQueued,
+    /// A query started running; its payload has its `block_id`, the state
+    /// `from` and the new `state`, and the block's new `block_version`.
+    QueryRunning,
+    /// A query completed; its payload has what [`EventKind::QueryRunning`]
+    /// has, plus the `artifact_id` and `table_block_id` it produced and the
+    /// `row_count` of its result.
+    QueryCompleted,
+    /// A query failed; its payload has what [`EventKind::QueryRunning`]
+    /// has, plus the `error_code`.
+    QueryFailed,
+    /// A query was cancelled; its payload has what
+    /// [`EventKind::QueryRunning`] has.
+    QueryCancelled,
+    /// A query was interrupted by a stop of the daemon; its payload has what
+    /// [`EventKind::QueryRunning`] has.
+    QueryInterrupted,
+    /// An artifact was recorded; its payload has its `query_id`, the
+    /// `block_id` of the Table block that shows it, its `row_count`,
+    /// `byte_size` and whether it is `truncated`.
+    ArtifactCreated,
+    /// An artifact was deleted; its payload has its `query_id`, the
+    /// `block_id` of its Table block with the block's new `block_version`,
+    /// and the `byte_size` it freed.
+    ArtifactDeleted,
 }
 
 impl EventKind {
     /// Every kind, in declaration order.
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 18] = [
         Self::WorkspaceCreated,
         Self::WorkspaceRenamed,
         Self::SessionCreated,
@@ -501,6 +787,14 @@ impl EventKind {
         Self::SourceRegistered,
         Self::SourceRemoved,
         Self::SourceDiscovered,
+        Self::QueryQueued,
+        Self::QueryRunning,
+        Self::QueryCompleted,
+        Self::QueryFailed,
+        Self::QueryCancelled,
+        Self::QueryInterrupted,
+        Self::ArtifactCreated,
+        Self::ArtifactDeleted,
     ];
 
     /// The kind as the store writes it.
@@ -516,6 +810,26 @@ impl EventKind {
             Self::SourceRegistered => "source.registered",
             Self::SourceRemoved => "source.removed",
             Self::SourceDiscovered => "source.discovered",
+            Self::QueryQueued => "query.queued",
+            Self::QueryRunning => "query.running",
+            Self::QueryCompleted => "query.completed",
+            Self::QueryFailed => "query.failed",
+            Self::QueryCancelled => "query.cancelled",
+            Self::QueryInterrupted => "query.interrupted",
+            Self::ArtifactCreated => "artifact.created",
+            Self::ArtifactDeleted => "artifact.deleted",
+        }
+    }
+
+    /// The kind of the event of a query entering `state`.
+    pub fn of_query_state(state: ExecutionState) -> Self {
+        match state {
+            ExecutionState::Queued => Self::QueryQueued,
+            ExecutionState::Running => Self::QueryRunning,
+            ExecutionState::Completed => Self::QueryCompleted,
+            ExecutionState::Failed => Self::QueryFailed,
+            ExecutionState::Cancelled => Self::QueryCancelled,
+            ExecutionState::Interrupted => Self::QueryInterrupted,
         }
     }
 
@@ -543,8 +857,8 @@ pub struct Event {
     pub seq: u64,
     /// What the transition did.
     pub kind: EventKind,
-    /// The ID of the workspace, session, block or source the transition
-    /// changed.
+    /// The ID of the workspace, session, block, source, query or artifact
+    /// the transition changed.
     pub subject_id: String,
     /// The details of the transition, a small JSON object.
     pub payload: Value,
@@ -553,17 +867,48 @@ pub struct Event {
 }
 
 /// What a write committed: the record as it stands after the write, and the
-/// event of its transition.
+/// events of its state changes.
 ///
-/// `event` is `None` only when the write changed nothing, such as a rename to
+/// Every write records one event, except completing a query, which records
+/// three in one transaction, with consecutive sequence numbers.
+/// `event` is the last of `events`, so its sequence number is the position
+/// of the whole write.
+/// Both are empty only when the write changed nothing, such as a rename to
 /// the same name or setting a block's state to the one it has; such a write
 /// commits nothing and records no event.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Committed<T> {
     /// The record after the write.
     pub record: T,
-    /// The event of the transition, if there was one.
+    /// The last event the write recorded, if it recorded one.
     pub event: Option<Event>,
+    /// Every event the write recorded, in sequence order.
+    pub events: Vec<Event>,
+}
+
+impl<T> Committed<T> {
+    /// A write that recorded the one event `event`.
+    pub(super) fn one(record: T, event: Event) -> Self {
+        Self::many(record, vec![event])
+    }
+
+    /// A write that recorded `events`, in sequence order.
+    pub(super) fn many(record: T, events: Vec<Event>) -> Self {
+        Self {
+            record,
+            event: events.last().cloned(),
+            events,
+        }
+    }
+
+    /// A write that changed nothing and recorded no event.
+    pub(super) fn unchanged(record: T) -> Self {
+        Self {
+            record,
+            event: None,
+            events: Vec::new(),
+        }
+    }
 }
 
 /// What a keyed write returned.
@@ -595,8 +940,8 @@ impl<T> KeyedWrite<T> {
     }
 }
 
-/// A workspace with its sessions, blocks and sources, read in one read
-/// transaction.
+/// A workspace with its sessions, blocks, sources, queries and artifacts,
+/// read in one read transaction.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Snapshot {
     /// The workspace; its `last_seq` is the sequence number the snapshot
@@ -610,6 +955,11 @@ pub struct Snapshot {
     /// Every source registered in the workspace and not removed, in the
     /// order they were registered.
     pub sources: Vec<Source>,
+    /// Every query of the workspace, in the order they were queued.
+    pub queries: Vec<Query>,
+    /// Every artifact of the workspace that was not deleted, in the order
+    /// they were recorded.
+    pub artifacts: Vec<Artifact>,
 }
 
 impl Snapshot {
@@ -647,7 +997,8 @@ pub enum EventsAfter {
     },
 }
 
-fn engine_name(engine: Engine) -> &'static str {
+/// The name the store writes for `engine`.
+pub(super) fn engine_name(engine: Engine) -> &'static str {
     match engine {
         Engine::Sqlite => "sqlite",
         Engine::DuckDb => "duckdb",
@@ -655,7 +1006,8 @@ fn engine_name(engine: Engine) -> &'static str {
     }
 }
 
-fn engine_from_name(name: &str) -> Option<Engine> {
+/// The engine the store wrote as `name`.
+pub(super) fn engine_from_name(name: &str) -> Option<Engine> {
     [Engine::Sqlite, Engine::DuckDb, Engine::Postgres]
         .into_iter()
         .find(|engine| engine_name(*engine) == name)
@@ -676,6 +1028,16 @@ fn optional_string<'a>(
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(text)) => Ok(Some(text)),
         Some(_) => Err(format!("`{key}` is neither a string nor null")),
+    }
+}
+
+fn optional_bool(object: &Map<String, Value>, key: &str) -> Result<Option<bool>, String> {
+    match object.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => value
+            .as_bool()
+            .map(Some)
+            .ok_or_else(|| format!("`{key}` is neither a boolean nor null")),
     }
 }
 
@@ -714,6 +1076,7 @@ mod tests {
                 data_type: "Int64".to_owned(),
             }],
             row_count: Some(3),
+            artifact_available: true,
         })
     }
 
@@ -759,5 +1122,62 @@ mod tests {
             assert_eq!(SessionState::parse(state.as_str()), Some(state));
         }
         assert_eq!(BlockType::parse("chart"), None);
+        for state in ExecutionState::ALL {
+            assert_eq!(ExecutionState::parse(state.as_str()), Some(state));
+            assert_eq!(state.block_lifecycle().as_str(), state.as_str());
+            assert_eq!(
+                EventKind::of_query_state(state).as_str(),
+                format!("query.{state}")
+            );
+        }
+        assert_eq!(ExecutionState::parse("paused"), None);
+    }
+
+    #[test]
+    fn a_table_configuration_without_availability_reads_as_available() {
+        let BlockConfig::Table(mut stored) = table() else {
+            panic!("expected a table configuration");
+        };
+        let mut value = BlockConfig::Table(stored.clone()).to_value();
+        value.as_object_mut().unwrap().remove("artifact_available");
+        let read = BlockConfig::from_json(BlockType::Table, &value.to_string()).unwrap();
+        assert_eq!(read, BlockConfig::Table(stored.clone()));
+
+        stored.artifact_available = false;
+        let config = BlockConfig::Table(stored);
+        assert_eq!(
+            BlockConfig::from_json(BlockType::Table, &config.to_json()).unwrap(),
+            config
+        );
+    }
+
+    #[test]
+    fn the_transition_table_allows_exactly_the_documented_moves() {
+        use ExecutionState::{Cancelled, Completed, Failed, Interrupted, Queued, Running};
+        let allowed = [
+            (Queued, Running),
+            (Queued, Failed),
+            (Queued, Cancelled),
+            (Queued, Interrupted),
+            (Running, Completed),
+            (Running, Failed),
+            (Running, Cancelled),
+            (Running, Interrupted),
+        ];
+        for from in ExecutionState::ALL {
+            for to in ExecutionState::ALL {
+                assert_eq!(
+                    from.can_move_to(to),
+                    allowed.contains(&(from, to)),
+                    "{from} -> {to}"
+                );
+            }
+            // A terminal state has no way out, and only those have none.
+            assert_eq!(
+                from.is_terminal(),
+                ExecutionState::ALL.iter().all(|to| !from.can_move_to(*to)),
+                "{from}"
+            );
+        }
     }
 }

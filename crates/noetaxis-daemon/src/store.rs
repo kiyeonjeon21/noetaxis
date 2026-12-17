@@ -29,15 +29,20 @@
 //!
 //! Every write is one `BEGIN IMMEDIATE` transaction on the writer
 //! connection that mints the IDs it needs into the `minted_ids` ledger,
-//! changes the state, adds one to the workspace's `last_seq` and inserts
-//! exactly one event with that sequence number, then commits.
+//! changes the state and, for each state change it makes, adds one to the
+//! workspace's `last_seq` and inserts one event with that sequence number,
+//! then commits.
+//! Every write makes one state change and records exactly one event, except
+//! completing a query, which makes three (the query completes, its artifact
+//! is recorded and its Table block is created) and records their three
+//! events with consecutive sequence numbers ([`Committed::events`]).
 //! The sequence number is read and written inside the immediate transaction,
 //! which holds SQLite's write lock, so it rises by one per event of a
 //! workspace across threads and across processes, and each workspace has its
 //! own sequence.
 //! A write that changes nothing, such as a rename to the same name, commits
 //! nothing and records no event ([`Committed::event`] is `None`).
-//! A write that fails at any point before its commit, its event included,
+//! A write that fails at any point before its commit, its events included,
 //! rolls back as a whole.
 //!
 //! A minted ID is drawn again when the ledger already holds it, and ledger
@@ -57,6 +62,10 @@
 //! recording a discovery run on it ([`Store::register_source_keyed`],
 //! [`Store::remove_source_keyed`],
 //! [`Store::record_source_discovery_keyed`]).
+//! So do creating an SQL block, queueing a query, cancelling it and
+//! deleting an artifact ([`Store::create_block_keyed`],
+//! [`Store::start_query_keyed`], [`Store::cancel_query_keyed`],
+//! [`Store::delete_artifact_keyed`]).
 //! The store treats the fingerprint and the response as opaque text and
 //! compares fingerprints for equality only.
 //!
@@ -72,7 +81,7 @@
 //!   three commit together or not at all ([`KeyedWrite::Applied`]).
 //!
 //! The key row records the workspace the write belongs to and its sequence
-//! position: the sequence number of the event the write recorded.
+//! position: the sequence number of the last event the write recorded.
 //! A keyed write that changes nothing, a rename to the name the workspace
 //! has, still commits its key row, at the workspace's latest sequence number
 //! and with the response rendered from the unchanged record, and records no
@@ -88,6 +97,14 @@
 //! such as a discovery run, looks its key up first with
 //! [`Store::keyed_response`], so a retry returns the stored response without
 //! doing that work again.
+//!
+//! # Queries and artifacts
+//!
+//! A query moves through its execution states only as the transition table
+//! allows, each move one transaction with its event; an artifact is
+//! recorded only with the completion of its query, within the workspace's
+//! artifact quota.
+//! See the `queries` submodule for the table and the writes.
 //!
 //! # Retention
 //!
@@ -121,8 +138,8 @@
 //! Every read runs in one read transaction of the read-only connection, so it
 //! sees one committed state and never waits for a write.
 //!
-//! [`Store::snapshot`] reads a workspace, its sessions, its blocks and its
-//! sources in one read transaction, so they are the state right after the
+//! [`Store::snapshot`] reads a workspace, its sessions, blocks, sources,
+//! queries and artifacts in one read transaction, so they are the state right after the
 //! event numbered by the workspace's `last_seq`, which is the snapshot's
 //! sequence number ([`Snapshot::seq`]).
 //! [`Store::events_after`] reads, in one read transaction, the events after
@@ -137,6 +154,7 @@
 //! waits for writes.
 
 mod migrations;
+mod queries;
 mod records;
 
 use std::fmt;
@@ -156,12 +174,15 @@ use serde_json::{Value, json};
 
 pub use migrations::{MIGRATIONS, Migration, SCHEMA_VERSION};
 pub use records::{
-    Block, BlockConfig, BlockLifecycle, BlockLimits, BlockType, Committed, Event, EventKind,
-    EventsAfter, KeyedWrite, NewSource, Session, SessionState, Snapshot, Source, SourceDiscovery,
+    Artifact, Block, BlockConfig, BlockLifecycle, BlockLimits, BlockType, Committed, Event,
+    EventKind, EventsAfter, ExecutionState, KeyedWrite, NewArtifact, NewSource, Query,
+    QueryCompletion, QueryError, Session, SessionState, Snapshot, Source, SourceDiscovery,
     SourceKind, SqlBlock, TableBlock, TableColumn, Workspace,
 };
 
-use crate::id::{self, BlockId, EventId, IdError, IdKind, SessionId, SourceId, WorkspaceId};
+use crate::id::{
+    self, ArtifactId, BlockId, EventId, IdError, IdKind, QueryId, SessionId, SourceId, WorkspaceId,
+};
 use crate::state_dir::{self, StateDirError};
 
 /// The name of the database file in the state directory.
@@ -330,6 +351,62 @@ pub enum StoreError {
         stored: BlockType,
         /// The type of the configuration that was given.
         requested: BlockType,
+    },
+
+    /// A query was to run a block that is not an SQL block.
+    #[error("block {id} is a {block_type} block, not an SQL block")]
+    BlockNotSql {
+        /// The block.
+        id: BlockId,
+        /// Its type.
+        block_type: BlockType,
+    },
+
+    /// An SQL block was to be created without a source to read.
+    #[error("an SQL block needs a registered source")]
+    SqlBlockWithoutSource,
+
+    /// No query has the ID.
+    #[error("no query has the ID {id}")]
+    UnknownQuery {
+        /// The ID that was asked for.
+        id: QueryId,
+    },
+
+    /// No artifact has the ID; a deleted artifact has none either.
+    #[error("no artifact has the ID {id}")]
+    UnknownArtifact {
+        /// The ID that was asked for.
+        id: ArtifactId,
+    },
+
+    /// A query was to move between execution states the transition table
+    /// does not allow; nothing was changed.
+    #[error("query {id} cannot move from {from} to {to}")]
+    IllegalTransition {
+        /// The query.
+        id: QueryId,
+        /// The state it is in.
+        from: ExecutionState,
+        /// The state that was asked for.
+        to: ExecutionState,
+    },
+
+    /// Recording an artifact would take its workspace past its artifact
+    /// quota; nothing was changed.
+    #[error(
+        "the artifact quota of workspace {workspace} is {quota} bytes: {used} bytes are \
+         used and the new artifact needs {needed} more"
+    )]
+    QuotaExceeded {
+        /// The workspace.
+        workspace: WorkspaceId,
+        /// The quota, in bytes.
+        quota: u64,
+        /// The bytes its recorded artifacts take.
+        used: u64,
+        /// The bytes of the artifact that was refused.
+        needed: u64,
     },
 
     /// A source name is empty.
@@ -784,65 +861,18 @@ impl Store {
     ) -> Result<Committed<Block>, StoreError> {
         self.write(|transaction, path| {
             require_workspace(transaction, path, workspace_id)?;
-            let session = require_session(transaction, path, session_id)?;
-            if session.workspace_id != *workspace_id {
-                return Err(StoreError::SessionInOtherWorkspace {
-                    session: session.id,
-                    workspace: workspace_id.clone(),
-                    actual: session.workspace_id,
-                });
-            }
-            if session.state == SessionState::Closed {
-                return Err(StoreError::SessionClosed { id: session.id });
-            }
-            let now = unix_millis();
-            let id: BlockId = mint(transaction, path, IdKind::Block, now)?;
-            let lifecycle = BlockLifecycle::Draft;
-            transaction
-                .execute(
-                    "INSERT INTO blocks (id, workspace_id, session_id, block_type, lifecycle, \
-                     version, config, source_id, artifact_id, created_at, updated_at) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6, ?7, ?8, ?9, ?9)",
-                    params![
-                        id.as_str(),
-                        workspace_id.as_str(),
-                        session_id.as_str(),
-                        config.block_type().as_str(),
-                        lifecycle.as_str(),
-                        config.to_json(),
-                        config.source_id(),
-                        config.artifact_id(),
-                        now
-                    ],
-                )
-                .map_err(at(path, "insert the block"))?;
-            let event = record_event(
+            require_open_session(transaction, path, workspace_id, session_id)?;
+            let block = insert_block(
                 transaction,
                 path,
                 workspace_id,
-                EventKind::BlockCreated,
-                id.as_str(),
-                json!({
-                    "session_id": session_id.as_str(),
-                    "block_type": config.block_type().as_str(),
-                    "lifecycle": lifecycle.as_str(),
-                    "version": 1,
-                }),
-                now,
+                session_id,
+                config,
+                BlockLifecycle::Draft,
+                unix_millis(),
             )?;
-            Ok(Committed {
-                record: Block {
-                    id,
-                    workspace_id: workspace_id.clone(),
-                    session_id: session_id.clone(),
-                    config,
-                    lifecycle,
-                    version: 1,
-                    created_at: now,
-                    updated_at: now,
-                },
-                event: Some(event),
-            })
+            let event = record_block_created(transaction, path, &block)?;
+            Ok(Committed::one(block, event))
         })
     }
 
@@ -865,10 +895,7 @@ impl Store {
                 });
             }
             if block.config == config {
-                return Ok(Committed {
-                    record: block,
-                    event: None,
-                });
+                return Ok(Committed::unchanged(block));
             }
             let now = unix_millis();
             let version = advance_block(
@@ -896,10 +923,7 @@ impl Store {
             block.config = config;
             block.version = version;
             block.updated_at = now;
-            Ok(Committed {
-                record: block,
-                event: Some(event),
-            })
+            Ok(Committed::one(block, event))
         })
     }
 
@@ -914,10 +938,7 @@ impl Store {
         self.write(|transaction, path| {
             let mut block = require_block(transaction, path, id)?;
             if block.lifecycle == lifecycle {
-                return Ok(Committed {
-                    record: block,
-                    event: None,
-                });
+                return Ok(Committed::unchanged(block));
             }
             let now = unix_millis();
             let version = advance_block(
@@ -943,10 +964,7 @@ impl Store {
             block.lifecycle = lifecycle;
             block.version = version;
             block.updated_at = now;
-            Ok(Committed {
-                record: block,
-                event: Some(event),
-            })
+            Ok(Committed::one(block, event))
         })
     }
 
@@ -1083,9 +1101,9 @@ impl Store {
         self.read(|connection, path| stored_response(connection, path, key, fingerprint))
     }
 
-    /// The workspace `workspace_id` with its sessions, blocks and sources,
-    /// read in one read transaction; its `last_seq` is the sequence number
-    /// the snapshot reflects.
+    /// The workspace `workspace_id` with its sessions, blocks, sources,
+    /// queries and artifacts, read in one read transaction; its `last_seq`
+    /// is the sequence number the snapshot reflects.
     pub fn snapshot(&self, workspace_id: &WorkspaceId) -> Result<Snapshot, StoreError> {
         self.read(|connection, path| {
             Ok(Snapshot {
@@ -1093,6 +1111,8 @@ impl Store {
                 sessions: list_sessions(connection, path, workspace_id)?,
                 blocks: list_blocks(connection, path, workspace_id)?,
                 sources: list_sources(connection, path, workspace_id)?,
+                queries: queries::list_queries(connection, path, workspace_id)?,
+                artifacts: queries::list_artifacts(connection, path, Some(workspace_id))?,
             })
         })
     }
@@ -1618,16 +1638,16 @@ fn insert_workspace(
         json!({ "name": name }),
         now,
     )?;
-    Ok(Committed {
-        record: Workspace {
+    Ok(Committed::one(
+        Workspace {
             id,
             name: name.to_owned(),
             created_at: now,
             updated_at: now,
             last_seq: event.seq,
         },
-        event: Some(event),
-    })
+        event,
+    ))
 }
 
 /// Renames the workspace `id` to `name` and inserts its
@@ -1641,10 +1661,7 @@ fn update_workspace_name(
 ) -> Result<Committed<Workspace>, StoreError> {
     let mut workspace = require_workspace(transaction, path, id)?;
     if workspace.name == name {
-        return Ok(Committed {
-            record: workspace,
-            event: None,
-        });
+        return Ok(Committed::unchanged(workspace));
     }
     let now = unix_millis();
     transaction
@@ -1665,10 +1682,7 @@ fn update_workspace_name(
     workspace.name = name.to_owned();
     workspace.updated_at = now;
     workspace.last_seq = event.seq;
-    Ok(Committed {
-        record: workspace,
-        event: Some(event),
-    })
+    Ok(Committed::one(workspace, event))
 }
 
 /// Inserts an open session of the workspace `workspace_id` and its
@@ -1702,16 +1716,16 @@ fn insert_session(
         json!({}),
         now,
     )?;
-    Ok(Committed {
-        record: Session {
+    Ok(Committed::one(
+        Session {
             id,
             workspace_id: workspace_id.clone(),
             state: SessionState::Open,
             created_at: now,
             closed_at: None,
         },
-        event: Some(event),
-    })
+        event,
+    ))
 }
 
 /// Closes the open session `id` and inserts its [`EventKind::SessionClosed`]
@@ -1743,10 +1757,7 @@ fn update_session_closed(
     )?;
     session.state = SessionState::Closed;
     session.closed_at = Some(now);
-    Ok(Committed {
-        record: session,
-        event: Some(event),
-    })
+    Ok(Committed::one(session, event))
 }
 
 /// Inserts `source` into the workspace `workspace_id` and its
@@ -1801,8 +1812,8 @@ fn insert_source(
         json!({ "name": source.name, "kind": source.kind.as_str() }),
         now,
     )?;
-    Ok(Committed {
-        record: Source {
+    Ok(Committed::one(
+        Source {
             id,
             workspace_id: workspace_id.clone(),
             name: source.name.clone(),
@@ -1812,8 +1823,8 @@ fn insert_source(
             created_at: now,
             updated_at: now,
         },
-        event: Some(event),
-    })
+        event,
+    ))
 }
 
 /// Deletes the source `id` and inserts its [`EventKind::SourceRemoved`]
@@ -1836,10 +1847,7 @@ fn delete_source(
         json!({ "name": source.name, "kind": source.kind.as_str() }),
         unix_millis(),
     )?;
-    Ok(Committed {
-        record: source,
-        event: Some(event),
-    })
+    Ok(Committed::one(source, event))
 }
 
 /// Inserts the [`EventKind::SourceDiscovered`] event of a discovery run on
@@ -1864,10 +1872,7 @@ fn insert_discovery(
         }),
         unix_millis(),
     )?;
-    Ok(Committed {
-        record: source,
-        event: Some(event),
-    })
+    Ok(Committed::one(source, event))
 }
 
 /// Deletes the events of the workspace `workspace_id` other than its last
@@ -1898,6 +1903,92 @@ fn prune_events(
             .map_err(at(path, action))?;
     }
     Ok(())
+}
+
+/// The session `session_id`, which must be open and belong to the workspace
+/// `workspace_id`.
+fn require_open_session(
+    transaction: &Connection,
+    path: &Path,
+    workspace_id: &WorkspaceId,
+    session_id: &SessionId,
+) -> Result<Session, StoreError> {
+    let session = require_session(transaction, path, session_id)?;
+    if session.workspace_id != *workspace_id {
+        return Err(StoreError::SessionInOtherWorkspace {
+            session: session.id,
+            workspace: workspace_id.clone(),
+            actual: session.workspace_id,
+        });
+    }
+    if session.state == SessionState::Closed {
+        return Err(StoreError::SessionClosed { id: session.id });
+    }
+    Ok(session)
+}
+
+/// Inserts a block with `config` in `lifecycle` at version 1 into the
+/// session `session_id` of the workspace `workspace_id`, without its event.
+fn insert_block(
+    transaction: &Connection,
+    path: &Path,
+    workspace_id: &WorkspaceId,
+    session_id: &SessionId,
+    config: BlockConfig,
+    lifecycle: BlockLifecycle,
+    now: i64,
+) -> Result<Block, StoreError> {
+    let id: BlockId = mint(transaction, path, IdKind::Block, now)?;
+    transaction
+        .execute(
+            "INSERT INTO blocks (id, workspace_id, session_id, block_type, lifecycle, \
+             version, config, source_id, artifact_id, created_at, updated_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6, ?7, ?8, ?9, ?9)",
+            params![
+                id.as_str(),
+                workspace_id.as_str(),
+                session_id.as_str(),
+                config.block_type().as_str(),
+                lifecycle.as_str(),
+                config.to_json(),
+                config.source_id(),
+                config.artifact_id(),
+                now
+            ],
+        )
+        .map_err(at(path, "insert the block"))?;
+    Ok(Block {
+        id,
+        workspace_id: workspace_id.clone(),
+        session_id: session_id.clone(),
+        config,
+        lifecycle,
+        version: 1,
+        created_at: now,
+        updated_at: now,
+    })
+}
+
+/// Inserts the [`EventKind::BlockCreated`] event of the new `block`.
+fn record_block_created(
+    transaction: &Connection,
+    path: &Path,
+    block: &Block,
+) -> Result<Event, StoreError> {
+    record_event(
+        transaction,
+        path,
+        &block.workspace_id,
+        EventKind::BlockCreated,
+        block.id.as_str(),
+        json!({
+            "session_id": block.session_id.as_str(),
+            "block_type": block.block_type().as_str(),
+            "lifecycle": block.lifecycle.as_str(),
+            "version": block.version,
+        }),
+        block.created_at,
+    )
 }
 
 /// Every session of the workspace `workspace_id`, in the order they were

@@ -263,6 +263,11 @@ entity_id!(
     IdKind::Source
 );
 entity_id!(
+    /// The ID of a query, one execution of an SQL block, `qry_...`.
+    QueryId,
+    IdKind::Query
+);
+entity_id!(
     /// The ID of an artifact, `art_...`.
     ArtifactId,
     IdKind::Artifact
@@ -294,6 +299,7 @@ mod tests {
         assert!(BlockId::mint().unwrap().as_str().starts_with("blk_"));
         assert!(EventId::mint().unwrap().as_str().starts_with("evt_"));
         assert!(SourceId::mint().unwrap().as_str().starts_with("src_"));
+        assert!(QueryId::mint().unwrap().as_str().starts_with("qry_"));
         assert!(ArtifactId::mint().unwrap().as_str().starts_with("art_"));
     }
 

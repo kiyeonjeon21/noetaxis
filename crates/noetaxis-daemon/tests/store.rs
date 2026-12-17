@@ -14,6 +14,12 @@
 //! taken name, an unknown workspace or source refused, a discovery event, a
 //! keyed retry returning the first response, a failed write leaving no row
 //! and no event, and the sources of a snapshot.
+//! Queries and artifacts: keyed SQL blocks on a source of their workspace,
+//! every allowed execution state transition accepted with one event, every
+//! illegal one refused with the stored state and the event log unchanged,
+//! a completion recording its three events atomically, the artifact quota,
+//! artifact deletion freeing it, startup interruption of queued and running
+//! queries only, keyed replays, and the queries and artifacts of a snapshot.
 //!
 //! Deleted and corrupted records are made by hand with `rusqlite`, since the
 //! store offers no delete.
@@ -29,11 +35,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 
 use noetaxis_core::Engine;
-use noetaxis_daemon::id::{ArtifactId, BlockId, SessionId, SourceId, WorkspaceId};
+use noetaxis_daemon::id::{ArtifactId, BlockId, QueryId, SessionId, SourceId, WorkspaceId};
 use noetaxis_daemon::store::{
-    Block, BlockConfig, BlockLifecycle, BlockLimits, BlockType, Committed, DATABASE_FILE, Event,
-    EventKind, EventsAfter, KeyedWrite, NewSource, Session, SessionState, Snapshot, Source,
-    SourceDiscovery, SourceKind, SqlBlock, Store, StoreError, TableBlock, TableColumn, Workspace,
+    Artifact, Block, BlockConfig, BlockLifecycle, BlockLimits, BlockType, Committed, DATABASE_FILE,
+    Event, EventKind, EventsAfter, ExecutionState, KeyedWrite, NewArtifact, NewSource, Query,
+    QueryError, Session, SessionState, Snapshot, Source, SourceDiscovery, SourceKind, SqlBlock,
+    Store, StoreError, TableBlock, TableColumn, Workspace,
 };
 use rusqlite::Connection;
 use serde_json::json;
@@ -78,6 +85,7 @@ fn table_config(row_count: u64) -> BlockConfig {
             },
         ],
         row_count: Some(row_count),
+        artifact_available: true,
     })
 }
 
@@ -1136,8 +1144,8 @@ fn a_keyed_write_failed_before_its_commit_rolls_back_its_key_with_its_event() {
 
 /// What a workspace holds, as far as its events tell: its name, the
 /// sequence number, its sessions with their states, its blocks with their
-/// lifecycle states and versions, and its sources, in the order they were
-/// created.
+/// lifecycle states and versions, its sources, its queries with their
+/// execution states and its artifacts, in the order they were created.
 #[derive(Debug, PartialEq, Eq)]
 struct Projection {
     name: String,
@@ -1145,6 +1153,8 @@ struct Projection {
     sessions: Vec<(String, SessionState)>,
     blocks: Vec<(String, BlockLifecycle, u64)>,
     sources: Vec<String>,
+    queries: Vec<(String, ExecutionState)>,
+    artifacts: Vec<String>,
 }
 
 fn project_snapshot(snapshot: &Snapshot) -> Projection {
@@ -1166,6 +1176,16 @@ fn project_snapshot(snapshot: &Snapshot) -> Projection {
             .iter()
             .map(|source| source.id.to_string())
             .collect(),
+        queries: snapshot
+            .queries
+            .iter()
+            .map(|query| (query.id.to_string(), query.state))
+            .collect(),
+        artifacts: snapshot
+            .artifacts
+            .iter()
+            .map(|artifact| artifact.id.to_string())
+            .collect(),
     }
 }
 
@@ -1177,6 +1197,8 @@ fn project_events(events: &[Event]) -> Projection {
         sessions: Vec::new(),
         blocks: Vec::new(),
         sources: Vec::new(),
+        queries: Vec::new(),
+        artifacts: Vec::new(),
     };
     for event in events {
         assert_eq!(event.seq, projection.seq + 1);
@@ -1197,9 +1219,11 @@ fn project_events(events: &[Event]) -> Projection {
                 session.1 = SessionState::Closed;
             }
             EventKind::BlockCreated => {
-                projection
-                    .blocks
-                    .push((event.subject_id.clone(), BlockLifecycle::Draft, 1));
+                projection.blocks.push((
+                    event.subject_id.clone(),
+                    BlockLifecycle::parse(&text("lifecycle")).unwrap(),
+                    1,
+                ));
             }
             EventKind::BlockConfigUpdated | EventKind::BlockStateChanged => {
                 let block = projection
@@ -1215,6 +1239,41 @@ fn project_events(events: &[Event]) -> Projection {
             EventKind::SourceRegistered => projection.sources.push(event.subject_id.clone()),
             EventKind::SourceRemoved => projection.sources.retain(|id| *id != event.subject_id),
             EventKind::SourceDiscovered => {}
+            EventKind::QueryQueued
+            | EventKind::QueryRunning
+            | EventKind::QueryCompleted
+            | EventKind::QueryFailed
+            | EventKind::QueryCancelled
+            | EventKind::QueryInterrupted => {
+                let state = ExecutionState::parse(&text("state")).unwrap();
+                if event.kind == EventKind::QueryQueued {
+                    projection.queries.push((event.subject_id.clone(), state));
+                } else {
+                    let query = projection
+                        .queries
+                        .iter_mut()
+                        .find(|(id, _)| *id == event.subject_id)
+                        .unwrap();
+                    query.1 = state;
+                }
+                let block = projection
+                    .blocks
+                    .iter_mut()
+                    .find(|(id, _, _)| *id == text("block_id"))
+                    .unwrap();
+                block.1 = state.block_lifecycle();
+                block.2 = event.payload["block_version"].as_u64().unwrap();
+            }
+            EventKind::ArtifactCreated => projection.artifacts.push(event.subject_id.clone()),
+            EventKind::ArtifactDeleted => {
+                projection.artifacts.retain(|id| *id != event.subject_id);
+                let block = projection
+                    .blocks
+                    .iter_mut()
+                    .find(|(id, _, _)| *id == text("block_id"))
+                    .unwrap();
+                block.2 = event.payload["block_version"].as_u64().unwrap();
+            }
         }
     }
     projection
@@ -1967,4 +2026,1093 @@ fn a_snapshot_lists_the_sources_of_its_workspace_as_of_its_sequence_number() {
         store.snapshot(&workspace.id).unwrap().sources,
         [second, third.record]
     );
+}
+
+/// An SQL block configuration reading the registered source `source`.
+fn sql_on(source: &SourceId, statement: &str) -> SqlBlock {
+    SqlBlock {
+        statement: statement.to_owned(),
+        source_id: Some(source.clone()),
+        route: Some(Engine::Sqlite),
+        limits: BlockLimits {
+            max_rows: Some(50),
+            max_batch_rows: None,
+            statement_timeout_ms: Some(2000),
+        },
+    }
+}
+
+/// The response the tests store for a keyed block write.
+fn render_block(committed: &Committed<Block>) -> Result<String, String> {
+    Ok(json!({
+        "id": committed.record.id.as_str(),
+        "seq": committed.event.as_ref().map(|event| event.seq),
+    })
+    .to_string())
+}
+
+/// The response the tests store for a keyed query write.
+fn render_query(committed: &Committed<Query>) -> Result<String, String> {
+    Ok(json!({
+        "id": committed.record.id.as_str(),
+        "state": committed.record.state.as_str(),
+        "seq": committed.event.as_ref().map(|event| event.seq),
+    })
+    .to_string())
+}
+
+/// The response the tests store for a keyed artifact deletion.
+fn render_artifact(committed: &Committed<Artifact>) -> Result<String, String> {
+    Ok(json!({
+        "id": committed.record.id.as_str(),
+        "relative_path": committed.record.relative_path,
+        "seq": committed.event.as_ref().map(|event| event.seq),
+    })
+    .to_string())
+}
+
+/// A workspace with an open session, a registered SQLite source and a keyed
+/// SQL block on that source.
+struct QuerySetup {
+    store: Store,
+    workspace: Workspace,
+    session: Session,
+    source: Source,
+    block: Block,
+}
+
+fn query_setup(dir: &Path) -> QuerySetup {
+    let store = Store::open(dir).unwrap();
+    let workspace = store.create_workspace("w").unwrap().record;
+    let session = store.create_session(&workspace.id).unwrap().record;
+    let source = store
+        .register_source(&workspace.id, &new_source("warehouse", SourceKind::Sqlite))
+        .unwrap()
+        .record;
+    let (created, _) = applied(
+        store
+            .create_block_keyed(
+                &session.id,
+                sql_on(&source.id, "SELECT id, name FROM users"),
+                "key-block",
+                "block",
+                render_block,
+            )
+            .unwrap(),
+    );
+    let workspace = store.workspace(&workspace.id).unwrap();
+    QuerySetup {
+        store,
+        workspace,
+        session,
+        source,
+        block: created.record,
+    }
+}
+
+/// Queues a query of `block` under a fresh key.
+fn start(store: &Store, block: &BlockId) -> Query {
+    let key = format!("start-{}", QueryId::mint().unwrap());
+    applied(
+        store
+            .start_query_keyed(block, Some(Engine::Sqlite), &key, "start", render_query)
+            .unwrap(),
+    )
+    .0
+    .record
+}
+
+/// The artifact the tests record for the query `query`, with a file of
+/// `bytes` bytes holding three batches of rows.
+fn new_artifact(query: &QueryId, bytes: u64) -> NewArtifact {
+    NewArtifact {
+        content_type: "application/vnd.apache.arrow.file".to_owned(),
+        relative_path: format!("artifacts/{query}.arrow"),
+        schema: json!({"fields": [
+            {"name": "id", "data_type": "Int64", "nullable": false},
+            {"name": "name", "data_type": "Utf8", "nullable": true},
+        ]}),
+        columns: vec![
+            TableColumn {
+                name: "id".to_owned(),
+                data_type: "Int64".to_owned(),
+            },
+            TableColumn {
+                name: "name".to_owned(),
+                data_type: "Utf8".to_owned(),
+            },
+        ],
+        byte_size: bytes,
+        batch_rows: vec![8192, 8192, 100],
+        truncated: false,
+        retention: "until_deleted".to_owned(),
+        provenance: json!({"source_id": "src", "source_kind": "sqlite"}),
+        execution: json!({"engine": "sqlite", "elapsed_ms": 12}),
+    }
+}
+
+/// A query of `block` brought to `state` through the store's writes.
+fn query_in(store: &Store, block: &BlockId, state: ExecutionState) -> Query {
+    let query = start(store, block);
+    let error = || QueryError {
+        code: "query_failed".to_owned(),
+        message: "no such table".to_owned(),
+    };
+    match state {
+        ExecutionState::Queued => query,
+        ExecutionState::Running => {
+            store
+                .transition_query(&query.id, ExecutionState::Running, None)
+                .unwrap()
+                .record
+        }
+        ExecutionState::Completed => {
+            store
+                .transition_query(&query.id, ExecutionState::Running, None)
+                .unwrap();
+            store
+                .complete_query(&query.id, new_artifact(&query.id, 100), None)
+                .unwrap()
+                .record
+                .query
+        }
+        ExecutionState::Failed => {
+            store
+                .transition_query(&query.id, ExecutionState::Failed, Some(error()))
+                .unwrap()
+                .record
+        }
+        ExecutionState::Cancelled | ExecutionState::Interrupted => {
+            store
+                .transition_query(&query.id, state, None)
+                .unwrap()
+                .record
+        }
+    }
+}
+
+/// Every row of every table of the store of `dir`, as text, table by table
+/// in name order and row by row in rowid order.
+fn dump(dir: &Path) -> Vec<String> {
+    let connection = raw(dir);
+    let tables: Vec<String> = connection
+        .prepare(
+            "SELECT name FROM sqlite_schema \
+             WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+        )
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let mut rows = Vec::new();
+    for table in tables {
+        let mut statement = connection
+            .prepare(&format!("SELECT * FROM {table} ORDER BY rowid"))
+            .unwrap();
+        let columns = statement.column_count();
+        let mut read = statement.query([]).unwrap();
+        while let Some(row) = read.next().unwrap() {
+            let values: Vec<String> = (0..columns)
+                .map(|index| format!("{:?}", row.get::<_, rusqlite::types::Value>(index).unwrap()))
+                .collect();
+            rows.push(format!("{table}: {}", values.join(" | ")));
+        }
+    }
+    rows
+}
+
+#[test]
+fn a_keyed_sql_block_needs_an_open_session_and_a_source_of_its_workspace() {
+    let dir = scratch("sql-block-keyed");
+    let setup = query_setup(&dir);
+    let store = &setup.store;
+    assert_eq!(setup.block.workspace_id, setup.workspace.id);
+    assert_eq!(setup.block.session_id, setup.session.id);
+    assert_eq!(setup.block.lifecycle, BlockLifecycle::Draft);
+    assert_eq!(setup.block.version, 1);
+    assert_eq!(
+        setup.block.config,
+        BlockConfig::Sql(sql_on(&setup.source.id, "SELECT id, name FROM users"))
+    );
+    let event = store.events(&setup.workspace.id).unwrap().pop().unwrap();
+    assert_eq!(event.kind, EventKind::BlockCreated);
+    assert_eq!(event.subject_id, setup.block.id.as_str());
+
+    let other = store.create_workspace("other").unwrap().record;
+    let foreign = store
+        .register_source(&other.id, &new_source("foreign", SourceKind::Csv))
+        .unwrap()
+        .record;
+    let closed = store.create_session(&setup.workspace.id).unwrap().record;
+    store.close_session(&closed.id).unwrap();
+    let before = dump(&dir);
+    let refuse = |session: &SessionId, sql: SqlBlock| {
+        store
+            .create_block_keyed(session, sql, "key-refused", "refused", render_block)
+            .unwrap_err()
+    };
+    let unknown_source = SourceId::mint().unwrap();
+    for (error, expected) in [
+        (
+            refuse(&setup.session.id, sql_on(&foreign.id, "SELECT 1")),
+            "foreign source",
+        ),
+        (
+            refuse(&setup.session.id, sql_on(&unknown_source, "SELECT 1")),
+            "unknown source",
+        ),
+        (
+            refuse(
+                &setup.session.id,
+                SqlBlock {
+                    source_id: None,
+                    ..sql_on(&setup.source.id, "SELECT 1")
+                },
+            ),
+            "no source",
+        ),
+        (
+            refuse(&closed.id, sql_on(&setup.source.id, "SELECT 1")),
+            "closed session",
+        ),
+        (
+            refuse(
+                &SessionId::mint().unwrap(),
+                sql_on(&setup.source.id, "SELECT 1"),
+            ),
+            "unknown session",
+        ),
+    ] {
+        let matched = match expected {
+            "foreign source" => {
+                matches!(&error, StoreError::UnknownSource { id } if *id == foreign.id)
+            }
+            "unknown source" => {
+                matches!(&error, StoreError::UnknownSource { id } if *id == unknown_source)
+            }
+            "no source" => matches!(error, StoreError::SqlBlockWithoutSource),
+            "closed session" => {
+                matches!(&error, StoreError::SessionClosed { id } if *id == closed.id)
+            }
+            _ => matches!(error, StoreError::UnknownSession { .. }),
+        };
+        assert!(matched, "{expected}: {error:?}");
+    }
+    // Nothing was written, not even a key.
+    assert_eq!(dump(&dir), before);
+}
+
+#[test]
+fn a_query_needs_an_sql_block_whose_source_is_still_registered() {
+    let dir = scratch("query-refused");
+    let setup = query_setup(&dir);
+    let store = &setup.store;
+    let table = store
+        .create_block(&setup.workspace.id, &setup.session.id, table_config(3))
+        .unwrap()
+        .record;
+    let unknown = BlockId::mint().unwrap();
+    let before = dump(&dir);
+    let refuse = |block: &BlockId| {
+        store
+            .start_query_keyed(block, None, "key-refused", "refused", render_query)
+            .unwrap_err()
+    };
+    match refuse(&table.id) {
+        StoreError::BlockNotSql { id, block_type } => {
+            assert_eq!((id, block_type), (table.id.clone(), BlockType::Table));
+        }
+        other => panic!("expected BlockNotSql, got {other:?}"),
+    }
+    assert!(matches!(
+        refuse(&unknown),
+        StoreError::UnknownBlock { id } if id == unknown
+    ));
+    assert_eq!(dump(&dir), before);
+
+    store.remove_source(&setup.source.id).unwrap();
+    let before = dump(&dir);
+    assert!(matches!(
+        refuse(&setup.block.id),
+        StoreError::UnknownSource { id } if id == setup.source.id
+    ));
+    assert_eq!(dump(&dir), before);
+
+    let query = QueryId::mint().unwrap();
+    assert!(matches!(
+        store.query(&query),
+        Err(StoreError::UnknownQuery { id }) if id == query
+    ));
+    assert!(matches!(
+        store.transition_query(&query, ExecutionState::Running, None),
+        Err(StoreError::UnknownQuery { .. })
+    ));
+    let artifact = ArtifactId::mint().unwrap();
+    assert!(matches!(
+        store.artifact(&artifact),
+        Err(StoreError::UnknownArtifact { id }) if id == artifact
+    ));
+    assert!(matches!(
+        store.workspace_artifact_bytes(&WorkspaceId::mint().unwrap()),
+        Err(StoreError::UnknownWorkspace { .. })
+    ));
+}
+
+#[test]
+fn a_queued_query_copies_its_block_and_moves_the_block_with_one_event() {
+    let dir = scratch("query-queued");
+    let setup = query_setup(&dir);
+    let store = &setup.store;
+    let last_seq = setup.workspace.last_seq;
+    let (committed, response) = applied(
+        store
+            .start_query_keyed(
+                &setup.block.id,
+                Some(Engine::Sqlite),
+                "key-start",
+                "start",
+                render_query,
+            )
+            .unwrap(),
+    );
+    let query = committed.record.clone();
+    assert!(query.id.as_str().starts_with("qry_"));
+    assert_eq!(query.workspace_id, setup.workspace.id);
+    assert_eq!(query.session_id, setup.session.id);
+    assert_eq!(query.block_id, setup.block.id);
+    assert_eq!(query.source_id.as_ref(), Some(&setup.source.id));
+    assert_eq!(query.statement, "SELECT id, name FROM users");
+    assert_eq!(query.route, Some(Engine::Sqlite));
+    assert_eq!(query.max_rows, Some(50));
+    assert_eq!(query.statement_timeout_ms, Some(2000));
+    assert_eq!(query.state, ExecutionState::Queued);
+    assert_eq!(query.error, None);
+    assert_eq!((query.started_at, query.finished_at), (None, None));
+    assert_eq!(store.query(&query.id).unwrap(), query);
+
+    let event = committed.event.clone().unwrap();
+    assert_eq!(committed.events, std::slice::from_ref(&event));
+    assert_eq!(event.seq, last_seq + 1);
+    assert_eq!(event.kind, EventKind::QueryQueued);
+    assert_eq!(event.subject_id, query.id.as_str());
+    assert_eq!(
+        event.payload,
+        json!({
+            "block_id": setup.block.id.as_str(),
+            "session_id": setup.session.id.as_str(),
+            "state": "queued",
+            "block_version": 2,
+        })
+    );
+    let block = store.block(&setup.block.id).unwrap();
+    assert_eq!(
+        (block.lifecycle, block.version),
+        (BlockLifecycle::Queued, 2)
+    );
+    assert_eq!(
+        stored_keys(&dir).last().unwrap(),
+        &(
+            "key-start".to_owned(),
+            setup.workspace.id.to_string(),
+            event.seq
+        )
+    );
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&response).unwrap()["state"],
+        "queued"
+    );
+}
+
+#[test]
+fn every_allowed_query_transition_is_accepted_with_one_event() {
+    use ExecutionState::{Cancelled, Completed, Failed, Interrupted, Queued, Running};
+    let dir = scratch("query-transitions");
+    let setup = query_setup(&dir);
+    let store = &setup.store;
+    let allowed = [
+        (Queued, Running),
+        (Queued, Failed),
+        (Queued, Cancelled),
+        (Queued, Interrupted),
+        (Running, Completed),
+        (Running, Failed),
+        (Running, Cancelled),
+        (Running, Interrupted),
+    ];
+    for (from, to) in allowed {
+        let query = query_in(store, &setup.block.id, from);
+        assert_eq!(query.state, from);
+        let events_before = store.events(&setup.workspace.id).unwrap();
+        let last_seq = events_before.last().unwrap().seq;
+        let block_before = store.block(&setup.block.id).unwrap();
+        let error = (to == Failed).then(|| QueryError {
+            code: "statement_timeout".to_owned(),
+            message: "the statement ran past 2000 ms".to_owned(),
+        });
+
+        let (record, events) = if to == Completed {
+            let committed = store
+                .complete_query(&query.id, new_artifact(&query.id, 64), None)
+                .unwrap();
+            assert_eq!(committed.events.len(), 3, "{from} -> {to}");
+            (committed.record.query, committed.events)
+        } else {
+            let committed = store
+                .transition_query(&query.id, to, error.clone())
+                .unwrap();
+            assert_eq!(committed.event.as_ref(), committed.events.last());
+            (committed.record, committed.events)
+        };
+        assert_eq!(record.state, to, "{from} -> {to}");
+        assert_eq!(record.error, error);
+        assert_eq!(store.query(&query.id).unwrap(), record);
+        assert_eq!(
+            record.started_at.is_some(),
+            from == Running || to == Running
+        );
+        assert_eq!(record.finished_at.is_some(), to.is_terminal());
+
+        let event = &events[0];
+        assert_eq!(event.seq, last_seq + 1, "{from} -> {to}");
+        assert_eq!(event.kind, EventKind::of_query_state(to));
+        assert_eq!(event.subject_id, query.id.as_str());
+        assert_eq!(event.payload["from"], from.as_str());
+        assert_eq!(event.payload["state"], to.as_str());
+        assert_eq!(event.payload["block_id"], setup.block.id.as_str());
+        assert_eq!(
+            event
+                .payload
+                .get("error_code")
+                .and_then(|code| code.as_str()),
+            error.as_ref().map(|error| error.code.as_str())
+        );
+        // The SQL block follows its query, with its new version in the
+        // event; it records no event of its own.
+        let block = store.block(&setup.block.id).unwrap();
+        assert_eq!(block.lifecycle, to.block_lifecycle());
+        assert_eq!(block.version, block_before.version + 1);
+        assert_eq!(event.payload["block_version"], block.version);
+        assert_eq!(
+            store.events(&setup.workspace.id).unwrap(),
+            [events_before, events].concat()
+        );
+    }
+}
+
+#[test]
+fn illegal_query_transitions_are_rejected_and_change_nothing() {
+    let dir = scratch("query-illegal");
+    let setup = query_setup(&dir);
+    let store = &setup.store;
+    let queries: Vec<Query> = ExecutionState::ALL
+        .into_iter()
+        .map(|state| query_in(store, &setup.block.id, state))
+        .collect();
+    let before = dump(&dir);
+    let events = store.events(&setup.workspace.id).unwrap();
+    let ledger_before = ledger(&dir);
+
+    let check = |error: StoreError, query: &Query, to: ExecutionState| match error {
+        StoreError::IllegalTransition {
+            ref id,
+            from,
+            to: refused,
+        } => {
+            assert_eq!((id, from, refused), (&query.id, query.state, to));
+            assert!(
+                error
+                    .to_string()
+                    .contains(&format!("cannot move from {} to {to}", query.state)),
+                "{error}"
+            );
+        }
+        other => panic!(
+            "{} -> {to}: expected IllegalTransition, got {other:?}",
+            query.state
+        ),
+    };
+    let mut refused = 0;
+    for query in &queries {
+        for to in ExecutionState::ALL {
+            // A completion needs its artifact: the plain transition never
+            // completes a query, and the completion only completes a running
+            // one.
+            if to == ExecutionState::Completed {
+                check(
+                    store.transition_query(&query.id, to, None).unwrap_err(),
+                    query,
+                    to,
+                );
+                refused += 1;
+                if query.state != ExecutionState::Running {
+                    let artifact = new_artifact(&query.id, 1);
+                    check(
+                        store.complete_query(&query.id, artifact, None).unwrap_err(),
+                        query,
+                        to,
+                    );
+                    refused += 1;
+                }
+            } else if !query.state.can_move_to(to) {
+                let error = QueryError {
+                    code: "query_failed".to_owned(),
+                    message: "late".to_owned(),
+                };
+                check(
+                    store
+                        .transition_query(&query.id, to, Some(error))
+                        .unwrap_err(),
+                    query,
+                    to,
+                );
+                refused += 1;
+            }
+        }
+    }
+    // Six moves to `completed` and five completions, then every illegal
+    // pair besides: one from queued (staying), two from running (staying
+    // and going back to queued), and five from each of the four terminal
+    // states.
+    assert_eq!(refused, 6 + 5 + 1 + 2 + 4 * 5);
+
+    // The named examples: completed to running, cancelled to completed.
+    let completed = &queries[2];
+    let cancelled = &queries[4];
+    assert_eq!(completed.state, ExecutionState::Completed);
+    assert_eq!(cancelled.state, ExecutionState::Cancelled);
+    check(
+        store
+            .transition_query(&completed.id, ExecutionState::Running, None)
+            .unwrap_err(),
+        completed,
+        ExecutionState::Running,
+    );
+    check(
+        store
+            .complete_query(&cancelled.id, new_artifact(&cancelled.id, 1), None)
+            .unwrap_err(),
+        cancelled,
+        ExecutionState::Completed,
+    );
+
+    // The stored state and the event log are unchanged, as is the ledger.
+    assert!(
+        dump(&dir) == before,
+        "a refused transition changed the store"
+    );
+    assert_eq!(store.events(&setup.workspace.id).unwrap(), events);
+    assert_eq!(ledger(&dir), ledger_before);
+    for query in &queries {
+        assert_eq!(&store.query(&query.id).unwrap(), query);
+    }
+}
+
+#[test]
+fn a_completion_records_its_three_events_atomically_with_consecutive_numbers() {
+    let dir = scratch("query-completion");
+    let setup = query_setup(&dir);
+    let store = &setup.store;
+    let query = query_in(store, &setup.block.id, ExecutionState::Running);
+    let before = dump(&dir);
+    let ledger_before = ledger(&dir);
+    let last_seq = store.workspace(&setup.workspace.id).unwrap().last_seq;
+
+    // The check sees, inside the transaction, the three events the
+    // completion inserted, and then fails it.
+    let counts = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = std::sync::Arc::clone(&counts);
+    store
+        .set_before_commit(Some(Box::new(move |transaction: &Connection| {
+            let count = |sql: &str| {
+                transaction
+                    .query_row(sql, [], |row| row.get::<_, i64>(0))
+                    .map_err(|error| error.to_string())
+            };
+            seen.lock().unwrap().push((
+                count("SELECT count(*) FROM events")?,
+                count("SELECT count(*) FROM artifacts")?,
+            ));
+            Err("injected failure".to_owned())
+        })))
+        .unwrap();
+    match store
+        .complete_query(&query.id, new_artifact(&query.id, 4096), None)
+        .unwrap_err()
+    {
+        StoreError::RolledBack { reason, .. } => assert_eq!(reason, "injected failure"),
+        other => panic!("expected RolledBack, got {other:?}"),
+    }
+    let committed_events = i64::try_from(last_seq).unwrap();
+    assert_eq!(*counts.lock().unwrap(), [(committed_events + 3, 1)]);
+    assert!(dump(&dir) == before, "a failed completion left a change");
+    assert_eq!(ledger(&dir), ledger_before);
+    assert_eq!(store.query(&query.id).unwrap(), query);
+    assert!(store.artifacts().unwrap().is_empty());
+
+    store.set_before_commit(None).unwrap();
+    let artifact_in = new_artifact(&query.id, 4096);
+    let committed = store
+        .complete_query(&query.id, artifact_in.clone(), Some(4096))
+        .unwrap();
+    let completion = &committed.record;
+    assert_eq!(
+        seqs(&committed.events),
+        [last_seq + 1, last_seq + 2, last_seq + 3]
+    );
+    assert_eq!(
+        committed
+            .events
+            .iter()
+            .map(|event| event.kind)
+            .collect::<Vec<_>>(),
+        [
+            EventKind::QueryCompleted,
+            EventKind::ArtifactCreated,
+            EventKind::BlockCreated
+        ]
+    );
+    assert_eq!(committed.event.as_ref(), committed.events.last());
+    assert_eq!(
+        committed
+            .events
+            .iter()
+            .map(|event| event.subject_id.as_str())
+            .collect::<Vec<_>>(),
+        [
+            completion.query.id.as_str(),
+            completion.artifact.id.as_str(),
+            completion.table_block.id.as_str()
+        ]
+    );
+    assert_eq!(
+        committed.events[0].payload,
+        json!({
+            "block_id": setup.block.id.as_str(),
+            "from": "running",
+            "state": "completed",
+            "block_version": 4,
+            "artifact_id": completion.artifact.id.as_str(),
+            "table_block_id": completion.table_block.id.as_str(),
+            "row_count": 16484,
+        })
+    );
+    assert_eq!(
+        committed.events[1].payload,
+        json!({
+            "query_id": query.id.as_str(),
+            "block_id": completion.table_block.id.as_str(),
+            "row_count": 16484,
+            "byte_size": 4096,
+            "truncated": false,
+        })
+    );
+    assert_eq!(
+        committed.events[2].payload,
+        json!({
+            "session_id": setup.session.id.as_str(),
+            "block_type": "table",
+            "lifecycle": "completed",
+            "version": 1,
+        })
+    );
+    // No payload holds the statement or a row.
+    for event in &committed.events {
+        assert!(!event.payload.to_string().contains("users"), "{event:?}");
+    }
+    assert_eq!(
+        store.events(&setup.workspace.id).unwrap()[usize::try_from(last_seq).unwrap()..],
+        committed.events
+    );
+
+    assert_eq!(completion.query.state, ExecutionState::Completed);
+    assert!(completion.query.finished_at.is_some());
+    assert_eq!(store.query(&query.id).unwrap(), completion.query);
+
+    let artifact = &completion.artifact;
+    assert!(artifact.id.as_str().starts_with("art_"));
+    assert_eq!(artifact.workspace_id, setup.workspace.id);
+    assert_eq!(artifact.query_id, query.id);
+    assert_eq!(artifact.block_id, completion.table_block.id);
+    assert_eq!(artifact.content_type, artifact_in.content_type);
+    assert_eq!(artifact.relative_path, artifact_in.relative_path);
+    assert_eq!(artifact.schema, artifact_in.schema);
+    assert_eq!(artifact.row_count, 16484);
+    assert_eq!(artifact.byte_size, 4096);
+    assert_eq!(artifact.batch_rows, [8192, 8192, 100]);
+    assert!(!artifact.truncated);
+    assert_eq!(artifact.retention, "until_deleted");
+    assert_eq!(artifact.provenance, artifact_in.provenance);
+    assert_eq!(artifact.execution, artifact_in.execution);
+    assert_eq!(&store.artifact(&artifact.id).unwrap(), artifact);
+    assert_eq!(store.artifacts().unwrap(), std::slice::from_ref(artifact));
+    assert_eq!(
+        store.workspace_artifact_bytes(&setup.workspace.id).unwrap(),
+        4096
+    );
+
+    let table = &completion.table_block;
+    assert_eq!(table.session_id, setup.session.id);
+    assert_eq!(
+        (table.lifecycle, table.version),
+        (BlockLifecycle::Completed, 1)
+    );
+    assert_eq!(
+        table.config,
+        BlockConfig::Table(TableBlock {
+            artifact_id: artifact.id.clone(),
+            schema: artifact_in.columns.clone(),
+            row_count: Some(16484),
+            artifact_available: true,
+        })
+    );
+    assert_eq!(&store.block(&table.id).unwrap(), table);
+    let sql = store.block(&setup.block.id).unwrap();
+    assert_eq!((sql.lifecycle, sql.version), (BlockLifecycle::Completed, 4));
+
+    // The snapshot holds the query and the artifact as of its sequence
+    // number, and the events replay to it.
+    let snapshot = store.snapshot(&setup.workspace.id).unwrap();
+    assert_eq!(snapshot.seq(), last_seq + 3);
+    assert_eq!(snapshot.queries, std::slice::from_ref(&completion.query));
+    assert_eq!(snapshot.artifacts, std::slice::from_ref(artifact));
+    assert_eq!(
+        project_snapshot(&snapshot),
+        project_events(&store.events(&setup.workspace.id).unwrap())
+    );
+}
+
+#[test]
+fn the_artifact_quota_refuses_a_completion_and_a_deletion_frees_it() {
+    let dir = scratch("artifact-quota");
+    let setup = query_setup(&dir);
+    let store = &setup.store;
+    let first = query_in(store, &setup.block.id, ExecutionState::Running);
+    let kept = store
+        .complete_query(&first.id, new_artifact(&first.id, 600), Some(1000))
+        .unwrap()
+        .record;
+    // Another workspace's artifacts do not count against this one.
+    let other_dir_setup = {
+        let other = store.create_workspace("other").unwrap().record;
+        let session = store.create_session(&other.id).unwrap().record;
+        let source = store
+            .register_source(&other.id, &new_source("other", SourceKind::Sqlite))
+            .unwrap()
+            .record;
+        let block = applied(
+            store
+                .create_block_keyed(
+                    &session.id,
+                    sql_on(&source.id, "SELECT 1"),
+                    "key-other-block",
+                    "other block",
+                    render_block,
+                )
+                .unwrap(),
+        )
+        .0
+        .record;
+        let query = query_in(store, &block.id, ExecutionState::Running);
+        store
+            .complete_query(&query.id, new_artifact(&query.id, 900), Some(1000))
+            .unwrap();
+        other
+    };
+    assert_eq!(
+        store.workspace_artifact_bytes(&other_dir_setup.id).unwrap(),
+        900
+    );
+
+    let second = query_in(store, &setup.block.id, ExecutionState::Running);
+    let before = dump(&dir);
+    let events = store.events(&setup.workspace.id).unwrap();
+    let error = store
+        .complete_query(&second.id, new_artifact(&second.id, 500), Some(1000))
+        .unwrap_err();
+    match &error {
+        StoreError::QuotaExceeded {
+            workspace,
+            quota,
+            used,
+            needed,
+        } => assert_eq!(
+            (workspace, *quota, *used, *needed),
+            (&setup.workspace.id, 1000, 600, 500)
+        ),
+        other => panic!("expected QuotaExceeded, got {other:?}"),
+    }
+    assert!(error.to_string().contains("quota"), "{error}");
+    assert!(error.to_string().contains("1000 bytes"), "{error}");
+    assert!(dump(&dir) == before, "a refused completion left a change");
+    assert_eq!(store.events(&setup.workspace.id).unwrap(), events);
+    assert_eq!(
+        store.query(&second.id).unwrap().state,
+        ExecutionState::Running
+    );
+    assert_eq!(
+        store.snapshot(&setup.workspace.id).unwrap().artifacts,
+        std::slice::from_ref(&kept.artifact)
+    );
+
+    // Deleting the first artifact frees its bytes and its Table block says
+    // so, at a new version, with one event.
+    let last_seq = events.last().unwrap().seq;
+    let (deleted, response) = applied(
+        store
+            .delete_artifact_keyed(&kept.artifact.id, "key-delete", "delete", render_artifact)
+            .unwrap(),
+    );
+    assert_eq!(deleted.record, kept.artifact);
+    assert_eq!(
+        deleted.record.relative_path,
+        format!("artifacts/{}.arrow", first.id)
+    );
+    let event = deleted.event.clone().unwrap();
+    assert_eq!(deleted.events, std::slice::from_ref(&event));
+    assert_eq!(event.seq, last_seq + 1);
+    assert_eq!(event.kind, EventKind::ArtifactDeleted);
+    assert_eq!(event.subject_id, kept.artifact.id.as_str());
+    assert_eq!(
+        event.payload,
+        json!({
+            "query_id": first.id.as_str(),
+            "block_id": kept.table_block.id.as_str(),
+            "block_version": 2,
+            "byte_size": 600,
+        })
+    );
+    assert!(matches!(
+        store.artifact(&kept.artifact.id),
+        Err(StoreError::UnknownArtifact { .. })
+    ));
+    assert_eq!(
+        store.workspace_artifact_bytes(&setup.workspace.id).unwrap(),
+        0
+    );
+    let table = store.block(&kept.table_block.id).unwrap();
+    assert_eq!(table.version, 2);
+    match table.config {
+        BlockConfig::Table(config) => {
+            assert!(!config.artifact_available);
+            assert_eq!(config.artifact_id, kept.artifact.id);
+        }
+        other => panic!("expected a Table configuration, got {other:?}"),
+    }
+    // The ID stays in the ledger, and the query stays completed.
+    assert!(ledger(&dir).contains(kept.artifact.id.as_str()));
+    assert_eq!(
+        store.query(&first.id).unwrap().state,
+        ExecutionState::Completed
+    );
+
+    // A retry returns the same response and changes nothing; a new key
+    // finds no artifact.
+    let events = store.events(&setup.workspace.id).unwrap();
+    assert_eq!(
+        replayed(
+            store
+                .delete_artifact_keyed(&kept.artifact.id, "key-delete", "delete", render_artifact,)
+                .unwrap()
+        ),
+        response
+    );
+    assert!(matches!(
+        store.delete_artifact_keyed(&kept.artifact.id, "key-again", "delete", render_artifact),
+        Err(StoreError::UnknownArtifact { .. })
+    ));
+    assert_eq!(store.events(&setup.workspace.id).unwrap(), events);
+
+    // Within the freed quota the refused result now fits.
+    let completed = store
+        .complete_query(&second.id, new_artifact(&second.id, 500), Some(1000))
+        .unwrap();
+    assert_eq!(completed.events.len(), 3);
+    assert_eq!(
+        store.workspace_artifact_bytes(&setup.workspace.id).unwrap(),
+        500
+    );
+    let snapshot = store.snapshot(&setup.workspace.id).unwrap();
+    assert_eq!(
+        project_snapshot(&snapshot),
+        project_events(&store.events(&setup.workspace.id).unwrap())
+    );
+}
+
+#[test]
+fn interrupting_unfinished_queries_touches_only_queued_and_running_ones() {
+    let dir = scratch("query-interrupt");
+    let setup = query_setup(&dir);
+    let store = &setup.store;
+    let queries: Vec<Query> = ExecutionState::ALL
+        .into_iter()
+        .map(|state| query_in(store, &setup.block.id, state))
+        .collect();
+    let last_seq = store.workspace(&setup.workspace.id).unwrap().last_seq;
+    let block_version = store.block(&setup.block.id).unwrap().version;
+
+    let interrupted = store.interrupt_unfinished().unwrap();
+    let moved: Vec<(&QueryId, ExecutionState)> = interrupted
+        .iter()
+        .map(|committed| (&committed.record.id, committed.record.state))
+        .collect();
+    assert_eq!(
+        moved,
+        [
+            (&queries[0].id, ExecutionState::Interrupted),
+            (&queries[1].id, ExecutionState::Interrupted),
+        ]
+    );
+    for (index, committed) in interrupted.iter().enumerate() {
+        let event = committed.event.as_ref().unwrap();
+        assert_eq!(committed.events.len(), 1);
+        assert_eq!(event.kind, EventKind::QueryInterrupted);
+        assert_eq!(event.seq, last_seq + 1 + u64::try_from(index).unwrap());
+        assert_eq!(event.payload["from"], queries[index].state.as_str());
+        assert!(committed.record.finished_at.is_some());
+    }
+    for query in &queries[2..] {
+        assert_eq!(&store.query(&query.id).unwrap(), query);
+    }
+    assert_eq!(
+        seqs(&store.events(&setup.workspace.id).unwrap()),
+        one_to(usize::try_from(last_seq).unwrap() + 2)
+    );
+    let block = store.block(&setup.block.id).unwrap();
+    assert_eq!(
+        (block.lifecycle, block.version),
+        (BlockLifecycle::Interrupted, block_version + 2)
+    );
+
+    // Nothing is left to interrupt.
+    assert!(store.interrupt_unfinished().unwrap().is_empty());
+    assert_eq!(
+        store.workspace(&setup.workspace.id).unwrap().last_seq,
+        last_seq + 2
+    );
+}
+
+#[test]
+fn keyed_block_query_and_cancel_writes_replay_their_first_response() {
+    let dir = scratch("query-keyed");
+    let setup = query_setup(&dir);
+    let store = &setup.store;
+    let events = store.events(&setup.workspace.id).unwrap();
+
+    // The block of the setup, sent again with its key.
+    let block_again = store
+        .create_block_keyed(
+            &setup.session.id,
+            sql_on(&setup.source.id, "SELECT id, name FROM users"),
+            "key-block",
+            "block",
+            render_block,
+        )
+        .unwrap();
+    assert_eq!(
+        replayed(block_again),
+        render_block(&Committed {
+            record: setup.block.clone(),
+            event: Some(events.last().unwrap().clone()),
+            events: vec![events.last().unwrap().clone()],
+        })
+        .unwrap()
+    );
+    assert!(matches!(
+        store.create_block_keyed(
+            &setup.session.id,
+            sql_on(&setup.source.id, "SELECT 2"),
+            "key-block",
+            "another block",
+            render_block,
+        ),
+        Err(StoreError::IdempotencyKeyReused { .. })
+    ));
+    assert_eq!(
+        store.blocks(&setup.workspace.id).unwrap(),
+        std::slice::from_ref(&setup.block)
+    );
+
+    let start = |store: &Store| {
+        store.start_query_keyed(
+            &setup.block.id,
+            Some(Engine::Sqlite),
+            "key-run",
+            "run",
+            render_query,
+        )
+    };
+    let (queued, response) = applied(start(store).unwrap());
+    assert_eq!(replayed(start(store).unwrap()), response);
+    // A reopened store replays it too.
+    let reopened = Store::open(&dir).unwrap();
+    assert_eq!(
+        replayed(
+            reopened
+                .start_query_keyed(&setup.block.id, None, "key-run", "run", render_query)
+                .unwrap()
+        ),
+        response
+    );
+    drop(reopened);
+    assert_eq!(
+        store.snapshot(&setup.workspace.id).unwrap().queries,
+        std::slice::from_ref(&queued.record)
+    );
+
+    // Cancelling a queued query moves it, once.
+    let cancel =
+        |key: &str| store.cancel_query_keyed(&queued.record.id, key, "cancel", render_query);
+    let (cancelled, cancel_response) = applied(cancel("key-cancel").unwrap());
+    assert_eq!(cancelled.record.state, ExecutionState::Cancelled);
+    let event = cancelled.event.clone().unwrap();
+    assert_eq!(event.kind, EventKind::QueryCancelled);
+    assert_eq!(event.payload["from"], "queued");
+    assert_eq!(replayed(cancel("key-cancel").unwrap()), cancel_response);
+
+    // Cancelling it again with a new key stores the key with the unchanged
+    // record, at the latest sequence number, and records no event.
+    let events = store.events(&setup.workspace.id).unwrap();
+    let (unchanged, _) = applied(cancel("key-cancel-again").unwrap());
+    assert_eq!(unchanged.event, None);
+    assert!(unchanged.events.is_empty());
+    assert_eq!(unchanged.record, cancelled.record);
+    assert_eq!(store.events(&setup.workspace.id).unwrap(), events);
+    assert_eq!(
+        stored_keys(&dir).last().unwrap(),
+        &(
+            "key-cancel-again".to_owned(),
+            setup.workspace.id.to_string(),
+            event.seq
+        )
+    );
+    assert!(matches!(
+        cancel("key-run"),
+        Err(StoreError::IdempotencyKeyReused { .. })
+    ));
+    let unknown = QueryId::mint().unwrap();
+    assert!(matches!(
+        store.cancel_query_keyed(&unknown, "key-unknown", "cancel", render_query),
+        Err(StoreError::UnknownQuery { .. })
+    ));
+
+    // Cancelling a running query moves it too; the completion that comes
+    // after it is refused.
+    let running = query_in(store, &setup.block.id, ExecutionState::Running);
+    let (cancelled, _) = applied(
+        store
+            .cancel_query_keyed(&running.id, "key-cancel-running", "cancel", render_query)
+            .unwrap(),
+    );
+    assert_eq!(cancelled.record.state, ExecutionState::Cancelled);
+    assert_eq!(cancelled.event.unwrap().payload["from"], "running");
+    assert!(matches!(
+        store.complete_query(&running.id, new_artifact(&running.id, 1), None),
+        Err(StoreError::IllegalTransition {
+            from: ExecutionState::Cancelled,
+            to: ExecutionState::Completed,
+            ..
+        })
+    ));
+    assert!(store.artifacts().unwrap().is_empty());
 }
