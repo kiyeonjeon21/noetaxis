@@ -50,6 +50,36 @@
 //! carries no event, so a watcher reads the events from the store, where
 //! they already are.
 //! The feeders of [`stream`] are its watchers.
+//!
+//! # Shutting down
+//!
+//! The service is in one [`Phase`] at a time, which only moves forward:
+//! [`Phase::Serving`], then [`Phase::ShuttingDown`], then
+//! [`Phase::GoingAway`].
+//! Work is admitted only while it serves: the transport takes an
+//! [`Admitted`] ticket with [`Service::admit`] for each mutating request, and
+//! each query's driver holds one until its query reached a terminal state;
+//! once the service stops serving, [`Service::admit`] refuses with
+//! [`ErrorCode::ShuttingDown`].
+//! Each event stream holds a [`Streaming`] ticket from
+//! [`Service::open_stream`] until its close is written.
+//!
+//! [`Service::shut_down`], run once on SIGTERM or SIGINT, then:
+//!
+//! 1. moves to [`Phase::ShuttingDown`], which refuses new work, stops the
+//!    transport's accept loop ([`Service::stopping`]) and asks its open
+//!    HTTP connections to close once their request is answered;
+//! 2. cancels every live execution with the stop reason shutdown; each
+//!    driver, which also watches the phase, records its query `interrupted`
+//!    at once, without waiting for the engine's thread to end;
+//! 3. waits, for at most [`SHUTDOWN_WORK_DEADLINE`], until no admitted work
+//!    remains;
+//! 4. moves to [`Phase::GoingAway`]: each subscription sends every event
+//!    committed up to then, the `interrupted` ones included, and ends with
+//!    [`StreamEnd::GoingAway`], which the transport closes with the reason
+//!    `going_away`;
+//! 5. waits, for at most [`SHUTDOWN_STREAM_DEADLINE`], until every stream
+//!    wrote its close.
 
 pub mod artifacts;
 pub mod queries;
@@ -57,9 +87,11 @@ pub mod sources;
 pub mod stream;
 
 use std::collections::{HashMap, HashSet};
+use std::future::pending;
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use noetaxis_protocol::{
     self as protocol, AttachResponse, CloseSessionResponse, CreateSessionRequest,
@@ -72,7 +104,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use tokio::sync::watch;
-use tokio::task;
+use tokio::{task, time};
 
 use crate::id::{SessionId, WorkspaceId};
 use crate::store::{self, Committed, KeyedWrite, SessionState, Store, StoreError};
@@ -93,6 +125,119 @@ pub struct Service {
     event_buffer: NonZeroUsize,
     sources: SourceHost,
     queries: QueryHost,
+    lifecycle: Lifecycle,
+}
+
+/// How long [`Service::shut_down`] waits for the admitted work, the drivers
+/// of the live queries included, to end.
+pub const SHUTDOWN_WORK_DEADLINE: Duration = Duration::from_secs(10);
+
+/// How long [`Service::shut_down`] waits for the event streams to write
+/// their close.
+pub const SHUTDOWN_STREAM_DEADLINE: Duration = Duration::from_secs(5);
+
+/// Where the service is in its life; see "Shutting down" in the module
+/// documentation.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Phase {
+    /// It admits work.
+    #[default]
+    Serving,
+    /// It admits no new work and stops the live queries.
+    ShuttingDown,
+    /// The work ended; the event streams send what is committed and close.
+    GoingAway,
+}
+
+/// What [`Service::shut_down`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShutDown {
+    /// How many live executions it cancelled.
+    pub cancelled: usize,
+    /// Whether every admitted work ended within [`SHUTDOWN_WORK_DEADLINE`].
+    pub work_ended: bool,
+    /// Whether every event stream wrote its close within
+    /// [`SHUTDOWN_STREAM_DEADLINE`].
+    pub streams_closed: bool,
+}
+
+/// The phase of the service and the work and streams it counts.
+#[derive(Debug)]
+struct Lifecycle {
+    phase: watch::Sender<Phase>,
+    work: watch::Sender<usize>,
+    streams: watch::Sender<usize>,
+}
+
+impl Default for Lifecycle {
+    fn default() -> Self {
+        Self {
+            phase: watch::Sender::new(Phase::Serving),
+            work: watch::Sender::new(0),
+            streams: watch::Sender::new(0),
+        }
+    }
+}
+
+impl Lifecycle {
+    /// A ticket of admitted work, or `None` once the service stops serving.
+    ///
+    /// The phase is read while the work count is held, and
+    /// [`Service::shut_down`] moves the phase before it reads the count, so
+    /// either the work is refused or the shutdown waits for it.
+    fn admit(&self) -> Option<Admitted> {
+        let admitted = self.work.send_if_modified(|work| {
+            if *self.phase.borrow() != Phase::Serving {
+                return false;
+            }
+            *work = work.saturating_add(1);
+            true
+        });
+        admitted.then(|| Admitted(self.work.clone()))
+    }
+
+    /// Resolves once the phase is `phase` or a later one.
+    async fn reached(phase: &mut watch::Receiver<Phase>, reached: Phase) {
+        if phase.wait_for(|current| *current >= reached).await.is_err() {
+            // The service is gone, and its phase can no longer move.
+            pending::<()>().await;
+        }
+    }
+
+    /// Waits until `count` falls to zero, for at most `deadline`, and
+    /// answers whether it did.
+    async fn drained(count: &watch::Sender<usize>, deadline: Duration) -> bool {
+        let mut watcher = count.subscribe();
+        time::timeout(deadline, watcher.wait_for(|count| *count == 0))
+            .await
+            .is_ok_and(|waited| waited.is_ok())
+    }
+}
+
+/// Admitted work: a mutating request being answered, or a query whose driver
+/// has not recorded its terminal state yet.
+///
+/// [`Service::shut_down`] waits until every ticket is dropped.
+#[derive(Debug)]
+pub struct Admitted(watch::Sender<usize>);
+
+impl Drop for Admitted {
+    fn drop(&mut self) {
+        self.0.send_modify(|work| *work = work.saturating_sub(1));
+    }
+}
+
+/// An open event stream, until its close is written.
+///
+/// [`Service::shut_down`] waits until every ticket is dropped.
+#[derive(Debug)]
+pub struct Streaming(watch::Sender<usize>);
+
+impl Drop for Streaming {
+    fn drop(&mut self) {
+        self.0
+            .send_modify(|streams| *streams = streams.saturating_sub(1));
+    }
 }
 
 /// The advanced signal of every workspace, shared by the service and the
@@ -186,6 +331,7 @@ impl Service {
             event_buffer: EVENT_BUFFER,
             sources,
             queries,
+            lifecycle: Lifecycle::default(),
         }
     }
 
@@ -227,6 +373,62 @@ impl Service {
     /// none yet.
     pub fn watch_advanced(&self, workspace_id: &WorkspaceId) -> watch::Receiver<u64> {
         self.advanced.watch(workspace_id)
+    }
+
+    /// The phase the service is in.
+    pub fn phase(&self) -> Phase {
+        *self.lifecycle.phase.borrow()
+    }
+
+    /// A ticket for one piece of work, held while it runs, or the refusal
+    /// [`ErrorCode::ShuttingDown`] once the service stops serving; see
+    /// "Shutting down" in the module documentation.
+    pub fn admit(&self) -> Result<Admitted, ErrorBody> {
+        self.lifecycle.admit().ok_or_else(|| {
+            ErrorBody::new(
+                ErrorCode::ShuttingDown,
+                "the daemon is stopping and accepts no new work",
+            )
+        })
+    }
+
+    /// A ticket for one event stream, held until its close is written.
+    pub fn open_stream(&self) -> Streaming {
+        let streams = &self.lifecycle.streams;
+        streams.send_modify(|count| *count = count.saturating_add(1));
+        Streaming(streams.clone())
+    }
+
+    /// Resolves once the service stopped serving.
+    pub async fn stopping(&self) {
+        let mut phase = self.lifecycle.phase.subscribe();
+        Lifecycle::reached(&mut phase, Phase::ShuttingDown).await;
+    }
+
+    /// Stops the service gracefully: refuses new work, records every live
+    /// query `interrupted`, sends the event streams what is committed and
+    /// closes them; see "Shutting down" in the module documentation.
+    ///
+    /// A second call finds the work already stopped and waits only for what
+    /// is left.
+    pub async fn shut_down(&self) -> ShutDown {
+        self.lifecycle.phase.send_if_modified(|phase| {
+            let moves = *phase < Phase::ShuttingDown;
+            if moves {
+                *phase = Phase::ShuttingDown;
+            }
+            moves
+        });
+        let cancelled = self.queries.stop_all();
+        let work_ended = Lifecycle::drained(&self.lifecycle.work, SHUTDOWN_WORK_DEADLINE).await;
+        self.lifecycle.phase.send_replace(Phase::GoingAway);
+        let streams_closed =
+            Lifecycle::drained(&self.lifecycle.streams, SHUTDOWN_STREAM_DEADLINE).await;
+        ShutDown {
+            cancelled,
+            work_ended,
+            streams_closed,
+        }
     }
 
     /// Chooses the protocol version for the client's offer, or refuses an

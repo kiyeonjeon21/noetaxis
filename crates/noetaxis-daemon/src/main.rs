@@ -21,10 +21,11 @@ use std::process::ExitCode;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::thread;
+use std::time::Duration;
 
 use clap::{CommandFactory, Parser, Subcommand};
 use noetaxis_daemon::artifact::{
-    self, ArtifactDir, Caps, MAX_BYTES_VAR, MAX_ROWS_VAR, WORKSPACE_QUOTA_VAR,
+    self, ArtifactDir, Caps, MAX_BYTES_VAR, MAX_ROWS_VAR, SweepReport, WORKSPACE_QUOTA_VAR,
 };
 use noetaxis_daemon::control::{self, Command};
 use noetaxis_daemon::execution::{ExecutionHost, Limits};
@@ -39,7 +40,12 @@ use noetaxis_daemon::service::{
 use noetaxis_daemon::state_dir::{self, Environment, Platform, StateDirLock};
 use noetaxis_daemon::store::Store;
 use noetaxis_daemon::transport::{self, Listener};
+use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::oneshot;
+
+/// How long `run` waits, once the service shut down, for the tasks and
+/// blocking threads of its runtime to end before it exits anyway.
+const RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The noetaxis daemon.
 ///
@@ -66,16 +72,27 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
-    /// Runs the daemon in the foreground until it is terminated.
+    /// Runs the daemon in the foreground until SIGTERM or SIGINT stops it.
     ///
     /// It creates and locks the state directory, opens and migrates the
-    /// store, listens for local clients of the session protocol on a loopback
-    /// address, writes that address and a new local token to the owner-only
-    /// files listen-address and local-token in the state directory, then
-    /// prints the readiness line `noetaxisd ready listen=<HOST:PORT>
-    /// state-dir=<DIR>` on stdout. A second daemon on the same state
-    /// directory fails at once. Every client request must carry the token as
-    /// `Authorization: Bearer <TOKEN>`. While it runs, it also reads one
+    /// store, records every query a killed daemon left queued or running as
+    /// interrupted (it never runs one again), removes every file of the
+    /// artifacts directory that no artifact record points at, listens for
+    /// local clients of the session protocol on a loopback address, writes
+    /// that address and a new local token to the owner-only files
+    /// listen-address and local-token in the state directory, then prints the
+    /// readiness line `noetaxisd ready listen=<HOST:PORT> state-dir=<DIR>` on
+    /// stdout. A recorded artifact whose file is missing or unreadable stops
+    /// it before the readiness line, naming the artifact. A second daemon on
+    /// the same state directory fails at once. Every client request must
+    /// carry the token as `Authorization: Bearer <TOKEN>`.
+    ///
+    /// On SIGTERM or SIGINT it stops gracefully: it refuses new work with
+    /// shutting_down and stops listening, records every running or queued
+    /// query as interrupted, sends each event stream every committed event
+    /// and closes it with the reason going_away, removes the listen-address
+    /// and local-token files, and exits with status 0; a second signal
+    /// during the shutdown changes nothing. While it runs, it also reads one
     /// command per line on stdin (`workspace create <NAME>`, `workspace
     /// rename <ID> <NAME>`, `session create <WORKSPACE_ID>`, `session close
     /// <ID>`) and answers each with `ok <ID> seq=<N>` or `error: <MESSAGE>` on
@@ -358,16 +375,25 @@ fn setting<T: FromStr>(
 }
 
 /// The foreground daemon: it holds the lock, the store and the listener
-/// until the process is terminated.
+/// until SIGTERM or SIGINT, then shuts down gracefully and returns.
 fn run(state_dir: &Path, settings: &Settings) -> Result<(), Failure> {
     let listen = settings.listen;
     let redactor = Redactor::new();
     logging::install(settings.log_level, redactor.clone())?;
     transport::check_loopback(listen)?;
     state_dir::create(state_dir)?;
-    let _lock = StateDirLock::acquire(state_dir)?;
+    let lock = StateDirLock::acquire(state_dir)?;
     let store =
         Arc::new(Store::open(state_dir)?.with_event_retention(Some(settings.event_retention)));
+    // No query runs in this process yet: every unfinished one was left by a
+    // daemon that was killed, and is never run again.
+    let interrupted = store.interrupt_unfinished()?;
+    if !interrupted.is_empty() {
+        tracing::info!(
+            queries = interrupted.len(),
+            "unfinished queries recorded as interrupted"
+        );
+    }
     let backend = secret::open(settings.secret_backend, state_dir)?;
     tracing::info!(
         backend = settings.secret_backend.as_str(),
@@ -389,6 +415,7 @@ fn run(state_dir: &Path, settings: &Settings) -> Result<(), Failure> {
         );
     }
     let artifacts = ArtifactDir::open(state_dir)?;
+    sweep_artifacts(&store, &artifacts)?;
     let token = Arc::new(LocalToken::mint(&redactor)?);
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -396,6 +423,20 @@ fn run(state_dir: &Path, settings: &Settings) -> Result<(), Failure> {
         .enable_all()
         .build()
         .map_err(|error| format!("cannot start the async runtime: {error}"))?;
+    // Installed before the readiness line, so no signal a client sends
+    // after it ends the process without the shutdown; once installed, the
+    // handlers stay for the life of the process, so a second signal during
+    // the shutdown is taken and ignored.
+    let (mut terminate, mut interrupt) = {
+        let _context = runtime.enter();
+        let handler = |kind: SignalKind, name: &str| {
+            signal(kind).map_err(|error| format!("cannot handle {name}: {error}"))
+        };
+        (
+            handler(SignalKind::terminate(), "SIGTERM")?,
+            handler(SignalKind::interrupt(), "SIGINT")?,
+        )
+    };
     let queries = QueryHost::new(
         ExecutionHost::new(Limits::default(), runtime.handle().clone()),
         artifacts,
@@ -405,6 +446,31 @@ fn run(state_dir: &Path, settings: &Settings) -> Result<(), Failure> {
     let service = Arc::new(
         Service::new(Arc::clone(&store), sources, queries).with_event_buffer(settings.event_buffer),
     );
+    let (stopped, shut_down) = oneshot::channel();
+    let stopping = Arc::clone(&service);
+    runtime.spawn(async move {
+        let name = tokio::select! {
+            _ = terminate.recv() => "SIGTERM",
+            _ = interrupt.recv() => "SIGINT",
+        };
+        tracing::info!(signal = name, "shutting down");
+        let report = stopping.shut_down().await;
+        tracing::info!(
+            cancelled = report.cancelled,
+            work_ended = report.work_ended,
+            streams_closed = report.streams_closed,
+            "service shut down"
+        );
+        if !report.work_ended || !report.streams_closed {
+            tracing::warn!(
+                work_ended = report.work_ended,
+                streams_closed = report.streams_closed,
+                "the shutdown deadline passed before everything stopped"
+            );
+        }
+        // When the receiver is gone, run has already failed.
+        let _ = stopped.send(());
+    });
     let (bound, address) = oneshot::channel();
     let server_service = Arc::clone(&service);
     let server_token = Arc::clone(&token);
@@ -436,8 +502,60 @@ fn run(state_dir: &Path, settings: &Settings) -> Result<(), Failure> {
         .name("control".to_owned())
         .spawn(move || answer_commands(&store, &service))
         .map_err(|error| format!("cannot start the control thread: {error}"))?;
-    loop {
-        thread::park();
+
+    shut_down
+        .blocking_recv()
+        .map_err(|_| "the shutdown task ended before the service shut down")?;
+    let withdrawn = local_auth::withdraw(state_dir);
+    // A blocking thread that does not end, such as an engine call that
+    // ignores its interrupt, cannot hold the exit back for longer.
+    runtime.shutdown_timeout(RUNTIME_SHUTDOWN_TIMEOUT);
+    drop(lock);
+    withdrawn?;
+    tracing::info!("stopped");
+    Ok(())
+}
+
+/// Removes every file of the artifact directory that no artifact record
+/// points at, and refuses to start when a recorded file is missing or
+/// unreadable, naming its artifact.
+fn sweep_artifacts(store: &Store, artifacts: &ArtifactDir) -> Result<(), Failure> {
+    let recorded = store.artifacts()?;
+    let SweepReport {
+        removed,
+        missing,
+        unreadable,
+    } = artifacts.sweep(
+        recorded
+            .iter()
+            .map(|artifact| artifact.relative_path.as_str()),
+    )?;
+    if !removed.is_empty() {
+        tracing::info!(
+            files = removed.len(),
+            "artifact files no record points at removed"
+        );
+    }
+    let named = |paths: &[String], problem: &str| -> Vec<String> {
+        paths
+            .iter()
+            .map(|path| {
+                let id = recorded
+                    .iter()
+                    .find(|artifact| &artifact.relative_path == path)
+                    .map_or("of an unknown ID", |artifact| artifact.id.as_str());
+                format!("artifact {id} records the file {path}, which {problem}")
+            })
+            .collect()
+    };
+    let faults: Vec<String> = named(&missing, "is missing")
+        .into_iter()
+        .chain(named(&unreadable, "is not a readable Arrow IPC file"))
+        .collect();
+    if faults.is_empty() {
+        Ok(())
+    } else {
+        Err(faults.join("; ").into())
     }
 }
 

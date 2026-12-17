@@ -7,14 +7,20 @@
 //!
 //! - [`Listener::bind`] listens on a loopback TCP address only and refuses
 //!   any other ([`check_loopback`]).
-//! - [`serve`] accepts connections for as long as the daemon runs and serves
-//!   each one as HTTP/1.1 with upgrades, through one axum router whose state
-//!   is the connection: the [`Service`] and the connection's own
+//! - [`serve`] accepts connections until the service stops serving and
+//!   serves each one as HTTP/1.1 with upgrades, through one axum router whose
+//!   state is the connection: the [`Service`] and the connection's own
 //!   [`ClientConnection`], which is dropped, releasing its attachments, when
 //!   the connection ends.
+//!   Once the service stops serving ([`Service::stopping`]), it drops the
+//!   listener, so a new connection finds none, and asks every open HTTP
+//!   connection to close once the request it is answering, if any, is
+//!   answered.
 //! - `auth` refuses every request, the negotiation and every upgrade
 //!   included, that does not carry the local token, before any route runs.
-//! - `http` maps the paths of [`noetaxis_protocol::local`] to the service.
+//! - `http` maps the paths of [`noetaxis_protocol::local`] to the service;
+//!   each mutating request holds an admission of the service while it runs,
+//!   and is refused with `shutting_down` once the service stops serving.
 //! - `ws` upgrades the event stream path to a WebSocket and carries one
 //!   subscription of the service on it, in a task of its own.
 
@@ -107,12 +113,17 @@ struct Connection {
     client: Arc<ClientConnection>,
 }
 
-/// Accepts and serves connections on `listener` for as long as the daemon
-/// runs, admitting only requests that carry `token`.
+/// Accepts and serves connections on `listener` until the service stops
+/// serving, admitting only requests that carry `token`.
 pub async fn serve(listener: Listener, service: Arc<Service>, token: Arc<LocalToken>) {
     let router = http::router().layer(middleware::from_fn_with_state(token, auth::require_token));
     loop {
-        let stream = match listener.listener.accept().await {
+        let accepted = tokio::select! {
+            biased;
+            () = service.stopping() => return,
+            accepted = listener.listener.accept() => accepted,
+        };
+        let stream = match accepted {
             Ok((stream, _)) => stream,
             Err(error) => {
                 // A connection that failed before it was accepted concerns
@@ -131,13 +142,19 @@ pub async fn serve(listener: Listener, service: Arc<Service>, token: Arc<LocalTo
             client: Arc::new(service.connect()),
         };
         let app = TowerToHyperService::new(router.clone().with_state(connection));
+        let service = Arc::clone(&service);
         tokio::spawn(async move {
+            let served = http1::Builder::new()
+                .serve_connection(TokioIo::new(stream), app)
+                .with_upgrades();
+            tokio::pin!(served);
             // A connection that fails ends; its error concerns its client
             // only, and the client sees the connection close.
-            let _ = http1::Builder::new()
-                .serve_connection(TokioIo::new(stream), app)
-                .with_upgrades()
-                .await;
+            tokio::select! {
+                _ = served.as_mut() => return,
+                () = service.stopping() => served.as_mut().graceful_shutdown(),
+            }
+            let _ = served.await;
         });
     }
 }

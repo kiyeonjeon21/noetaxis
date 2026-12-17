@@ -26,6 +26,12 @@
 //! dropped.
 //! Messages from the client after the subscription are ignored, except a
 //! close, which ends the stream.
+//!
+//! When the daemon shuts down, the subscription sends every event committed
+//! before it and then ends with [`StreamEnd::GoingAway`], which closes the
+//! stream with the code 1001 and the reason `going_away`.
+//! Each stream holds a [`Streaming`] ticket of the service until its close
+//! is written and answered, so the shutdown waits for it.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -43,7 +49,7 @@ use tokio::time;
 
 use super::Connection;
 use super::http::{Refusal, path_id};
-use crate::service::{Next, Service, StreamEnd, SubscribeAnswer};
+use crate::service::{Next, Service, StreamEnd, Streaming, SubscribeAnswer};
 
 /// How long a new stream waits for its `subscribe` message.
 pub const SUBSCRIBE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -81,18 +87,26 @@ pub(super) async fn events(
         }
     };
     let service = Arc::clone(&connection.service);
+    let streaming = service.open_stream();
     upgrade
         .max_message_size(MAX_CLIENT_MESSAGE)
         .max_frame_size(MAX_CLIENT_MESSAGE)
-        .on_upgrade(move |socket| follow(socket, service, id))
+        .on_upgrade(move |socket| follow(socket, service, id, streaming))
 }
 
-/// Serves one stream to its end and closes it.
-async fn follow(mut socket: WebSocket, service: Arc<Service>, workspace_id: String) {
+/// Serves one stream to its end and closes it, holding `streaming` until
+/// then.
+async fn follow(
+    mut socket: WebSocket,
+    service: Arc<Service>,
+    workspace_id: String,
+    streaming: Streaming,
+) {
     match stream(&mut socket, &service, &workspace_id).await {
         Some(reason) => close(&mut socket, reason).await,
         None => drain(&mut socket).await,
     }
+    drop(streaming);
 }
 
 /// Serves the stream and answers the reason to close it with, or `None`
@@ -173,6 +187,8 @@ async fn explain(socket: &mut WebSocket, end: StreamEnd) -> Option<DisconnectRea
     match end {
         // More frames would only wait behind the ones it does not read.
         StreamEnd::SlowConsumer => {}
+        // Every event committed before it was sent.
+        StreamEnd::GoingAway => {}
         StreamEnd::ResnapshotRequired(answer) => {
             send(socket, &ServerMessage::ResnapshotRequired(answer)).await?;
         }

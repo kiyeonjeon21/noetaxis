@@ -8,6 +8,13 @@
 //! `missing_idempotency_key`, and a path or a method the protocol does not
 //! define is `not_found`, so every refusal is a structured error.
 //!
+//! A mutating request holds an admission of the service ([`Service::admit`])
+//! from before it reads its request until it is answered, so a shutdown
+//! waits for it; once the daemon is shutting down, it is refused with
+//! `shutting_down` before anything is read or written.
+//!
+//! [`Service::admit`]: crate::service::Service::admit
+//!
 //! The page of an artifact is the one answer that is not JSON: its body is
 //! the Arrow IPC stream the service read, with the content type
 //! [`ARROW_STREAM_CONTENT_TYPE`]; its refusals are JSON like every other.
@@ -126,6 +133,7 @@ async fn create_workspace(
     headers: HeaderMap,
     body: Result<Bytes, BytesRejection>,
 ) -> Reply<CreateWorkspaceResponse> {
+    let _admitted = connection.service.admit()?;
     let key = idempotency_key(&headers)?;
     let request: CreateWorkspaceRequest = parse_body(body)?;
     Ok(Json(
@@ -147,6 +155,7 @@ async fn rename_workspace(
     headers: HeaderMap,
     body: Result<Bytes, BytesRejection>,
 ) -> Reply<RenameWorkspaceResponse> {
+    let _admitted = connection.service.admit()?;
     let id = path_id(id)?;
     let key = idempotency_key(&headers)?;
     let request: RenameWorkspaceRequest = parse_body(body)?;
@@ -172,6 +181,7 @@ async fn create_session(
     headers: HeaderMap,
     body: Result<Bytes, BytesRejection>,
 ) -> Reply<CreateSessionResponse> {
+    let _admitted = connection.service.admit()?;
     let id = path_id(id)?;
     let key = idempotency_key(&headers)?;
     let request: CreateSessionRequest = parse_body(body)?;
@@ -196,6 +206,7 @@ async fn close_session(
     id: Result<Path<String>, PathRejection>,
     headers: HeaderMap,
 ) -> Reply<CloseSessionResponse> {
+    let _admitted = connection.service.admit()?;
     let id = path_id(id)?;
     let key = idempotency_key(&headers)?;
     Ok(Json(connection.service.close_session(&id, &key).await?))
@@ -235,6 +246,7 @@ async fn register_source(
     headers: HeaderMap,
     body: Result<Bytes, BytesRejection>,
 ) -> Reply<RegisterSourceResponse> {
+    let _admitted = connection.service.admit()?;
     let id = path_id(id)?;
     let key = idempotency_key(&headers)?;
     let request: RegisterSourceRequest = parse_body(body)?;
@@ -259,6 +271,7 @@ async fn remove_source(
     id: Result<Path<String>, PathRejection>,
     headers: HeaderMap,
 ) -> Reply<RemoveSourceResponse> {
+    let _admitted = connection.service.admit()?;
     let id = path_id(id)?;
     let key = idempotency_key(&headers)?;
     Ok(Json(connection.service.remove_source(&id, &key).await?))
@@ -270,6 +283,7 @@ async fn discover_source(
     headers: HeaderMap,
     body: Result<Bytes, BytesRejection>,
 ) -> Reply<DiscoverSourceResponse> {
+    let _admitted = connection.service.admit()?;
     let id = path_id(id)?;
     let key = idempotency_key(&headers)?;
     let request: DiscoverSourceRequest = parse_body(body)?;
@@ -287,6 +301,7 @@ async fn create_sql_block(
     headers: HeaderMap,
     body: Result<Bytes, BytesRejection>,
 ) -> Reply<CreateSqlBlockResponse> {
+    let _admitted = connection.service.admit()?;
     let id = path_id(id)?;
     let key = idempotency_key(&headers)?;
     let request: CreateSqlBlockRequest = parse_body(body)?;
@@ -303,6 +318,7 @@ async fn execute_block(
     id: Result<Path<String>, PathRejection>,
     headers: HeaderMap,
 ) -> Reply<ExecuteBlockResponse> {
+    let _admitted = connection.service.admit()?;
     let id = path_id(id)?;
     let key = idempotency_key(&headers)?;
     Ok(Json(connection.service.execute_block(&id, &key).await?))
@@ -321,6 +337,7 @@ async fn cancel_query(
     id: Result<Path<String>, PathRejection>,
     headers: HeaderMap,
 ) -> Reply<CancelQueryResponse> {
+    let _admitted = connection.service.admit()?;
     let id = path_id(id)?;
     let key = idempotency_key(&headers)?;
     Ok(Json(connection.service.cancel_query(&id, &key).await?))
@@ -357,6 +374,7 @@ async fn delete_artifact(
     id: Result<Path<String>, PathRejection>,
     headers: HeaderMap,
 ) -> Reply<DeleteArtifactResponse> {
+    let _admitted = connection.service.admit()?;
     let id = path_id(id)?;
     let key = idempotency_key(&headers)?;
     Ok(Json(connection.service.delete_artifact(&id, &key).await?))

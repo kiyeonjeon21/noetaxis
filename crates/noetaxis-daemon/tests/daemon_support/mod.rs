@@ -31,6 +31,10 @@
 //! A test of queries and artifacts likewise includes `queries.rs` beside this
 //! file, the helpers that create blocks, run queries, wait for their states,
 //! follow events and decode pages.
+//! A test that stops a daemon with a signal includes `signals.rs` beside this
+//! file, which sends a signal to the daemon's process and waits for its exit
+//! status; it reaches the daemon's process through the crate-visible fields
+//! of [`Daemon`].
 
 use std::fs;
 use std::io::{BufRead, BufReader, Read};
@@ -62,10 +66,10 @@ pub const DEADLINE: Duration = Duration::from_secs(120);
 
 /// A `noetaxisd run` child, killed and waited for when dropped.
 pub struct Daemon {
-    child: Child,
-    stdout: Receiver<String>,
-    stderr: Receiver<String>,
-    readiness: String,
+    pub(crate) child: Child,
+    pub(crate) stdout: Receiver<String>,
+    pub(crate) stderr: Receiver<String>,
+    pub(crate) readiness: String,
     address: SocketAddr,
     token: String,
 }

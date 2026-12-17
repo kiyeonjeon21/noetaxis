@@ -16,6 +16,10 @@
 //! written is the token file.
 //! It is registered with the log's [`Redactor`] when it is minted, so a log
 //! line that held it by accident would show `[REDACTED]` instead.
+//!
+//! The token and the address hold for one run only, so a run that stops
+//! gracefully [`withdraw`]s both files; a run that is killed leaves them, and
+//! the next run replaces them.
 
 use std::fmt;
 use std::fs;
@@ -107,6 +111,26 @@ pub fn publish(
 ) -> Result<(), LocalAuthError> {
     write_private(&state_dir.join(TOKEN_FILE), &token.0)?;
     write_private(&state_dir.join(ADDRESS_FILE), &address.to_string())
+}
+
+/// Removes the files [`publish`] wrote in `state_dir`, once the daemon no
+/// longer listens; a file that is already gone is not an error.
+pub fn withdraw(state_dir: &Path) -> Result<(), LocalAuthError> {
+    for name in [ADDRESS_FILE, TOKEN_FILE] {
+        let path = state_dir.join(name);
+        match fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(source) => {
+                return Err(LocalAuthError::Io {
+                    action: "remove",
+                    path,
+                    source,
+                });
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Writes `line` and a line ending to the owner-only file `path`.

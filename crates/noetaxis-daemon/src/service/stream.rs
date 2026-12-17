@@ -54,6 +54,18 @@
 //! the catch-up, ends the subscription with [`StreamEnd::SlowConsumer`]
 //! instead of holding the daemon back; the subscriber reconnects and
 //! replays from its cursor.
+//!
+//! # Going away
+//!
+//! When the service moves to [`Phase::GoingAway`] on shutdown (see
+//! "Shutting down" in the [service](super) documentation), each feeder reads
+//! the store until a read that started after the move returns no event,
+//! queues every event it read, waiting for room as it does for the backlog,
+//! and ends the subscription with [`StreamEnd::GoingAway`].
+//! Unlike every other end, this one does not win over the events still
+//! queued: [`Subscription::next`] yields them all first, so a subscriber
+//! receives every event committed before the shutdown, the `interrupted`
+//! ones included, and then the end.
 
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::sync::Arc;
@@ -65,7 +77,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::{self, JoinHandle};
 use tokio::time::{self, MissedTickBehavior};
 
-use super::{Service, internal, parse_workspace_id, protocol_event, store_error};
+use super::{Lifecycle, Phase, Service, internal, parse_workspace_id, protocol_event, store_error};
 use crate::id::WorkspaceId;
 use crate::store::{EventsAfter, Store};
 
@@ -117,6 +129,9 @@ pub enum StreamEnd {
     ResnapshotRequired(ResnapshotRequired),
     /// The store could not be read.
     Failed(ErrorBody),
+    /// The daemon is shutting down, and every event committed before was
+    /// sent.
+    GoingAway,
 }
 
 impl StreamEnd {
@@ -126,6 +141,7 @@ impl StreamEnd {
             Self::SlowConsumer => DisconnectReason::SlowConsumer,
             Self::ResnapshotRequired(_) => DisconnectReason::ResnapshotRequired,
             Self::Failed(_) => DisconnectReason::Internal,
+            Self::GoingAway => DisconnectReason::GoingAway,
         }
     }
 }
@@ -148,6 +164,9 @@ pub struct Subscription {
     latest_seq: u64,
     events: mpsc::Receiver<protocol::Event>,
     end: Option<oneshot::Receiver<StreamEnd>>,
+    /// Whether the feeder ended with [`StreamEnd::GoingAway`], whose queued
+    /// events still go out before the end.
+    going_away: bool,
     feeder: JoinHandle<()>,
 }
 
@@ -167,31 +186,59 @@ impl Subscription {
 
     /// The next event in sequence order, or how the subscription ended.
     ///
-    /// The end wins over the events still queued. It is cancel safe.
+    /// The end wins over the events still queued, except
+    /// [`StreamEnd::GoingAway`], which comes after them (see "Going away" in
+    /// the module documentation). It is cancel safe.
     pub async fn next(&mut self) -> Next {
-        let Self { events, end, .. } = self;
-        let Some(ending) = end.as_mut() else {
-            return Next::End(ended_before());
-        };
-        let event = tokio::select! {
-            biased;
-            ended = ending => {
-                *end = None;
-                return Next::End(ended.unwrap_or_else(|_| feeder_gone()));
+        if !self.going_away {
+            let Self { events, end, .. } = self;
+            let Some(ending) = end.as_mut() else {
+                return Next::End(ended_before());
+            };
+            let next = tokio::select! {
+                biased;
+                ended = ending => {
+                    *end = None;
+                    Err(ended.unwrap_or_else(|_| feeder_gone()))
+                }
+                event = events.recv() => Ok(event),
+            };
+            let ended = match next {
+                Ok(Some(event)) => return Next::Event(event),
+                // The feeder settles the end before it drops the queue.
+                Ok(None) => self.settled().await,
+                Err(ended) => ended,
+            };
+            if ended != StreamEnd::GoingAway {
+                return Next::End(ended);
             }
-            event = events.recv() => event,
-        };
-        match event {
+            self.going_away = true;
+        }
+        // The feeder is done, so the queue ends once it is empty.
+        match self.events.recv().await {
             Some(event) => Next::Event(event),
-            // The feeder settles the end before it drops the queue.
-            None => Next::End(self.ended().await),
+            None => Next::End(StreamEnd::GoingAway),
         }
     }
 
     /// Waits for the end of the subscription, without taking events.
     ///
+    /// [`StreamEnd::GoingAway`] is not answered here, as the events queued
+    /// before it are still to be taken with [`Subscription::next`]: once the
+    /// feeder ended with it, this waits forever.
     /// It is cancel safe.
     pub async fn ended(&mut self) -> StreamEnd {
+        if !self.going_away {
+            match self.settled().await {
+                StreamEnd::GoingAway => self.going_away = true,
+                ended => return ended,
+            }
+        }
+        std::future::pending().await
+    }
+
+    /// The end the feeder settled, once it did.
+    async fn settled(&mut self) -> StreamEnd {
         let Some(ending) = self.end.as_mut() else {
             return ended_before();
         };
@@ -259,6 +306,7 @@ impl Service {
             }
         };
 
+        let phase = self.lifecycle.phase.subscribe();
         let (sender, events) = mpsc::channel(self.event_buffer.get());
         let (settle, end) = oneshot::channel();
         let feeder = Feeder {
@@ -269,12 +317,14 @@ impl Service {
             page: READ_PAGE.min(self.event_buffer.get()),
             events: sender,
             advanced,
+            phase,
         };
         Ok(SubscribeAnswer::Following(Subscription {
             after,
             latest_seq: latest,
             events,
             end: Some(end),
+            going_away: false,
             feeder: tokio::spawn(feeder.run(settle)),
         }))
     }
@@ -293,6 +343,9 @@ struct Feeder {
     page: usize,
     events: mpsc::Sender<protocol::Event>,
     advanced: watch::Receiver<u64>,
+    /// The phase of the service; see "Going away" in the module
+    /// documentation.
+    phase: watch::Receiver<Phase>,
 }
 
 impl Feeder {
@@ -310,6 +363,9 @@ impl Feeder {
         check.set_missed_tick_behavior(MissedTickBehavior::Delay);
         loop {
             self.advanced.borrow_and_update();
+            // Read before the store, so a read that finds no event after the
+            // move has seen every event committed before it.
+            let going_away = *self.phase.borrow_and_update() >= Phase::GoingAway;
             let (events, latest) = match self.read().await {
                 Ok(EventsAfter::Events { events, latest, .. }) => (events, latest),
                 Ok(EventsAfter::TooOld {
@@ -325,6 +381,9 @@ impl Feeder {
                 Err(error) => return Some(StreamEnd::Failed(error)),
             };
             if events.is_empty() {
+                if going_away {
+                    return Some(StreamEnd::GoingAway);
+                }
                 self.caught_up();
                 tokio::select! {
                     changed = self.advanced.changed() => {
@@ -335,6 +394,7 @@ impl Feeder {
                         }
                     }
                     _ = check.tick() => {}
+                    () = Lifecycle::reached(&mut self.phase, Phase::GoingAway) => {}
                     () = self.events.closed() => return None,
                 }
                 continue;
@@ -348,7 +408,7 @@ impl Feeder {
                     ))));
                 }
                 let event = protocol_event(&event);
-                if self.backlog_queued() {
+                if going_away || self.backlog_queued() {
                     if self.events.send(event).await.is_err() {
                         return None;
                     }
@@ -428,6 +488,7 @@ mod tests {
                 StreamEnd::Failed(internal("x".to_owned())),
                 DisconnectReason::Internal,
             ),
+            (StreamEnd::GoingAway, DisconnectReason::GoingAway),
         ] {
             assert_eq!(end.reason(), reason);
         }

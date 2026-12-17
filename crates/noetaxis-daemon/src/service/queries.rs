@@ -37,7 +37,8 @@
 //!   `statement_timeout`, `source_unavailable` for a source that does not
 //!   open, or `query_failed` for anything else, and the partial file is
 //!   removed;
-//! - a cancel: `cancelled`, and the partial file is removed.
+//! - a cancel: `cancelled`, and the partial file is removed;
+//! - a shutdown: `interrupted`, and the partial file is removed.
 //!
 //! The advanced signal of the workspace is raised after every commit, with
 //! the sequence number of the last event the commit recorded.
@@ -51,6 +52,22 @@
 //! transition is refused because the query already ended stops, cancels its
 //! execution and removes any file it wrote, so a query has exactly one
 //! terminal state and a cancelled query keeps no artifact.
+//!
+//! # Shutting down
+//!
+//! An execute request is admitted work ([`Service::admit`]): it is refused
+//! with `shutting_down` once the service stops serving, and the driver it
+//! starts holds the ticket until its query reached a terminal state, so the
+//! shutdown waits for it.
+//! When the service stops serving, [`QueryHost::stop_all`] sets the stop
+//! reason of every live execution to shutdown and cancels it, and each
+//! driver, which also watches the service's phase at every wait on its
+//! execution, stops waiting at once and records its query `interrupted`:
+//! the store transition does not wait for the engine's thread, which the
+//! cancel interrupts on its own.
+//! A driver that had not submitted its execution yet records `interrupted`
+//! without submitting it.
+//! A query whose result was already read in full is still completed.
 //!
 //! # Secrets
 //!
@@ -73,12 +90,13 @@ use noetaxis_protocol::{
     IdempotencyKey, ShowQueryResponse,
 };
 use serde_json::{Value, json};
+use tokio::sync::watch;
 use tokio::task;
 
 use super::sources::{engine_of, parse_source_id, source_configs};
 use super::{
-    Service, Signals, block, event_seq, fingerprint, internal, lock, parse_session_id, render,
-    store_error,
+    Admitted, Lifecycle, Phase, Service, Signals, block, event_seq, fingerprint, internal, lock,
+    parse_session_id, render, store_error,
 };
 use crate::artifact::{
     ArtifactDir, ArtifactError, ArtifactWriter, Caps, FILE_CONTENT_TYPE, FinishedArtifact,
@@ -135,6 +153,20 @@ impl QueryHost {
     pub fn workspace_quota(&self) -> u64 {
         self.quota
     }
+
+    /// Sets the stop reason of every live execution to shutdown and cancels
+    /// it, and answers how many there were; see "Shutting down" in the
+    /// module documentation.
+    ///
+    /// Cancelling makes no connector call, so it does not block.
+    pub fn stop_all(&self) -> usize {
+        let live: Vec<Live> = lock(&self.live).values().cloned().collect();
+        for execution in &live {
+            let _ = execution.stop.set(Stop::Shutdown);
+            execution.cancel.cancel();
+        }
+        live.len()
+    }
 }
 
 /// Why a live execution was stopped from outside its driver.
@@ -142,6 +174,8 @@ impl QueryHost {
 enum Stop {
     /// A cancel request, which already recorded `cancelled`.
     Cancelled,
+    /// The shutdown of the daemon, which records `interrupted`.
+    Shutdown,
 }
 
 /// A live execution: its cancel handle and the reason it was stopped, once
@@ -192,6 +226,10 @@ struct Driver {
     caps: Caps,
     quota: u64,
     live: Arc<Mutex<HashMap<QueryId, Live>>>,
+    /// The phase of the service, watched at every wait on the execution.
+    phase: watch::Receiver<Phase>,
+    /// The ticket of the query's work, dropped once the driver ends.
+    _admitted: Admitted,
 }
 
 impl Service {
@@ -291,6 +329,9 @@ impl Service {
         key: &IdempotencyKey,
     ) -> Result<ExecuteBlockResponse, ErrorBody> {
         let id = parse_block_id(block_id)?;
+        // Taken before anything is written, so a query committed here has a
+        // driver the shutdown waits for.
+        let admitted = self.admit()?;
         let fingerprint = fingerprint("execute_block", json!({ "block_id": id.as_str() }));
         let key = key.as_str().to_owned();
         let written = self
@@ -344,6 +385,8 @@ impl Service {
                 caps: self.queries.caps,
                 quota: self.queries.quota,
                 live: Arc::clone(&self.queries.live),
+                phase: self.lifecycle.phase.subscribe(),
+                _admitted: admitted,
             };
             tracing::info!(
                 query_id = %record.id,
@@ -436,6 +479,10 @@ impl Driver {
                 return;
             }
         };
+        if *self.phase.borrow() != Phase::Serving {
+            self.settle(&query, QueryState::Interrupted, None).await;
+            return;
+        }
         let request = QueryRequest::new(configs, query.statement.clone())
             .with_options(options(&query, &limits));
         let execution = self.execution.submit(request);
@@ -473,6 +520,9 @@ impl Driver {
             End::Stopped(Stop::Cancelled) => {
                 self.settle(&query, QueryState::Cancelled, None).await;
             }
+            End::Stopped(Stop::Shutdown) => {
+                self.settle(&query, QueryState::Interrupted, None).await;
+            }
             End::Settled => {}
         }
     }
@@ -480,6 +530,8 @@ impl Driver {
     /// Follows `execution` to its end, recording `running` on the way, and
     /// writes its result to an artifact file.
     ///
+    /// Every wait on the execution ends at once, with [`Stop::Shutdown`],
+    /// when the service stops serving.
     /// The execution is dropped, which cancels it if it still runs, when
     /// this returns.
     async fn execute(
@@ -488,14 +540,25 @@ impl Driver {
         mut execution: Execution,
         stop: &OnceLock<Stop>,
     ) -> End {
-        if let ExecutionState::Cancelled = execution.started().await {
+        let mut phase = self.phase.clone();
+        let started = tokio::select! {
+            biased;
+            () = shutting_down(&mut phase) => return End::Stopped(Stop::Shutdown),
+            started = execution.started() => started,
+        };
+        if let ExecutionState::Cancelled = started {
             return End::Stopped(stop.get().copied().unwrap_or(Stop::Cancelled));
         }
         let Some(running) = self.transition(query, QueryState::Running, None).await else {
             return End::Settled;
         };
         let started_at = running.started_at.unwrap_or(running.updated_at);
-        let schema = match execution.schema().await {
+        let schema = tokio::select! {
+            biased;
+            () = shutting_down(&mut phase) => return End::Stopped(Stop::Shutdown),
+            schema = execution.schema() => schema,
+        };
+        let schema = match schema {
             Ok(schema) => schema,
             Err(error) => return ended_by(&error, stop),
         };
@@ -512,7 +575,15 @@ impl Driver {
             Err(refusal) => return End::Failed(query_error_of(refusal)),
         };
         loop {
-            match execution.next_batch().await {
+            let next = tokio::select! {
+                biased;
+                () = shutting_down(&mut phase) => {
+                    discard(writer).await;
+                    return End::Stopped(Stop::Shutdown);
+                }
+                next = execution.next_batch() => next,
+            };
+            match next {
                 Some(Ok(batch)) => {
                     let written = task::spawn_blocking(move || {
                         let more = writer.write(&batch);
@@ -682,6 +753,11 @@ impl Driver {
             tracing::warn!(error = %refusal.message, "an unrecorded artifact file was not removed");
         }
     }
+}
+
+/// Resolves once the service watched by `phase` stopped serving.
+async fn shutting_down(phase: &mut watch::Receiver<Phase>) {
+    Lifecycle::reached(phase, Phase::ShuttingDown).await;
 }
 
 /// Abandons `writer` and removes its temporary file, on a blocking thread.
@@ -982,6 +1058,12 @@ mod tests {
             panic!("a row limit fails the query");
         };
         assert_eq!(error.code, "row_limit");
+        let shutdown = OnceLock::new();
+        shutdown.set(Stop::Shutdown).unwrap();
+        assert!(matches!(
+            ended_by(&noetaxis_core::Error::Cancelled, &shutdown),
+            End::Stopped(Stop::Shutdown)
+        ));
     }
 
     #[test]
