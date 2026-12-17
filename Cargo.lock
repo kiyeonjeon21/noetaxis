@@ -1250,11 +1250,18 @@ name = "noetaxis-cli"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "futures-util",
+ "getrandom 0.4.4",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "noetaxis-core",
+ "noetaxis-protocol",
  "serde",
  "serde_json",
  "tokio",
  "tokio-postgres",
+ "tokio-tungstenite",
 ]
 
 [[package]]

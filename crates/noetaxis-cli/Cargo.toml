@@ -11,11 +11,22 @@ publish.workspace = true
 name = "noetaxis"
 path = "src/main.rs"
 
+# `noetaxis daemon` is a client of noetaxisd on the protocol crate and a client
+# transport only: a current-thread tokio runtime, one hyper HTTP/1.1 connection
+# and a tokio-tungstenite WebSocket. It never depends on noetaxis-daemon.
 [dependencies]
 clap.workspace = true
+futures-util.workspace = true
+getrandom.workspace = true
+http-body-util.workspace = true
+hyper = { workspace = true, features = ["client", "http1"] }
+hyper-util = { workspace = true, features = ["tokio"] }
 noetaxis-core = { path = "../noetaxis-core", features = ["sqlite", "duckdb", "postgres", "graph-store"] }
+noetaxis-protocol = { path = "../noetaxis-protocol" }
 serde.workspace = true
 serde_json.workspace = true
+tokio.workspace = true
+tokio-tungstenite = { workspace = true, features = ["handshake"] }
 
 # The PostgreSQL tests load the fixture with the shared support module of the
 # core tests, which drives a raw driver client.
