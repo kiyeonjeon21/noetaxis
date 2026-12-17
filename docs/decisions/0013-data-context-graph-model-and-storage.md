@@ -2,6 +2,11 @@
 
 Status: Accepted (2026-12-16), amended by [ADR 0022](0022-workspace-graph-location.md) for the graphs of the daemon's workspaces
 
+Note (2026-12-18): [ADR 0022](0022-workspace-graph-location.md) decides where a workspace's graph lives.
+The daemon keeps one graph file of this record per registered source, `<state-dir>/graphs/<SOURCE_ID>.sqlite3`, and the workspace store holds no graph rows.
+`noetaxis discover --graph <FILE>` and the `graph` commands are unchanged and never read or write the daemon's `graphs` directory.
+A backup or export of the daemon does not carry the graph files, so a restored source shows no graph until it is discovered again.
+
 ## Context
 
 The first three milestones of Phase 3 compute what a source holds and print it: `profile`, `discover`, `model`, `resolve` and `metric` store nothing ([ADR 0010](0010-intelligence-engine-boundary.md), [ADR 0011](0011-semantic-layer-and-engine-evaluation.md), [ADR 0012](0012-profiling-dialect-layer-and-resource-budget.md)).

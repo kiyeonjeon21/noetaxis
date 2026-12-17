@@ -1,6 +1,6 @@
 # ADR 0020: Event stream, snapshot, replay, idempotency and retention
 
-Status: Accepted (2026-12-17)
+Status: Accepted (2026-12-17), amended by [ADR 0024](0024-execution-states-recovery-and-shutdown.md) for the one transaction that completes a query; see its [completing transaction](0024-execution-states-recovery-and-shutdown.md#the-completing-transaction-an-amendment-to-adrs-0018-and-0020)
 
 ## Context
 

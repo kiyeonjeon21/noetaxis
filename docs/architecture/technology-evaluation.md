@@ -546,10 +546,10 @@ The crates the first Phase 4 milestone uses for the `noetaxis-daemon` crate and 
 | Crate | Version | Released | License | MSRV | Source | Checked |
 | --- | --- | --- | --- | --- | --- | --- |
 | `tokio` | 1.54.2 | 2026-12-11 [1] | MIT [2] | 1.85 [2] | crates.io | 2026-12-17 |
-| `tokio-macros` | 2.7.2 | not verified | MIT [3] | 1.71 [3] | crates.io | 2026-12-17 |
+| `tokio-macros` | 2.7.2 | 2026-07-29 [12] | MIT [3] | 1.71 [3] | crates.io | 2026-12-17 |
 | `clap` | 4.6.10 | 2026-11-24 [1] | MIT OR Apache-2.0 [4] | 1.85 [4] | crates.io | 2026-12-17 |
 
-The release dates of `tokio` and `clap` are those section 9 records; the release date of `tokio-macros` 2.7.2 was not read.
+The release dates of `tokio` and `clap` are those section 9 records; the release date of `tokio-macros` 2.7.2 was not read in this milestone, and the Phase 4 audit below reads it.
 Licenses and MSRVs were read from the `license` and `rust-version` fields of each crate's `Cargo.toml` in the local registry.
 None of the MSRVs is above the workspace's 1.89.
 
@@ -595,7 +595,7 @@ The daemon also depends on `rusqlite` directly, through the existing root pin, a
 
 | Crate | Version | Released | License | MSRV | Source | Checked |
 | --- | --- | --- | --- | --- | --- | --- |
-| `getrandom` | 0.4.4 | not verified | MIT OR Apache-2.0 [5] | 1.85 [5] | crates.io | 2026-12-17 |
+| `getrandom` | 0.4.4 | 2026-12-07 [12] | MIT OR Apache-2.0 [5] | 1.85 [5] | crates.io | 2026-12-17 |
 
 The MSRV is below the workspace's 1.89, so it raises nothing.
 
@@ -816,10 +816,10 @@ It pins three crates once in the root `[workspace.dependencies]` and uses two pi
 
 | Crate | Version | Released | License | MSRV | Source | Checked |
 | --- | --- | --- | --- | --- | --- | --- |
-| `rustls` | 0.23.49 | not verified | Apache-2.0 OR ISC OR MIT [11] | 1.71 [11] | crates.io | 2026-12-17 |
-| `tokio-rustls` | 0.26.6 | not verified | MIT OR Apache-2.0 [11] | 1.71 [11] | crates.io | 2026-12-17 |
-| `rcgen` | 0.14.12 | not verified | MIT OR Apache-2.0 [11] | 1.88 [11] | crates.io | 2026-12-17 |
-| `sha2` | 0.11.3 | not verified | MIT OR Apache-2.0 [11] | 1.88, edition 2024 [11] | crates.io | 2026-12-17 |
+| `rustls` | 0.23.49 | 2026-12-11 [12] | Apache-2.0 OR ISC OR MIT [11] | 1.71 [11] | crates.io | 2026-12-17 |
+| `tokio-rustls` | 0.26.6 | 2026-09-28 [12] | MIT OR Apache-2.0 [11] | 1.71 [11] | crates.io | 2026-12-17 |
+| `rcgen` | 0.14.12 | 2026-12-07 [12] | MIT OR Apache-2.0 [11] | 1.88 [11] | crates.io | 2026-12-17 |
+| `sha2` | 0.11.3 | 2026-11-30 [12] | MIT OR Apache-2.0 [11] | 1.88, edition 2024 [11] | crates.io | 2026-12-17 |
 | `subtle` | 2.6.1 | 2024-06-24 [6] | BSD-3-Clause [7] | not declared, edition 2018 [7] | crates.io | 2026-12-17 |
 
 `rustls` was already pinned, for the PostgreSQL connector, with `default-features = false` and `aws_lc_rs`, `std` and `tls12`, and `subtle` by the session protocol milestone; `tokio-rustls` and `sha2` were already in `Cargo.lock` at these versions through the PostgreSQL driver, so their pins add no package.
@@ -867,6 +867,40 @@ Not added in this milestone, so this subsection records no version, license or M
 Sources:
 
 11. `~/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/{rustls-0.23.49,tokio-rustls-0.26.6,rcgen-0.14.12,sha2-0.11.3,aws-lc-rs-1.20.0,pem-4.0.1,yasna-0.6.0,time-0.3.55,deranged-0.5.9,num-conv-0.2.2,powerfmt-0.2.1,time-core-0.1.9,x509-parser-0.18.1}/Cargo.toml`, fields `license`, `rust-version` and `edition`, and the `[features]` table of `rcgen` (checked 2026-12-17)
+
+### Phase 4 audit (2026-12-18)
+
+The last Phase 4 milestone adds no dependency; it checks that this section has a complete row for every crate Phase 4 adds and a reason for every candidate it did not use.
+
+Every crate that `git diff main -- Cargo.toml 'crates/*/Cargo.toml'` adds, as a new pin of the root `[workspace.dependencies]` or through a new feature of an existing pin, has a row with version, release date, license and MSRV above:
+
+- `tokio-macros`, through the `macros` feature of `tokio`: the first table of this section.
+- `getrandom`: the workspace store milestone, and again the session protocol milestone.
+- `axum`, `hyper`, `hyper-util`, `http-body-util`, `subtle`, `tokio-tungstenite` and `futures-util`: the session protocol milestone.
+- `tracing`, `tracing-subscriber` and `security-framework`: the source registry milestone.
+- `arrow-ipc`: the query milestone.
+- `tokio-rustls`, `rcgen` and `sha2`: the remote access milestone.
+
+The other crates the new manifests name were pinned before Phase 4: `tokio`, `clap`, `rusqlite` and `rustls` have rows or notes in this section, and `serde`, `serde_json`, `thiserror` and `tokio-postgres` keep the pins of the earlier phases.
+Each version in the rows is the one `Cargo.lock` resolves, and each license and MSRV matches the `license` and `rust-version` fields of the crate's `Cargo.toml` in the local registry.
+The release dates of `tokio-macros` 2.7.2, `getrandom` 0.4.4 in the store milestone's table, `rustls` 0.23.49, `tokio-rustls` 0.26.6, `rcgen` 0.14.12 and `sha2` 0.11.3, earlier marked not verified, were read on this date from the `pubtime` field of Cargo's local copy of the crates.io index [12].
+Every other release date in the rows agrees with that field.
+The highest MSRV of a crate Phase 4 adds is 1.88 (`arrow-ipc`, `rcgen` and `sha2`), so `rust-version` stays 1.89: the root `Cargo.toml` still reads `rust-version = "1.89"`, and `git diff main -- Cargo.toml | grep rust-version` prints nothing.
+
+Candidates the Phase 4 specification listed and Phase 4 does not use, beside those the milestones above already give a reason for (`uuid`, `keyring`, `signal-hook`, and the `ring` provider):
+
+- `tower`: axum's router is already a Tower service, and the daemon serves it through `hyper-util`'s `TowerToHyperService` (`crates/noetaxis-daemon/src/transport.rs`), so it names no `tower` item; `tower` 0.5.3 comes in through `axum` only (`cargo tree -i tower`).
+- `tower-http`: the only layer on the daemon's routes is its authentication, an axum `middleware::from_fn_with_state` (`crates/noetaxis-daemon/src/transport.rs`), and its log has a format of its own, so no `tower-http` layer is used.
+- `tokio-tungstenite` and `tungstenite` 0.30.0, releases newer than the pin: axum 0.8.9's `ws` feature requires `tokio-tungstenite` 0.29.0 (`axum-0.8.9/Cargo.toml`, the `tokio-tungstenite` dependency), so the pin stays at 0.29.0 and `Cargo.lock` holds one `tokio-tungstenite`.
+- `ulid`: an ID body is 26 characters of Crockford base32 over time and random bits that `crates/noetaxis-daemon/src/id.rs` encodes itself with `getrandom`, so `ulid` would add a package for the same reason as `uuid` (ADR 0018, "ID format").
+- `base64`: no value the daemon or the client writes is base64; tokens, device secrets and certificate fingerprints are lowercase hexadecimal and IDs are Crockford base32, and the `base64` versions in `Cargo.lock` come in through `axum`, `arrow-cast`, `pem` and `postgres-protocol` only.
+- `rustix` and `nix`: the daemon sets owner-only modes through `std::os::unix::fs`, takes its state directory lock with `std::fs::File::try_lock`, receives signals through Tokio's `signal` feature, and authenticates local clients with a token rather than peer credentials (ADR 0019); its tests send signals with the system's `kill`.
+  Neither crate is in the normal build: `cargo tree -i rustix --target all -e normal` prints nothing, and `nix` is not in `Cargo.lock`.
+- `tempfile`: the daemon's tests take their scratch paths under `CARGO_TARGET_TMPDIR` through `crates/noetaxis-daemon/tests/scratch_support/mod.rs`, the CLI's tests under `CARGO_TARGET_TMPDIR` too, and the artifact writer writes `<QUERY_ID>.arrow.tmp`, syncs it and renames it itself (ADR 0023); `tempfile` is not in `Cargo.lock`.
+
+Sources:
+
+12. `~/.cargo/registry/index/index.crates.io-1949cf8c6b5b557f/.cache/`, the entries of `tokio-macros`, `getrandom`, `rustls`, `tokio-rustls`, `rcgen` and `sha2` and of every other crate in the rows of this section, field `pubtime` of the locked version, the date crates.io published it (checked 2026-12-18)
 
 ## Arrow version compatibility
 
