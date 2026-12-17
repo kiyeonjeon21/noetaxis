@@ -37,8 +37,8 @@ use noetaxis_protocol::local::{self, AUTHORIZATION_HEADER, WORKSPACES_PATH, bear
 use noetaxis_protocol::{
     CloseSessionResponse, CreateSessionRequest, CreateSessionResponse, CreateWorkspaceRequest,
     CreateWorkspaceResponse, DisconnectReason, ErrorBody, ErrorCode, Event, EventType,
-    IdempotencyKey, RenameWorkspaceResponse, ResnapshotRequired, ServerMessage, SessionState,
-    Snapshot, Subscribed,
+    IdempotencyKey, ListWorkspacesResponse, RenameWorkspaceResponse, ResnapshotRequired,
+    ServerMessage, SessionState, Snapshot, Subscribed,
 };
 use serde_json::json;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -399,6 +399,8 @@ fn a_refused_subscription_gets_a_structured_answer_and_the_matching_close() {
     }
 }
 
+/// Section 9 case: replay from a cursor.
+/// Section 9 label: state recovery.
 #[test]
 fn a_cursor_yields_exactly_the_later_events_in_order_and_the_latest_cursor_only_live_ones() {
     let dir = scratch("replay-from-cursor");
@@ -603,6 +605,8 @@ fn a_cursor_older_than_retention_is_told_to_resnapshot_and_then_follows_from_a_s
     assert_eq!(state, State::of(&last));
 }
 
+/// Section 9 case: slow client.
+/// Section 9 label: state recovery.
 #[test]
 fn a_client_that_stops_reading_is_disconnected_as_slow_while_others_keep_up_and_it_catches_up() {
     // Every rename event carries the old and the new name, so 96 of them
@@ -639,6 +643,10 @@ fn a_client_that_stops_reading_is_disconnected_as_slow_while_others_keep_up_and_
     }
     let snapshot: Snapshot = client.get(&local::snapshot_path(&id)).json();
     assert_eq!(snapshot.seq, last_seq);
+    // A new connection is answered too while the slow client still reads
+    // nothing.
+    let listed: ListWorkspacesResponse = daemon.client().get(WORKSPACES_PATH).json();
+    assert_eq!(listed.workspaces.len(), 1);
 
     // The slow client finds the events that reached it, in order, and then
     // the close of a slow consumer.

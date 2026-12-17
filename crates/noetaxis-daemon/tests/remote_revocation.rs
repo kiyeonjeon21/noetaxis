@@ -166,6 +166,8 @@ fn a_revoked_device_loses_its_stream_and_its_requests(
     );
 }
 
+/// Section 9 case: revoked device, also mid-connection.
+/// Section 9 label: state recovery.
 #[test]
 fn a_device_revoked_by_the_administrative_command_loses_its_stream_and_its_requests() {
     a_revoked_device_loses_its_stream_and_its_requests("by-command", |state_dir, _, device| {
@@ -173,6 +175,8 @@ fn a_device_revoked_by_the_administrative_command_loses_its_stream_and_its_reque
     });
 }
 
+/// Section 9 case: revoked device, also mid-connection.
+/// Section 9 label: state recovery.
 #[test]
 fn a_device_revoked_by_the_protocol_operation_loses_its_stream_and_its_requests() {
     a_revoked_device_loses_its_stream_and_its_requests("by-protocol", |_, remote, device| {

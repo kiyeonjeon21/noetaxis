@@ -36,8 +36,8 @@ use std::time::Instant;
 
 use noetaxis_protocol::local::{self, bearer};
 use noetaxis_protocol::{
-    CancelQueryResponse, DeleteArtifactResponse, ErrorCode, Event, EventType, ExecutionState,
-    Query, Snapshot,
+    AttachResponse, CancelQueryResponse, DeleteArtifactResponse, ErrorCode, Event, EventType,
+    ExecutionState, Query, Snapshot,
 };
 use serde_json::json;
 
@@ -179,6 +179,14 @@ fn refuses_the_earlier_token(daemon: &Daemon, token: &str, workspace_id: &str) {
     assert_eq!(handshake.status, 401);
 }
 
+/// Section 9 case: `kill -9` restart.
+/// Section 9 label: state recovery.
+///
+/// After one query completed, a long query is running when SIGKILL ends the
+/// daemon; restarted on the same state directory, the same workspace and
+/// session IDs attach, the earlier artifact reads by pages with the same
+/// rows, the events up to the kill replay unchanged from a cursor, and the
+/// running query is interrupted with exactly one event and never run again.
 #[test]
 fn a_query_running_at_sigkill_is_interrupted_once_at_the_next_start_and_never_run_again() {
     let dir = scratch("killed-running");
@@ -195,11 +203,14 @@ fn a_query_running_at_sigkill_is_interrupted_once_at_the_next_start_and_never_ru
     let pages = raw_pages(&mut desk, &artifact_id, 2);
     assert!(pages.len() > 1);
     let (_, rows_before) = desk.read_all(&artifact_id, 2);
+    let done_seq = desk.last_seq();
 
     let block = desk.sql_block(&shop, SQLITE_LONG, &json!({}));
     let long = desk.execute(&block.id);
     desk.wait_for(&long.id, ExecutionState::Running);
     let seq = desk.last_seq();
+    let before = replay(&daemon, &desk.workspace_id, 0);
+    assert_eq!(before.len() as u64, seq);
     let token = daemon.token().to_owned();
     // The partial file of the running query may or may not exist yet.
     kill(daemon);
@@ -207,7 +218,15 @@ fn a_query_running_at_sigkill_is_interrupted_once_at_the_next_start_and_never_ru
     let daemon = Daemon::start(&state_dir);
     refuses_the_earlier_token(&daemon, &token, &desk.workspace_id);
     let mut desk = reopen(&daemon, &desk);
+    // The same session attaches by its ID, in the same workspace.
+    let attached: AttachResponse = desk
+        .client
+        .post(&local::attach_session_path(&desk.session_id), None, "")
+        .json();
+    assert_eq!(attached.session.id, desk.session_id);
+    assert_eq!(attached.snapshot.workspace.id, desk.workspace_id);
     // The start recorded one event, the interruption, and nothing else.
+    assert_eq!(attached.snapshot.seq, seq + 1);
     assert_eq!(desk.last_seq(), seq + 1);
     let interrupted = desk.show(&long.id);
     assert_eq!(
@@ -222,6 +241,13 @@ fn a_query_running_at_sigkill_is_interrupted_once_at_the_next_start_and_never_ru
     );
     assert!(interrupted.finished_at.is_some());
     let events = replay(&daemon, &desk.workspace_id, 0);
+    // The events up to the kill replay unchanged, from 0 and from a cursor.
+    assert_eq!(events[..before.len()], before[..]);
+    let from_cursor = replay(&daemon, &desk.workspace_id, done_seq);
+    assert_eq!(
+        from_cursor[..],
+        events[usize::try_from(done_seq).unwrap()..]
+    );
     assert_eq!(
         types_of(&events, &long.id),
         [
@@ -230,6 +256,11 @@ fn a_query_running_at_sigkill_is_interrupted_once_at_the_next_start_and_never_ru
             EventType::QueryInterrupted
         ]
     );
+    let interruptions = events
+        .iter()
+        .filter(|event| event.event_type == EventType::QueryInterrupted)
+        .count();
+    assert_eq!(interruptions, 1);
     let event = events
         .iter()
         .find(|event| event.event_type == EventType::QueryInterrupted)
@@ -276,6 +307,13 @@ fn a_query_running_at_sigkill_is_interrupted_once_at_the_next_start_and_never_ru
             .iter()
             .all(|artifact| artifact.query_id != long.id)
     );
+    // The block of the interrupted query has that query and no other.
+    let of_block: Vec<&Query> = snapshot
+        .queries
+        .iter()
+        .filter(|query| query.block_id == block.id)
+        .collect();
+    assert_eq!(of_block, [&interrupted]);
 }
 
 #[test]

@@ -128,6 +128,8 @@ fn snapshot(desk: &mut Desk) -> Snapshot {
     desk.client.get(&path).json()
 }
 
+/// Section 9 case: large artifact by pages.
+/// Section 9 label: state recovery.
 #[test]
 fn a_large_result_read_by_pages_smaller_than_the_artifact_equals_the_direct_result() {
     let dir = scratch("pages");
