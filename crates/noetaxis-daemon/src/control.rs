@@ -35,7 +35,9 @@
 //! `noetaxisd device revoke` answers `ok <device-id>`, also for a device
 //! revoked before.
 //! The lifetime `noetaxisd device token --ttl` takes is read by
-//! [`parse_token_lifetime`].
+//! [`parse_token_lifetime`], and the remote address its payload names is
+//! [`payload_address`], which leaves out an unspecified address such as
+//! `0.0.0.0` with a note on stderr ([`unspecified_address_note`]).
 //!
 //! A backslash or a control character in a name or a message is escaped, so
 //! every record and every answer stays one line.
@@ -246,6 +248,34 @@ pub fn remote_line(address: SocketAddr, fingerprint: &str) -> String {
     format!("noetaxisd remote listen={address} fingerprint={fingerprint}")
 }
 
+/// The address the enrollment payload names for the remote listener bound
+/// to `address`: `address` itself, or `None` when its host is unspecified
+/// (`0.0.0.0`, `[::]`).
+///
+/// An unspecified address means every interface of the daemon's machine
+/// and names no host another machine can reach: a device that connected to
+/// it would reach itself. The device then gives the address with
+/// `noetaxis daemon enroll --address`.
+pub fn payload_address(address: SocketAddr) -> Option<String> {
+    if address.ip().to_canonical().is_unspecified() {
+        None
+    } else {
+        Some(address.to_string())
+    }
+}
+
+/// The note `noetaxisd device token` writes on stderr when the remote
+/// listener is bound to the unspecified `address`, which the payload
+/// leaves out ([`payload_address`]).
+pub fn unspecified_address_note(address: SocketAddr) -> String {
+    format!(
+        "note: the remote listener listens on {address}, which names no host another machine \
+         can reach, so the payload names no address; enroll with noetaxis daemon enroll \
+         --address <HOST>:{} and a host of this machine the device reaches",
+        address.port()
+    )
+}
+
 /// `error: <message>`, on one line.
 pub fn error_line(error: &dyn Display) -> String {
     format!("error: {}", escape(&error.to_string()))
@@ -445,6 +475,25 @@ mod tests {
             remote_line("[::1]:7443".parse().unwrap(), "ab01"),
             "noetaxisd remote listen=[::1]:7443 fingerprint=ab01"
         );
+    }
+
+    #[test]
+    fn an_unspecified_remote_address_is_left_out_of_the_payload() {
+        for address in ["127.0.0.1:7443", "[::1]:7443", "192.168.1.20:7443"] {
+            assert_eq!(
+                payload_address(address.parse().unwrap()).as_deref(),
+                Some(address)
+            );
+        }
+        for address in ["0.0.0.0:7443", "[::]:7443", "[::ffff:0.0.0.0]:7443"] {
+            let address: SocketAddr = address.parse().unwrap();
+            assert_eq!(payload_address(address), None, "{address}");
+            let note = unspecified_address_note(address);
+            assert!(note.starts_with("note: "), "{note}");
+            assert!(note.contains(&address.to_string()), "{note}");
+            assert!(note.contains("--address <HOST>:7443"), "{note}");
+            assert!(!note.contains('\n'), "{note}");
+        }
     }
 
     #[test]

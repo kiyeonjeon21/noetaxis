@@ -189,9 +189,11 @@ enum ClientCommand {
     /// PAYLOAD is the line `noetaxisd device token` printed on the daemon's
     /// machine, `noetaxis-enroll/1/<TOKEN>/<FINGERPRINT>[/<HOST:PORT>]`. The
     /// client connects over TLS to the payload's address, or --address,
-    /// accepts the daemon only if its certificate has the payload's
-    /// fingerprint, and sends the token, which enrolls one device before it
-    /// expires. It then writes the device ID, the secret, the address and
+    /// which a payload without an address or with an unspecified one, such
+    /// as `0.0.0.0:<PORT>`, needs, and accepts the daemon only if its
+    /// certificate has the payload's fingerprint, and sends the token, which
+    /// enrolls one device before it expires. It then writes the device ID,
+    /// the secret, the address and
     /// the fingerprint to the credential file, created with mode 0600 (an
     /// existing file is refused), and prints `ok <DEVICE_ID>`. The secret is
     /// never printed. Every other command reaches the daemon as this device
@@ -693,18 +695,7 @@ async fn enroll(
              {DEVICE_VAR}"
         ))
     })?;
-    let address = match (&target.address, payload.address()) {
-        (Some(address), _) => address.clone(),
-        (None, Some(address)) => address.to_owned(),
-        (None, None) => {
-            return Err(ClientError::Local(
-                "the enrollment payload names no address; give the daemon's remote listener \
-                 with --address HOST:PORT"
-                    .to_owned(),
-            )
-            .into());
-        }
-    };
+    let address = enroll_address(target.address.as_deref(), payload.address())?;
     let pending = PendingDeviceFile::create(path)?;
     let endpoint = Endpoint {
         address: address.clone(),
@@ -728,6 +719,37 @@ async fn enroll(
     })?;
     writeln!(out, "ok {}", enrolled.device_id)?;
     Ok(())
+}
+
+/// The address `enroll` connects to: `flag`, the value of `--address`, else
+/// the enrollment payload's `payload` address.
+///
+/// A payload address whose host is unspecified (`0.0.0.0`, `[::]`), which an
+/// older daemon bound to every interface may print, names no host of the
+/// daemon's machine and would reach this one, so it is refused, as is a
+/// payload without an address, with a hint to give `--address`.
+fn enroll_address(flag: Option<&str>, payload: Option<&str>) -> Result<String, ClientError> {
+    let hint = "give the daemon's remote listener with --address HOST:PORT, a host of the \
+                daemon's machine this one reaches";
+    match (flag, payload) {
+        (Some(address), _) => Ok(address.to_owned()),
+        (None, Some(address)) => {
+            let unspecified = address
+                .parse::<SocketAddr>()
+                .is_ok_and(|address| address.ip().to_canonical().is_unspecified());
+            if unspecified {
+                Err(ClientError::Local(format!(
+                    "the enrollment payload names {address}, which means every interface of \
+                     the daemon's machine and reaches no daemon from here; {hint}"
+                )))
+            } else {
+                Ok(address.to_owned())
+            }
+        }
+        (None, None) => Err(ClientError::Local(format!(
+            "the enrollment payload names no address; {hint}"
+        ))),
+    }
 }
 
 async fn execute(
@@ -2182,6 +2204,36 @@ mod tests {
         ] {
             assert!(parse(refused).is_err(), "{refused:?}");
         }
+    }
+
+    #[test]
+    fn enroll_needs_an_address_that_names_the_daemons_machine() {
+        assert_eq!(
+            enroll_address(None, Some("192.0.2.10:7443")).unwrap(),
+            "192.0.2.10:7443"
+        );
+        assert_eq!(
+            enroll_address(None, Some("studio.local:7443")).unwrap(),
+            "studio.local:7443"
+        );
+        assert_eq!(
+            enroll_address(Some("studio.local:7443"), Some("0.0.0.0:7443")).unwrap(),
+            "studio.local:7443"
+        );
+        assert_eq!(
+            enroll_address(Some("studio.local:7443"), None).unwrap(),
+            "studio.local:7443"
+        );
+        for unspecified in ["0.0.0.0:53567", "[::]:7443", "[::ffff:0.0.0.0]:7443"] {
+            let error = enroll_address(None, Some(unspecified))
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(unspecified), "{error}");
+            assert!(error.contains("--address HOST:PORT"), "{error}");
+        }
+        let error = enroll_address(None, None).unwrap_err().to_string();
+        assert!(error.contains("names no address"), "{error}");
+        assert!(error.contains("--address HOST:PORT"), "{error}");
     }
 
     #[test]

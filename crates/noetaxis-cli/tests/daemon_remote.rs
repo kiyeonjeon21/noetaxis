@@ -621,6 +621,21 @@ fn enrollment_refuses_an_existing_file_a_used_or_expired_payload_and_another_cer
         &["enroll", &addressless],
     ));
     assert!(error.contains("--address"), "{error}");
+    // So does a payload with a wildcard address, which would reach this
+    // machine; nothing is sent and no file is left.
+    let port = daemon.address.rsplit_once(':').unwrap().1;
+    let wildcard = EnrollmentPayload::new(
+        parsed.token(),
+        daemon.fingerprint.clone(),
+        Some(format!("0.0.0.0:{port}")),
+    )
+    .unwrap()
+    .encode();
+    let unreached = dir.join("wildcard.json");
+    let error = failure(&device_args(&unreached, &["enroll", &wildcard]));
+    assert!(error.contains("0.0.0.0"), "{error}");
+    assert!(error.contains("--address"), "{error}");
+    assert!(!unreached.exists());
     let second = dir.join("second.json");
     let printed = success(&device_args(
         &second,

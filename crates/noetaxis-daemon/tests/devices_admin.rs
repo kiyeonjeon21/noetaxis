@@ -2,7 +2,8 @@
 //! directories, and the TLS identity they create: `device token` prints one
 //! enrollment payload line with the fingerprint of the certificate it
 //! persisted, the same on every later call and for two processes that need
-//! it first at once, with the key file owner-only; the token's lifetime;
+//! it first at once, with the key file owner-only; the remote address it
+//! names, never a wildcard one; the token's lifetime;
 //! `device list` and `device revoke` output and exit statuses; and the
 //! `--help` of each subcommand.
 //!
@@ -241,6 +242,47 @@ fn device_token_names_the_remote_address_when_its_file_exists() {
     fs::write(state_dir.join(REMOTE_ADDRESS_FILE), "nowhere\n").unwrap();
     let error = admin_error(&state_dir, &["device", "token"]);
     assert!(error.contains(REMOTE_ADDRESS_FILE), "{error}");
+}
+
+#[test]
+fn device_token_leaves_out_a_wildcard_remote_address_with_a_note() {
+    let state_dir = scratch("wildcard");
+    token(&state_dir, &[]);
+    // What a daemon started with --remote-listen 0.0.0.0:<PORT> or
+    // [::]:<PORT> writes to its remote-address file.
+    for (address, port) in [
+        ("0.0.0.0:53567", "53567"),
+        ("[::]:7443", "7443"),
+        ("[::ffff:0.0.0.0]:7443", "7443"),
+    ] {
+        fs::write(state_dir.join(REMOTE_ADDRESS_FILE), format!("{address}\n")).unwrap();
+        let output = noetaxisd(&state_dir, &["device", "token"])
+            .output()
+            .unwrap();
+        let stderr = text(&output.stderr);
+        assert_eq!(output.status.code(), Some(0), "{address}: {stderr}");
+        let stdout = text(&output.stdout);
+        let lines: Vec<&str> = stdout.lines().collect();
+        assert_eq!(lines.len(), 1, "{address}: {stdout}");
+        let payload = EnrollmentPayload::parse(lines[0]).unwrap();
+        assert_eq!(payload.address(), None, "{address}: {stdout}");
+        assert_eq!(payload.encode(), lines[0]);
+        assert!(!stdout.contains(port), "{address}: {stdout}");
+        // One note says why and how the device gives the address.
+        assert_eq!(stderr.lines().count(), 1, "{address}: {stderr}");
+        assert!(stderr.starts_with("note: "), "{address}: {stderr}");
+        assert!(
+            stderr.contains(&format!("--address <HOST>:{port}")),
+            "{address}: {stderr}"
+        );
+        // The token is issued all the same.
+        let store = Store::open(&state_dir).unwrap();
+        store.enroll_device(payload.token(), address).unwrap();
+    }
+    // A specific address is still named, without a note.
+    fs::write(state_dir.join(REMOTE_ADDRESS_FILE), "192.0.2.10:7443\n").unwrap();
+    let (_, payload) = token(&state_dir, &[]);
+    assert_eq!(payload.address(), Some("192.0.2.10:7443"));
 }
 
 #[test]

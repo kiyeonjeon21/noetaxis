@@ -137,7 +137,9 @@ enum Commands {
         /// remote-address in the state directory, removed when it stops,
         /// and prints `noetaxisd remote listen=<HOST:PORT>
         /// fingerprint=<SHA256>` right before the readiness line. Issue
-        /// enrollment tokens with `noetaxisd device token`.
+        /// enrollment tokens with `noetaxisd device token`; with an
+        /// unspecified address such as 0.0.0.0, its payload names no
+        /// address, and the device gives one it reaches with --address.
         #[arg(long, value_name = "ADDR")]
         remote_listen: Option<SocketAddr>,
 
@@ -336,8 +338,12 @@ enum DeviceCommand {
     /// printable ASCII without spaces: the token, the SHA-256 fingerprint of
     /// the remote listener's certificate in lowercase hexadecimal, which the
     /// device pins, and the remote listener's address when a daemon with one
-    /// runs on the state directory (its remote-address file exists). The
-    /// first use of the command creates the self-signed certificate and its
+    /// runs on the state directory (its remote-address file exists). An
+    /// unspecified address, such as `0.0.0.0:<PORT>` or `[::]:<PORT>`, names
+    /// no host another machine can reach, so it is left out with a note on
+    /// stderr, and the device gives the address with `noetaxis daemon enroll
+    /// --address <HOST>:<PORT>`. The first use of the command creates the
+    /// self-signed certificate and its
     /// key in the state directory (the key file is 0600); every later use
     /// and every daemon start reads them back, so the fingerprint stays the
     /// same. The token enrolls one device, before it expires; the store keeps
@@ -816,11 +822,24 @@ fn device(state_dir: &Path, command: DeviceCommand) -> Result<(), Failure> {
             // The identity comes first, so a token is issued only when its
             // payload can name the certificate.
             let identity = TlsIdentity::load_or_create(state_dir)?;
-            let address = remote_address(state_dir)?;
+            let listening = remote_address(state_dir)?;
+            let address = listening.and_then(control::payload_address);
             let issued = Store::open(state_dir)?.issue_enrollment_token(ttl)?;
             let payload =
                 EnrollmentPayload::new(issued.token.as_str(), identity.fingerprint(), address)?;
-            print(&payload.encode())
+            print(&payload.encode())?;
+            if let Some(listening) = listening
+                && control::payload_address(listening).is_none()
+            {
+                // The payload is printed and the token issued; a note that
+                // cannot be written changes neither.
+                let _ = writeln!(
+                    io::stderr(),
+                    "{}",
+                    control::unspecified_address_note(listening)
+                );
+            }
+            Ok(())
         }
         DeviceCommand::List => print_lines(
             Store::open(state_dir)?
@@ -838,16 +857,13 @@ fn device(state_dir: &Path, command: DeviceCommand) -> Result<(), Failure> {
 
 /// The remote listener's address, as a daemon on `state_dir` published it
 /// in its remote-address file; `None` when there is no such file.
-fn remote_address(state_dir: &Path) -> Result<Option<String>, Failure> {
+fn remote_address(state_dir: &Path) -> Result<Option<SocketAddr>, Failure> {
     let path = state_dir.join(REMOTE_ADDRESS_FILE);
     match std::fs::read_to_string(&path) {
-        Ok(text) => {
-            let address = text.trim();
-            if address.parse::<SocketAddr>().is_err() {
-                return Err(format!("{} does not hold a host:port", path.display()).into());
-            }
-            Ok(Some(address.to_owned()))
-        }
+        Ok(text) => match text.trim().parse::<SocketAddr>() {
+            Ok(address) => Ok(Some(address)),
+            Err(_) => Err(format!("{} does not hold a host:port", path.display()).into()),
+        },
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(format!("cannot read {}: {error}", path.display()).into()),
     }
