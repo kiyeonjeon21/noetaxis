@@ -26,7 +26,8 @@
 //! [`ExecutionHost::submit`] takes every permit that is free at once, so the
 //! execution it returns is [`ExecutionState::Running`] when nothing limits it
 //! and [`ExecutionState::Queued`] only when it waits on a limit; an async
-//! admission task then takes the rest, first come first served.
+//! admission task then takes the rest, in the order executions start waiting
+//! on each semaphore.
 //! The permits are released when the blocking closure ends, on every path,
 //! before the execution reaches its terminal state.
 //!
@@ -617,17 +618,14 @@ async fn supervise(settle: Settle, work: Work) {
     } = work;
 
     if !admission.is_admitted() {
-        let admitted = tokio::select! {
+        let refused = tokio::select! {
             biased;
-            () = shared.cancelled() => None,
-            admitted = admission.admit() => Some(admitted),
+            () = shared.cancelled() => Some(ExecutionState::Cancelled),
+            admitted = admission.admit() => {
+                admitted.err().map(|error| ExecutionState::Failed(Arc::new(error)))
+            }
         };
-        let state = match admitted {
-            Some(Ok(())) => None,
-            Some(Err(error)) => Some(ExecutionState::Failed(Arc::new(error))),
-            None => Some(ExecutionState::Cancelled),
-        };
-        if let Some(state) = state {
+        if let Some(state) = refused {
             drop(admission);
             host.prune(&names);
             shared.settle(state);

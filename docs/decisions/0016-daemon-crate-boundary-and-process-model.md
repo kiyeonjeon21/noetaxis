@@ -147,7 +147,8 @@ The module documentation of `crates/noetaxis-daemon/src/execution.rs` is the spe
   A per-source limit above the per-daemon limit is allowed and never reached, and a limit above Tokio's `Semaphore::MAX_PERMITS` is capped at it.
 - The per-source key is the `SourceConfig` name: a request takes one permit for each distinct name among its sources, so each file of a multi-file DuckDB session takes one.
   The key is computed in one function, `source_names`, so the milestone that adds the source registry can re-key the limits to registry identifiers without changing the admission.
-- Each limit is a Tokio `Semaphore`, fair in the order of the requests (`tokio-1.54.2/src/sync/semaphore.rs`, lines 19 to 24).
+- Each limit is a Tokio `Semaphore`, fair in the order executions start waiting on it (`tokio-1.54.2/src/sync/semaphore.rs`, lines 19 to 24).
+  The order is not strictly that of `submit`: a permit freed between a `submit` and the first poll of its supervisor task can go to a later `submit` that finds it free.
   An execution takes the permit of each of its sources in sorted name order, then the permit of the daemon.
   Taking the source permits first means an execution waiting on a busy source holds no daemon slot, so it never keeps an execution on an idle source from starting; the one global order means two executions never each hold a permit the other waits for.
 - `submit` takes every permit that is free at once, so the execution it returns is `Running` when nothing limits it and `Queued` only while it waits on a limit.

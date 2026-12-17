@@ -467,7 +467,7 @@ async fn the_daemon_limit_queues_an_execution_until_a_slot_frees() {
         "{:?}",
         third.state()
     );
-    // Still queued once the two held executions handed over more batches.
+    // The two held executions run while the third stays queued.
     assert!(matches!(first.state(), ExecutionState::Running));
     assert!(matches!(second.state(), ExecutionState::Running));
     assert!(matches!(third.state(), ExecutionState::Queued));
