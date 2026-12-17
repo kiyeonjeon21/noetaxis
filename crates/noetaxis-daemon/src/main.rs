@@ -12,24 +12,267 @@
     )
 )]
 
-use std::io::{self, Write};
+use std::error::Error;
+use std::io::{self, BufRead, Write};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
+use std::thread;
 
-use clap::{CommandFactory, Parser};
+use clap::{CommandFactory, Parser, Subcommand};
+use noetaxis_daemon::control::{self, Command};
+use noetaxis_daemon::id::{SessionId, WorkspaceId};
+use noetaxis_daemon::state_dir::{self, Environment, Platform, StateDirLock};
+use noetaxis_daemon::store::Store;
 
 /// The noetaxis daemon.
 ///
-/// The daemon has no commands yet: run without arguments, it prints this
-/// help and starts nothing.
+/// `noetaxisd run` runs the daemon in the foreground on its state directory.
+/// The workspace, session and backup commands work on the store of the state
+/// directory, also while a daemon runs on it. Run without a command,
+/// noetaxisd prints this help and starts nothing.
 #[derive(Debug, Parser)]
 #[command(name = "noetaxisd", version)]
-struct Cli {}
+struct Cli {
+    /// The state directory, which holds the store and the daemon lock.
+    ///
+    /// Without this flag, the NOETAXIS_STATE_DIR environment variable selects
+    /// it; the flag wins when both are set. Without either, the default is
+    /// $HOME/Library/Application Support/noetaxis on macOS, and
+    /// $XDG_STATE_HOME/noetaxis, else $HOME/.local/state/noetaxis, on Linux.
+    /// The directory is created owner-only (0700) and its files 0600.
+    #[arg(long, global = true, value_name = "DIR")]
+    state_dir: Option<PathBuf>,
+
+    #[command(subcommand)]
+    command: Option<Commands>,
+}
+
+#[derive(Debug, Subcommand)]
+enum Commands {
+    /// Runs the daemon in the foreground until it is terminated.
+    ///
+    /// It creates and locks the state directory, opens and migrates the
+    /// store, then prints the readiness line `noetaxisd ready state-dir=<DIR>`
+    /// on stdout. A second daemon on the same state directory fails at once.
+    /// While it runs, it reads one command per line on stdin (`workspace
+    /// create <NAME>`, `workspace rename <ID> <NAME>`, `session create
+    /// <WORKSPACE_ID>`, `session close <ID>`) and answers each with `ok <ID>
+    /// seq=<N>` or `error: <MESSAGE>` on stdout once the store committed it.
+    /// The end of stdin does not stop it.
+    Run,
+
+    /// Prints the state directory and exits, without creating it or starting
+    /// a daemon.
+    StateDir,
+
+    /// Creates, lists, renames and shows workspaces.
+    #[command(subcommand)]
+    Workspace(WorkspaceCommand),
+
+    /// Creates, lists and closes the sessions of a workspace.
+    #[command(subcommand)]
+    Session(SessionCommand),
+
+    /// Writes a consistent copy of the store to the new file DEST (mode
+    /// 0600), also while a daemon runs.
+    ///
+    /// Placed as store.sqlite3 in an empty state directory, the copy is a
+    /// store again.
+    Backup {
+        /// The backup file; it must not exist or be empty.
+        dest: PathBuf,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum WorkspaceCommand {
+    /// Creates a workspace and prints `ok <ID> seq=<N>`.
+    Create {
+        /// Its name; several workspaces may share one.
+        name: String,
+    },
+    /// Prints `workspace <ID> seq=<LAST_SEQ> name=<NAME>` for every
+    /// workspace.
+    List,
+    /// Renames a workspace, keeping its ID, and prints `ok <ID> seq=<N>`, or
+    /// `ok <ID> unchanged` when it already has the name.
+    Rename {
+        /// The workspace ID.
+        id: String,
+        /// Its new name.
+        name: String,
+    },
+    /// Prints the workspace line, then `session <ID> <open|closed>` for each
+    /// of its sessions and `event <SEQ> <KIND> <SUBJECT_ID>` for each of its
+    /// events.
+    Show {
+        /// The workspace ID.
+        id: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum SessionCommand {
+    /// Creates an open session in a workspace and prints `ok <ID> seq=<N>`.
+    Create {
+        /// The workspace ID.
+        workspace_id: String,
+    },
+    /// Prints `session <ID> <open|closed>` for every session of a workspace,
+    /// closed ones included.
+    List {
+        /// The workspace ID.
+        workspace_id: String,
+    },
+    /// Closes an open session, which stays recorded as closed, and prints
+    /// `ok <ID> seq=<N>`.
+    Close {
+        /// The session ID.
+        id: String,
+    },
+}
+
+type Failure = Box<dyn Error>;
 
 fn main() -> ExitCode {
-    let Cli {} = Cli::parse();
-    let help = Cli::command().render_long_help();
-    match write!(io::stdout(), "{help}") {
+    let Cli { state_dir, command } = Cli::parse();
+    let Some(command) = command else {
+        let help = Cli::command().render_long_help();
+        return match write!(io::stdout(), "{help}") {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(_) => ExitCode::FAILURE,
+        };
+    };
+    match execute(state_dir.as_deref(), command) {
         Ok(()) => ExitCode::SUCCESS,
-        Err(_) => ExitCode::FAILURE,
+        Err(error) => {
+            // There is nowhere left to report a failure to write to stderr.
+            let _ = writeln!(io::stderr(), "{}", control::error_line(&error));
+            ExitCode::FAILURE
+        }
     }
+}
+
+fn execute(flag: Option<&Path>, command: Commands) -> Result<(), Failure> {
+    let state_dir = state_dir::resolve(flag, &Environment::from_process(), Platform::current())?;
+    match command {
+        Commands::Run => run(&state_dir),
+        Commands::StateDir => print(&state_dir.display().to_string()),
+        Commands::Workspace(command) => workspace(&Store::open(&state_dir)?, command),
+        Commands::Session(command) => session(&Store::open(&state_dir)?, command),
+        Commands::Backup { dest } => {
+            Store::open(&state_dir)?.backup(&dest)?;
+            print(&format!("ok {}", dest.display()))
+        }
+    }
+}
+
+/// The foreground daemon: it holds the lock and the store until the process
+/// is terminated.
+fn run(state_dir: &Path) -> Result<(), Failure> {
+    state_dir::create(state_dir)?;
+    let _lock = StateDirLock::acquire(state_dir)?;
+    let store = Arc::new(Store::open(state_dir)?);
+    print(&control::readiness_line(state_dir))?;
+
+    let control_store = Arc::clone(&store);
+    thread::Builder::new()
+        .name("control".to_owned())
+        .spawn(move || answer_commands(&control_store))
+        .map_err(|error| format!("cannot start the control thread: {error}"))?;
+    loop {
+        thread::park();
+    }
+}
+
+/// Answers the command lines on stdin until it ends or stdout is gone.
+fn answer_commands(store: &Store) {
+    let mut stdout = io::stdout();
+    for line in io::stdin().lock().lines() {
+        let answer = match line {
+            Ok(line) => control::respond(store, &line),
+            Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+                Some(control::error_line(&"the command is not UTF-8"))
+            }
+            Err(_) => return,
+        };
+        if let Some(answer) = answer
+            && writeln!(stdout, "{answer}")
+                .and_then(|()| stdout.flush())
+                .is_err()
+        {
+            return;
+        }
+    }
+}
+
+fn workspace(store: &Store, command: WorkspaceCommand) -> Result<(), Failure> {
+    match command {
+        WorkspaceCommand::Create { name } => apply(store, Command::CreateWorkspace { name }),
+        WorkspaceCommand::List => {
+            print_lines(store.workspaces()?.iter().map(control::workspace_line))
+        }
+        WorkspaceCommand::Rename { id, name } => apply(
+            store,
+            Command::RenameWorkspace {
+                id: WorkspaceId::parse(&id)?,
+                name,
+            },
+        ),
+        WorkspaceCommand::Show { id } => {
+            let id = WorkspaceId::parse(&id)?;
+            let workspace = store.workspace(&id)?;
+            let sessions = store.sessions(&id)?;
+            let events = store.events(&id)?;
+            print_lines(
+                std::iter::once(control::workspace_line(&workspace))
+                    .chain(sessions.iter().map(control::session_line))
+                    .chain(events.iter().map(control::event_line)),
+            )
+        }
+    }
+}
+
+fn session(store: &Store, command: SessionCommand) -> Result<(), Failure> {
+    match command {
+        SessionCommand::Create { workspace_id } => apply(
+            store,
+            Command::CreateSession {
+                workspace_id: WorkspaceId::parse(&workspace_id)?,
+            },
+        ),
+        SessionCommand::List { workspace_id } => {
+            let sessions = store.sessions(&WorkspaceId::parse(&workspace_id)?)?;
+            print_lines(sessions.iter().map(control::session_line))
+        }
+        SessionCommand::Close { id } => apply(
+            store,
+            Command::CloseSession {
+                id: SessionId::parse(&id)?,
+            },
+        ),
+    }
+}
+
+fn apply(store: &Store, command: Command) -> Result<(), Failure> {
+    print(&command.apply(store)?.to_string())
+}
+
+fn print(line: &str) -> Result<(), Failure> {
+    print_lines(std::iter::once(line.to_owned()))
+}
+
+/// Writes `lines` to stdout and flushes it.
+fn print_lines(lines: impl Iterator<Item = String>) -> Result<(), Failure> {
+    let mut text = String::new();
+    for line in lines {
+        text.push_str(&line);
+        text.push('\n');
+    }
+    let mut stdout = io::stdout().lock();
+    stdout
+        .write_all(text.as_bytes())
+        .and_then(|()| stdout.flush())
+        .map_err(|error| format!("cannot write to stdout: {error}").into())
 }

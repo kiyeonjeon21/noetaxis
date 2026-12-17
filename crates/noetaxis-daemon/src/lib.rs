@@ -13,6 +13,8 @@
 //!   state directory, with its versioned migrations, that keeps workspaces,
 //!   sessions, blocks and their per-workspace sequenced events, and writes
 //!   online backups.
+//! - [`control`]: the workspace and session commands of `noetaxisd`, read as
+//!   lines by its foreground run, and the lines it prints for them.
 
 #![cfg_attr(
     not(test),
@@ -26,6 +28,7 @@
     )
 )]
 
+pub mod control;
 pub mod execution;
 pub mod id;
 pub mod state_dir;
