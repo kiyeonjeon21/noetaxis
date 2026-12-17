@@ -336,16 +336,21 @@ impl Target {
         }
     }
 
-    /// The refusal of a source that cannot be opened, naming it and its
-    /// password-free location.
+    /// The refusal of a source that cannot be opened, naming it and, for a
+    /// file kind, its path.
+    ///
+    /// A PostgreSQL source is named by its name only: its location is a
+    /// connection string with a user name, and the core's connection errors
+    /// already name its `host:port/database`.
     fn unavailable(&self, cause: impl fmt::Display) -> ErrorBody {
-        ErrorBody::new(
-            ErrorCode::SourceUnavailable,
-            format!(
+        let message = match self.kind {
+            SourceKind::Postgres => format!("source {} cannot be opened: {cause}", self.name),
+            _ => format!(
                 "source {} ({}) cannot be opened: {cause}",
                 self.name, self.location
             ),
-        )
+        };
+        ErrorBody::new(ErrorCode::SourceUnavailable, message)
     }
 
     /// The core configurations of the source, with the password `secret`

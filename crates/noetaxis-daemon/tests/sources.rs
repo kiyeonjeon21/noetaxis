@@ -395,6 +395,12 @@ fn refused_registrations_leave_no_source_no_event_and_no_secret() {
             "{what}: {}",
             error.message
         );
+        // A refusal never echoes a connection string or its user name.
+        assert!(
+            !error.message.contains("://") && !error.message.contains("reader@"),
+            "{what}: {}",
+            error.message
+        );
         assert_eq!(list(&mut client, &workspace_id), sources_before, "{what}");
         assert_eq!(last_seq(&mut client, &workspace_id), seq_before, "{what}");
         assert_eq!(
@@ -413,6 +419,11 @@ fn refused_registrations_leave_no_source_no_event_and_no_secret() {
     assert_eq!(unreachable.code, ErrorCode::SourceUnavailable);
     assert!(
         unreachable.message.contains("nothing"),
+        "{}",
+        unreachable.message
+    );
+    assert!(
+        !unreachable.message.contains("://"),
         "{}",
         unreachable.message
     );

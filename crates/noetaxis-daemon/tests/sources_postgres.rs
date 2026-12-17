@@ -57,7 +57,7 @@ use serde_json::{Value, json};
 
 use capture_support::{Capture, Direction};
 use daemon_support::{Client, Daemon, Reply};
-use postgres_support::{READER_PASSWORD, Server, Url, server};
+use postgres_support::{READER, READER_PASSWORD, Server, Url, server};
 use scratch_support::Scratch;
 
 /// The variable of the spawned daemon that holds the reader's password, which
@@ -588,6 +588,13 @@ fn an_inline_password_is_moved_to_the_secret_backend_and_never_stored_as_given()
     assert_eq!(refused.code, ErrorCode::SourceUnavailable);
     secrets.assert_absent("the refusal's message", &refused.message);
     assert!(refused.message.contains("wrong"), "{}", refused.message);
+    // The refusal names the source, never its connection string or user.
+    assert!(!refused.message.contains("://"), "{}", refused.message);
+    assert!(
+        !refused.message.contains(&format!("{READER}@")),
+        "{}",
+        refused.message
+    );
     assert_eq!(session.list(&workspace_id), sources_before);
     assert_eq!(session.last_seq(&workspace_id), seq_before);
     assert_eq!(entries(&state_dir.join("secrets")), secrets_before);
@@ -799,6 +806,11 @@ fn marker_reaches_no_surface(test: &str, log_level: Option<&'static str>) {
             .register(&workspace_id, &format!("register-{name}"), &body)
             .error(422);
         assert_eq!(refused.code, code, "{name}: {}", refused.message);
+        assert!(
+            !refused.message.contains("://") && !refused.message.contains("noetaxis_nobody@"),
+            "{name}: {}",
+            refused.message
+        );
         assert_eq!(session.list(&workspace_id), sources, "{name}");
         assert_eq!(session.last_seq(&workspace_id), seq, "{name}");
     }
