@@ -1,15 +1,6 @@
-# dependencies
-/node_modules
-
-# build output
-/dist
-
 # misc
 .DS_Store
 *.pem
-
-# debug
-npm-debug.log*
 
 # env files (can opt-in for committing if needed)
 .env*
@@ -31,9 +22,6 @@ FEEDBACK.md
 DEMO.md
 GAP-SESSION.md
 docs/SHOW-HN.md
-
-# typescript
-*.tsbuildinfo
 
 # rust build output
 /target
