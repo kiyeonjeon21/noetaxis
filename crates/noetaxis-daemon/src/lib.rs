@@ -24,7 +24,8 @@
 //!   enrolled devices and their enrollment tokens, and writes online
 //!   backups.
 //! - [`control`]: the workspace and session commands of `noetaxisd`, read as
-//!   lines by its foreground run, and the lines it prints for them.
+//!   lines by its foreground run, and the lines it prints for them and for
+//!   its device commands.
 //! - [`service`]: the operations of the session protocol over the store,
 //!   negotiation, workspaces, sessions, snapshots, attach and detach, with
 //!   idempotency keys and the per-workspace signal that events committed,
@@ -44,6 +45,9 @@
 //!   (the macOS Keychain and owner-only files in the state directory) and
 //!   the resolver that reads a referenced secret and registers it with the
 //!   redactor.
+//! - [`tls_identity`]: the self-signed certificate and private key of the
+//!   remote listener, created once in the state directory and read back on
+//!   every later start, and the certificate's fingerprint.
 //! - [`transport`]: the loopback listener, the HTTP requests and the
 //!   WebSocket event stream of the protocol, which checks the local token
 //!   and calls the service; the only module that knows the HTTP and
@@ -73,4 +77,5 @@ pub mod secret;
 pub mod service;
 pub mod state_dir;
 pub mod store;
+pub mod tls_identity;
 pub mod transport;

@@ -26,7 +26,16 @@
 //! workspace <id> seq=<last-seq> name=<name>
 //! session <id> <open|closed>
 //! event <seq> <kind> <subject-id>
+//! device <id> enrolled=<ms> revoked=<ms|-> name=<name>
 //! ```
+//!
+//! A device line shows when the device enrolled and when it was revoked, in
+//! Unix milliseconds, `-` while it is not; it never shows the device's
+//! secret or the digest the store keeps of it.
+//! `noetaxisd device revoke` answers `ok <device-id>`, also for a device
+//! revoked before.
+//! The lifetime `noetaxisd device token --ttl` takes is read by
+//! [`parse_token_lifetime`].
 //!
 //! A backslash or a control character in a name or a message is escaped, so
 //! every record and every answer stays one line.
@@ -34,9 +43,17 @@
 use std::fmt::{self, Display};
 use std::net::SocketAddr;
 use std::path::Path;
+use std::time::Duration;
 
 use crate::id::{IdError, SessionId, WorkspaceId};
-use crate::store::{Committed, Event, Session, Store, StoreError, Workspace};
+use crate::store::{Committed, Device, Event, Session, Store, StoreError, Workspace};
+
+/// How long an enrollment token is valid when `noetaxisd device token` is
+/// not given a lifetime: 10 minutes.
+pub const DEFAULT_TOKEN_LIFETIME: Duration = Duration::from_secs(10 * 60);
+
+/// The longest lifetime an enrollment token can be issued with: 24 hours.
+pub const MAX_TOKEN_LIFETIME: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// A command that changes the store.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -244,6 +261,62 @@ pub fn event_line(event: &Event) -> String {
     format!("event {} {} {}", event.seq, event.kind, event.subject_id)
 }
 
+/// `device <id> enrolled=<ms> revoked=<ms|-> name=<name>`.
+pub fn device_line(device: &Device) -> String {
+    let revoked = device
+        .revoked_at
+        .map_or_else(|| "-".to_owned(), |at| at.to_string());
+    format!(
+        "device {} enrolled={} revoked={revoked} name={}",
+        device.id,
+        device.enrolled_at,
+        escape(&device.name)
+    )
+}
+
+/// `ok <device-id>`, the answer to revoking `device`.
+pub fn revoked_line(device: &Device) -> String {
+    format!("ok {}", device.id)
+}
+
+/// The enrollment token lifetime `text` spells: a whole number of seconds,
+/// alone or followed by `s`, or of minutes or hours, followed by `m` or `h`.
+///
+/// Zero and anything above [`MAX_TOKEN_LIFETIME`] are refused.
+pub fn parse_token_lifetime(text: &str) -> Result<Duration, String> {
+    let expected = || {
+        format!(
+            "`{}` is not a lifetime; give a whole number of seconds, such as 90 or 90s, \
+             or of minutes or hours, such as 10m or 2h",
+            escape(text)
+        )
+    };
+    let (number, unit) = match text.char_indices().last() {
+        Some((index, unit @ ('s' | 'm' | 'h'))) => (&text[..index], unit),
+        _ => (text, 's'),
+    };
+    if number.is_empty() || !number.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(expected());
+    }
+    let count: u64 = number.parse().map_err(|_| expected())?;
+    let seconds = match unit {
+        'm' => count.checked_mul(60),
+        'h' => count.checked_mul(60 * 60),
+        _ => Some(count),
+    };
+    let too_long = || {
+        format!(
+            "an enrollment token lives at most {} hours",
+            MAX_TOKEN_LIFETIME.as_secs() / 3600
+        )
+    };
+    match seconds.map(Duration::from_secs) {
+        Some(Duration::ZERO) => Err("an enrollment token needs a lifetime above zero".to_owned()),
+        Some(lifetime) if lifetime <= MAX_TOKEN_LIFETIME => Ok(lifetime),
+        _ => Err(too_long()),
+    }
+}
+
 fn ack<T>(id: &str, workspace_id: &WorkspaceId, committed: &Committed<T>) -> Ack {
     Ack {
         id: id.to_owned(),
@@ -288,6 +361,7 @@ fn escape(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::id::DeviceId;
 
     #[test]
     fn command_lines_parse_with_names_kept_whole() {
@@ -356,6 +430,80 @@ mod tests {
         assert_eq!(
             readiness_line("127.0.0.1:4100".parse().unwrap(), Path::new("/x/y z")),
             "noetaxisd ready listen=127.0.0.1:4100 state-dir=/x/y z"
+        );
+    }
+
+    #[test]
+    fn device_lines_print_as_documented() {
+        let id = DeviceId::mint().unwrap();
+        let mut device = Device {
+            id: id.clone(),
+            name: "Studio\nMac".to_owned(),
+            enrolled_at: 1_700_000_000_000,
+            revoked_at: None,
+        };
+        assert_eq!(
+            device_line(&device),
+            format!("device {id} enrolled=1700000000000 revoked=- name=Studio\\nMac")
+        );
+        device.revoked_at = Some(1_700_000_000_500);
+        assert_eq!(
+            device_line(&device),
+            format!("device {id} enrolled=1700000000000 revoked=1700000000500 name=Studio\\nMac")
+        );
+        assert_eq!(revoked_line(&device), format!("ok {id}"));
+    }
+
+    #[test]
+    fn token_lifetimes_parse_in_seconds_minutes_and_hours() {
+        for (text, seconds) in [
+            ("1", 1),
+            ("90", 90),
+            ("90s", 90),
+            ("10m", 600),
+            ("2h", 7200),
+            ("24h", 86_400),
+            ("1440m", 86_400),
+            ("86400", 86_400),
+        ] {
+            assert_eq!(
+                parse_token_lifetime(text),
+                Ok(Duration::from_secs(seconds)),
+                "{text}"
+            );
+        }
+        assert_eq!(
+            parse_token_lifetime(&DEFAULT_TOKEN_LIFETIME.as_secs().to_string()),
+            Ok(DEFAULT_TOKEN_LIFETIME)
+        );
+        for refused in [
+            "",
+            "s",
+            "0",
+            "0s",
+            "0h",
+            "86401",
+            "25h",
+            "-5",
+            "+5",
+            "1.5h",
+            "5d",
+            "5 m",
+            " 5",
+            "99999999999999999999",
+            "18446744073709551615h",
+        ] {
+            assert!(parse_token_lifetime(refused).is_err(), "{refused}");
+        }
+        assert!(
+            parse_token_lifetime("0")
+                .unwrap_err()
+                .contains("above zero")
+        );
+        assert!(
+            parse_token_lifetime("25h")
+                .unwrap_err()
+                .contains("24 hours")
         );
     }
 }

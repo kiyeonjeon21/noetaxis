@@ -180,7 +180,8 @@ use std::num::NonZeroU64;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rusqlite::config::DbConfig;
 use rusqlite::{
@@ -210,6 +211,10 @@ pub const DATABASE_FILE: &str = "store.sqlite3";
 /// How long a statement waits for another connection's lock before it fails
 /// as busy.
 pub const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long [`Store::open`] waits before it tries again to switch a new
+/// database to WAL that another process was switching.
+const WAL_SWITCH_RETRY: Duration = Duration::from_millis(10);
 
 /// The value `PRAGMA synchronous` reads back for `FULL`.
 pub const SYNCHRONOUS_FULL: i64 = 2;
@@ -611,19 +616,27 @@ impl Store {
         // even the checkpoint SQLite runs when the last connection to a WAL
         // database closes.
         set_checkpoint_on_close(&writer, &path, false)?;
-        let found = recorded_version(&writer).map_err(at(&path, "read the schema version"))?;
-        if found > i64::from(SCHEMA_VERSION) {
-            return Err(newer_version(&path, found));
-        }
-        if found == 0 {
-            let has_schema: bool = writer
+        // The version and the schema are read in one read transaction, so a
+        // first migration another process commits in between cannot make a
+        // new store look like a database that is not a store.
+        let (found, has_schema) = {
+            let snapshot = writer
+                .transaction()
+                .map_err(at(&path, "begin reading the schema version"))?;
+            let found =
+                recorded_version(&snapshot).map_err(at(&path, "read the schema version"))?;
+            let has_schema: bool = snapshot
                 .query_row("SELECT EXISTS (SELECT 1 FROM sqlite_schema)", [], |row| {
                     row.get(0)
                 })
                 .map_err(at(&path, "read the schema"))?;
-            if has_schema {
-                return Err(StoreError::NotAStore { path });
-            }
+            (found, has_schema)
+        };
+        if found > i64::from(SCHEMA_VERSION) {
+            return Err(newer_version(&path, found));
+        }
+        if found == 0 && has_schema {
+            return Err(StoreError::NotAStore { path });
         }
 
         set_checkpoint_on_close(&writer, &path, true)?;
@@ -1556,10 +1569,24 @@ fn set_checkpoint_on_close(
 }
 
 /// Sets every connection setting of the writer, after the version check.
+///
+/// Switching a new database to WAL takes its exclusive lock, and SQLite
+/// fails the switch as busy at once, without its busy handler, when another
+/// process switches it at the same moment; the switch is tried again until
+/// [`BUSY_TIMEOUT`] passes, so processes that open a new store together all
+/// open it.
 fn configure(connection: &Connection, path: &Path) -> Result<(), StoreError> {
-    let mode: String = connection
-        .pragma_update_and_check(None, "journal_mode", "wal", |row| row.get(0))
-        .map_err(at(path, "set WAL mode"))?;
+    let deadline = Instant::now() + BUSY_TIMEOUT;
+    let mode: String = loop {
+        match connection.pragma_update_and_check(None, "journal_mode", "wal", |row| row.get(0)) {
+            Err(rusqlite::Error::SqliteFailure(error, _))
+                if error.code == rusqlite::ErrorCode::DatabaseBusy && Instant::now() < deadline =>
+            {
+                thread::sleep(WAL_SWITCH_RETRY);
+            }
+            switched => break switched.map_err(at(path, "set WAL mode"))?,
+        }
+    };
     if !mode.eq_ignore_ascii_case("wal") {
         return Err(StoreError::JournalMode {
             path: path.to_path_buf(),

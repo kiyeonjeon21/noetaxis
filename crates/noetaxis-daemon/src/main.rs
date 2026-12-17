@@ -30,7 +30,7 @@ use noetaxis_daemon::artifact::{
 use noetaxis_daemon::control::{self, Command};
 use noetaxis_daemon::execution::{ExecutionHost, Limits};
 use noetaxis_daemon::export;
-use noetaxis_daemon::id::{SessionId, WorkspaceId};
+use noetaxis_daemon::id::{DeviceId, SessionId, WorkspaceId};
 use noetaxis_daemon::local_auth::{self, LocalToken};
 use noetaxis_daemon::logging::{self, LOG_LEVEL_VAR, LogLevel, Redactor};
 use noetaxis_daemon::secret::{self, BackendKind, Resolver, SECRET_BACKEND_VAR};
@@ -40,7 +40,9 @@ use noetaxis_daemon::service::{
 };
 use noetaxis_daemon::state_dir::{self, Environment, Platform, StateDirLock};
 use noetaxis_daemon::store::Store;
+use noetaxis_daemon::tls_identity::TlsIdentity;
 use noetaxis_daemon::transport::{self, Listener};
+use noetaxis_protocol::remote::{EnrollmentPayload, REMOTE_ADDRESS_FILE};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::oneshot;
 
@@ -51,9 +53,9 @@ const RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 /// The noetaxis daemon.
 ///
 /// `noetaxisd run` runs the daemon in the foreground on its state directory.
-/// The workspace, session, backup and export commands work on the store of
-/// the state directory, also while a daemon runs on it; restore fills a new
-/// state directory from an export. Run without a command,
+/// The workspace, session, device, backup and export commands work on the
+/// store of the state directory, also while a daemon runs on it; restore
+/// fills a new state directory from an export. Run without a command,
 /// noetaxisd prints this help and starts nothing.
 #[derive(Debug, Parser)]
 #[command(name = "noetaxisd", version)]
@@ -193,6 +195,16 @@ enum Commands {
     #[command(subcommand)]
     Session(SessionCommand),
 
+    /// Issues enrollment tokens for remote devices, lists the enrolled
+    /// devices and revokes one.
+    ///
+    /// A device on another machine enrolls with a token over the TLS remote
+    /// listener and from then on authenticates with the device ID and secret
+    /// it was given; the store keeps only a hash of each token and secret.
+    /// These commands work on the store, also while a daemon runs on it.
+    #[command(subcommand)]
+    Device(DeviceCommand),
+
     /// Writes a consistent copy of the store to the new file DEST (mode
     /// 0600), also while a daemon runs.
     ///
@@ -289,6 +301,53 @@ enum SessionCommand {
     },
 }
 
+#[derive(Debug, Subcommand)]
+enum DeviceCommand {
+    /// Issues a single-use enrollment token and prints the enrollment
+    /// payload, one line to hand to the device.
+    ///
+    /// The line is `noetaxis-enroll/1/<TOKEN>/<FINGERPRINT>[/<HOST:PORT>]`,
+    /// printable ASCII without spaces: the token, the SHA-256 fingerprint of
+    /// the remote listener's certificate in lowercase hexadecimal, which the
+    /// device pins, and the remote listener's address when a daemon with one
+    /// runs on the state directory (its remote-address file exists). The
+    /// first use of the command creates the self-signed certificate and its
+    /// key in the state directory (the key file is 0600); every later use
+    /// and every daemon start reads them back, so the fingerprint stays the
+    /// same. The token enrolls one device, before it expires; the store keeps
+    /// only its hash, so this line is the only place it is shown. Pass the
+    /// line to `noetaxis daemon enroll` on the device.
+    Token {
+        /// How long the token is valid: a whole number of seconds, such as
+        /// 90 or 90s, or of minutes or hours, such as 10m or 2h; at most
+        /// 24h, and above zero.
+        #[arg(
+            long,
+            value_name = "DURATION",
+            default_value = "10m",
+            value_parser = control::parse_token_lifetime
+        )]
+        ttl: Duration,
+    },
+    /// Prints `device <ID> enrolled=<MS> revoked=<MS|-> name=<NAME>` for
+    /// every enrolled device, revoked ones included, in the order they
+    /// enrolled.
+    ///
+    /// The times are Unix milliseconds; revoked is `-` while the device may
+    /// connect. No secret and no hash is printed.
+    List,
+    /// Revokes a device and prints `ok <DEVICE_ID>`.
+    ///
+    /// The device's next request on the remote listener is refused and a
+    /// running daemon closes its open event streams. Revoking a revoked
+    /// device changes nothing and prints the same line; an unknown device
+    /// ID is an error.
+    Revoke {
+        /// The device ID, `dev_...`, as `device list` prints it.
+        device_id: String,
+    },
+}
+
 type Failure = Box<dyn Error>;
 
 fn main() -> ExitCode {
@@ -375,6 +434,7 @@ fn execute(flag: Option<&Path>, command: Commands) -> Result<(), Failure> {
         Commands::StateDir => print(&state_dir.display().to_string()),
         Commands::Workspace(command) => workspace(&Store::open(&state_dir)?, command),
         Commands::Session(command) => session(&Store::open(&state_dir)?, command),
+        Commands::Device(command) => device(&state_dir, command),
         Commands::Backup { dest } => {
             Store::open(&state_dir)?.backup(&dest)?;
             print(&format!("ok {}", dest.display()))
@@ -675,6 +735,49 @@ fn session(store: &Store, command: SessionCommand) -> Result<(), Failure> {
                 id: SessionId::parse(&id)?,
             },
         ),
+    }
+}
+
+fn device(state_dir: &Path, command: DeviceCommand) -> Result<(), Failure> {
+    match command {
+        DeviceCommand::Token { ttl } => {
+            // The identity comes first, so a token is issued only when its
+            // payload can name the certificate.
+            let identity = TlsIdentity::load_or_create(state_dir)?;
+            let address = remote_address(state_dir)?;
+            let issued = Store::open(state_dir)?.issue_enrollment_token(ttl)?;
+            let payload =
+                EnrollmentPayload::new(issued.token.as_str(), identity.fingerprint(), address)?;
+            print(&payload.encode())
+        }
+        DeviceCommand::List => print_lines(
+            Store::open(state_dir)?
+                .devices()?
+                .iter()
+                .map(control::device_line),
+        ),
+        DeviceCommand::Revoke { device_id } => {
+            let id = DeviceId::parse(&device_id)?;
+            let device = Store::open(state_dir)?.revoke_device(&id)?;
+            print(&control::revoked_line(&device))
+        }
+    }
+}
+
+/// The remote listener's address, as a daemon on `state_dir` published it
+/// in its remote-address file; `None` when there is no such file.
+fn remote_address(state_dir: &Path) -> Result<Option<String>, Failure> {
+    let path = state_dir.join(REMOTE_ADDRESS_FILE);
+    match std::fs::read_to_string(&path) {
+        Ok(text) => {
+            let address = text.trim();
+            if address.parse::<SocketAddr>().is_err() {
+                return Err(format!("{} does not hold a host:port", path.display()).into());
+            }
+            Ok(Some(address.to_owned()))
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(format!("cannot read {}: {error}", path.display()).into()),
     }
 }
 

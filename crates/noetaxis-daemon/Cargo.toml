@@ -24,7 +24,11 @@ hyper-util = { workspace = true, features = ["tokio", "service"] }
 # once, with one SQLite and one DuckDB.
 noetaxis-core = { path = "../noetaxis-core", features = ["sqlite", "duckdb", "postgres", "graph-store"] }
 noetaxis-protocol = { path = "../noetaxis-protocol" }
+# The self-signed certificate and key of the remote listener.
+rcgen.workspace = true
 rusqlite.workspace = true
+# The certificate and private key types of the remote listener's identity.
+rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 # The hashes of enrollment tokens and device secrets.
