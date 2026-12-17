@@ -115,6 +115,10 @@
 //! Issuing a token, enrolling a device and revoking one are each one
 //! `BEGIN IMMEDIATE` transaction that advances no sequence and records no
 //! event; a refused one changes nothing.
+//! Enrollment checks the token first in a read transaction and takes the
+//! write transaction only for a token that passed, where it checks the
+//! token again; so an invalid, unknown, used or expired token is refused
+//! without the write lock.
 //! The store keeps only the SHA-256 digest of a token and of a device's
 //! secret, and compares a presented one in constant time.
 //! See the `devices` submodule for the writes, the refusals and the reads.

@@ -1,7 +1,8 @@
 //! Enrolled devices and enrollment tokens through the store: a token
 //! enrolls exactly one device, also when two enrollments race for it; a
 //! used, an expired, an unknown, a malformed and a wrong token are each
-//! refused with their own error and create no device; a refused or failed
+//! refused with their own error and create no device, also while another
+//! connection holds the write transaction; a refused or failed
 //! enrollment writes nothing; a device credential verifies, a wrong secret
 //! and an unknown ID are refused alike, and a revoked device is told apart
 //! only with its right secret; a revoke keeps its first time and an unknown
@@ -17,7 +18,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Barrier;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use noetaxis_daemon::device_auth::{self, TOKEN_ID_SEPARATOR};
 use noetaxis_daemon::id::{DeviceId, EnrollmentTokenId};
@@ -332,6 +333,88 @@ fn two_concurrent_enrollments_with_one_token_enroll_exactly_one_device() {
         );
     }
     assert_eq!(stores[0].devices().unwrap().len(), ROUNDS);
+}
+
+#[test]
+fn refused_enrollments_are_answered_while_another_connection_holds_the_write_transaction() {
+    let dir = scratch("refused-without-write-lock");
+    let store = Store::open(&dir).unwrap();
+    let busy_timeout =
+        Duration::from_millis(u64::try_from(store.busy_timeout_millis().unwrap()).unwrap());
+
+    // The tokens are prepared before the write transaction is taken: a wrong
+    // one, one with an unknown ID, a used one and an already expired one.
+    let valid = store.issue_enrollment_token(HOUR).unwrap();
+    let (id, random) = valid.token.as_str().split_once(TOKEN_ID_SEPARATOR).unwrap();
+    let mut wrong = random.to_owned().into_bytes();
+    wrong[0] = if wrong[0] == b'0' { b'1' } else { b'0' };
+    let wrong = format!(
+        "{id}{TOKEN_ID_SEPARATOR}{}",
+        String::from_utf8(wrong).unwrap()
+    );
+    let unknown = format!(
+        "{}{TOKEN_ID_SEPARATOR}{random}",
+        EnrollmentTokenId::mint().unwrap()
+    );
+    let used = store.issue_enrollment_token(HOUR).unwrap();
+    let first = store.enroll_device(used.token.as_str(), "first").unwrap();
+    // A token issued with a zero lifetime is already expired.
+    let expired = store.issue_enrollment_token(Duration::ZERO).unwrap();
+    let minted = count(&dir, "minted_ids");
+
+    // Another connection holds the store's write transaction, as another
+    // process writing to the same state directory would.
+    let holder = Connection::open(store.database_path()).unwrap();
+    holder.execute_batch("BEGIN IMMEDIATE").unwrap();
+
+    // Each refusal comes well within the busy timeout, so it did not wait
+    // for the write lock.
+    let refuse = |label: &str, presented: &str| -> StoreError {
+        let started = Instant::now();
+        let error = store.enroll_device(presented, "intruder").unwrap_err();
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < busy_timeout / 2,
+            "{label}: refused after {elapsed:?}, busy timeout {busy_timeout:?}"
+        );
+        error
+    };
+    for (label, presented) in [("wrong", &wrong), ("unknown", &unknown)] {
+        let error = refuse(label, presented);
+        assert!(
+            matches!(error, StoreError::EnrollmentTokenInvalid),
+            "{label}: {error:?}"
+        );
+    }
+    match refuse("used", used.token.as_str()) {
+        StoreError::EnrollmentTokenUsed { id } => assert_eq!(id, used.id),
+        other => panic!("expected EnrollmentTokenUsed, got {other:?}"),
+    }
+    match refuse("expired", expired.token.as_str()) {
+        StoreError::EnrollmentTokenExpired { id, expires_at } => {
+            assert_eq!(id, expired.id);
+            assert_eq!(expires_at, expired.expires_at);
+        }
+        other => panic!("expected EnrollmentTokenExpired, got {other:?}"),
+    }
+
+    holder.execute_batch("ROLLBACK").unwrap();
+    drop(holder);
+
+    // The refusals wrote nothing, and the valid token still enrolls.
+    assert_eq!(
+        store.devices().unwrap(),
+        std::slice::from_ref(&first.device)
+    );
+    assert_eq!(count(&dir, "minted_ids"), minted);
+    assert_eq!(token_use(&dir, &valid.id), (None, None));
+    assert_eq!(token_use(&dir, &expired.id), (None, None));
+    let enrolled = store.enroll_device(valid.token.as_str(), "owner").unwrap();
+    assert_eq!(store.devices().unwrap().len(), 2);
+    assert_eq!(
+        token_use(&dir, &valid.id).1,
+        Some(enrolled.device.id.to_string())
+    );
 }
 
 #[test]

@@ -5,6 +5,8 @@
 //! no workspace's sequence and record no event; each is one
 //! `BEGIN IMMEDIATE` transaction that commits only when it succeeds, so a
 //! refused write leaves the store as it was.
+//! A refused enrollment takes no write transaction at all (see
+//! "Enrollment").
 //!
 //! # Enrollment tokens
 //!
@@ -24,13 +26,24 @@
 //! not match, [`StoreError::EnrollmentTokenUsed`] when it enrolled a device
 //! before, and [`StoreError::EnrollmentTokenExpired`] when it is past its
 //! expiry; a matching token is checked in that order.
-//! A token that passes mints a `dev_` ID, draws the device's secret
-//! ([`DeviceSecret`]), records the device with the secret's digest and marks
-//! the token used by that device, all in the transaction that checked the
-//! token.
+//!
+//! Enrollment runs in two phases.
+//! The read phase looks the token up and checks it in a read transaction of
+//! the reader connection, which takes no write lock, so a refused token is
+//! answered without waiting for a write another connection holds and
+//! without holding up the writes behind it.
+//! The reader connection is released before the write phase starts.
+//! The write phase runs only for a token that passed: in one
+//! `BEGIN IMMEDIATE` transaction, it looks the token up and checks it again,
+//! with the same comparison and in the same order, then mints a `dev_` ID,
+//! draws the device's secret ([`DeviceSecret`]), records the device with the
+//! secret's digest and marks the token used by that device, only where it
+//! is not used yet.
 //! The transaction holds SQLite's write lock from its start, so of two
 //! enrollments with one token, in this process or another, exactly one
-//! enrolls a device and the other finds the token used.
+//! enrolls a device and the other finds the token used; a token that another
+//! enrollment used, or that expired, between the two phases is refused by
+//! the second check.
 //!
 //! # Devices
 //!
@@ -48,10 +61,10 @@
 use std::path::Path;
 use std::time::Duration;
 
-use rusqlite::{OptionalExtension, Row, params};
+use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use super::{Store, StoreError, at, mint, query_rows, stored_id, unix_millis};
-use crate::device_auth::{self, DeviceSecret, EnrollmentToken};
+use crate::device_auth::{self, DeviceSecret, EnrollmentToken, SecretHash};
 use crate::id::{DeviceId, EnrollmentTokenId, IdKind};
 
 /// An enrolled device, as the store records it, without its secret or the
@@ -146,40 +159,17 @@ impl Store {
             return Err(StoreError::EmptyDeviceName);
         }
         let presented = device_auth::hash(token);
+        // The read phase: a refused token is answered from the reader
+        // connection, which is released before the write phase starts.
+        self.read(|connection, path| {
+            admit_token(connection, path, token, &presented, unix_millis()).map(drop)
+        })?;
+        // The write phase, for a token that passed: it is checked again under
+        // the write lock, as another enrollment may have used it or it may
+        // have expired since.
         self.write_unsequenced(|transaction, path| {
-            let id = EnrollmentToken::id_of(token);
-            let stored = match &id {
-                Some(id) => transaction
-                    .query_row(
-                        "SELECT token_hash, expires_at, used_at FROM enrollment_tokens \
-                         WHERE id = ?1",
-                        [id.as_str()],
-                        |row| {
-                            Ok((
-                                row.get::<_, Vec<u8>>(0)?,
-                                row.get::<_, i64>(1)?,
-                                row.get::<_, Option<i64>>(2)?,
-                            ))
-                        },
-                    )
-                    .optional()
-                    .map_err(at(path, "read the enrollment token"))?,
-                None => None,
-            };
-            let matches = device_auth::hash_matches(
-                stored.as_ref().map(|(hash, _, _)| hash.as_slice()),
-                &presented,
-            );
-            let (Some(id), Some((_, expires_at, used_at)), true) = (id, stored, matches) else {
-                return Err(StoreError::EnrollmentTokenInvalid);
-            };
-            if used_at.is_some() {
-                return Err(StoreError::EnrollmentTokenUsed { id });
-            }
             let now = unix_millis();
-            if now >= expires_at {
-                return Err(StoreError::EnrollmentTokenExpired { id, expires_at });
-            }
+            let id = admit_token(transaction, path, token, &presented, now)?;
             let device_id: DeviceId = mint(transaction, path, IdKind::Device, now)?;
             let secret = DeviceSecret::draw().map_err(StoreError::Random)?;
             transaction
@@ -304,6 +294,54 @@ impl Store {
             )
         })
     }
+}
+
+/// Looks the enrollment token `token`, as presented with the digest
+/// `presented`, up by the ID it starts with and returns that ID when the
+/// token may enroll a device at `now`; see "Enrollment" in the module
+/// documentation.
+///
+/// The digests are compared in every case, against a dummy one when the
+/// token names no ID or an unknown one, so each refusal costs the same work.
+fn admit_token(
+    connection: &Connection,
+    path: &Path,
+    token: &str,
+    presented: &SecretHash,
+    now: i64,
+) -> Result<EnrollmentTokenId, StoreError> {
+    let id = EnrollmentToken::id_of(token);
+    let stored = match &id {
+        Some(id) => connection
+            .query_row(
+                "SELECT token_hash, expires_at, used_at FROM enrollment_tokens WHERE id = ?1",
+                [id.as_str()],
+                |row| {
+                    Ok((
+                        row.get::<_, Vec<u8>>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, Option<i64>>(2)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(at(path, "read the enrollment token"))?,
+        None => None,
+    };
+    let matches = device_auth::hash_matches(
+        stored.as_ref().map(|(hash, _, _)| hash.as_slice()),
+        presented,
+    );
+    let (Some(id), Some((_, expires_at, used_at)), true) = (id, stored, matches) else {
+        return Err(StoreError::EnrollmentTokenInvalid);
+    };
+    if used_at.is_some() {
+        return Err(StoreError::EnrollmentTokenUsed { id });
+    }
+    if now >= expires_at {
+        return Err(StoreError::EnrollmentTokenExpired { id, expires_at });
+    }
+    Ok(id)
 }
 
 const DEVICE_COLUMNS: &str = "id, name, enrolled_at, revoked_at";
