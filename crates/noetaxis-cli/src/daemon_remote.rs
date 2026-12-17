@@ -135,19 +135,15 @@ impl DeviceFile {
                 path.display()
             ))
         };
-        let metadata = fs::metadata(path).map_err(|error| {
+        let unreadable = |error: io::Error| {
             ClientError::Local(format!(
                 "cannot read the device credential file {}: {error}",
                 path.display()
             ))
-        })?;
+        };
+        let metadata = fs::metadata(path).map_err(unreadable)?;
         check_owner_only(&metadata).map_err(|reason| invalid(&reason))?;
-        let text = fs::read_to_string(path).map_err(|error| {
-            ClientError::Local(format!(
-                "cannot read the device credential file {}: {error}",
-                path.display()
-            ))
-        })?;
+        let text = fs::read_to_string(path).map_err(unreadable)?;
         Self::parse(&text).map_err(|reason| invalid(&reason))
     }
 

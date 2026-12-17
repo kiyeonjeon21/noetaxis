@@ -628,10 +628,13 @@ impl From<ClientError> for Failure {
 /// Runs the client command of `args`.
 pub fn run(args: DaemonArgs) -> Result<(), Failure> {
     let device = device_file(&args.target, std::env::var_os(DEVICE_VAR));
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| ClientError::Local(format!("cannot start the client runtime: {error}")))?;
     let mut out = io::stdout().lock();
     match args.command {
         ClientCommand::Enroll { payload, name } => {
-            let runtime = client_runtime()?;
             runtime.block_on(enroll(
                 &args.target,
                 device.as_deref(),
@@ -646,20 +649,11 @@ pub fn run(args: DaemonArgs) -> Result<(), Failure> {
                 device.as_deref(),
                 &StateDirEnvironment::from_process(),
             )?;
-            let runtime = client_runtime()?;
             runtime.block_on(execute(&endpoint, command, &mut out))?;
         }
     }
     out.flush()?;
     Ok(())
-}
-
-/// The current-thread runtime a command runs on.
-fn client_runtime() -> Result<tokio::runtime::Runtime, ClientError> {
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|error| ClientError::Local(format!("cannot start the client runtime: {error}")))
 }
 
 /// The device credential file the command uses: `--device`, else

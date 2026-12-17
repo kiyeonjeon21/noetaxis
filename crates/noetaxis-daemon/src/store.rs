@@ -1429,29 +1429,17 @@ impl Store {
         &self,
         body: impl FnOnce(&Transaction<'_>, &Path) -> Result<(R, Option<WorkspaceId>), StoreError>,
     ) -> Result<R, StoreError> {
-        let mut writer = self.writer()?;
-        // A checkpoint attempt after the previous write may have left the
-        // busy timeout unset.
-        writer
-            .busy_timeout(BUSY_TIMEOUT)
-            .map_err(at(&self.path, "set the busy timeout"))?;
-        let transaction = writer
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(at(&self.path, "begin a write"))?;
-        let (result, written) = body(&transaction, &self.path)?;
-        let Some(workspace_id) = written else {
-            // Nothing changed: the transaction rolls back when dropped.
-            return Ok(result);
-        };
-        if let Some(keep_last) = self.event_retention {
-            prune_events(&transaction, &self.path, &workspace_id, keep_last)?;
-        }
-        self.check_before_commit(&transaction)?;
-        transaction
-            .commit()
-            .map_err(at(&self.path, "commit a write"))?;
-        truncate_large_wal(&writer, &self.path);
-        Ok(result)
+        self.immediate(|transaction, path| {
+            let (result, written) = body(transaction, path)?;
+            let Some(workspace_id) = written else {
+                // Nothing changed: the transaction rolls back.
+                return Ok((result, false));
+            };
+            if let Some(keep_last) = self.event_retention {
+                prune_events(transaction, path, &workspace_id, keep_last)?;
+            }
+            Ok((result, true))
+        })
     }
 
     /// Runs `change` in one immediate transaction of the writer connection
@@ -1465,32 +1453,44 @@ impl Store {
         &self,
         change: impl FnOnce(&Transaction<'_>, &Path) -> Result<R, StoreError>,
     ) -> Result<R, StoreError> {
+        self.immediate(|transaction, path| Ok((change(transaction, path)?, true)))
+    }
+
+    /// Runs `body` in one immediate transaction of the writer connection;
+    /// when `body` answers `true`, the transaction runs the [`BeforeCommit`]
+    /// check and commits, and when it answers `false`, it rolls back.
+    fn immediate<R>(
+        &self,
+        body: impl FnOnce(&Transaction<'_>, &Path) -> Result<(R, bool), StoreError>,
+    ) -> Result<R, StoreError> {
         let mut writer = self.writer()?;
+        // A checkpoint attempt after the previous write may have left the
+        // busy timeout unset.
         writer
             .busy_timeout(BUSY_TIMEOUT)
             .map_err(at(&self.path, "set the busy timeout"))?;
         let transaction = writer
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(at(&self.path, "begin a write"))?;
-        let result = change(&transaction, &self.path)?;
-        self.check_before_commit(&transaction)?;
+        let (result, commit) = body(&transaction, &self.path)?;
+        if !commit {
+            // The transaction rolls back when dropped.
+            return Ok(result);
+        }
+        {
+            let mut check = self.before_commit.0.lock().map_err(|_| self.poisoned())?;
+            if let Some(check) = check.as_mut() {
+                check(&transaction).map_err(|reason| StoreError::RolledBack {
+                    path: self.path.clone(),
+                    reason,
+                })?;
+            }
+        }
         transaction
             .commit()
             .map_err(at(&self.path, "commit a write"))?;
         truncate_large_wal(&writer, &self.path);
         Ok(result)
-    }
-
-    /// Runs the [`BeforeCommit`] check, if one is set, on `transaction`.
-    fn check_before_commit(&self, transaction: &Transaction<'_>) -> Result<(), StoreError> {
-        let mut check = self.before_commit.0.lock().map_err(|_| self.poisoned())?;
-        if let Some(check) = check.as_mut() {
-            check(transaction).map_err(|reason| StoreError::RolledBack {
-                path: self.path.clone(),
-                reason,
-            })?;
-        }
-        Ok(())
     }
 
     /// Runs `read` in one read transaction of the read-only connection.
