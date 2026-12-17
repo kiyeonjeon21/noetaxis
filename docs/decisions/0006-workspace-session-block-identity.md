@@ -2,6 +2,16 @@
 
 Status: Accepted (2026-12-15)
 
+Note (2026-12-17): [ADR 0018](0018-identity-format-and-event-sequence.md) fixes the ID format, the event sequence and session close and retention, and decides or defers each item of "Left open for Phase 4".
+
+Note (2026-12-18): Phase 4 completed the "Left open for Phase 4" list below.
+[ADR 0018](0018-identity-format-and-event-sequence.md) decides the ID format and its wire form, the per-workspace event sequence, the persistence of workspace, session and block transitions, session close and retention, and that the core without the daemon mints no durable identity.
+[ADR 0024](0024-execution-states-recovery-and-shutdown.md) decides the execution states of queries and their transitions, the startup recovery that records every queued or running query as interrupted without re-running it, and the graceful shutdown, and amends ADR 0018 for the one transaction that completes a query.
+The other items are decided by [ADR 0017](0017-workspace-store-and-state-directory.md) (the store schema), [ADR 0019](0019-local-transport-and-local-authentication.md) and [ADR 0020](0020-event-stream-snapshot-replay-idempotency-and-retention.md) (the session protocol, its event schema and replay), [ADR 0023](0023-artifact-storage-and-portable-export.md) (artifact files) and [ADR 0025](0025-remote-transport-and-device-authentication.md) (devices and their access).
+Terminal output stays deferred to Phase 5, since Phase 4 has no terminal.
+The cross-device cases this record's "Limitations" expects now exist and are listed in [cross-device-tests.md](../cross-device-tests.md), the daemon restart with `kill -9` of `noetaxisd` among them.
+An execution host restart is covered only by that `kill -9` restart and the `synchronous` reasoning of ADR 0017, and that state survives a host power loss stays not verified.
+
 ## Context
 
 The master prompt requires that each workspace, session, block, query and artifact have a stable identity, that workspace persistence be independent of application windows, that persistent state be separated from transient presentation state, and that several clients can present the same workspace with different layouts (section 11).

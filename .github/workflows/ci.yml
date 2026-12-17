@@ -77,6 +77,12 @@ jobs:
     # tests about seven times faster locally without lengthening the compile. On the
     # run of pull request #33 (commit f56b433) the Test step took 2 min 58 s, the Lint
     # step 11 min 43 s and the job 16 min 34 s.
+    # The workspace steps also build noetaxis-daemon, which enables the same core
+    # features as the CLI (sqlite, duckdb, postgres and graph-store), so they still
+    # compile DuckDB once. On the first run with the daemon and its tests that passed
+    # (pull request #34, commit 5ad627b) the Lint step took 10 min 27 s, the Test step
+    # 4 min 32 s and the job 16 min 55 s
+    # (docs/decisions/0016-daemon-crate-boundary-and-process-model.md, "CI").
     timeout-minutes: 30
 
     env:
@@ -134,6 +140,54 @@ jobs:
       # command, among them the Rust engine evaluation on evals/dataset (18/18) and
       # evals/dataset-hard (25/25) in crates/noetaxis-cli/tests/eval.rs, and the
       # compiled metrics run on DuckDB in crates/noetaxis-core/tests/duckdb_metric.rs.
+      # The daemon crate, noetaxis-daemon, is a workspace member, so the Lint step
+      # also lints it and the Test step also builds and runs its tests: the execution
+      # host on SQLite and DuckDB, the state directory, migration, store and WAL tests
+      # of its workspace store (tests/state_dir.rs, store_migrations.rs, store.rs and
+      # store_wal.rs), the process tests that spawn the real noetaxisd on state
+      # directories under the target tmp dir (tests/noetaxisd.rs and process.rs, among
+      # them the SIGKILL and online backup tests that ADR 0017 names in "Results"),
+      # the session protocol and event stream tests against a real noetaxisd over
+      # loopback sockets on ports the operating system chooses (tests/protocol.rs and
+      # events.rs, which ADRs 0019 and 0020 name in "Evidence"), the source registry,
+      # logging and file secret backend tests (tests/sources.rs, logging.rs and
+      # secret_file.rs, which ADRs 0021 and 0022 name in "Evidence"), the query,
+      # artifact, recovery, shutdown and export tests (tests/queries.rs,
+      # artifacts.rs, artifact_files.rs, recovery.rs, shutdown.rs and export.rs,
+      # which ADRs 0023 and 0024 name in "Evidence"), and its PostgreSQL tests
+      # (tests/postgres.rs, sources_postgres.rs with the inline password and marker
+      # tests of ADR 0021, and queries_postgres.rs with the query, cancel, marker
+      # and export tests of ADRs 0023 and 0024), which use the same two fixture
+      # variables against the service container and fail under CI without them.
+      # Every daemon these tests start uses the file secret backend, so no test
+      # touches an OS keyring; the macOS Keychain test (tests/secret_keychain.rs) is
+      # ignored and compiled on macOS only, and is run locally, not here. The daemon
+      # enables the same core features as the CLI, graph-store included, so its
+      # features are unified with the CLI's in both steps and it adds no
+      # libduckdb-sys build unit and no DuckDB compile. No step is added for it:
+      # cargo test -p noetaxis-daemon would build the core with the same features
+      # and run the same daemon tests again.
+      # The protocol crate, noetaxis-protocol, is a workspace member too, so both steps
+      # also cover it, the parse of every example of docs/protocol/ in its
+      # tests/doc_examples.rs included. The Test step builds noetaxisd beside the
+      # noetaxis binary, so the CLI's tests/daemon_client.rs, daemon_source.rs,
+      # daemon_query.rs and daemon_remote.rs drive noetaxis daemon, its source, block,
+      # query, artifact and enroll commands and --device included, against it; without
+      # that sibling binary they fail under CI instead of skipping.
+      # The Test step also runs the device and remote listener tests of the daemon
+      # (tests/store_devices.rs, devices_admin.rs, remote.rs, remote_revocation.rs and
+      # remote_secrets.rs), among them the state directory containment tests in
+      # remote.rs, which refuse a source that resolves into the daemon's state directory
+      # for a local client and for an enrolled device, and the one in queries.rs, which
+      # refuses a source retargeted into it after registration at discovery and at
+      # query time; the threat model check (tests/threat_model.rs); and the
+      # cross-device suite, tests/cross_device.rs, the section 9 cases against a real
+      # noetaxisd over real sockets (docs/cross-device-tests.md maps each case to its
+      # test). It also runs the CLI's tests/daemon_slice.rs, the vertical slice of
+      # master prompt section 28, steps 1 to 8 and 11 to 18, on two noetaxis daemon
+      # clients, one local and one enrolled device over TLS. The slice needs the
+      # PostgreSQL service with both fixture variables and the sibling noetaxisd, and
+      # with CI set it fails instead of skipping when either is missing.
       - name: Lint
         run: cargo clippy --all-targets -- -D warnings
 
@@ -141,8 +195,15 @@ jobs:
       # the graph artifacts, graph_artifacts_of_a_postgres_source_never_hold_the_password
       # in crates/noetaxis-cli/tests/postgres.rs: discover --graph, graph show and
       # graph export on the service container, with no password in their output, in
-      # the graph file and its sidecars, or in the export. With CARGO_BUILD_TARGET
-      # set on the job, this step reuses the DuckDB C++ build of the Lint step.
+      # the graph file and its sidecars, or in the export. Among those of the daemon,
+      # it runs the inline password and marker tests of
+      # crates/noetaxis-daemon/tests/sources_postgres.rs, which look for the fixture
+      # reader's password on every surface noetaxisd writes or sends, at the default
+      # and the most verbose log level, and the tests of
+      # crates/noetaxis-daemon/tests/queries_postgres.rs, which look for it in every
+      # query record, artifact, event, error and log line and in every file of a
+      # portable export. With CARGO_BUILD_TARGET set on the job, this step reuses the
+      # DuckDB C++ build of the Lint step.
       - name: Test
         env:
           NOETAXIS_TEST_POSTGRES_URL: postgres://postgres:noetaxis-fixture-password@localhost:5432/noetaxis_test

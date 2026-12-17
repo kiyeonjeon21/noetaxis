@@ -2,6 +2,14 @@
 
 Status: Accepted (2026-12-15)
 
+Note (2026-12-17): [ADR 0017](0017-workspace-store-and-state-directory.md) implements this store and records, in its "Results" section, the test and outcome of each WAL property listed here; host power loss remains not verified.
+
+Note (2026-12-18): Phase 4 validated this decision.
+The workspace store of [ADR 0017](0017-workspace-store-and-state-directory.md) is SQLite in WAL mode with `synchronous=FULL`, numbered migrations recorded in the database and one writer connection per process.
+The tests in ADR 0017's "Results" pass for a reader during a write burst, a commit surviving `kill -9` of `noetaxisd`, an interrupted write leaving the last committed state, bounded WAL growth, and an online backup that restores.
+Result artifacts stay outside the database as Arrow IPC files ([ADR 0023](0023-artifact-storage-and-portable-export.md)).
+That a committed transaction survives a host power loss stays not verified, on macOS and on Linux.
+
 ## Context
 
 The persistent workspace is the product: workspaces, sessions, blocks, events, queries, execution states, artifact references, approvals and knowledge revisions all have to outlive a client connection, and many of them a daemon restart (ADR 0006).

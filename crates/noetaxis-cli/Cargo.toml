@@ -11,14 +11,39 @@ publish.workspace = true
 name = "noetaxis"
 path = "src/main.rs"
 
+# `noetaxis daemon` is a client of noetaxisd on the protocol crate and a client
+# transport only: a current-thread tokio runtime, one hyper HTTP/1.1 connection
+# and a tokio-tungstenite WebSocket, over TCP or, as an enrolled device, over a
+# rustls TLS connection pinned to the daemon's certificate fingerprint. It
+# never depends on noetaxis-daemon.
 [dependencies]
+# Decodes the Arrow IPC stream of each artifact page the daemon serves.
+arrow-ipc.workspace = true
 clap.workspace = true
+futures-util.workspace = true
+getrandom.workspace = true
+http-body-util.workspace = true
+hyper = { workspace = true, features = ["client", "http1"] }
+hyper-util = { workspace = true, features = ["tokio"] }
 noetaxis-core = { path = "../noetaxis-core", features = ["sqlite", "duckdb", "postgres", "graph-store"] }
+noetaxis-protocol = { path = "../noetaxis-protocol" }
+# The TLS client of a remote daemon and its certificate verifier, which pins
+# the certificate by the SHA-256 of its DER and compares it in constant time.
+rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
+subtle.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+tokio-tungstenite = { workspace = true, features = ["handshake"] }
 
 # The PostgreSQL tests load the fixture with the shared support module of the
 # core tests, which drives a raw driver client.
+#
+# The remote client tests serve a TLS server of their own with a certificate
+# that is not the daemon's.
 [dev-dependencies]
+rcgen.workspace = true
 tokio.workspace = true
 tokio-postgres.workspace = true

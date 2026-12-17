@@ -13,6 +13,8 @@
 )]
 
 mod curation;
+mod daemon_client;
+mod daemon_remote;
 mod eval;
 mod graph;
 mod graph_import;
@@ -478,6 +480,22 @@ enum Command {
         #[command(subcommand)]
         action: GraphAction,
     },
+    /// Talk to a running noetaxisd over its session protocol: list, show,
+    /// create and rename workspaces, list, create and close sessions,
+    /// register, list, show, remove and discover sources, create SQL blocks,
+    /// run, show and cancel queries, show, page through and delete
+    /// artifacts, attach to a session, print a workspace snapshot and follow
+    /// its events, and enroll this machine as a device of a daemon on
+    /// another machine.
+    ///
+    /// The daemon's address and local token are read from its state
+    /// directory, the same one `noetaxisd` uses. With --device, every command
+    /// talks to the remote listener of the daemon in that credential file, as
+    /// an enrolled device over TLS, trusting only the certificate whose
+    /// fingerprint the file pins.
+    /// Every failure is one error line on stderr, starting with the protocol
+    /// error code when the daemon refused the request, and exit status 1.
+    Daemon(daemon_client::DaemonArgs),
 }
 
 #[derive(Debug, Subcommand)]
@@ -929,6 +947,9 @@ enum Failure {
     /// The evaluation report is written, and a case failed or could not be
     /// graded.
     Unpassed,
+    /// A `noetaxis daemon` command failed: the daemon refused the request,
+    /// closed the event stream, or could not be found or reached.
+    Daemon(daemon_client::ClientError),
 }
 
 impl fmt::Display for Failure {
@@ -939,6 +960,7 @@ impl fmt::Display for Failure {
             Self::Refused(reason) => write!(f, "{reason}"),
             Self::Input { path, reason } => write!(f, "{path}: {reason}"),
             Self::Unpassed => write!(f, "a case did not pass"),
+            Self::Daemon(error) => write!(f, "{error}"),
         }
     }
 }
@@ -1230,6 +1252,7 @@ fn run(command: Command) -> Result<(), Failure> {
             &limits,
             &budget.profile_options(),
         ),
+        Command::Daemon(args) => daemon_client::run(args),
     }
 }
 

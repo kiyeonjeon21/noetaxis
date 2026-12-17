@@ -1,6 +1,11 @@
 # ADR 0013: Data Context Graph model and storage
 
-Status: Accepted (2026-12-16)
+Status: Accepted (2026-12-16), amended by [ADR 0022](0022-workspace-graph-location.md) for the graphs of the daemon's workspaces
+
+Note (2026-12-18): [ADR 0022](0022-workspace-graph-location.md) decides where a workspace's graph lives.
+The daemon keeps one graph file of this record per registered source, `<state-dir>/graphs/<SOURCE_ID>.sqlite3`, and the workspace store holds no graph rows.
+`noetaxis discover --graph <FILE>` and the `graph` commands are unchanged and never read or write the daemon's `graphs` directory.
+A backup or export of the daemon does not carry the graph files, so a restored source shows no graph until it is discovered again.
 
 ## Context
 
@@ -128,6 +133,7 @@ No dependency and no crate was added.
 The graph file is a file of its own, with its own tables and its own schema version.
 It does not fix the schema, the location, the migration mechanism or the journal settings of the Phase 4 workspace store, and holds no workspace, session, block or event.
 Phase 4 may keep it as a separate file the workspace refers to, import it, or replace it; ADR 0005's decision is unchanged.
+[ADR 0022](0022-workspace-graph-location.md) decides it for Phase 4: the daemon keeps one graph file of this record per registered source in its state directory, and the store holds no graph rows.
 
 ### In-memory model with SQLite persistence
 

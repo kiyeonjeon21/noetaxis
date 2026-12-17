@@ -666,6 +666,39 @@ fn non_select_and_multi_statement_sql_is_refused_before_it_runs() {
 }
 
 #[test]
+fn check_statement_refuses_what_execute_refuses_and_runs_nothing() {
+    let mut connection = connect(&data("users.csv"));
+
+    for sql in [
+        "CREATE TABLE probe AS SELECT 1 AS a",
+        "CREATE TABLE probe AS SELECT 1 AS a; SELECT 1",
+        "SELECT 1; SELECT 2",
+        "",
+    ] {
+        let error = connection.check_statement(sql).err();
+        assert!(
+            matches!(error, Some(Error::ReadOnly { .. })),
+            "{sql:?}: {error:?}"
+        );
+    }
+    let error = connection.check_statement("SELEC 1").err();
+    assert!(matches!(error, Some(Error::Query { .. })), "{error:?}");
+    assert!(
+        connection
+            .check_statement("SELECT count(*) FROM users")
+            .is_ok()
+    );
+
+    // No statement of the refused SQL ran, and the session still reads.
+    let error = connection
+        .execute("SELECT * FROM probe", &QueryOptions::default())
+        .err();
+    assert!(matches!(error, Some(Error::Query { .. })), "{error:?}");
+    let batch = single_batch(&mut connection, "SELECT count(*) AS n FROM users");
+    assert_eq!(ints(&batch, "n"), some([5]));
+}
+
+#[test]
 fn capabilities_match_behavior() {
     let connector = connector(&data("users.csv"));
     let report = connector.capabilities();

@@ -1,0 +1,58 @@
+[package]
+name = "noetaxis-daemon"
+description = "The noetaxis daemon, noetaxisd, and its query execution host"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "noetaxisd"
+path = "src/main.rs"
+
+[dependencies]
+# The Arrow IPC files of result artifacts and the IPC stream of their pages.
+arrow-ipc.workspace = true
+axum.workspace = true
+clap.workspace = true
+getrandom.workspace = true
+hyper = { workspace = true, features = ["server", "http1"] }
+hyper-util = { workspace = true, features = ["tokio", "service"] }
+# The same core features as the CLI: the three connectors, and graph-store for
+# the graph file of each registered source, so the workspace builds the core
+# once, with one SQLite and one DuckDB.
+noetaxis-core = { path = "../noetaxis-core", features = ["sqlite", "duckdb", "postgres", "graph-store"] }
+noetaxis-protocol = { path = "../noetaxis-protocol" }
+# The self-signed certificate and key of the remote listener.
+rcgen.workspace = true
+rusqlite.workspace = true
+# The certificate and private key types of the remote listener's identity.
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+# The hashes of enrollment tokens and device secrets.
+sha2.workspace = true
+subtle.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "sync", "macros", "signal"] }
+# The TLS acceptor of the remote listener, over the same rustls.
+tokio-rustls.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+# The Keychain secret backend exists only on macOS.
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework.workspace = true
+
+# The PostgreSQL tests load the fixture with the shared support module of the
+# core tests, which drives a raw driver client.
+#
+# The protocol tests talk to a real daemon with a client of their own: one
+# HTTP/1.1 connection per client and a WebSocket handshake.
+[dev-dependencies]
+http-body-util.workspace = true
+hyper = { workspace = true, features = ["client", "http1"] }
+hyper-util = { workspace = true, features = ["tokio"] }
+tokio-postgres.workspace = true
+tokio-tungstenite = { workspace = true, features = ["handshake"] }

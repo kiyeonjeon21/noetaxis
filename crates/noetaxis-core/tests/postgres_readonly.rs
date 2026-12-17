@@ -143,6 +143,48 @@ fn every_forbidden_action_is_refused_before_execution() {
 }
 
 #[test]
+fn check_statement_refuses_what_the_client_check_refuses_and_sends_nothing() {
+    let Some(server) = server() else { return };
+    let mut connection = connect(&server.admin());
+    let before = counts(&mut connection);
+
+    for sql in [
+        "DELETE FROM shop.customers",
+        "UPDATE shop.customers SET city = 'Jeju'",
+        "CREATE TABLE shop.scratch (id integer)",
+        "SELECT 1; DELETE FROM shop.audit_log",
+    ] {
+        let error = connection.check_statement(sql).err();
+        assert!(
+            matches!(error, Some(Error::ReadOnly { .. })),
+            "{sql}: {error:?}"
+        );
+    }
+    assert!(matches!(
+        connection.check_statement("  -- nothing\n").err(),
+        Some(Error::Query { .. })
+    ));
+    // A read passes, and so does a write only the server's read-only
+    // transaction refuses once it runs.
+    assert!(
+        connection
+            .check_statement("SELECT id FROM shop.customers")
+            .is_ok()
+    );
+    let through_a_function = "SELECT shop.record_audit('written through a function')";
+    assert!(connection.check_statement(through_a_function).is_ok());
+    assert_server_refusal(
+        connection
+            .execute(through_a_function, &QueryOptions::default())
+            .err(),
+        through_a_function,
+    );
+
+    // Nothing was run: the session still reads, and nothing changed.
+    assert_eq!(counts(&mut connection), before);
+}
+
+#[test]
 fn the_read_only_transaction_refuses_a_write_the_client_check_accepts() {
     let Some(server) = server() else { return };
     let mut connection = connect(&server.admin());

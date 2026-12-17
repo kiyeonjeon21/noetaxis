@@ -69,7 +69,7 @@ Security, verification and an early cross-device prototype are not deferred to t
 | 1 | Rust foundation: workspace, core types, connector and Arrow interfaces, CLI, CI | Delivered and merged into `main` (PR #30); the Rust CI job passes on GitHub |
 | 2 | Connectivity and execution: PostgreSQL, DuckDB and local files, execution routing | Delivered and merged into `main` (PR #31); its CI jobs pass on GitHub |
 | 3 | Data intelligence migration: profiling, relationships, Data Context Graph, `.datactx` migration | Delivered and merged into `main` (PR #32); its CI jobs pass on GitHub. Profiling, relationship discovery, the semantic model, curation, term resolution, the metric compiler and the engine evaluation are ported, and profiling and discovery run natively on SQLite, DuckDB and PostgreSQL within a row budget; a versioned Data Context Graph keeps statuses, revisions and decisions; `.datactx` folders import into it, and a graph exports and imports as one portable document |
-| 4 | Persistent daemon and session protocol: workspaces, sessions, events, replay | Planned |
+| 4 | Persistent daemon and session protocol: workspaces, sessions, events, replay | Delivered in [pull request #34](https://github.com/kiyeonjeon21/noetaxis/pull/34): `noetaxisd` keeps workspaces, sessions, sources, queries, artifacts and a sequenced event log, recovers after a restart and enrolls devices over TLS, with session protocol version 1 and the `noetaxis daemon` client on it; vertical slice steps 1 to 8 and 11 to 18 are covered by `the_vertical_slice_runs_on_two_clients_against_postgres_and_a_local_dataset` in `crates/noetaxis-cli/tests/daemon_slice.rs`, and steps 9 and 10, the MCP agent, are Phase 5 |
 | 5 | Agent and terminal integration: MCP, PTY sessions, structured artifacts, approvals | Planned |
 | 6 | Native macOS workspace | Planned |
 | 7 | Mobile continuity: iOS and iPadOS clients, device enrollment | Planned |
@@ -181,13 +181,47 @@ Its decisions are recorded in [ADR 0010](docs/decisions/0010-intelligence-engine
 Not delivered in Phase 3: YAML rendering of the semantic model, `explain`, the OKF export, embeddings, `enrich` and the agent suites.
 `noetaxisd`, the session protocol, MCP in Rust and cross-source discovery belong to later phases.
 
-### Phase 4 and later
+### Phase 4 - Persistent daemon and session protocol
+
+Status: delivered in [pull request #34](https://github.com/kiyeonjeon21/noetaxis/pull/34).
+It adds two crates, `crates/noetaxis-daemon` with the binary `noetaxisd` and `crates/noetaxis-protocol`, and the `noetaxis daemon` group of subcommands to the CLI, and its decisions are ADRs 0016 to 0025, indexed in [`docs/decisions/README.md`](docs/decisions/README.md).
+[`docs/capability-matrix.md`](docs/capability-matrix.md) names the tests of each deliverable, and a test, `crates/noetaxis-daemon/tests/capability_matrix.rs`, fails when a test a Phase 4 row cites does not exist.
+
+- A persistent execution host.
+  Delivered as `noetaxisd run`, which runs in the foreground on one owner-only state directory that one daemon locks, and runs routed read-only queries on the existing router and connectors on blocking threads, within per-daemon and per-source limits ([ADR 0016](docs/decisions/0016-daemon-crate-boundary-and-process-model.md), [ADR 0017](docs/decisions/0017-workspace-store-and-state-directory.md)).
+- Workspaces, sessions and event persistence.
+  Delivered as a workspace store, one SQLite database in WAL mode with versioned migrations, that records exactly one sequenced event in the transaction of each state change, with opaque prefixed IDs ([ADR 0017](docs/decisions/0017-workspace-store-and-state-directory.md), [ADR 0018](docs/decisions/0018-identity-format-and-event-sequence.md)).
+- Protocol negotiation, snapshots and replay.
+  Delivered as session protocol version 1, the wire types of `noetaxis-protocol` and the specification [`docs/protocol/v1.md`](docs/protocol/v1.md), whose every example a test parses and whose every error code, event type, close code, stream message and path a test checks against the crate: HTTP/1.1 requests with JSON bodies, a snapshot with the sequence number it reflects, and an event stream over WebSocket that replays from a cursor and then follows live, with idempotency keys and event retention ([ADR 0019](docs/decisions/0019-local-transport-and-local-authentication.md), [ADR 0020](docs/decisions/0020-event-stream-snapshot-replay-idempotency-and-retention.md)).
+- Sources, queries and artifact references.
+  Delivered: a workspace registers sources, with passwords kept in a secret backend and never in the store ([ADR 0021](docs/decisions/0021-credentials-and-secret-storage.md)), discovers them into one graph file per source ([ADR 0022](docs/decisions/0022-workspace-graph-location.md)), runs SQL blocks as queries with explicit execution states and cancellation, and keeps each completed result as an Arrow IPC artifact read by pages, apart from the events ([ADR 0023](docs/decisions/0023-artifact-storage-and-portable-export.md), [ADR 0024](docs/decisions/0024-execution-states-recovery-and-shutdown.md)).
+- Client reconnect, recovery and shutdown.
+  Delivered: work keeps running when a client disconnects, a client reattaches by session ID and resumes the event stream from its cursor, a restart records every unfinished query as `interrupted` and never runs it again, and SIGTERM or SIGINT stops the daemon gracefully ([ADR 0024](docs/decisions/0024-execution-states-recovery-and-shutdown.md)).
+  `noetaxisd backup`, `export` and `restore` copy the store online and move a state directory with its artifacts.
+- Local and remote authentication.
+  Delivered: a local client reads a token minted by each run from the owner-only state directory, and with `--remote-listen` the daemon also serves the protocol over TLS to devices that enrolled with a single-use token from `noetaxisd device token` and pin its certificate fingerprint; `noetaxisd device list` and `device revoke` manage them ([ADR 0025](docs/decisions/0025-remote-transport-and-device-authentication.md)).
+  [`docs/security/threat-model.md`](docs/security/threat-model.md) states eight threats with the test or the open gap of each, and a test checks every test it cites.
+- A minimal client.
+  Delivered as `noetaxis daemon`, with the groups `workspace`, `session`, `source`, `block`, `query` and `artifact` and the commands `attach`, `snapshot`, `follow` and `enroll`, which talks to the daemon over the protocol crate only, locally with `--state-dir` or as an enrolled device with `--device`.
+- An operator guide and a performance baseline.
+  [`docs/guides/operator.md`](docs/guides/operator.md) starts the daemon, works with a workspace, enrolls a device, backs up, exports and restores, and stops it.
+  [`docs/performance/phase-4-baseline.md`](docs/performance/phase-4-baseline.md) records the startup time to ready, the idle resident memory, the release binary size and the added latency of a small query through the protocol beside the CLI on one machine, as a baseline and not as targets, taken with `scripts/perf-baseline.sh`.
+
+The first end-to-end product demonstration is the vertical slice in section 28 of [`docs/master-prompt.md`](docs/master-prompt.md): one PostgreSQL source and one local dataset, queried through the daemon by an agent over MCP, with a second client reattaching to the same session and seeing the same results.
+It matters more than connector breadth or desktop polish.
+Before MCP exists, the daemon is tested against that slice without the agent.
+`the_vertical_slice_runs_on_two_clients_against_postgres_and_a_local_dataset` in `crates/noetaxis-cli/tests/daemon_slice.rs` covers steps 1 to 8 and 11 to 18 with two `noetaxis daemon` clients, one local and one enrolled as the device `mobile` over pinned TLS, against the PostgreSQL fixture and a local CSV dataset.
+Steps 9 and 10, an agent connected over MCP requesting a query, are Phase 5; in the test the clients issue the query instead.
+The cross-device suite gives each case of the master prompt's "Cross-device evaluation" (section 26), as the Phase 4 scope lists them in its section 9, a named test against a real `noetaxisd` over real sockets, and [docs/cross-device-tests.md](docs/cross-device-tests.md) maps each case to its test and to "state recovery" or "continuation of running work".
+
+Not in Phase 4: MCP and agent integration, PTY sessions and terminal blocks, the native clients, QR display of the enrollment payload, a relay or hosted mode and cross-source execution.
+That a committed change survives a host power loss is not verified ([ADR 0017](docs/decisions/0017-workspace-store-and-state-directory.md)).
+
+### Phase 5 and later
 
 The scope of each later phase is in [`docs/master-prompt.md`](docs/master-prompt.md) section 27.
 Each gets its own milestone plan, with acceptance criteria, when it starts.
-
-The first end-to-end product demonstration is the vertical slice in section 28 of the same document: one PostgreSQL source and one local dataset, queried through the daemon by an agent over MCP, with a second client reattaching to the same session and seeing the same results.
-It matters more than connector breadth or desktop polish.
+Phase 5 adds the MCP server and agent integration, which completes steps 9 and 10 of the vertical slice.
 
 ## Principles
 

@@ -7,7 +7,7 @@
 //! | configuration | [`Connector::from_config`], and [`Connector::from_configs`] for a connector that opens several sources in one session |
 //! | connect | [`Connector::connect`] |
 //! | metadata discovery | [`Connection::discover`] |
-//! | query execution | [`Connection::execute`] |
+//! | query execution | [`Connection::execute`], and [`Connection::check_statement`], which checks a statement without running it |
 //! | result streaming | the [`RecordBatchStream`] that `execute` returns, bounded by [`QueryOptions`] |
 //! | cancellation | [`Connection::cancel_handle`] and [`CancelHandle`] |
 //! | capability reporting | [`Connector::capabilities`] and [`Connection::capabilities`] |
@@ -82,6 +82,24 @@ pub trait Connection {
         sql: &str,
         options: &QueryOptions,
     ) -> Result<Box<dyn RecordBatchStream + '_>>;
+
+    /// Checks `sql` without running it: it fails with the error
+    /// [`execute`](Self::execute) refuses `sql` with before anything runs, such
+    /// as [`Error::ReadOnly`](crate::Error::ReadOnly) for a statement that
+    /// could write or for several statements, and succeeds when `execute`
+    /// would start it.
+    ///
+    /// `execute` makes the same check itself, so calling this first is
+    /// optional; it lets a caller tell a statement refused before it ran from
+    /// one that failed while it ran.
+    /// A success does not promise that the statement then runs without error:
+    /// the engine can still refuse it, or fail, once it executes.
+    ///
+    /// The default accepts every statement, for a connection whose `execute`
+    /// refuses nothing before it runs.
+    fn check_statement(&self, _sql: &str) -> Result<()> {
+        Ok(())
+    }
 
     /// A handle that interrupts a running query from another thread.
     fn cancel_handle(&self) -> Result<CancelHandle>;
@@ -276,6 +294,14 @@ mod tests {
         assert_eq!(connection.server_version(), None);
         assert_eq!(connection.dialect(), SqlDialect::Generic);
         assert_eq!(connection.discover().unwrap().source.as_str(), "OrderItems");
+        // The default check accepts every statement; this connection refuses
+        // a write only once it executes it.
+        assert!(connection.check_statement("SELECT n").is_ok());
+        assert!(
+            connection
+                .check_statement("INSERT INTO t VALUES (1)")
+                .is_ok()
+        );
 
         let options = QueryOptions::with_max_batch_rows(NonZeroUsize::new(4).unwrap());
         let stream = connection.execute("SELECT n", &options).unwrap();

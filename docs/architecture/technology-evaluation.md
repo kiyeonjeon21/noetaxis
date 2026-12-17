@@ -1,7 +1,7 @@
 # Technology evaluation for the Noetaxis Rust core
 
 Status: research input for ADRs.
-All facts below were checked on 2026-12-15.
+All facts below were checked on 2026-12-15, except those of section 12, which were checked on 2026-12-17.
 Each section ends with a numbered source list, and every source entry carries its check date.
 Claims reference those sources as `[n]`.
 Where a fact could not be confirmed from a primary source, the text says "not verified".
@@ -537,6 +537,370 @@ Sources:
 2. https://apps.apple.com/us/app/rex-by-superlogical/id6813649254 (checked 2026-12-15)
 3. https://mitchellh.com/writing/superlogical (checked 2026-12-15)
 4. https://superlogical.com/ (checked 2026-12-15)
+
+## 12. Phase 4 crates
+
+The crates the first Phase 4 milestone uses for the `noetaxis-daemon` crate and its binary `noetaxisd`, at the versions `Cargo.lock` resolves; [ADR 0016](../decisions/0016-daemon-crate-boundary-and-process-model.md) records the decisions they support.
+`tokio` and `clap` were already pinned in the root manifest; the daemon adds the `rt-multi-thread`, `sync` and `macros` features of `tokio` in its own manifest entry, and `macros` brings in `tokio-macros`.
+
+| Crate | Version | Released | License | MSRV | Source | Checked |
+| --- | --- | --- | --- | --- | --- | --- |
+| `tokio` | 1.54.2 | 2026-12-11 [1] | MIT [2] | 1.85 [2] | crates.io | 2026-12-17 |
+| `tokio-macros` | 2.7.2 | 2026-07-29 [12] | MIT [3] | 1.71 [3] | crates.io | 2026-12-17 |
+| `clap` | 4.6.10 | 2026-11-24 [1] | MIT OR Apache-2.0 [4] | 1.85 [4] | crates.io | 2026-12-17 |
+
+The release dates of `tokio` and `clap` are those section 9 records; the release date of `tokio-macros` 2.7.2 was not read in this milestone, and the Phase 4 audit below reads it.
+Licenses and MSRVs were read from the `license` and `rust-version` fields of each crate's `Cargo.toml` in the local registry.
+None of the MSRVs is above the workspace's 1.89.
+
+Not added in this milestone, so this subsection records no version, license or MSRV for them:
+
+- `tokio-util`, for its cancellation token: a `tokio::sync::watch` channel of one sticky flag already gives the execution host its cancellation, with no new crate.
+- `tokio-stream` and `futures`, for a `Stream` of batches: `Execution::next_batch` is an async method over `std::future::poll_fn`, so no stream trait is needed.
+- Network and server crates: nothing in this milestone needs them.
+  The session protocol milestone below evaluates and adds `axum`, `hyper` and `tokio-tungstenite`; `rustls` listeners, `keyring` and `arrow-ipc` are left to the milestones of remote access, credential storage and result transfer.
+
+### Verified in this repository (2026-12-17)
+
+Each capability of Tokio 1.54.2 that ADR 0016 relies on, with the evidence on each line.
+Crate source paths are relative to `~/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/`.
+Test names are tests of `noetaxis-daemon`, run with `bash scripts/postgres-fixture.sh run cargo test -p noetaxis-daemon`, each inside `#[tokio::test(flavor = "multi_thread")]`.
+
+- `spawn_blocking` runs its closure on a thread of the runtime's blocking pool, not on a worker thread (`tokio-1.54.2/src/task/blocking.rs`, lines 83 to 89), the pool grows up to 512 threads by default (`tokio-1.54.2/src/runtime/builder.rs`, line 324, and its documentation at line 607), and a closure that has started cannot be aborted, while runtime shutdown waits for it (`tokio-1.54.2/src/task/blocking.rs`, lines 106 to 116).
+  The execution host runs every connector call of an execution in one such closure; `sqlite_runs_a_query_to_completion`, `duckdb_runs_a_query_to_completion` and `postgres_runs_a_query_to_completion` pass through it without a nested-runtime panic.
+- `Sender::blocking_send` of a bounded `mpsc` channel blocks through Tokio's internal `future::block_on`, which panics with "Cannot block the current thread from within a runtime" on a thread that drives a runtime (`tokio-1.54.2/src/sync/mpsc/bounded.rs`, lines 1015 to 1017 and 1046 to 1048; `tokio-1.54.2/src/future/block_on.rs`, lines 4 to 11).
+  The execution host sends every batch with it, so `sqlite_streams_a_result_in_several_batches`, `duckdb_streams_a_result_in_several_batches` and `postgres_streams_a_result_in_several_batches`, which assert more than one batch and the total rows, also show the producer runs on a blocking thread.
+- A bounded `mpsc` channel holds at most its capacity, and a send waits while it is full until a message is received; a send fails once the receiver is gone (`tokio-1.54.2/src/sync/mpsc/bounded.rs`, lines 111 to 126, `channel` at line 159).
+  `Receiver::close` (line 478) closes the channel's semaphore (`tokio-1.54.2/src/sync/mpsc/chan.rs`, lines 262 to 273), which wakes every waiter (`tokio-1.54.2/src/sync/batch_semaphore.rs`, lines 249 to 274), so a sender waiting for capacity returns with an error.
+  `sqlite_cancels_a_query_between_batches`, `duckdb_cancels_a_query_between_batches` and `postgres_cancels_a_query_between_batches` cancel a producer that waits on a full hand-off, and it stops without the caller reading.
+- `Semaphore` is fair, giving out permits in the order they were requested (`tokio-1.54.2/src/sync/semaphore.rs`, lines 19 to 24); `acquire_owned` waits for a permit, and dropping its future leaves the queue (lines 849 to 853, the method at line 884); `try_acquire_owned` takes one only when it is free (line 999); and dropping an `OwnedSemaphorePermit` returns its permit (lines 1407 to 1411).
+  `the_daemon_limit_queues_an_execution_until_a_slot_frees`, `the_source_limit_queues_only_executions_on_the_busy_source`, `cancelling_a_queued_execution_never_opens_its_source` and `dropping_an_undrained_execution_frees_its_slot` assert the queued and running states and the slots freed through the execution's state, never through elapsed time.
+- A `watch` channel keeps only the latest value; `Receiver::wait_for` first checks the current value and returns at once when it already matches (`tokio-1.54.2/src/sync/watch.rs`, lines 840 to 855, the method at line 907), and `Sender::send_if_modified` notifies receivers only when its closure reports a change (line 1189).
+  The execution's state and schema, and its sticky cancellation flag, are `watch` channels; every test above reads the state through them, and `cancelling_a_queued_execution_never_opens_its_source` shows the flag ends a queued execution.
+
+Sources:
+
+1. Section 9 of this document: https://crates.io/api/v1/crates/tokio and https://crates.io/api/v1/crates/clap (checked 2026-12-15)
+2. `~/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/tokio-1.54.2/Cargo.toml`, fields `license` and `rust-version` (checked 2026-12-17)
+3. `~/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/tokio-macros-2.7.2/Cargo.toml`, fields `license` and `rust-version` (checked 2026-12-17)
+4. `~/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/clap-4.6.10/Cargo.toml`, fields `license` and `rust-version` (checked 2026-12-17)
+
+### The workspace store milestone (2026-12-17)
+
+The second Phase 4 milestone adds the state directory, the minted IDs and the workspace store to `noetaxis-daemon`; [ADR 0017](../decisions/0017-workspace-store-and-state-directory.md) and [ADR 0018](../decisions/0018-identity-format-and-event-sequence.md) record the decisions.
+It adds one crate to the daemon's dependencies, `getrandom`, pinned once in the root `[workspace.dependencies]` as `getrandom = "0.4"` with no feature.
+`getrandom` 0.4.4 was already in `Cargo.lock` through `ahash`, so the pin adds no package.
+The daemon also depends on `rusqlite` directly, through the existing root pin, and enables no `rusqlite` feature beyond the pinned `bundled`, `column_decltype` and `hooks`; in particular not `backup`.
+`Cargo.lock` still holds exactly one `rusqlite` (0.44.0) and one `libsqlite3-sys` (0.41.0).
+
+| Crate | Version | Released | License | MSRV | Source | Checked |
+| --- | --- | --- | --- | --- | --- | --- |
+| `getrandom` | 0.4.4 | 2026-12-07 [12] | MIT OR Apache-2.0 [5] | 1.85 [5] | crates.io | 2026-12-17 |
+
+The MSRV is below the workspace's 1.89, so it raises nothing.
+
+Each behavior ADR 0017 and ADR 0018 rely on, with the evidence on each line.
+SQLite source lines are in `libsqlite3-sys-0.41.0/sqlite3/sqlite3.c`, the bundled SQLite 3.55.0, relative to the registry directory above; test names are tests of `noetaxis-daemon`, run with `cargo test -p noetaxis-daemon`.
+
+- `getrandom::fill` fills a buffer from the operating system's generator (`getrandom-0.4.4/src/lib.rs`, line 88): on macOS through `CCRandomGenerateBytes` (`src/backends.rs`, lines 132 to 140; `src/backends/apple.rs`, lines 1 to 16), and on Linux through the `getrandom` system call with a `/dev/urandom` fallback for older kernels (`src/backends.rs`, lines 59 to 106; `src/backends/linux_android_with_fallback.rs`, line 1).
+  The ID minting uses it for the 80 random bits of every ID; `many_minted_ids_are_distinct` (in `src/id.rs`) mints 100,000 distinct IDs.
+- `rusqlite`'s `Connection::set_db_config` and `DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE` are in the `config` module, which no feature gates (`rusqlite-0.44.0/src/config.rs`, lines 28 and 126; `src/lib.rs`, line 120).
+  The store disables the checkpoint on close until it has checked the schema version; `a_newer_database_is_refused_with_found_and_supported_versions_and_unchanged_bytes` and `run_refuses_a_newer_schema_store_with_one_error_line_and_unchanged_bytes` show a refused database keeps its bytes and gets no `-wal` file.
+- With `synchronous=FULL` in WAL mode, a commit syncs the WAL file; with `NORMAL` it does not (`sqlite3.c`, lines 60889 to 60899, 63988, 64011 to 64014 and 72543 to 72560).
+  On macOS a sync is `fsync` unless `PRAGMA fullfsync` is set (lines 45733 to 45738), and the store does not set it; durability across host power loss is not verified.
+  `the_store_is_in_wal_mode_with_full_synchronous_and_explicit_settings` reads the settings back, and `commits_of_a_daemon_survive_its_sigkill_and_a_restart_shows_them_unchanged` shows acknowledged commits survive SIGKILL of the process.
+- After a WAL restart, the first commit truncates the WAL file to `journal_size_limit`, or to the size of that commit if larger (lines 72564 to 72575); when the last connection closes, the WAL is checkpointed and removed (lines 70859 to 70863).
+  `the_wal_stays_within_its_bound_after_a_long_burst_with_an_intermittent_reader` shows the WAL at most 8 MiB after a long burst.
+- SQLite's Unix VFS creates the WAL and journal files with the permissions of their database file (lines 48354 to 48368) and the shared memory file likewise (line 46951).
+  `state_files_are_owner_only_under_a_permissive_umask` shows the database, `-wal`, `-shm`, lock and backup files at 0600 and the directory at 0700 under umask 000.
+- `VACUUM INTO` reads the source database in a read transaction rather than the exclusive one of a plain `VACUUM` (line 166113), refuses an output file that is not empty (lines 166077 to 166084), and lets a read-only connection create and write its output (lines 166025 to 166027).
+  `a_backup_taken_under_concurrent_writes_restores_in_a_fresh_state_directory` and `an_online_backup_taken_while_the_daemon_commits_restores_with_the_same_ids_and_seqs` show a backup taken while writes continue restores with every write committed before it began, and `a_backup_refuses_a_destination_with_content` shows a file with content refused unchanged.
+- `std::fs::File::try_lock` is stable since Rust 1.89.0, takes an exclusive `flock` with `LOCK_EX` and `LOCK_NB` on Unix, returns `TryLockError::WouldBlock` when another handle holds a lock, and is released when the file is closed (the `std` documentation of `File::try_lock` and `File::lock` shipped with the local rustc 1.94.1 toolchain, `share/doc/rust/html/std/fs/struct.File.html`; the `std` source is not installed locally and was not read).
+  `the_lock_is_exclusive_and_names_the_state_directory`, `the_lock_is_released_when_dropped` and `a_second_daemon_on_a_held_state_directory_exits_with_one_error_line` show the exclusion, and the restart in `commits_of_a_daemon_survive_its_sigkill_and_a_restart_shows_them_unchanged` shows the kernel releases the lock of a killed process.
+  Its behavior on a network filesystem is not verified.
+
+Not added in this milestone: `uuid`, whose version 1 would add a package for what `getrandom` and a fixed encoding give, so its version, license and MSRV are not recorded.
+
+Sources:
+
+5. `~/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/getrandom-0.4.4/Cargo.toml`, fields `license` and `rust-version` (checked 2026-12-17)
+
+### The session protocol milestone (2026-12-17)
+
+The third Phase 4 milestone adds session protocol version 1: the `noetaxis-protocol` crate, the authenticated loopback listener of `noetaxisd` with HTTP requests and a WebSocket event stream, and the `noetaxis daemon` client subcommands.
+[ADR 0019](../decisions/0019-local-transport-and-local-authentication.md) records the transport and the local authentication, and [ADR 0020](../decisions/0020-event-stream-snapshot-replay-idempotency-and-retention.md) the event stream, snapshot, replay, idempotency and retention.
+It pins seven crates once in the root `[workspace.dependencies]`, at the versions `Cargo.lock` resolves:
+
+| Crate | Version | Released | License | MSRV | Source | Checked |
+| --- | --- | --- | --- | --- | --- | --- |
+| `axum` | 0.8.9 | 2026-04-14 [6] | MIT [7] | 1.80 [7] | crates.io | 2026-12-17 |
+| `hyper` | 1.13.1 | 2026-12-07 [6] | MIT [7] | 1.63 [7] | crates.io | 2026-12-17 |
+| `hyper-util` | 0.1.22 | 2026-12-09 [6] | MIT [7] | 1.85 [7] | crates.io | 2026-12-17 |
+| `http-body-util` | 0.1.5 | 2026-08-12 [6] | MIT [7] | 1.61 [7] | crates.io | 2026-12-17 |
+| `subtle` | 2.6.1 | 2024-06-24 [6] | BSD-3-Clause [7] | not declared, edition 2018 [7] | crates.io | 2026-12-17 |
+| `tokio-tungstenite` | 0.29.0 | 2026-03-17 [6] | MIT [7] | 1.63 [7] | crates.io | 2026-12-17 |
+| `futures-util` | 0.3.34 | 2026-08-11 [6] | MIT OR Apache-2.0 [7] | 1.71 [7] | crates.io | 2026-12-17 |
+| `getrandom` | 0.4.4 | 2026-12-07 [6] | MIT OR Apache-2.0 [5] | 1.85 [5] | crates.io | 2026-12-17 |
+
+`getrandom` is the pin of the store milestone above, unchanged; its row is repeated because this milestone gives it two more uses, the daemon's local token and the client's generated idempotency keys.
+`tungstenite` 0.29.0 (released 2026-03-17 [6], MIT OR Apache-2.0, MSRV 1.71 [7]) comes in with `tokio-tungstenite` and is not pinned on its own.
+None of the MSRVs is above the workspace's 1.89, so `rust-version` stays 1.89.
+
+Where each crate is used, with the features its manifest entry enables:
+
+- `axum`: the daemon, with `default-features = false` and the features `http1`, `json`, `tokio` and `ws`; its `ws` feature brings in `tokio-tungstenite`.
+- `hyper`: the daemon (`server`, `http1`), and the daemon's tests and the CLI (`client`, `http1`).
+- `hyper-util`: the daemon (`tokio`, `service`), and the daemon's tests and the CLI (`tokio`).
+- `http-body-util`: the daemon's tests and the CLI, to send and read bodies.
+- `subtle`: the daemon, for the token comparison; it was already in `Cargo.lock` through `rustls`.
+- `tokio-tungstenite`: the daemon's tests and the CLI, with the `handshake` feature; the daemon reaches it only through axum's `ws`.
+- `futures-util`: the CLI, with `default-features = false` and the `sink` feature, for `StreamExt` and `SinkExt` on the WebSocket; it was already in `Cargo.lock` through `tokio-postgres`.
+- `noetaxis-protocol` itself depends only on `serde`, `serde_json` and `thiserror` through the existing pins, so no server, runtime or store crate reaches it.
+
+Each capability ADR 0019 and ADR 0020 rely on, with the evidence on each line.
+Crate source paths are relative to `~/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/`.
+Test names are tests of `noetaxis-daemon`, run with `cargo test -p noetaxis-daemon`, unless they name `noetaxis-cli`, whose tests run with `cargo test --workspace`.
+
+- A Tokio `TcpListener` binds an address with port 0 and reports the port the operating system chose through `local_addr` (`tokio-1.54.2/src/net/tcp/listener.rs`, `bind` at line 102 and `local_addr` at line 332).
+  `run` receives that address from the listener task through `oneshot::Receiver::blocking_recv` on its main thread, which drives no runtime (`tokio-1.54.2/src/sync/oneshot.rs`, line 1240), so no `block_on` runs in the daemon.
+  `the_readiness_line_names_a_loopback_address_that_accepts_protocol_connections` (`tests/protocol.rs`) reads the printed address and connects to it, and every daemon test listens on `127.0.0.1:0` on its own port.
+- axum serves on a Tokio `TcpListener` by wrapping each accepted stream in `TokioIo` and the router in `TowerToHyperService` and calling hyper's `serve_connection_with_upgrades` (`axum-0.8.9/src/serve/mod.rs`, lines 367 to 396; the `Listener` for `TcpListener` in `src/serve/listener.rs`, line 26).
+  The daemon's accept loop in `crates/noetaxis-daemon/src/transport.rs` does the same per connection with hyper's HTTP/1.1 `serve_connection` (`hyper-1.13.1/src/server/conn/http1.rs`, line 470) and `with_upgrades` (line 201), `TowerToHyperService` (`hyper-util-0.1.22/src/service/glue.rs`, line 19) and `TokioIo` (`hyper-util-0.1.22/src/rt/tokio.rs`, line 78), over a router that is a Tower service on any request body (`axum-0.8.9/src/routing/mod.rs`, line 569) made per connection with `Router::with_state` (line 408).
+  Every test of `tests/protocol.rs` and `tests/events.rs` sends its requests through it.
+- The `Authorization` header is read before any route or upgrade: `Router::layer` wraps the routes, the fallback router and the catch-all fallback alike (`axum-0.8.9/src/routing/mod.rs`, lines 303 to 315), `middleware::from_fn_with_state` makes the token check such a layer (`axum-0.8.9/src/middleware/from_fn.rs`, line 164), and `method_not_allowed_fallback` (`routing/mod.rs`, line 374) answers a wrong method through the same layer.
+  The WebSocket upgrade is an extractor that reads the handshake headers from the request parts and takes hyper's `OnUpgrade` from their extensions (`axum-0.8.9/src/extract/ws.rs`, lines 449 and 495), so the layer refuses an upgrade before it happens.
+  `requests_and_upgrades_without_a_valid_local_token_are_refused_and_succeed_with_it` (`tests/protocol.rs`) and `event_stream_upgrades_without_a_valid_local_token_are_refused_before_upgrading` (`tests/events.rs`) show every route, the fallback and the upgrade answered 401 without a valid token.
+- The upgrade is answered with status 101 (`axum-0.8.9/src/extract/ws.rs`, line 388) and runs its callback on the upgraded connection (`on_upgrade`, line 347); `max_message_size` and `max_frame_size` (lines 195 and 201) bound what a client can send.
+  A close frame carries a code and a reason (`CloseFrame`, line 741, the standard codes from line 1031), and tungstenite answers a peer's close with a close of its own (`tungstenite-0.29.0/src/protocol/mod.rs`, `do_close` from line 718, the reply at line 735).
+  `a_refused_subscription_gets_a_structured_answer_and_the_matching_close`, `a_cursor_older_than_retention_is_told_to_resnapshot_and_then_follows_from_a_snapshot` and `a_client_that_stops_reading_is_disconnected_as_slow_while_others_keep_up_and_it_catches_up` (`tests/events.rs`) read the protocol's close codes and reasons from the closes they receive, and `service::stream::tests::each_end_closes_the_stream_with_its_reason` maps each end to its reason.
+- A client keeps one HTTP/1.1 connection across requests with hyper's client connection (`hyper-1.13.1/src/client/conn/http1.rs`, `handshake` at line 150, `ready` at line 175, `send_request` at line 230) and reads each body with `BodyExt::collect` (`http-body-util-0.1.5/src/lib.rs`, line 103).
+  The CLI does so on a current-thread Tokio runtime (`tokio-1.54.2/src/runtime/builder.rs`, `new_current_thread` at line 278), and the daemon's test harness `tests/daemon_support/mod.rs` does the same.
+- A WebSocket client handshake runs on any stream with any request (`tokio-tungstenite-0.29.0/src/lib.rs`, `client_async` at line 81), the request being a plain `http::Request` that can carry custom headers such as `Authorization` (`impl IntoClientRequest for Request`, `tungstenite-0.29.0/src/client.rs`, line 262); an answer other than 101 is `Error::Http` with the response (`tungstenite-0.29.0/src/handshake/client.rs`, line 223; `src/error.rs`, line 71), so a client reads the structured refusal from its body.
+  The resulting `WebSocketStream` is a `Stream` and a `Sink` of messages (`tokio-tungstenite-0.29.0/src/lib.rs`, lines 285 and 327), which the CLI drives with `StreamExt::next` (`futures-util-0.3.34/src/stream/stream/mod.rs`, line 273) and `SinkExt::send` (`futures-util-0.3.34/src/sink/mod.rs`, line 220).
+  `requests_and_upgrades_without_a_valid_local_token_are_refused_and_succeed_with_it` (`tests/protocol.rs`) performs the handshake with and without the token, and `noetaxis-cli` `tests/daemon_client.rs` `follow_prints_live_events_and_replays_from_a_cursor_after_a_restart_each_once` and `a_wrong_token_file_gives_one_authentication_error_line` drive the client's handshake against a real daemon.
+- `subtle`'s `ConstantTimeEq for [T]` (`subtle-2.6.1/src/lib.rs`, line 289) compares two slices in time independent of their content and returns early only when their lengths differ; `LocalToken::verify` compares the presented token with it.
+  `local_auth::tests::only_the_same_token_verifies` checks it accepts only the same token, and `requests_and_upgrades_without_a_valid_local_token_are_refused_and_succeed_with_it` refuses a wrong, truncated or extended token.
+- `getrandom::fill` (`getrandom-0.4.4/src/lib.rs`, line 88), whose operating system sources the store milestone above lists, draws the 32 bytes of the local token and the 16 bytes of a generated idempotency key.
+  `local_auth::tests::a_minted_token_is_256_random_bits_in_lowercase_hex` and the `noetaxis-cli` unit test `daemon_client::tests::generated_keys_are_valid_and_distinct` exercise it.
+- Tokio's bounded `mpsc` channel, `watch` channel and `interval` give the event stream its queue, its advanced signal and its periodic check: `Sender::try_send` fails with `TrySendError::Full` instead of waiting (`tokio-1.54.2/src/sync/mpsc/bounded.rs`, line 924), `send` waits for capacity (line 816), `Receiver::recv` is cancel safe (line 199); `watch::Receiver::borrow_and_update` marks a value seen (`tokio-1.54.2/src/sync/watch.rs`, line 676), `changed` completes for any later change (line 836), and `Sender::send_if_modified` changes the value also when no receiver exists (line 1189); `time::interval` (`tokio-1.54.2/src/time/interval.rs`, line 73) with `MissedTickBehavior::Delay` (line 283) paces a check without bursts.
+  `snapshot_then_follow_under_concurrent_writers_receives_every_later_event_once_in_order`, `a_client_that_stops_reading_is_disconnected_as_slow_while_others_keep_up_and_it_catches_up` and `every_streamed_event_is_already_stored_and_commits_from_beside_the_daemon_reach_the_stream` (`tests/events.rs`) and `service::tests::the_advanced_signal_only_rises_and_wakes_its_watchers_when_it_does` exercise them.
+
+Not added in this milestone, so this subsection records no version, license or MSRV for them:
+
+- A Unix domain socket listener needs no crate, and is rejected in ADR 0019 because a socket path under a long state directory does not fit `sun_path`.
+- A gRPC stack, rejected in ADR 0019 for code generation and HTTP/2 around a handful of JSON messages.
+- A file notification crate, for commits of other processes: ADR 0020 reads the store periodically instead.
+- A hash crate, for request fingerprints: ADR 0020 stores the canonical JSON text of the request itself.
+
+Sources:
+
+6. https://crates.io/api/v1/crates/axum/0.8.9, .../hyper/1.13.1, .../hyper-util/0.1.22, .../http-body-util/0.1.5, .../subtle/2.6.1, .../tokio-tungstenite/0.29.0, .../tungstenite/0.29.0, .../futures-util/0.3.34 and .../getrandom/0.4.4, field `created_at` (checked 2026-12-17)
+7. `~/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/{axum-0.8.9,hyper-1.13.1,hyper-util-0.1.22,http-body-util-0.1.5,subtle-2.6.1,tokio-tungstenite-0.29.0,tungstenite-0.29.0,futures-util-0.3.34}/Cargo.toml`, fields `license`, `rust-version` and `edition` (checked 2026-12-17)
+
+### The source registry milestone: logging and secret storage (2026-12-17)
+
+The fourth Phase 4 milestone gives `noetaxisd run` a structured log with redaction and a secret backend for source credentials; the credentials and secret storage ADR of this milestone (0021) records the decisions.
+It pins three crates once in the root `[workspace.dependencies]`, at the versions `Cargo.lock` resolves:
+
+| Crate | Version | Released | License | MSRV | Source | Checked |
+| --- | --- | --- | --- | --- | --- | --- |
+| `tracing` | 0.1.44 | 2025-12-18 [8] | MIT [9] | 1.65.0 [9] | crates.io | 2026-12-17 |
+| `tracing-subscriber` | 0.3.23 | 2026-03-13 [8] | MIT [9] | 1.65.0 [9] | crates.io | 2026-12-17 |
+| `security-framework` | 3.7.0 | 2026-02-20 [8] | MIT OR Apache-2.0 [9] | 1.85 [9] | crates.io | 2026-12-17 |
+
+They bring in six crates that are not pinned on their own: `tracing-core` 0.1.36 (2025-12-18, MIT, MSRV 1.65.0), `sharded-slab` 0.1.7 (2023-10-04, MIT, MSRV 1.42.0), `thread_local` 1.1.10 (2026-07-10, MIT OR Apache-2.0, MSRV 1.63) and `lazy_static` 1.5.1 (2026-10-01, MIT OR Apache-2.0, no MSRV declared) through `tracing-subscriber`'s `registry` feature, and `security-framework-sys` 2.17.0 (2026-02-20, MIT OR Apache-2.0, MSRV 1.70) and `core-foundation` 0.10.1 (2025-05-26, MIT OR Apache-2.0, MSRV 1.65) through `security-framework` [8] [9].
+`core-foundation-sys` 0.8.7, `bitflags` and `libc` were already in `Cargo.lock`.
+None of the MSRVs is above the workspace's 1.89, so `rust-version` stays 1.89.
+
+Where each crate is used, with the features its manifest entry enables:
+
+- `tracing`: the daemon, with `default-features = false` and only `std`; without `attributes` it brings in no procedural macro, and without `log` or `log-always` it never forwards to the `log` crate (`tracing-0.1.44/Cargo.toml`, the `[features]` table).
+- `tracing-subscriber`: the daemon, with `default-features = false` and only `fmt`, which enables `registry` and `std` (`tracing-subscriber-0.3.23/Cargo.toml`, the `[features]` table).
+  The default features `ansi`, `smallvec` and `tracing-log` are off, and so are `json` and `env-filter`: the daemon writes its JSON with its own event format and the existing `serde_json`, and filters by one level.
+- `security-framework`: the daemon, only under `[target.'cfg(target_os = "macos")'.dependencies]`, with `default-features = false`; the default features `OSX_10_14`, `alpn` and `session-tickets` concern TLS and older macOS releases, which the generic password functions do not need.
+  No Linux build compiles it.
+
+Each capability the daemon relies on, with the evidence on each line.
+Crate source paths are relative to `~/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/`.
+Test names are tests of `noetaxis-daemon`, run with `cargo test -p noetaxis-daemon`.
+
+- `tracing_subscriber::fmt()` (`tracing-subscriber-0.3.23/src/fmt/mod.rs`, line 324) builds a subscriber whose `with_max_level` (line 1000) drops every event below a `LevelFilter`, whose `event_format` (line 1031) takes any `FormatEvent` (`src/fmt/format/mod.rs`, line 198), and whose `with_writer` (line 1057) takes any `MakeWriter` (`src/fmt/writer.rs`, line 98), closures returning an `io::Write` included (line 682).
+  `logging::tests::records_are_redacted_json_lines_at_their_level_and_above` and `logging::tests::the_default_level_writes_no_info_record` drive that subscriber with the daemon's format and writer.
+- The `fmt` layer formats a whole event into one buffer, then asks the `MakeWriter` for a new writer and hands it the buffer in one `write_all` (`tracing-subscriber-0.3.23/src/fmt/fmt_layer.rs`, lines 1017 to 1066).
+  So the daemon's redacting writer sees each record whole and a secret never straddles two writers; `logging.rs` relies on it, and `logging::tests::records_are_redacted_json_lines_at_their_level_and_above` shows a registered value and URL userinfo replaced inside the record.
+- `SubscriberInitExt::try_init` sets the global default subscriber and installs a `log` bridge only when the `tracing-log` feature is on (`tracing-subscriber-0.3.23/src/util.rs`, lines 61 to 73); `SubscriberBuilder::try_init` goes through it (`src/fmt/mod.rs`, line 503).
+  With the feature off, records of crates that log through `log`, such as `tokio-postgres`, are not written.
+- The `SystemTime` timer writes the current time as `YYYY-MM-DDTHH:MM:SS.ffffffZ`, RFC 3339 in UTC with microseconds (`tracing-subscriber-0.3.23/src/fmt/time/mod.rs`, line 136; `src/fmt/time/datetime.rs`, lines 222 to 243), into any `fmt::Write` through `Writer::new` (`src/fmt/format/mod.rs`, line 441).
+  The daemon's format uses it for the `timestamp` key; `the_most_verbose_level_writes_json_records_without_the_token` (`tests/logging.rs`) checks every record of a real daemon.
+- `tracing::subscriber::with_default` sets a subscriber for the current thread only for the duration of a closure (`tracing-0.1.44/src/subscriber.rs`, line 20), so the unit tests above capture records without a global subscriber.
+- `security_framework` compiles only for Apple targets (`security-framework-3.7.0/src/lib.rs`, line 1), and its `passwords` module is not gated further (line 40).
+  `set_generic_password` adds a generic password of the given service and account and, when one exists (`errSecDuplicateItem`), updates its data instead (`src/passwords.rs`, lines 26 to 29 and 160 to 177); `generic_password` with `PasswordOptions::new_generic_password` reads it (`src/passwords.rs`, line 53; `src/passwords_options.rs`, line 63); `delete_generic_password` deletes it (`src/passwords.rs`, line 63).
+  A query or delete that matches nothing fails with `errSecItemNotFound`, -25300 (`src/passwords.rs`, lines 45 and 62; `security-framework-sys-2.17.0/src/base.rs`, line 61), and `Error::code` returns the status (`security-framework-3.7.0/src/base.rs`, line 62).
+  The daemon calls these safe functions only; the `unsafe` code is inside the crate.
+  `an_item_is_stored_read_back_and_deleted` (`tests/secret_keychain.rs`) stores, replaces, reads and deletes a uniquely named item; it is ignored in the default run and runs on macOS with `cargo test -p noetaxis-daemon --test secret_keychain -- --ignored`.
+  It passed on a macOS 26 host on 2026-12-17 without a Keychain prompt; it does not run in CI.
+- An error of the Keychain is shown with its message from `SecCopyErrorMessageString` or its status code (`security-framework-3.7.0/src/base.rs`, lines 39 to 83), neither of which holds the password.
+
+Not added in this milestone, so this subsection records no version, license or MSRV for them:
+
+- `keyring`, which would give one API over the macOS Keychain, the Linux Secret Service and the Windows credential store.
+  A Linux Secret Service integration and Windows credential storage are non-goals of this milestone, and on Linux the file backend replaces a desktop keyring, so `keyring` would add its backends and their dependencies for one platform that `security-framework`'s safe generic password functions already cover.
+- `tracing-log`, the bridge from the `log` crate: nothing the daemon logs goes through `log`, and bridging the records of its dependencies would let a driver's message reach stderr unreviewed.
+- `tracing-subscriber`'s `json` feature, with `tracing-serde`: by default its JSON layout puts the message inside `fields` (`tracing-subscriber-0.3.23/src/fmt/format/json.rs`, lines 265 to 272 and 337), and the daemon's own format of a few lines with the existing `serde_json` gives the documented record instead.
+
+Sources:
+
+8. https://crates.io/api/v1/crates/tracing/0.1.44, .../tracing-subscriber/0.3.23, .../tracing-core/0.1.36, .../sharded-slab/0.1.7, .../thread_local/1.1.10, .../lazy_static/1.5.1, .../security-framework/3.7.0, .../security-framework-sys/2.17.0 and .../core-foundation/0.10.1, fields `created_at`, `license` and `rust_version` (checked 2026-12-17)
+9. `~/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/{tracing-0.1.44,tracing-core-0.1.36,tracing-subscriber-0.3.23,sharded-slab-0.1.7,thread_local-1.1.10,lazy_static-1.5.1,security-framework-3.7.0,security-framework-sys-2.17.0,core-foundation-0.10.1}/Cargo.toml`, fields `license`, `rust-version` and `edition` (checked 2026-12-17)
+
+### The query milestone: Arrow IPC artifacts and signals (2026-12-17)
+
+The fifth Phase 4 milestone runs SQL blocks through `noetaxisd`, keeps each completed result as an Arrow IPC file, serves it by pages and stops gracefully on SIGTERM and SIGINT; [ADR 0023](../decisions/0023-artifact-storage-and-portable-export.md) and [ADR 0024](../decisions/0024-execution-states-recovery-and-shutdown.md) record the decisions.
+It pins one crate once in the root `[workspace.dependencies]`, at the version `Cargo.lock` resolves, on the workspace's Arrow major 60:
+
+| Crate | Version | Released | License | MSRV | Source | Checked |
+| --- | --- | --- | --- | --- | --- | --- |
+| `arrow-ipc` | 60.2.0 | 2026-11-21 (section 1) | Apache-2.0 [10] | 1.88 [10] | crates.io | 2026-12-17 |
+
+It brings in one crate that is not pinned on its own, `flatbuffers` 25.12.19 (Apache-2.0, MSRV 1.51 [10]), whose build script brings in `rustc_version` 0.4.1 (MIT OR Apache-2.0, MSRV 1.32 [10]) and `semver` 1.0.28 (MIT OR Apache-2.0, MSRV 1.68 [10]) as build dependencies; their release dates were not read.
+`arrow-array`, `arrow-buffer`, `arrow-data`, `arrow-schema` and `arrow-select` were already in `Cargo.lock` at 60.2.0, so `Cargo.lock` still holds one version of each arrow crate.
+The daemon also enables Tokio's `signal` feature in its own manifest entry, beside `rt-multi-thread`, `sync` and `macros`; the feature brings in `signal-hook-registry` 1.4.9 (MIT OR Apache-2.0, MSRV 1.26 [10]) on Unix (`tokio-1.54.2/Cargo.toml`, the `signal` feature at line 122 and the dependency at line 1019).
+`libc` and `mio` were already in `Cargo.lock`.
+None of the MSRVs is above the workspace's 1.89, so `rust-version` stays 1.89.
+
+Where each is used, with the features its manifest entry enables:
+
+- `arrow-ipc`: the daemon, for the artifact files and their pages, and the CLI, to decode the pages `noetaxis daemon artifact page` prints, with `default-features = false`.
+  Its default feature set is empty, and the reduced build leaves out its optional `lz4` feature (`lz4_flex`) and the implicit `zstd` feature of its optional `zstd` dependency (`arrow-ipc-60.2.0/Cargo.toml`, the `[features]` table and the `lz4_flex` and `zstd` dependencies), so artifacts and pages are uncompressed and no compression library is compiled.
+- Tokio's `signal` feature: the daemon only; the root pin keeps `rt`, `net` and `time`, so the core and the CLI do not compile it.
+
+Each capability ADR 0023 and ADR 0024 rely on, with the evidence on each line.
+Crate source paths are relative to `~/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/`; the module documentation of `crates/noetaxis-daemon/src/artifact.rs`, "What the Arrow IPC crate was verified to do", lists the same reading.
+Test names are tests of `noetaxis-daemon`, run with `cargo test -p noetaxis-daemon`, unless they name `noetaxis-cli`.
+
+- `FileWriter::try_new_with_options` writes the magic and the schema message when it is created (`arrow-ipc-60.2.0/src/writer.rs`, lines 1695 to 1715) and tracks dictionaries with `DictionaryTracker::new(true)` (line 1709), so a dictionary that changes between batches is refused, the file format allowing one dictionary per field.
+  `FileWriter::write` (line 1737) writes a batch's new dictionaries and its record batch message and records a footer block for each.
+  `FileWriter::finish` (line 1774) writes the end-of-stream marker, the footer flatbuffer with the schema, the dictionary blocks and the record batch blocks, its length and the closing magic, then flushes the writer (line 1813); it does not sync, which is why the daemon syncs the file itself.
+  `a_multi_batch_table_round_trips_with_its_batch_rows`, `dictionary_and_nested_columns_from_duckdb_over_fixture_data_survive_the_round_trip` and `an_aborted_or_dropped_writer_leaves_no_file` (`tests/artifact_files.rs`) exercise it.
+- `StreamEncoder::encode` (`arrow-ipc-60.2.0/src/writer.rs`, line 1944; the struct at line 1899) encodes the schema message on its first call, then the batch's dictionaries and record batch, with the same default options as `FileWriter`; the artifact writer measures each batch with a fresh one before writing it, so its byte cap is never passed.
+  `a_low_byte_cap_truncates_within_the_cap`, `a_byte_cap_below_an_empty_result_is_refused_and_leaves_no_file` (`tests/artifact_files.rs`) and `a_low_row_cap_and_a_low_byte_cap_truncate_within_the_cap_and_a_small_result_is_whole` (`tests/artifacts.rs`) check every kept file within the cap.
+- `FileReaderBuilder::build` (`arrow-ipc-60.2.0/src/reader.rs`, line 1318) reads the last ten bytes, the footer and every dictionary block, and no record batch; `FileReader::try_new` (line 1500) goes through it.
+  `FileReader::num_batches` (line 1514) answers the footer's count of batches, and `FileReader::set_index` (line 1526) sets the current block, which `maybe_next` (line 1538) then reads alone, so a page reads no batch before its first one.
+  `pages_smaller_than_a_batch_and_across_batch_boundaries_equal_the_whole` and `a_page_of_a_file_that_does_not_match_its_record_is_refused` (`tests/artifact_files.rs`), and `a_large_result_read_by_pages_smaller_than_the_artifact_equals_the_direct_result` (`tests/artifacts.rs`), exercise it.
+- `StreamWriter::try_new_with_options` writes the schema message when it is created (`arrow-ipc-60.2.0/src/writer.rs`, lines 2104 to 2120), `write` (line 2132) writes each batch, and `finish` (line 2150) writes the end-of-stream marker and flushes (line 2158), so every page is a whole stream with the schema first, and a page with no batch is the schema alone.
+  `a_page_past_the_end_is_a_schema_only_stream` (`tests/artifact_files.rs`) and `a_page_at_or_past_the_end_is_a_schema_only_stream` (`tests/artifacts.rs`) decode such pages.
+- `StreamReader::try_new` (`arrow-ipc-60.2.0/src/reader.rs`, line 1683) reads the schema message before any batch; the daemon's tests decode every page with it, and so does the CLI (`noetaxis-cli` unit test `daemon_client::tests::a_page_prints_its_header_and_rows_and_an_unreadable_one_is_an_error`).
+- Schema and field custom metadata are written to the IPC schema by `IpcSchemaEncoder::schema_to_fb_offset` and `build_field` (`arrow-ipc-60.2.0/src/convert.rs`, lines 94 and 605) and read back by `try_fb_to_schema` (line 198), so `noetaxis.postgres.type` survives a round trip, as do dictionary and nested types: `field_and_schema_metadata_survive_the_round_trip` and `dictionary_and_nested_columns_from_duckdb_over_fixture_data_survive_the_round_trip` (`tests/artifact_files.rs`).
+- `std::fs::File::sync_all` is `fcntl(F_FULLFSYNC)` on Apple targets and `fsync` elsewhere (`File::fsync` in `library/std/src/sys/fs/unix.rs` of the local rustc 1.94.1 toolchain, read in its rendered form, `share/doc/rust/html/src/std/sys/fs/unix.rs.html`, lines 1381 to 1393; the plain `std` source is not installed locally).
+  The artifact writer, the deletion and the export sync files and directories with it; that a synced file survives a host power loss is not verified.
+- `tokio::signal::unix::signal` (`tokio-1.54.2/src/signal/unix.rs`, line 398) registers the process's handler through `signal_hook_registry::register` (line 286) the first time a kind is asked for, and its documentation states that the handler is never unregistered once registered (lines 379 and 380) and that it panics without a current reactor (lines 395 and 396); `noetaxisd run` creates both streams inside `Runtime::enter` (`tokio-1.54.2/src/runtime/runtime.rs`, line 424) before its readiness line.
+  `Signal::recv` (line 448) completes for each received signal.
+  `sigterm_interrupts_the_running_query_closes_the_stream_going_away_and_exits_0`, `sigint_interrupts_the_running_query_closes_the_stream_going_away_and_exits_0` and `a_second_signal_during_the_shutdown_keeps_the_exit_status_0` (`tests/shutdown.rs`) send the signals to a real `noetaxisd run` with the system's `kill`.
+- `Runtime::shutdown_timeout` (`tokio-1.54.2/src/runtime/runtime.rs`, line 457) shuts the workers down and waits at most the given time for the blocking pool (`src/runtime/blocking/pool.rs`, line 314), so a blocking closure that does not end cannot hold the exit back; `noetaxisd run` gives it 5 s after the service shut down, having received the shutdown task's `oneshot` with `blocking_recv` (`tokio-1.54.2/src/sync/oneshot.rs`, line 1240) on its main thread.
+  The shutdown tests above assert the exit status 0.
+
+Not added in this milestone, so this subsection records no version, license or MSRV for them:
+
+- `parquet`, for Parquet artifacts: a non-goal of this milestone, and ADR 0023 keeps the engines' batches as they are in the IPC file format.
+- `signal-hook` and `ctrlc`, for signals: Tokio's `signal` feature gives both signals as streams on the daemon's runtime, without `unsafe` in the daemon.
+- The `lz4` and `zstd` features of `arrow-ipc`, for compressed artifacts: they would compile a compression library for files that stay on the local disk.
+
+Sources:
+
+10. `~/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/{arrow-ipc-60.2.0,flatbuffers-25.12.19,rustc_version-0.4.1,semver-1.0.28,signal-hook-registry-1.4.9}/Cargo.toml`, fields `license` and `rust-version`, and the `[features]` table of `arrow-ipc` (checked 2026-12-17)
+
+### The remote access milestone: TLS and device secrets (2026-12-17)
+
+The sixth Phase 4 milestone gives `noetaxisd` a remote listener that speaks only TLS, device enrollment, device authentication and revocation, and gives the `noetaxis daemon` client a TLS connection pinned to the daemon's certificate fingerprint; [ADR 0025](../decisions/0025-remote-transport-and-device-authentication.md) records the decisions and [the threat model](../security/threat-model.md) what they defend against.
+It pins three crates once in the root `[workspace.dependencies]` and uses two pins that already existed, at the versions `Cargo.lock` resolves:
+
+| Crate | Version | Released | License | MSRV | Source | Checked |
+| --- | --- | --- | --- | --- | --- | --- |
+| `rustls` | 0.23.49 | 2026-12-11 [12] | Apache-2.0 OR ISC OR MIT [11] | 1.71 [11] | crates.io | 2026-12-17 |
+| `tokio-rustls` | 0.26.6 | 2026-09-28 [12] | MIT OR Apache-2.0 [11] | 1.71 [11] | crates.io | 2026-12-17 |
+| `rcgen` | 0.14.12 | 2026-12-07 [12] | MIT OR Apache-2.0 [11] | 1.88 [11] | crates.io | 2026-12-17 |
+| `sha2` | 0.11.3 | 2026-11-30 [12] | MIT OR Apache-2.0 [11] | 1.88, edition 2024 [11] | crates.io | 2026-12-17 |
+| `subtle` | 2.6.1 | 2024-06-24 [6] | BSD-3-Clause [7] | not declared, edition 2018 [7] | crates.io | 2026-12-17 |
+
+`rustls` was already pinned, for the PostgreSQL connector, with `default-features = false` and `aws_lc_rs`, `std` and `tls12`, and `subtle` by the session protocol milestone; `tokio-rustls` and `sha2` were already in `Cargo.lock` at these versions through the PostgreSQL driver, so their pins add no package.
+`rcgen` is pinned with `default-features = false` and the features `aws_lc_rs` and `pem` only, so it generates keys through `aws-lc-rs` 1.20.0 (ISC AND (Apache-2.0 OR ISC), MSRV 1.71 [11]), the provider `rustls` already uses; its default `ring` feature is off, and `cargo tree -i ring --target all -e normal` prints nothing.
+It compiles `pem` 4.0.1 (MIT, MSRV 1.71.0), `yasna` 0.6.0 (MIT OR Apache-2.0, MSRV 1.60) and `time` 0.3.55 (MIT OR Apache-2.0, MSRV 1.88.0) with `deranged` 0.5.9, `num-conv` 0.2.2, `powerfmt` 0.2.1 and `time-core` 0.1.9 (each MIT OR Apache-2.0, MSRV at most 1.88.0) [11]; their release dates were not read.
+`Cargo.lock` also gained `x509-parser` 0.18.1 and the crates it depends on, `asn1-rs`, `der-parser`, `oid-registry`, `nom` and others, for `rcgen`'s optional `x509-parser` feature, which the pin leaves off: `cargo tree -i x509-parser --target all -e all` prints nothing, so none of them is compiled.
+`Cargo.lock` still holds exactly one `rustls`.
+None of the MSRVs is above the workspace's 1.89, so `rust-version` stays 1.89.
+
+Where each is used, with the features its manifest entry enables:
+
+- `rustls`: the daemon, for the remote listener's `ServerConfig`, and the CLI, for the `ClientConfig` with the pinning verifier.
+- `tokio-rustls`: the daemon's `TlsAcceptor` and the CLI's `TlsConnector`, with `default-features = false`.
+- `rcgen`: the daemon, to generate its key pair and self-signed certificate (`src/tls_identity.rs`), and the CLI's tests, as a dev-dependency, to make a server with another certificate.
+- `sha2`: the daemon, for the digests of enrollment tokens and device secrets and the certificate fingerprint, and the CLI, for the fingerprint of the certificate it is shown; with `default-features = false`, without `alloc` and `oid`.
+- `subtle`: the daemon, for the comparison of digests, and the CLI, for the comparison of fingerprints.
+- The CLI still does not depend on `noetaxis-daemon`; the payload grammar, the paths and the credential scheme it shares with the daemon are in `noetaxis_protocol::remote`, which depends on no TLS crate.
+
+Each capability ADR 0025 relies on, with the evidence on each line.
+Crate source paths are relative to `~/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/`.
+Test names are tests of `noetaxis-daemon`, run with `cargo test -p noetaxis-daemon`, unless they name `noetaxis-cli`, whose tests run with `cargo test --workspace`.
+
+- `ServerConfig::builder_with_provider` (`rustls-0.23.49/src/server/server_conn.rs`, line 513) takes the `aws-lc-rs` provider, `with_safe_default_protocol_versions` (`src/builder.rs`, line 200) enables `DEFAULT_VERSIONS`, which is `ALL_VERSIONS`, TLS 1.3 and TLS 1.2 with the `tls12` feature (`src/versions.rs`, line 46), `with_no_client_auth` (`src/server/builder.rs`, line 32) asks for no client certificate, and `with_single_cert` (line 65) serves one certificate chain with its key.
+  The daemon builds the remote listener's configuration so in `transport::server_config`; `a_device_enrolls_over_tls_and_then_lists_attaches_and_follows_as_itself` (`tests/remote.rs`) completes handshakes against it.
+- A `ServerConfig` built this way has `max_early_data_size: 0` (`rustls-0.23.49/src/server/builder.rs`, line 121), so the server accepts no TLS 1.3 early data unless it sets the field, and the daemon does not; no test sends early data.
+- `TlsAcceptor::accept` (`tokio-rustls-0.26.6/src/server.rs`, line 37) runs the server handshake over any stream, and its documentation recommends wrapping it in a timeout (line 32).
+  The daemon runs each handshake in a task of its own under `tokio::time::timeout` with `HANDSHAKE_TIMEOUT`; `stalled_connections_that_never_start_tls_hold_back_no_other_client` and `plain_http_with_a_valid_credential_on_the_remote_port_gets_no_http_answer_and_changes_nothing` (`tests/remote.rs`) show stalled and plain-text connections hold back no other client and never reach a route.
+- `ClientConfig::builder_with_provider(...).dangerous()` (`rustls-0.23.49/src/client/builder.rs`, line 85) and `with_custom_certificate_verifier` (line 107) replace the web PKI verifier with the CLI's `PinnedCertificate`, which delegates the handshake signatures to `verify_tls12_signature` and `verify_tls13_signature` (`src/webpki/verify.rs`, lines 155 and 192) with the provider's algorithms.
+  `noetaxis-cli` `daemon_remote::tests::the_verifier_accepts_exactly_the_certificate_with_the_pinned_fingerprint`, `daemon_remote::tests::the_verifier_reports_the_providers_schemes`, and `noetaxis-cli` `tests/daemon_remote.rs` `a_server_with_another_certificate_sees_no_completed_handshake_and_no_request` and `a_credential_file_with_another_fingerprint_fails_before_any_request` exercise it.
+- `KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)` (`rcgen-0.14.12/src/key_pair.rs`, line 96) generates the key, `CertificateParams::new` (`src/certificate.rs`, line 111) takes the subject alternative names, `self_signed` (line 154) signs the certificate with its own key, and `KeyPair::serialize_pem` (`src/key_pair.rs`, line 446) and `Certificate::pem` (`src/certificate.rs`, line 41) give their PEM; with `aws_lc_rs` and without `ring`, `src/ring_like.rs` (lines 1 to 4) takes its primitives from `aws-lc-rs`.
+  `device_token_prints_one_payload_line_with_the_fingerprint_of_the_persisted_certificate`, `two_device_token_processes_on_a_fresh_state_directory_print_the_same_fingerprint` and `a_certificate_without_its_key_is_an_error_and_a_lone_key_is_replaced` (`tests/devices_admin.rs`) generate, persist and read back the identity.
+- `Sha256` (`sha2-0.11.3/src/lib.rs`, line 36) implements `Digest`, whose `digest` (`digest-0.11.3/src/digest.rs`, line 56) hashes one input in a call.
+  `device_auth::tests::the_hash_is_sha256_of_the_text` and `tls_identity::tests::the_fingerprint_is_sha256_in_lowercase_hex` check it against known digests.
+- `subtle`'s `ConstantTimeEq for [T]` (`subtle-2.6.1/src/lib.rs`, line 289), whose reading the session protocol milestone above records, compares the 32-byte digests of tokens and secrets and the 32 bytes of a fingerprint.
+  `device_auth::tests::only_the_stored_hash_matches` and `a_wrong_secret_and_an_unknown_or_malformed_id_are_refused_alike` (`tests/store_devices.rs`) exercise the store's comparison.
+- `getrandom::fill`, whose reading the store milestone above records, draws the 32 bytes of each enrollment token and device secret; `device_auth::tests::random_hex_is_256_fresh_bits_in_lowercase_hex` exercises it.
+
+Not added in this milestone, so this subsection records no version, license or MSRV for them:
+
+- `ring`, as `rcgen`'s or `rustls`' provider: `aws-lc-rs` is already the provider of the PostgreSQL connector's TLS, and one provider keeps one set of primitives to audit.
+- `rustls-webpki`'s client certificate verifier, for mutual TLS: ADR 0025 rejects mutual TLS for this milestone.
+- `argon2`, `scrypt` and `bcrypt`, for the stored secrets: ADR 0025 explains why a password hash adds nothing for 256-bit random secrets.
+- `rustls-pemfile`: `rustls::pki_types::pem::PemObject` reads the key and certificate files.
+
+Sources:
+
+11. `~/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/{rustls-0.23.49,tokio-rustls-0.26.6,rcgen-0.14.12,sha2-0.11.3,aws-lc-rs-1.20.0,pem-4.0.1,yasna-0.6.0,time-0.3.55,deranged-0.5.9,num-conv-0.2.2,powerfmt-0.2.1,time-core-0.1.9,x509-parser-0.18.1}/Cargo.toml`, fields `license`, `rust-version` and `edition`, and the `[features]` table of `rcgen` (checked 2026-12-17)
+
+### Phase 4 audit (2026-12-18)
+
+The last Phase 4 milestone adds no dependency; it checks that this section has a complete row for every crate Phase 4 adds and a reason for every candidate it did not use.
+
+Every crate that `git diff main -- Cargo.toml 'crates/*/Cargo.toml'` adds, as a new pin of the root `[workspace.dependencies]` or through a new feature of an existing pin, has a row with version, release date, license and MSRV above:
+
+- `tokio-macros`, through the `macros` feature of `tokio`: the first table of this section.
+- `getrandom`: the workspace store milestone, and again the session protocol milestone.
+- `axum`, `hyper`, `hyper-util`, `http-body-util`, `subtle`, `tokio-tungstenite` and `futures-util`: the session protocol milestone.
+- `tracing`, `tracing-subscriber` and `security-framework`: the source registry milestone.
+- `arrow-ipc`: the query milestone.
+- `tokio-rustls`, `rcgen` and `sha2`: the remote access milestone.
+
+The other crates the new manifests name were pinned before Phase 4: `tokio`, `clap`, `rusqlite` and `rustls` have rows or notes in this section, and `serde`, `serde_json`, `thiserror` and `tokio-postgres` keep the pins of the earlier phases.
+Each version in the rows is the one `Cargo.lock` resolves, and each license and MSRV matches the `license` and `rust-version` fields of the crate's `Cargo.toml` in the local registry.
+The release dates of `tokio-macros` 2.7.2, `getrandom` 0.4.4 in the store milestone's table, `rustls` 0.23.49, `tokio-rustls` 0.26.6, `rcgen` 0.14.12 and `sha2` 0.11.3, earlier marked not verified, were read on this date from the `pubtime` field of Cargo's local copy of the crates.io index [12].
+Every other release date in the rows agrees with that field.
+The highest MSRV of a crate Phase 4 adds is 1.88 (`arrow-ipc`, `rcgen` and `sha2`), so `rust-version` stays 1.89: the root `Cargo.toml` still reads `rust-version = "1.89"`, and `git diff main -- Cargo.toml | grep rust-version` prints nothing.
+
+Candidates the Phase 4 specification listed and Phase 4 does not use, beside those the milestones above already give a reason for (`uuid`, `keyring`, `signal-hook`, and the `ring` provider):
+
+- `tower`: axum's router is already a Tower service, and the daemon serves it through `hyper-util`'s `TowerToHyperService` (`crates/noetaxis-daemon/src/transport.rs`), so it names no `tower` item; `tower` 0.5.3 comes in through `axum` only (`cargo tree -i tower`).
+- `tower-http`: the only layer on the daemon's routes is its authentication, an axum `middleware::from_fn_with_state` (`crates/noetaxis-daemon/src/transport.rs`), and its log has a format of its own, so no `tower-http` layer is used.
+- `tokio-tungstenite` and `tungstenite` 0.30.0, releases newer than the pin: axum 0.8.9's `ws` feature requires `tokio-tungstenite` 0.29.0 (`axum-0.8.9/Cargo.toml`, the `tokio-tungstenite` dependency), so the pin stays at 0.29.0 and `Cargo.lock` holds one `tokio-tungstenite`.
+- `ulid`: an ID body is 26 characters of Crockford base32 over time and random bits that `crates/noetaxis-daemon/src/id.rs` encodes itself with `getrandom`, so `ulid` would add a package for the same reason as `uuid` (ADR 0018, "ID format").
+- `base64`: no value the daemon or the client writes is base64; tokens, device secrets and certificate fingerprints are lowercase hexadecimal and IDs are Crockford base32, and the `base64` versions in `Cargo.lock` come in through `axum`, `arrow-cast`, `pem` and `postgres-protocol` only.
+- `rustix` and `nix`: the daemon sets owner-only modes through `std::os::unix::fs`, takes its state directory lock with `std::fs::File::try_lock`, receives signals through Tokio's `signal` feature, and authenticates local clients with a token rather than peer credentials (ADR 0019); its tests send signals with the system's `kill`.
+  Neither crate is in the normal build: `cargo tree -i rustix --target all -e normal` prints nothing, and `nix` is not in `Cargo.lock`.
+- `tempfile`: the daemon's tests take their scratch paths under `CARGO_TARGET_TMPDIR` through `crates/noetaxis-daemon/tests/scratch_support/mod.rs`, the CLI's tests under `CARGO_TARGET_TMPDIR` too, and the artifact writer writes `<QUERY_ID>.arrow.tmp`, syncs it and renames it itself (ADR 0023); `tempfile` is not in `Cargo.lock`.
+
+Sources:
+
+12. `~/.cargo/registry/index/index.crates.io-1949cf8c6b5b557f/.cache/`, the entries of `tokio-macros`, `getrandom`, `rustls`, `tokio-rustls`, `rcgen` and `sha2` and of every other crate in the rows of this section, field `pubtime` of the locked version, the date crates.io published it (checked 2026-12-18)
 
 ## Arrow version compatibility
 

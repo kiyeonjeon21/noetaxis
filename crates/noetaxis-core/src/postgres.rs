@@ -92,7 +92,7 @@
 //! Writes are refused in two independent layers.
 //!
 //! 1. **The client-side check** runs in [`Connection::execute`] before anything is
-//!    sent to the server.
+//!    sent to the server, and on its own in [`Connection::check_statement`].
 //!    A small lexer reads the SQL as PostgreSQL does with
 //!    `standard_conforming_strings` on: it skips whitespace, `--` comments and
 //!    nested `/* */` comments, and reads `'...'` strings (where `''` is a quote
@@ -687,6 +687,16 @@ impl Connection for PostgresConnection {
             options.statement_timeout,
         )?;
         Ok(Box::new(stream))
+    }
+
+    /// Runs the client-side check of [`execute`](Self::execute) on `sql`,
+    /// without sending anything to the server: a statement that could write,
+    /// or more than one statement, is [`Error::ReadOnly`], and SQL that holds
+    /// no statement is [`Error::Query`].
+    /// A statement it accepts can still be refused by the server's read-only
+    /// transaction once it runs.
+    fn check_statement(&self, sql: &str) -> Result<()> {
+        readonly::check(sql).map(drop)
     }
 
     /// A handle whose [`cancel`](CancelHandle::cancel) sends the server a cancel

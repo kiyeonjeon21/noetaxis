@@ -1,0 +1,1424 @@
+//! The records and the request and response bodies of the HTTP side of the
+//! protocol.
+//!
+//! IDs are the daemon's opaque strings (`ws_...`, `ses_...`, `blk_...`,
+//! `src_...`, `qry_...`, `art_...`, `dev_...`), sent and compared as given; a
+//! client never builds or interprets one.
+//! Times are Unix milliseconds.
+//! Every mutating request carries an [`IdempotencyKey`] in the
+//! [`IDEMPOTENCY_KEY_HEADER`](crate::local::IDEMPOTENCY_KEY_HEADER) header,
+//! except enrolling and revoking a device, whose paths in
+//! [`remote`](crate::remote) say why.
+
+use std::fmt;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use thiserror::Error;
+
+use crate::error::{ErrorBody, ErrorCode};
+
+/// A workspace.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Workspace {
+    /// Its `ws_` ID.
+    pub id: String,
+    /// Its display name; several workspaces may share one.
+    pub name: String,
+    /// When it was created.
+    pub created_at: i64,
+    /// When its name last changed.
+    pub updated_at: i64,
+    /// The sequence number of its latest event.
+    pub last_seq: u64,
+}
+
+/// Whether a session is open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionState {
+    /// Open.
+    Open,
+    /// Closed by an explicit close; it stays listed.
+    Closed,
+}
+
+/// A session of a workspace.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Session {
+    /// Its `ses_` ID.
+    pub id: String,
+    /// The workspace it belongs to.
+    pub workspace_id: String,
+    /// Whether it is open or closed.
+    pub state: SessionState,
+    /// When it was created.
+    pub created_at: i64,
+    /// When it was closed, if it is closed.
+    #[serde(default)]
+    pub closed_at: Option<i64>,
+}
+
+/// A block of a workspace.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Block {
+    /// Its `blk_` ID.
+    pub id: String,
+    /// The workspace it belongs to.
+    pub workspace_id: String,
+    /// The session it was created in.
+    pub session_id: String,
+    /// Its type, fixed at creation: `sql` or `table`.
+    #[serde(rename = "type")]
+    pub block_type: String,
+    /// Its configuration, a JSON object whose keys its type defines.
+    pub config: Value,
+    /// Its lifecycle state: `draft`, `queued`, `running`, `completed`,
+    /// `failed`, `cancelled` or `interrupted`.
+    pub lifecycle: String,
+    /// Its version: 1 at creation, one more for every change.
+    pub version: u64,
+    /// When it was created.
+    pub created_at: i64,
+    /// When it last changed.
+    pub updated_at: i64,
+}
+
+/// A data source registered in a workspace.
+///
+/// It never holds a secret: its location is free of any password and its
+/// credential is a reference to where the daemon reads one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Source {
+    /// Its `src_` ID.
+    pub id: String,
+    /// The workspace it belongs to for its whole life.
+    pub workspace_id: String,
+    /// Its name, unique among the workspace's sources.
+    pub name: String,
+    /// Its kind: `sqlite`, `duckdb`, `csv`, `parquet`, `json` or `postgres`.
+    pub kind: String,
+    /// Where it is: an absolute file or directory path, or a PostgreSQL URL
+    /// without a password.
+    pub location: String,
+    /// Where the daemon reads its password, if it needs one.
+    #[serde(default)]
+    pub credential: Option<CredentialRef>,
+    /// When it was registered.
+    pub created_at: i64,
+    /// When it last changed.
+    pub updated_at: i64,
+}
+
+/// Where the daemon reads a source's password: a reference, never the
+/// password itself.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum CredentialRef {
+    /// An environment variable of the daemon, read when it connects.
+    Env {
+        /// The variable's name.
+        name: String,
+    },
+    /// A file only its owner can read, read when the daemon connects.
+    File {
+        /// The file's absolute path.
+        path: String,
+    },
+    /// The daemon's secret backend, which holds the password the client
+    /// supplied at registration.
+    Stored {
+        /// The backend that holds it: `keychain` or `file`.
+        backend: String,
+    },
+    /// A reference type this crate does not know.
+    #[serde(other)]
+    Unknown,
+}
+
+/// The credential a client supplies when it registers a source.
+///
+/// The `env` and `file` forms are references the daemon keeps as given; the
+/// `password` form carries the password itself, which the daemon moves to its
+/// secret backend and keeps only a [`CredentialRef::Stored`] reference to.
+/// Its [`Debug`](fmt::Debug) never shows the password.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum SourceCredential {
+    /// An environment variable of the daemon, read when it connects.
+    Env {
+        /// The variable's name.
+        name: String,
+    },
+    /// A file only its owner can read, read when the daemon connects.
+    File {
+        /// The file's absolute path.
+        path: String,
+    },
+    /// The password itself.
+    Password {
+        /// The password.
+        value: String,
+    },
+}
+
+impl fmt::Debug for SourceCredential {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Env { name } => f.debug_struct("Env").field("name", name).finish(),
+            Self::File { path } => f.debug_struct("File").field("path", path).finish(),
+            Self::Password { .. } => f
+                .debug_struct("Password")
+                .field("value", &Redacted)
+                .finish(),
+        }
+    }
+}
+
+/// What a [`Debug`](fmt::Debug) shows in place of a value that may hold a
+/// secret.
+struct Redacted;
+
+impl fmt::Debug for Redacted {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("[REDACTED]")
+    }
+}
+
+/// The body of registering a source.
+///
+/// Its [`Debug`](fmt::Debug) shows a URL location as `[REDACTED]`, since a
+/// client may send a PostgreSQL URL with a password in it, and the credential
+/// as [`SourceCredential`] shows it.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegisterSourceRequest {
+    /// Its name, not empty and unique among the workspace's sources.
+    pub name: String,
+    /// Its kind: `sqlite`, `duckdb`, `csv`, `parquet`, `json` or `postgres`.
+    pub kind: String,
+    /// Where it is: an absolute file or directory path, or a PostgreSQL URL.
+    pub location: String,
+    /// Its credential, if it needs one beyond what the location says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential: Option<SourceCredential>,
+}
+
+impl fmt::Debug for RegisterSourceRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let location: &dyn fmt::Debug = if self.location.contains("://") {
+            &Redacted
+        } else {
+            &self.location
+        };
+        f.debug_struct("RegisterSourceRequest")
+            .field("name", &self.name)
+            .field("kind", &self.kind)
+            .field("location", location)
+            .field("credential", &self.credential)
+            .finish()
+    }
+}
+
+/// The answer to registering a source.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegisterSourceResponse {
+    /// The new source.
+    pub source: Source,
+    /// The sequence number of its `source.registered` event.
+    pub seq: u64,
+}
+
+/// The answer to listing the sources of a workspace.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListSourcesResponse {
+    /// Its sources, in the order they were registered.
+    pub sources: Vec<Source>,
+}
+
+/// One table of a source's graph.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GraphTable {
+    /// The schema it is in, `main` for a source without schemas.
+    pub schema: String,
+    /// Its name.
+    pub name: String,
+}
+
+/// One end of a relationship: a column of a table.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GraphEndpoint {
+    /// The schema of the table.
+    pub schema: String,
+    /// The table's name.
+    pub table: String,
+    /// The column's name.
+    pub column: String,
+}
+
+/// One relationship of a source's graph, from a referencing column to the
+/// key column it refers to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GraphRelationship {
+    /// Its key, `from_table.from_column->to_table.to_column`.
+    pub key: String,
+    /// The referencing column.
+    pub from: GraphEndpoint,
+    /// The referenced key column.
+    pub to: GraphEndpoint,
+    /// How discovery found it: `declared` by the source or `inferred`.
+    pub kind: String,
+    /// Where it stands: `declared`, `inferred` or `approved`.
+    pub status: String,
+    /// Discovery's confidence, from 0 to 100, when it has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confidence: Option<u32>,
+}
+
+/// The tables and relationships of a source's latest recorded discovery.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceGraph {
+    /// The number of the recorded revision, 1 for the first discovery.
+    pub revision: u64,
+    /// Its tables.
+    pub tables: Vec<GraphTable>,
+    /// Its relationships.
+    pub relationships: Vec<GraphRelationship>,
+}
+
+/// The answer to showing a source.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShowSourceResponse {
+    /// The source.
+    pub source: Source,
+    /// Its latest recorded discovery, absent before the first one.
+    #[serde(default)]
+    pub graph: Option<SourceGraph>,
+}
+
+/// The answer to removing a source.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoveSourceResponse {
+    /// The source as it was before the removal.
+    pub source: Source,
+    /// The sequence number of its `source.removed` event.
+    pub seq: u64,
+}
+
+/// The body of discovering a source; it has no field in version 1.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiscoverSourceRequest {}
+
+/// The answer to discovering a source.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiscoverSourceResponse {
+    /// The source discovered.
+    pub source_id: String,
+    /// The number of the revision the discovery recorded.
+    pub revision: u64,
+    /// How many tables it recorded.
+    pub tables: u64,
+    /// How many relationships it recorded.
+    pub relationships: u64,
+    /// The sequence number of its `source.discovered` event.
+    pub seq: u64,
+}
+
+/// The body of creating an SQL block in a session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateSqlBlockRequest {
+    /// The statement, one read-only SQL statement, not empty.
+    pub statement: String,
+    /// The registered source of the session's workspace it reads.
+    pub source_id: String,
+    /// The engine it has to run on, `sqlite`, `duckdb` or `postgres`; absent,
+    /// the daemon routes it to the source's engine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route: Option<String>,
+    /// The most rows of its result, at least 1; absent, no bound.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_rows: Option<u64>,
+    /// How long its statement may run, in milliseconds, at least 1; absent,
+    /// no bound.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub statement_timeout_ms: Option<u64>,
+}
+
+/// The answer to creating an SQL block.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateSqlBlockResponse {
+    /// The new block, in the `draft` lifecycle state.
+    pub block: Block,
+    /// The sequence number of its `block.created` event.
+    pub seq: u64,
+}
+
+/// The execution state of a query.
+///
+/// A state this crate does not know, sent by a newer daemon, deserializes to
+/// [`ExecutionState::Unknown`] with its text kept.
+/// The allowed transitions are those of
+/// [`ExecutionState::can_transition_to`]; every other one is refused.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(from = "String", into = "String")]
+pub enum ExecutionState {
+    /// Recorded and waiting to run.
+    Queued,
+    /// Running on its engine.
+    Running,
+    /// Finished with its result kept as an artifact.
+    Completed,
+    /// Ended with an error.
+    Failed,
+    /// Stopped by a cancel request.
+    Cancelled,
+    /// Stopped because the daemon stopped; it is never run again.
+    Interrupted,
+    /// A state this crate does not know.
+    Unknown(String),
+}
+
+impl ExecutionState {
+    /// Every state this crate knows, in declaration order.
+    pub const KNOWN: [Self; 6] = [
+        Self::Queued,
+        Self::Running,
+        Self::Completed,
+        Self::Failed,
+        Self::Cancelled,
+        Self::Interrupted,
+    ];
+
+    /// The state as it is written on the wire and in the daemon's store.
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Queued => "queued",
+            Self::Running => "running",
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+            Self::Interrupted => "interrupted",
+            Self::Unknown(text) => text,
+        }
+    }
+
+    /// The state written on the wire as `text`, or [`ExecutionState::Unknown`].
+    pub fn parse(text: &str) -> Self {
+        Self::KNOWN
+            .into_iter()
+            .find(|state| state.as_str() == text)
+            .unwrap_or_else(|| Self::Unknown(text.to_owned()))
+    }
+
+    /// Whether this crate knows the state.
+    pub fn is_known(&self) -> bool {
+        !matches!(self, Self::Unknown(_))
+    }
+
+    /// Whether the state is final: `completed`, `failed`, `cancelled` or
+    /// `interrupted`.
+    pub fn is_terminal(&self) -> bool {
+        matches!(
+            self,
+            Self::Completed | Self::Failed | Self::Cancelled | Self::Interrupted
+        )
+    }
+
+    /// Whether a query in this state may move to `next`: `queued` to
+    /// `running`, `failed`, `cancelled` or `interrupted`, and `running` to
+    /// `completed`, `failed`, `cancelled` or `interrupted`; no other pair.
+    pub fn can_transition_to(&self, next: &Self) -> bool {
+        matches!(
+            (self, next),
+            (
+                Self::Queued,
+                Self::Running | Self::Failed | Self::Cancelled | Self::Interrupted
+            ) | (
+                Self::Running,
+                Self::Completed | Self::Failed | Self::Cancelled | Self::Interrupted
+            )
+        )
+    }
+}
+
+impl From<String> for ExecutionState {
+    fn from(text: String) -> Self {
+        Self::parse(&text)
+    }
+}
+
+impl From<ExecutionState> for String {
+    fn from(state: ExecutionState) -> Self {
+        match state {
+            ExecutionState::Unknown(text) => text,
+            known => known.as_str().to_owned(),
+        }
+    }
+}
+
+impl fmt::Display for ExecutionState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// One execution of an SQL block.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Query {
+    /// Its `qry_` ID.
+    pub id: String,
+    /// The workspace it belongs to.
+    pub workspace_id: String,
+    /// The session its block belongs to.
+    pub session_id: String,
+    /// The SQL block it executes.
+    pub block_id: String,
+    /// The registered source it reads.
+    pub source_id: String,
+    /// The statement, as the block held it when the query was created.
+    pub statement: String,
+    /// Its execution state.
+    pub state: ExecutionState,
+    /// The engine it runs on, `sqlite`, `duckdb` or `postgres`; null until
+    /// the daemon has routed it.
+    #[serde(default)]
+    pub engine: Option<String>,
+    /// The row limit it runs with; null for no bound.
+    #[serde(default)]
+    pub max_rows: Option<u64>,
+    /// The statement timeout it runs with, in milliseconds; null for no
+    /// bound.
+    #[serde(default)]
+    pub statement_timeout_ms: Option<u64>,
+    /// Why it failed; null unless it is `failed`.
+    #[serde(default)]
+    pub error: Option<ErrorBody>,
+    /// The artifact of its result; null unless it is `completed`.
+    #[serde(default)]
+    pub artifact_id: Option<String>,
+    /// The table block that shows its result; null unless it is `completed`.
+    #[serde(default)]
+    pub table_block_id: Option<String>,
+    /// When it was created, in the `queued` state.
+    pub created_at: i64,
+    /// When it started running; null if it never ran.
+    #[serde(default)]
+    pub started_at: Option<i64>,
+    /// When it reached its final state; null until then.
+    #[serde(default)]
+    pub finished_at: Option<i64>,
+    /// When its state last changed.
+    pub updated_at: i64,
+}
+
+/// The answer to executing an SQL block.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExecuteBlockResponse {
+    /// The new query, in the `queued` state.
+    pub query: Query,
+    /// The sequence number of its `query.queued` event.
+    pub seq: u64,
+}
+
+/// The answer to showing a query.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShowQueryResponse {
+    /// The query.
+    pub query: Query,
+}
+
+/// The answer to cancelling a query.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CancelQueryResponse {
+    /// The query after the cancel.
+    pub query: Query,
+    /// The sequence number of its `query.cancelled` event, absent when the
+    /// query had already reached its final state and nothing changed.
+    #[serde(default)]
+    pub seq: Option<u64>,
+}
+
+/// The source an artifact's result was read from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArtifactSource {
+    /// The `src_` ID of the source.
+    pub source_id: String,
+    /// The source's name when the result was read.
+    pub name: String,
+    /// The source's kind.
+    pub kind: String,
+    /// The engine the query ran on: `sqlite`, `duckdb` or `postgres`.
+    pub engine: String,
+}
+
+/// One column of an artifact's Arrow schema.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArtifactColumn {
+    /// The column name.
+    pub name: String,
+    /// Its Arrow data type, as Arrow writes it, such as `Int64` or `Utf8`.
+    pub data_type: String,
+    /// Whether it may hold nulls.
+    pub nullable: bool,
+}
+
+/// How the query that produced an artifact ran.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArtifactExecution {
+    /// When the query started running.
+    pub started_at: i64,
+    /// When it completed.
+    pub finished_at: i64,
+    /// How long it ran, in milliseconds.
+    pub duration_ms: u64,
+    /// The block's row limit; null for no bound.
+    #[serde(default)]
+    pub max_rows: Option<u64>,
+    /// The block's statement timeout, in milliseconds; null for no bound.
+    #[serde(default)]
+    pub statement_timeout_ms: Option<u64>,
+    /// The most rows the daemon keeps of one result.
+    pub row_cap: u64,
+    /// The most bytes the daemon keeps of one result.
+    pub byte_cap: u64,
+}
+
+/// The metadata of an artifact: the kept result of a completed query.
+///
+/// It never holds a result row; the rows are read by pages.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Artifact {
+    /// Its `art_` ID.
+    pub id: String,
+    /// The workspace it belongs to.
+    pub workspace_id: String,
+    /// The query that produced it.
+    pub query_id: String,
+    /// The SQL block of that query.
+    pub block_id: String,
+    /// The content type of the kept result,
+    /// [`ARROW_FILE_CONTENT_TYPE`](crate::local::ARROW_FILE_CONTENT_TYPE).
+    pub content_type: String,
+    /// When it was recorded.
+    pub created_at: i64,
+    /// The source its rows were read from.
+    pub source: ArtifactSource,
+    /// The columns of its Arrow schema, in order.
+    pub schema: Vec<ArtifactColumn>,
+    /// How many rows it holds.
+    pub row_count: u64,
+    /// How many bytes its kept file takes.
+    pub byte_size: u64,
+    /// Whether it holds only the first rows of the result, because the result
+    /// passed the row cap or the byte cap.
+    pub truncated: bool,
+    /// How the query ran.
+    pub execution: ArtifactExecution,
+    /// How long it is kept: `keep_until_deleted`, until a delete request.
+    pub retention: String,
+}
+
+/// The answer to showing an artifact.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShowArtifactResponse {
+    /// The artifact's metadata.
+    pub artifact: Artifact,
+}
+
+/// The answer to deleting an artifact.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeleteArtifactResponse {
+    /// The deleted artifact.
+    pub artifact_id: String,
+    /// The sequence number of its `artifact.deleted` event.
+    pub seq: u64,
+}
+
+/// The state of a workspace at one sequence number.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Snapshot {
+    /// The sequence number the snapshot reflects: every event up to it is in
+    /// the snapshot, none after it.
+    pub seq: u64,
+    /// The workspace.
+    pub workspace: Workspace,
+    /// Its sessions, open and closed.
+    pub sessions: Vec<Session>,
+    /// Its blocks.
+    pub blocks: Vec<Block>,
+    /// Its registered sources; absent from a snapshot of a daemon without
+    /// sources, which reads as none.
+    #[serde(default)]
+    pub sources: Vec<Source>,
+    /// Its queries, in the order they were created; absent from a snapshot
+    /// of a daemon without queries, which reads as none.
+    #[serde(default)]
+    pub queries: Vec<Query>,
+    /// Its artifacts not deleted, in the order they were recorded; absent
+    /// from a snapshot of a daemon without artifacts, which reads as none.
+    #[serde(default)]
+    pub artifacts: Vec<Artifact>,
+}
+
+/// The answer to listing workspaces.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListWorkspacesResponse {
+    /// Every workspace.
+    pub workspaces: Vec<Workspace>,
+}
+
+/// The answer to showing a workspace.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShowWorkspaceResponse {
+    /// The workspace.
+    pub workspace: Workspace,
+    /// Its sessions, open and closed.
+    pub sessions: Vec<Session>,
+}
+
+/// The body of creating a workspace.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateWorkspaceRequest {
+    /// Its display name, not empty.
+    pub name: String,
+}
+
+/// The answer to creating a workspace.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateWorkspaceResponse {
+    /// The new workspace.
+    pub workspace: Workspace,
+    /// The sequence number of its `workspace.created` event.
+    pub seq: u64,
+}
+
+/// The body of renaming a workspace.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RenameWorkspaceRequest {
+    /// The new display name, not empty.
+    pub name: String,
+}
+
+/// The answer to renaming a workspace.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RenameWorkspaceResponse {
+    /// The workspace after the rename.
+    pub workspace: Workspace,
+    /// The sequence number of the `workspace.renamed` event, absent when the
+    /// name was already the requested one and nothing changed.
+    #[serde(default)]
+    pub seq: Option<u64>,
+}
+
+/// The answer to listing the sessions of a workspace.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListSessionsResponse {
+    /// Its sessions, open and closed.
+    pub sessions: Vec<Session>,
+}
+
+/// The body of creating a session; it has no field in version 1.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateSessionRequest {}
+
+/// The answer to creating a session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateSessionResponse {
+    /// The new session, open.
+    pub session: Session,
+    /// The sequence number of its `session.created` event.
+    pub seq: u64,
+}
+
+/// The answer to closing a session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloseSessionResponse {
+    /// The session, closed.
+    pub session: Session,
+    /// The sequence number of its `session.closed` event.
+    pub seq: u64,
+}
+
+/// The answer to attaching to a session: the session and the snapshot of its
+/// workspace to follow from.
+///
+/// Attaching changes no state and records no event.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttachResponse {
+    /// The session, open.
+    pub session: Session,
+    /// The snapshot of the session's workspace.
+    pub snapshot: Snapshot,
+}
+
+/// The answer to detaching from a session.
+///
+/// Detaching changes no state and records no event.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DetachResponse {
+    /// The session, as it stands.
+    pub session: Session,
+}
+
+/// The body of enrolling a device, sent to
+/// [`ENROLL_PATH`](crate::remote::ENROLL_PATH) on the remote listener.
+///
+/// Its [`Debug`](fmt::Debug) never shows the token.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnrollRequest {
+    /// The enrollment token of the
+    /// [`EnrollmentPayload`](crate::remote::EnrollmentPayload), single-use
+    /// and valid until its expiry.
+    pub token: String,
+    /// The device's display name, not empty; several devices may share one.
+    pub name: String,
+}
+
+impl fmt::Debug for EnrollRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EnrollRequest")
+            .field("token", &Redacted)
+            .field("name", &self.name)
+            .finish()
+    }
+}
+
+/// The answer to enrolling a device: its identity and its secret.
+///
+/// The daemon keeps only a hash of the secret and never shows it again; the
+/// device presents both as `Authorization: Device <device_id>.<secret>`
+/// ([`device_authorization`](crate::remote::device_authorization)).
+/// Its [`Debug`](fmt::Debug) never shows the secret.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnrollResponse {
+    /// The new device's `dev_` ID.
+    pub device_id: String,
+    /// The new device's secret.
+    pub device_secret: String,
+}
+
+impl fmt::Debug for EnrollResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EnrollResponse")
+            .field("device_id", &self.device_id)
+            .field("device_secret", &Redacted)
+            .finish()
+    }
+}
+
+/// An enrolled device.
+///
+/// It never holds the device's secret or its hash.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Device {
+    /// Its `dev_` ID.
+    pub id: String,
+    /// Its display name, as given at enrollment.
+    pub name: String,
+    /// When it enrolled.
+    pub enrolled_at: i64,
+    /// When it was revoked; null while it may still connect.
+    #[serde(default)]
+    pub revoked_at: Option<i64>,
+}
+
+/// The answer to listing the enrolled devices.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListDevicesResponse {
+    /// Every enrolled device, revoked or not, in the order they enrolled.
+    pub devices: Vec<Device>,
+}
+
+/// The answer to revoking a device.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RevokeDeviceResponse {
+    /// The device after the revoke; a device revoked earlier keeps the
+    /// `revoked_at` of its first revoke.
+    pub device: Device,
+}
+
+/// A client-chosen key that makes a mutating request safe to retry.
+///
+/// It is 1 to [`IdempotencyKey::MAX_LEN`] printable ASCII characters
+/// without spaces; a client draws a fresh random one per change it means to
+/// make and reuses it only to retry that change.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct IdempotencyKey(String);
+
+/// A text that is not a valid idempotency key.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error(
+    "an idempotency key is 1 to {max} printable ASCII characters without spaces",
+    max = IdempotencyKey::MAX_LEN
+)]
+pub struct InvalidIdempotencyKey;
+
+impl InvalidIdempotencyKey {
+    /// The structured error that refuses a request with this key.
+    pub fn to_error_body(&self) -> ErrorBody {
+        ErrorBody::new(ErrorCode::MissingIdempotencyKey, self.to_string())
+    }
+}
+
+impl IdempotencyKey {
+    /// The longest key, in bytes.
+    pub const MAX_LEN: usize = 128;
+
+    /// `key` as an idempotency key, if it is a valid one.
+    pub fn new(key: impl Into<String>) -> Result<Self, InvalidIdempotencyKey> {
+        let key = key.into();
+        let valid = !key.is_empty()
+            && key.len() <= Self::MAX_LEN
+            && key.bytes().all(|byte| byte.is_ascii_graphic());
+        if valid {
+            Ok(Self(key))
+        } else {
+            Err(InvalidIdempotencyKey)
+        }
+    }
+
+    /// The key's text.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for IdempotencyKey {
+    type Error = InvalidIdempotencyKey;
+
+    fn try_from(key: String) -> Result<Self, Self::Error> {
+        Self::new(key)
+    }
+}
+
+impl From<IdempotencyKey> for String {
+    fn from(key: IdempotencyKey) -> Self {
+        key.0
+    }
+}
+
+impl fmt::Display for IdempotencyKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde::de::DeserializeOwned;
+    use serde_json::json;
+
+    use super::*;
+
+    fn workspace() -> Value {
+        json!({
+            "id": "ws_01jfz8m7r1n5c2h3k4p5q6r7s8",
+            "name": "sales",
+            "created_at": 1,
+            "updated_at": 2,
+            "last_seq": 3,
+        })
+    }
+
+    fn session() -> Value {
+        json!({
+            "id": "ses_01jfz8m7r1n5c2h3k4p5q6r7s9",
+            "workspace_id": "ws_01jfz8m7r1n5c2h3k4p5q6r7s8",
+            "state": "closed",
+            "created_at": 1,
+            "closed_at": 4,
+        })
+    }
+
+    fn block() -> Value {
+        json!({
+            "id": "blk_01jfz8m7r1n5c2h3k4p5q6r7sa",
+            "workspace_id": "ws_01jfz8m7r1n5c2h3k4p5q6r7s8",
+            "session_id": "ses_01jfz8m7r1n5c2h3k4p5q6r7s9",
+            "type": "sql",
+            "config": {"statement": "SELECT 1"},
+            "lifecycle": "draft",
+            "version": 1,
+            "created_at": 1,
+            "updated_at": 1,
+        })
+    }
+
+    fn source() -> Value {
+        json!({
+            "id": "src_01jfz8m7r1n5c2h3k4p5q6r7sb",
+            "workspace_id": "ws_01jfz8m7r1n5c2h3k4p5q6r7s8",
+            "name": "ledger",
+            "kind": "postgres",
+            "location": "postgresql://reader@db.internal:5432/ledger",
+            "credential": {"type": "stored", "backend": "file"},
+            "created_at": 1,
+            "updated_at": 1,
+        })
+    }
+
+    fn source_graph() -> Value {
+        json!({
+            "revision": 2,
+            "tables": [
+                {"schema": "main", "name": "users"},
+                {"schema": "main", "name": "payments"},
+            ],
+            "relationships": [{
+                "key": "payments.user_id->users.id",
+                "from": {"schema": "main", "table": "payments", "column": "user_id"},
+                "to": {"schema": "main", "table": "users", "column": "id"},
+                "kind": "inferred",
+                "status": "inferred",
+                "confidence": 92,
+            }],
+        })
+    }
+
+    fn query(state: &str) -> Value {
+        let completed = state == "completed";
+        json!({
+            "id": "qry_01jfz8m7r1n5c2h3k4p5q6r7sc",
+            "workspace_id": "ws_01jfz8m7r1n5c2h3k4p5q6r7s8",
+            "session_id": "ses_01jfz8m7r1n5c2h3k4p5q6r7s9",
+            "block_id": "blk_01jfz8m7r1n5c2h3k4p5q6r7sa",
+            "source_id": "src_01jfz8m7r1n5c2h3k4p5q6r7sb",
+            "statement": "SELECT 1",
+            "state": state,
+            "engine": "postgres",
+            "max_rows": 1000,
+            "statement_timeout_ms": null,
+            "error": if state == "failed" {
+                json!({"code": "read_only", "message": "the statement writes"})
+            } else {
+                Value::Null
+            },
+            "artifact_id": if completed { json!("art_01jfz8m7r1n5c2h3k4p5q6r7sd") } else { Value::Null },
+            "table_block_id": if completed { json!("blk_01jfz8m7r1n5c2h3k4p5q6r7se") } else { Value::Null },
+            "created_at": 1,
+            "started_at": if state == "queued" { Value::Null } else { json!(2) },
+            "finished_at": if matches!(state, "queued" | "running") { Value::Null } else { json!(3) },
+            "updated_at": 3,
+        })
+    }
+
+    fn artifact() -> Value {
+        json!({
+            "id": "art_01jfz8m7r1n5c2h3k4p5q6r7sd",
+            "workspace_id": "ws_01jfz8m7r1n5c2h3k4p5q6r7s8",
+            "query_id": "qry_01jfz8m7r1n5c2h3k4p5q6r7sc",
+            "block_id": "blk_01jfz8m7r1n5c2h3k4p5q6r7sa",
+            "content_type": "application/vnd.apache.arrow.file",
+            "created_at": 3,
+            "source": {
+                "source_id": "src_01jfz8m7r1n5c2h3k4p5q6r7sb",
+                "name": "ledger",
+                "kind": "postgres",
+                "engine": "postgres",
+            },
+            "schema": [
+                {"name": "id", "data_type": "Int64", "nullable": false},
+                {"name": "name", "data_type": "Utf8", "nullable": true},
+            ],
+            "row_count": 2,
+            "byte_size": 1234,
+            "truncated": false,
+            "execution": {
+                "started_at": 2,
+                "finished_at": 3,
+                "duration_ms": 1,
+                "max_rows": 1000,
+                "statement_timeout_ms": null,
+                "row_cap": 1_000_000,
+                "byte_cap": 268_435_456,
+            },
+            "retention": "keep_until_deleted",
+        })
+    }
+
+    fn snapshot() -> Value {
+        json!({
+            "seq": 3,
+            "workspace": workspace(),
+            "sessions": [session()],
+            "blocks": [block()],
+            "sources": [source()],
+            "queries": [query("completed")],
+            "artifacts": [artifact()],
+        })
+    }
+
+    /// Adds unknown fields to `value` and every object nested in it, except
+    /// inside the opaque `config` and `payload` objects.
+    fn with_unknown_fields(value: Value) -> Value {
+        match value {
+            Value::Object(object) => {
+                let mut extended: serde_json::Map<String, Value> = object
+                    .into_iter()
+                    .map(|(key, value)| {
+                        let value = if key == "config" || key == "payload" {
+                            value
+                        } else {
+                            with_unknown_fields(value)
+                        };
+                        (key, value)
+                    })
+                    .collect();
+                extended.insert("added_in_a_later_version".to_owned(), json!({"x": [1]}));
+                extended.insert("another_unknown".to_owned(), json!("text"));
+                Value::Object(extended)
+            }
+            Value::Array(items) => {
+                Value::Array(items.into_iter().map(with_unknown_fields).collect())
+            }
+            other => other,
+        }
+    }
+
+    fn parses_ignoring_unknown_fields<T>(value: Value)
+    where
+        T: DeserializeOwned + Serialize + PartialEq + fmt::Debug,
+    {
+        let plain: T = serde_json::from_value(value.clone()).unwrap();
+        let extended: T = serde_json::from_value(with_unknown_fields(value.clone())).unwrap();
+        assert_eq!(plain, extended);
+        assert_eq!(serde_json::to_value(&plain).unwrap(), value);
+    }
+
+    #[test]
+    fn every_record_and_body_ignores_unknown_fields() {
+        parses_ignoring_unknown_fields::<Workspace>(workspace());
+        parses_ignoring_unknown_fields::<Session>(session());
+        parses_ignoring_unknown_fields::<Block>(block());
+        parses_ignoring_unknown_fields::<Snapshot>(snapshot());
+        parses_ignoring_unknown_fields::<ListWorkspacesResponse>(
+            json!({"workspaces": [workspace()]}),
+        );
+        parses_ignoring_unknown_fields::<ShowWorkspaceResponse>(
+            json!({"workspace": workspace(), "sessions": [session()]}),
+        );
+        parses_ignoring_unknown_fields::<CreateWorkspaceRequest>(json!({"name": "sales"}));
+        parses_ignoring_unknown_fields::<CreateWorkspaceResponse>(
+            json!({"workspace": workspace(), "seq": 1}),
+        );
+        parses_ignoring_unknown_fields::<RenameWorkspaceRequest>(json!({"name": "revenue"}));
+        parses_ignoring_unknown_fields::<RenameWorkspaceResponse>(
+            json!({"workspace": workspace(), "seq": 2}),
+        );
+        parses_ignoring_unknown_fields::<RenameWorkspaceResponse>(
+            json!({"workspace": workspace(), "seq": null}),
+        );
+        parses_ignoring_unknown_fields::<ListSessionsResponse>(json!({"sessions": [session()]}));
+        parses_ignoring_unknown_fields::<CreateSessionRequest>(json!({}));
+        parses_ignoring_unknown_fields::<CreateSessionResponse>(
+            json!({"session": session(), "seq": 2}),
+        );
+        parses_ignoring_unknown_fields::<CloseSessionResponse>(
+            json!({"session": session(), "seq": 3}),
+        );
+        parses_ignoring_unknown_fields::<AttachResponse>(
+            json!({"session": session(), "snapshot": snapshot()}),
+        );
+        parses_ignoring_unknown_fields::<DetachResponse>(json!({"session": session()}));
+        parses_ignoring_unknown_fields::<Source>(source());
+        parses_ignoring_unknown_fields::<RegisterSourceRequest>(json!({
+            "name": "ledger",
+            "kind": "postgres",
+            "location": "postgresql://reader@db.internal:5432/ledger",
+            "credential": {"type": "env", "name": "LEDGER_PGPASS"},
+        }));
+        parses_ignoring_unknown_fields::<RegisterSourceRequest>(json!({
+            "name": "events",
+            "kind": "csv",
+            "location": "/data/events",
+        }));
+        parses_ignoring_unknown_fields::<RegisterSourceResponse>(
+            json!({"source": source(), "seq": 4}),
+        );
+        parses_ignoring_unknown_fields::<ListSourcesResponse>(json!({"sources": [source()]}));
+        parses_ignoring_unknown_fields::<ShowSourceResponse>(
+            json!({"source": source(), "graph": source_graph()}),
+        );
+        parses_ignoring_unknown_fields::<ShowSourceResponse>(
+            json!({"source": source(), "graph": null}),
+        );
+        parses_ignoring_unknown_fields::<RemoveSourceResponse>(
+            json!({"source": source(), "seq": 6}),
+        );
+        parses_ignoring_unknown_fields::<DiscoverSourceRequest>(json!({}));
+        parses_ignoring_unknown_fields::<DiscoverSourceResponse>(json!({
+            "source_id": "src_01jfz8m7r1n5c2h3k4p5q6r7sb",
+            "revision": 2,
+            "tables": 2,
+            "relationships": 1,
+            "seq": 5,
+        }));
+        parses_ignoring_unknown_fields::<SourceGraph>(source_graph());
+        parses_ignoring_unknown_fields::<CreateSqlBlockRequest>(json!({
+            "statement": "SELECT 1",
+            "source_id": "src_01jfz8m7r1n5c2h3k4p5q6r7sb",
+            "route": "postgres",
+            "max_rows": 1000,
+            "statement_timeout_ms": 30_000,
+        }));
+        parses_ignoring_unknown_fields::<CreateSqlBlockRequest>(json!({
+            "statement": "SELECT 1",
+            "source_id": "src_01jfz8m7r1n5c2h3k4p5q6r7sb",
+        }));
+        parses_ignoring_unknown_fields::<CreateSqlBlockResponse>(
+            json!({"block": block(), "seq": 7}),
+        );
+        for state in [
+            "queued",
+            "running",
+            "completed",
+            "failed",
+            "cancelled",
+            "interrupted",
+        ] {
+            parses_ignoring_unknown_fields::<Query>(query(state));
+            parses_ignoring_unknown_fields::<ShowQueryResponse>(json!({"query": query(state)}));
+        }
+        parses_ignoring_unknown_fields::<ExecuteBlockResponse>(
+            json!({"query": query("queued"), "seq": 8}),
+        );
+        parses_ignoring_unknown_fields::<CancelQueryResponse>(
+            json!({"query": query("cancelled"), "seq": 10}),
+        );
+        parses_ignoring_unknown_fields::<CancelQueryResponse>(
+            json!({"query": query("completed"), "seq": null}),
+        );
+        parses_ignoring_unknown_fields::<Artifact>(artifact());
+        parses_ignoring_unknown_fields::<ShowArtifactResponse>(json!({"artifact": artifact()}));
+        parses_ignoring_unknown_fields::<DeleteArtifactResponse>(json!({
+            "artifact_id": "art_01jfz8m7r1n5c2h3k4p5q6r7sd",
+            "seq": 12,
+        }));
+    }
+
+    fn device(revoked_at: Option<i64>) -> Value {
+        json!({
+            "id": "dev_01jfz8m7r1n5c2h3k4p5q6r7sf",
+            "name": "laptop",
+            "enrolled_at": 5,
+            "revoked_at": revoked_at,
+        })
+    }
+
+    #[test]
+    fn device_bodies_round_trip_and_ignore_unknown_fields() {
+        parses_ignoring_unknown_fields::<EnrollRequest>(json!({
+            "token": "enr_01jfz8m7r1n5c2h3k4p5q6r7sg.4f1c9e7a",
+            "name": "laptop",
+        }));
+        parses_ignoring_unknown_fields::<EnrollResponse>(json!({
+            "device_id": "dev_01jfz8m7r1n5c2h3k4p5q6r7sf",
+            "device_secret": "8c2d5e0b",
+        }));
+        parses_ignoring_unknown_fields::<Device>(device(None));
+        parses_ignoring_unknown_fields::<Device>(device(Some(9)));
+        parses_ignoring_unknown_fields::<ListDevicesResponse>(
+            json!({"devices": [device(None), device(Some(9))]}),
+        );
+        parses_ignoring_unknown_fields::<ListDevicesResponse>(json!({"devices": []}));
+        parses_ignoring_unknown_fields::<RevokeDeviceResponse>(json!({"device": device(Some(9))}));
+        let mut unrevoked = device(None);
+        unrevoked.as_object_mut().unwrap().remove("revoked_at");
+        assert_eq!(
+            serde_json::from_value::<Device>(unrevoked)
+                .unwrap()
+                .revoked_at,
+            None
+        );
+    }
+
+    #[test]
+    fn debug_never_shows_an_enrollment_token_or_a_device_secret() {
+        let request = EnrollRequest {
+            token: "enr_x.t0k3n-s3cr3t".to_owned(),
+            name: "laptop".to_owned(),
+        };
+        let response = EnrollResponse {
+            device_id: "dev_01jfz8m7r1n5c2h3k4p5q6r7sf".to_owned(),
+            device_secret: "d3v1c3-s3cr3t".to_owned(),
+        };
+        let shown = format!("{request:?} {request:#?} {response:?} {response:#?}");
+        assert!(!shown.contains("s3cr3t"), "{shown}");
+        assert!(
+            shown.contains("laptop") && shown.contains("dev_01jfz8m7r1n5c2h3k4p5q6r7sf"),
+            "{shown}"
+        );
+        assert!(shown.contains("[REDACTED]"), "{shown}");
+    }
+
+    #[test]
+    fn a_snapshot_without_sources_queries_or_artifacts_reads_as_none() {
+        let mut older = snapshot();
+        let object = older.as_object_mut().unwrap();
+        object.remove("sources");
+        object.remove("queries");
+        object.remove("artifacts");
+        let parsed: Snapshot = serde_json::from_value(older).unwrap();
+        assert!(parsed.sources.is_empty());
+        assert!(parsed.queries.is_empty());
+        assert!(parsed.artifacts.is_empty());
+    }
+
+    #[test]
+    fn execution_states_round_trip_and_unknown_states_are_kept() {
+        let names = [
+            "queued",
+            "running",
+            "completed",
+            "failed",
+            "cancelled",
+            "interrupted",
+        ];
+        assert_eq!(names.len(), ExecutionState::KNOWN.len());
+        for (state, name) in ExecutionState::KNOWN.into_iter().zip(names) {
+            assert_eq!(state.as_str(), name);
+            assert!(state.is_known());
+            assert_eq!(serde_json::to_value(&state).unwrap(), json!(name));
+            assert_eq!(
+                serde_json::from_value::<ExecutionState>(json!(name)).unwrap(),
+                state
+            );
+        }
+        let unknown: ExecutionState = serde_json::from_value(json!("paused")).unwrap();
+        assert_eq!(unknown, ExecutionState::Unknown("paused".to_owned()));
+        assert!(!unknown.is_known() && !unknown.is_terminal());
+        assert_eq!(serde_json::to_value(&unknown).unwrap(), json!("paused"));
+    }
+
+    #[test]
+    fn only_the_transitions_of_the_table_are_allowed() {
+        use ExecutionState::{Cancelled, Completed, Failed, Interrupted, Queued, Running};
+        let allowed = [
+            (Queued, Running),
+            (Queued, Failed),
+            (Queued, Cancelled),
+            (Queued, Interrupted),
+            (Running, Completed),
+            (Running, Failed),
+            (Running, Cancelled),
+            (Running, Interrupted),
+        ];
+        let mut states = ExecutionState::KNOWN.to_vec();
+        states.push(ExecutionState::Unknown("paused".to_owned()));
+        for from in &states {
+            for to in &states {
+                let expected = allowed.contains(&(from.clone(), to.clone()));
+                assert_eq!(from.can_transition_to(to), expected, "{from} -> {to}");
+            }
+        }
+        for state in ExecutionState::KNOWN {
+            let terminal = matches!(state, Completed | Failed | Cancelled | Interrupted);
+            assert_eq!(state.is_terminal(), terminal, "{state}");
+            assert_eq!(
+                ExecutionState::KNOWN
+                    .iter()
+                    .any(|next| state.can_transition_to(next)),
+                !terminal,
+                "{state}"
+            );
+        }
+    }
+
+    #[test]
+    fn credentials_are_tagged_by_type_and_unknown_references_are_kept_as_unknown() {
+        for (value, credential) in [
+            (
+                json!({"type": "env", "name": "PGPASS"}),
+                CredentialRef::Env {
+                    name: "PGPASS".to_owned(),
+                },
+            ),
+            (
+                json!({"type": "file", "path": "/home/a/.ledger"}),
+                CredentialRef::File {
+                    path: "/home/a/.ledger".to_owned(),
+                },
+            ),
+            (
+                json!({"type": "stored", "backend": "keychain"}),
+                CredentialRef::Stored {
+                    backend: "keychain".to_owned(),
+                },
+            ),
+        ] {
+            assert_eq!(
+                serde_json::from_value::<CredentialRef>(value.clone()).unwrap(),
+                credential
+            );
+            assert_eq!(serde_json::to_value(&credential).unwrap(), value);
+        }
+        assert_eq!(
+            serde_json::from_value::<CredentialRef>(json!({"type": "vault", "path": "x"})).unwrap(),
+            CredentialRef::Unknown
+        );
+        let password: SourceCredential =
+            serde_json::from_value(json!({"type": "password", "value": "s3cr3t"})).unwrap();
+        assert_eq!(
+            password,
+            SourceCredential::Password {
+                value: "s3cr3t".to_owned()
+            }
+        );
+    }
+
+    #[test]
+    fn debug_never_shows_a_supplied_password_or_a_url_location() {
+        let request = RegisterSourceRequest {
+            name: "ledger".to_owned(),
+            kind: "postgres".to_owned(),
+            location: "postgresql://reader:url-s3cr3t@db/ledger".to_owned(),
+            credential: Some(SourceCredential::Password {
+                value: "s3cr3t-value".to_owned(),
+            }),
+        };
+        let shown = format!("{request:?} {:#?}", request.credential);
+        assert!(!shown.contains("s3cr3t"), "{shown}");
+        assert!(shown.contains("[REDACTED]"), "{shown}");
+        let file = RegisterSourceRequest {
+            name: "events".to_owned(),
+            kind: "csv".to_owned(),
+            location: "/data/events".to_owned(),
+            credential: Some(SourceCredential::Env {
+                name: "PGPASS".to_owned(),
+            }),
+        };
+        let shown = format!("{file:?}");
+        assert!(
+            shown.contains("/data/events") && shown.contains("PGPASS"),
+            "{shown}"
+        );
+    }
+
+    #[test]
+    fn idempotency_keys_are_validated() {
+        let key = IdempotencyKey::new("create-sales-7f3a9c").unwrap();
+        assert_eq!(key.as_str(), "create-sales-7f3a9c");
+        assert_eq!(
+            serde_json::to_value(&key).unwrap(),
+            json!("create-sales-7f3a9c")
+        );
+        assert!(IdempotencyKey::new("k".repeat(IdempotencyKey::MAX_LEN)).is_ok());
+        for invalid in [
+            String::new(),
+            "k".repeat(IdempotencyKey::MAX_LEN + 1),
+            "with space".to_owned(),
+            "tab\there".to_owned(),
+            "caf\u{e9}".to_owned(),
+        ] {
+            assert_eq!(
+                IdempotencyKey::new(invalid.clone()),
+                Err(InvalidIdempotencyKey)
+            );
+            assert!(serde_json::from_value::<IdempotencyKey>(json!(invalid)).is_err());
+        }
+        assert_eq!(
+            InvalidIdempotencyKey.to_error_body().code,
+            ErrorCode::MissingIdempotencyKey
+        );
+    }
+}

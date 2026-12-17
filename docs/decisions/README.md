@@ -11,12 +11,40 @@ Upstream facts in these records come from [technology-evaluation.md](../architec
 | [0004](0004-connector-strategy-adbc-deferred.md) | Connector strategy, with ADBC deferred | Accepted (2026-12-15) |
 | [0005](0005-sqlite-wal-persistence.md) | SQLite in WAL mode for workspace metadata | Accepted (2026-12-15) |
 | [0006](0006-workspace-session-block-identity.md) | Workspace, session and block identity, and the durability boundary | Accepted (2026-12-15) |
-| [0007](0007-embedded-duckdb.md) | Embedded DuckDB for local files | Accepted (2026-12-15) |
+| [0007](0007-embedded-duckdb.md) | Embedded DuckDB for local files | Accepted (2026-12-15), amended by 0008 |
 | [0008](0008-execution-routing.md) | Execution routing | Accepted (2026-12-15) |
 | [0009](0009-postgresql-connector.md) | Native PostgreSQL connector | Accepted (2026-12-15) |
 | [0010](0010-intelligence-engine-boundary.md) | Intelligence engine boundary, profiling SQL and the profile and discover commands | Accepted (2026-12-16) |
 | [0011](0011-semantic-layer-and-engine-evaluation.md) | Semantic layer, curation, term resolution, metric compilation and the engine evaluation commands | Accepted (2026-12-16) |
 | [0012](0012-profiling-dialect-layer-and-resource-budget.md) | Profiling dialect layer, row budget, observations and declared relationships | Accepted (2026-12-16) |
-| [0013](0013-data-context-graph-model-and-storage.md) | Data Context Graph model and storage | Accepted (2026-12-16) |
+| [0013](0013-data-context-graph-model-and-storage.md) | Data Context Graph model and storage | Accepted (2026-12-16), amended by 0022 |
 | [0014](0014-knowledge-status-and-revision-semantics.md) | Knowledge status and revision semantics | Accepted (2026-12-16) |
 | [0015](0015-datactx-import-and-portable-graph-export.md) | `.datactx` import and portable graph export | Accepted (2026-12-16) |
+| [0016](0016-daemon-crate-boundary-and-process-model.md) | Daemon crate boundary and process model | Accepted (2026-12-17) |
+| [0017](0017-workspace-store-and-state-directory.md) | Workspace store and state directory | Accepted (2026-12-17) |
+| [0018](0018-identity-format-and-event-sequence.md) | Identity format and event sequence | Accepted (2026-12-17), amended by 0024 |
+| [0019](0019-local-transport-and-local-authentication.md) | Local transport and local authentication | Accepted (2026-12-17) |
+| [0020](0020-event-stream-snapshot-replay-idempotency-and-retention.md) | Event stream, snapshot, replay, idempotency and retention | Accepted (2026-12-17), amended by 0024 |
+| [0021](0021-credentials-and-secret-storage.md) | Credentials and secret storage | Accepted (2026-12-17) |
+| [0022](0022-workspace-graph-location.md) | Workspace graph location | Accepted (2026-12-17), amends 0013 |
+| [0023](0023-artifact-storage-and-portable-export.md) | Artifact storage and portable export | Accepted (2026-12-17) |
+| [0024](0024-execution-states-recovery-and-shutdown.md) | Execution states, recovery and shutdown | Accepted (2026-12-17), amends 0018 and 0020, amended in the remote access milestone (2026-12-17) |
+| [0025](0025-remote-transport-and-device-authentication.md) | Remote transport and device authentication | Accepted (2026-12-17) |
+
+A status names the records that amend a record and the records it amends, as its `Status:` line does.
+The notes of 2026-12-18 under the status of [0005](0005-sqlite-wal-persistence.md), [0006](0006-workspace-session-block-identity.md) and [0013](0013-data-context-graph-model-and-storage.md) say which Phase 4 records validated, completed or amended them.
+
+## Phase 4 decision topics
+
+Each of the eight decision topics the Phase 4 specification asks a record for, and the records that decide it:
+
+| Topic | Records |
+| --- | --- |
+| Crate boundary and process model | [0016](0016-daemon-crate-boundary-and-process-model.md) |
+| Workspace store schema, migrations and WAL settings, validating 0005 | [0017](0017-workspace-store-and-state-directory.md) |
+| ID format and lifecycle, completing 0006's "Left open for Phase 4" | [0018](0018-identity-format-and-event-sequence.md), with the execution states of queries in [0024](0024-execution-states-recovery-and-shutdown.md) |
+| Credentials and secret storage | [0021](0021-credentials-and-secret-storage.md) |
+| Transport, local and remote authentication and device enrollment | [0019](0019-local-transport-and-local-authentication.md) (local), [0025](0025-remote-transport-and-device-authentication.md) (remote and devices) |
+| Event stream, snapshot, replay, idempotency and retention | [0020](0020-event-stream-snapshot-replay-idempotency-and-retention.md) |
+| Artifact storage and quotas | [0023](0023-artifact-storage-and-portable-export.md) |
+| Graph location, amending 0013 | [0022](0022-workspace-graph-location.md) |

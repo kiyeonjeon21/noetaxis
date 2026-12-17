@@ -1,0 +1,537 @@
+//! The HTTP routes of protocol version 1: each one reads the path IDs, the
+//! idempotency key of a mutating request and the JSON body, calls the
+//! service, and answers its response as JSON or its refusal as an
+//! [`ErrorBody`] with the status of the error's code.
+//!
+//! A body that is not the expected JSON is `invalid_request`, a mutating
+//! request without a valid `Idempotency-Key` header is
+//! `missing_idempotency_key`, and a path or a method the protocol does not
+//! define is `not_found`, so every refusal is a structured error.
+//!
+//! The local listener also serves the device list and revoke, and the
+//! remote listener the enrollment ([`local_router`], [`remote_router`]); the
+//! enrollment and the revoke take no idempotency key, as
+//! [`noetaxis_protocol::remote`] explains.
+//! The source registration passes the connection's caller to the service,
+//! which refuses an `env` or `file` credential from a device
+//! ([`Caller`]).
+//!
+//! [`Caller`]: crate::service::sources::Caller
+//!
+//! A mutating request holds an admission of the service ([`Service::admit`])
+//! from before it reads its request until it is answered, so a shutdown
+//! waits for it; once the daemon is shutting down, it is refused with
+//! `shutting_down` before anything is read or written.
+//!
+//! [`Service::admit`]: crate::service::Service::admit
+//!
+//! The page of an artifact is the one answer that is not JSON: its body is
+//! the Arrow IPC stream the service read, with the content type
+//! [`ARROW_STREAM_CONTENT_TYPE`]; its refusals are JSON like every other.
+//! Its `offset` and `limit` query parameters must be whole numbers; absent,
+//! they are 0 and [`DEFAULT_PAGE_LIMIT`].
+
+use axum::body::Bytes;
+use axum::extract::rejection::{BytesRejection, PathRejection};
+use axum::extract::{Path, RawQuery, State};
+use axum::http::header::{CONTENT_TYPE, WWW_AUTHENTICATE};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use noetaxis_protocol::local::{
+    ARROW_STREAM_CONTENT_TYPE, ARTIFACT_PAGE_PATH, ARTIFACT_PATH, ATTACH_SESSION_PATH,
+    BEARER_SCHEME, BLOCKS_PATH, CANCEL_QUERY_PATH, CLOSE_SESSION_PATH, DEFAULT_PAGE_LIMIT,
+    DELETE_ARTIFACT_PATH, DETACH_SESSION_PATH, DISCOVER_SOURCE_PATH, EVENTS_PATH,
+    EXECUTE_BLOCK_PATH, IDEMPOTENCY_KEY_HEADER, NEGOTIATE_PATH, PAGE_LIMIT_PARAM,
+    PAGE_OFFSET_PARAM, QUERY_PATH, REMOVE_SOURCE_PATH, RENAME_WORKSPACE_PATH, SESSIONS_PATH,
+    SNAPSHOT_PATH, SOURCE_PATH, SOURCES_PATH, WORKSPACE_PATH, WORKSPACES_PATH,
+};
+use noetaxis_protocol::remote::{DEVICES_PATH, ENROLL_PATH, REVOKE_DEVICE_PATH};
+use noetaxis_protocol::{
+    AttachResponse, CancelQueryResponse, CloseSessionResponse, CreateSessionRequest,
+    CreateSessionResponse, CreateSqlBlockRequest, CreateSqlBlockResponse, CreateWorkspaceRequest,
+    CreateWorkspaceResponse, DeleteArtifactResponse, DetachResponse, DiscoverSourceRequest,
+    DiscoverSourceResponse, EnrollRequest, EnrollResponse, ErrorBody, ErrorCode,
+    ExecuteBlockResponse, IdempotencyKey, ListDevicesResponse, ListSessionsResponse,
+    ListSourcesResponse, ListWorkspacesResponse, NegotiateRequest, NegotiateResponse,
+    RegisterSourceRequest, RegisterSourceResponse, RemoveSourceResponse, RenameWorkspaceRequest,
+    RenameWorkspaceResponse, RevokeDeviceResponse, ShowArtifactResponse, ShowQueryResponse,
+    ShowSourceResponse, ShowWorkspaceResponse, Snapshot,
+};
+use serde::de::DeserializeOwned;
+
+use super::Connection;
+
+/// A refused request: its [`ErrorBody`], answered with the HTTP status of
+/// its code.
+#[derive(Debug)]
+pub(super) struct Refusal(pub(super) ErrorBody);
+
+impl From<ErrorBody> for Refusal {
+    fn from(body: ErrorBody) -> Self {
+        Self(body)
+    }
+}
+
+impl IntoResponse for Refusal {
+    fn into_response(self) -> Response {
+        let status = StatusCode::from_u16(self.0.code.http_status())
+            .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        let unauthenticated = self.0.code == ErrorCode::Unauthenticated;
+        let mut response = (status, Json(self.0)).into_response();
+        if unauthenticated {
+            response
+                .headers_mut()
+                .insert(WWW_AUTHENTICATE, HeaderValue::from_static(BEARER_SCHEME));
+        }
+        response
+    }
+}
+
+/// The answer of a route.
+type Reply<T> = Result<Json<T>, Refusal>;
+
+/// The routes of the local listener: those of protocol version 1 and the
+/// device list and revoke, without the local token check.
+pub(super) fn local_router() -> Router<Connection> {
+    with_fallbacks(
+        routes()
+            .route(DEVICES_PATH, get(list_devices))
+            .route(REVOKE_DEVICE_PATH, post(revoke_device)),
+    )
+}
+
+/// The routes of the remote listener: those of protocol version 1 and the
+/// enrollment, without the device credential check.
+pub(super) fn remote_router() -> Router<Connection> {
+    with_fallbacks(routes().route(ENROLL_PATH, post(enroll)))
+}
+
+/// `router` answering `not_found` for a path or a method it does not
+/// define; the method fallback reaches only the routes added before it.
+fn with_fallbacks(router: Router<Connection>) -> Router<Connection> {
+    router
+        .fallback(not_found)
+        .method_not_allowed_fallback(not_found)
+}
+
+/// The routes both listeners serve: those of protocol version 1, the event
+/// stream of `ws` included.
+fn routes() -> Router<Connection> {
+    Router::new()
+        .route(NEGOTIATE_PATH, post(negotiate))
+        .route(WORKSPACES_PATH, get(list_workspaces).post(create_workspace))
+        .route(WORKSPACE_PATH, get(show_workspace))
+        .route(RENAME_WORKSPACE_PATH, post(rename_workspace))
+        .route(SESSIONS_PATH, get(list_sessions).post(create_session))
+        .route(SNAPSHOT_PATH, get(snapshot))
+        .route(EVENTS_PATH, get(super::ws::events))
+        .route(CLOSE_SESSION_PATH, post(close_session))
+        .route(ATTACH_SESSION_PATH, post(attach))
+        .route(DETACH_SESSION_PATH, post(detach))
+        .route(SOURCES_PATH, get(list_sources).post(register_source))
+        .route(SOURCE_PATH, get(show_source))
+        .route(REMOVE_SOURCE_PATH, post(remove_source))
+        .route(DISCOVER_SOURCE_PATH, post(discover_source))
+        .route(BLOCKS_PATH, post(create_sql_block))
+        .route(EXECUTE_BLOCK_PATH, post(execute_block))
+        .route(QUERY_PATH, get(show_query))
+        .route(CANCEL_QUERY_PATH, post(cancel_query))
+        .route(ARTIFACT_PATH, get(show_artifact))
+        .route(ARTIFACT_PAGE_PATH, get(artifact_page))
+        .route(DELETE_ARTIFACT_PATH, post(delete_artifact))
+}
+
+async fn not_found() -> Refusal {
+    Refusal(ErrorBody::new(
+        ErrorCode::NotFound,
+        "no path and method of protocol version 1 match the request",
+    ))
+}
+
+async fn negotiate(
+    State(connection): State<Connection>,
+    body: Result<Bytes, BytesRejection>,
+) -> Reply<NegotiateResponse> {
+    let request: NegotiateRequest = parse_body(body)?;
+    Ok(Json(connection.service.negotiate(&request)?))
+}
+
+async fn list_workspaces(State(connection): State<Connection>) -> Reply<ListWorkspacesResponse> {
+    Ok(Json(connection.service.list_workspaces().await?))
+}
+
+async fn create_workspace(
+    State(connection): State<Connection>,
+    headers: HeaderMap,
+    body: Result<Bytes, BytesRejection>,
+) -> Reply<CreateWorkspaceResponse> {
+    let _admitted = connection.service.admit()?;
+    let key = idempotency_key(&headers)?;
+    let request: CreateWorkspaceRequest = parse_body(body)?;
+    Ok(Json(
+        connection.service.create_workspace(&key, request).await?,
+    ))
+}
+
+async fn show_workspace(
+    State(connection): State<Connection>,
+    id: Result<Path<String>, PathRejection>,
+) -> Reply<ShowWorkspaceResponse> {
+    let id = path_id(id)?;
+    Ok(Json(connection.service.show_workspace(&id).await?))
+}
+
+async fn rename_workspace(
+    State(connection): State<Connection>,
+    id: Result<Path<String>, PathRejection>,
+    headers: HeaderMap,
+    body: Result<Bytes, BytesRejection>,
+) -> Reply<RenameWorkspaceResponse> {
+    let _admitted = connection.service.admit()?;
+    let id = path_id(id)?;
+    let key = idempotency_key(&headers)?;
+    let request: RenameWorkspaceRequest = parse_body(body)?;
+    Ok(Json(
+        connection
+            .service
+            .rename_workspace(&id, &key, request)
+            .await?,
+    ))
+}
+
+async fn list_sessions(
+    State(connection): State<Connection>,
+    id: Result<Path<String>, PathRejection>,
+) -> Reply<ListSessionsResponse> {
+    let id = path_id(id)?;
+    Ok(Json(connection.service.list_sessions(&id).await?))
+}
+
+async fn create_session(
+    State(connection): State<Connection>,
+    id: Result<Path<String>, PathRejection>,
+    headers: HeaderMap,
+    body: Result<Bytes, BytesRejection>,
+) -> Reply<CreateSessionResponse> {
+    let _admitted = connection.service.admit()?;
+    let id = path_id(id)?;
+    let key = idempotency_key(&headers)?;
+    let request: CreateSessionRequest = parse_body(body)?;
+    Ok(Json(
+        connection
+            .service
+            .create_session(&id, &key, request)
+            .await?,
+    ))
+}
+
+async fn snapshot(
+    State(connection): State<Connection>,
+    id: Result<Path<String>, PathRejection>,
+) -> Reply<Snapshot> {
+    let id = path_id(id)?;
+    Ok(Json(connection.service.snapshot(&id).await?))
+}
+
+async fn close_session(
+    State(connection): State<Connection>,
+    id: Result<Path<String>, PathRejection>,
+    headers: HeaderMap,
+) -> Reply<CloseSessionResponse> {
+    let _admitted = connection.service.admit()?;
+    let id = path_id(id)?;
+    let key = idempotency_key(&headers)?;
+    Ok(Json(connection.service.close_session(&id, &key).await?))
+}
+
+async fn attach(
+    State(connection): State<Connection>,
+    id: Result<Path<String>, PathRejection>,
+) -> Reply<AttachResponse> {
+    let id = path_id(id)?;
+    Ok(Json(
+        connection.service.attach(&connection.client, &id).await?,
+    ))
+}
+
+async fn detach(
+    State(connection): State<Connection>,
+    id: Result<Path<String>, PathRejection>,
+) -> Reply<DetachResponse> {
+    let id = path_id(id)?;
+    Ok(Json(
+        connection.service.detach(&connection.client, &id).await?,
+    ))
+}
+
+async fn list_sources(
+    State(connection): State<Connection>,
+    id: Result<Path<String>, PathRejection>,
+) -> Reply<ListSourcesResponse> {
+    let id = path_id(id)?;
+    Ok(Json(connection.service.list_sources(&id).await?))
+}
+
+async fn register_source(
+    State(connection): State<Connection>,
+    id: Result<Path<String>, PathRejection>,
+    headers: HeaderMap,
+    body: Result<Bytes, BytesRejection>,
+) -> Reply<RegisterSourceResponse> {
+    let _admitted = connection.service.admit()?;
+    let id = path_id(id)?;
+    let key = idempotency_key(&headers)?;
+    let request: RegisterSourceRequest = parse_body(body)?;
+    Ok(Json(
+        connection
+            .service
+            .register_source(&id, &key, request, connection.caller)
+            .await?,
+    ))
+}
+
+async fn show_source(
+    State(connection): State<Connection>,
+    id: Result<Path<String>, PathRejection>,
+) -> Reply<ShowSourceResponse> {
+    let id = path_id(id)?;
+    Ok(Json(connection.service.show_source(&id).await?))
+}
+
+async fn remove_source(
+    State(connection): State<Connection>,
+    id: Result<Path<String>, PathRejection>,
+    headers: HeaderMap,
+) -> Reply<RemoveSourceResponse> {
+    let _admitted = connection.service.admit()?;
+    let id = path_id(id)?;
+    let key = idempotency_key(&headers)?;
+    Ok(Json(connection.service.remove_source(&id, &key).await?))
+}
+
+async fn discover_source(
+    State(connection): State<Connection>,
+    id: Result<Path<String>, PathRejection>,
+    headers: HeaderMap,
+    body: Result<Bytes, BytesRejection>,
+) -> Reply<DiscoverSourceResponse> {
+    let _admitted = connection.service.admit()?;
+    let id = path_id(id)?;
+    let key = idempotency_key(&headers)?;
+    let request: DiscoverSourceRequest = parse_body(body)?;
+    Ok(Json(
+        connection
+            .service
+            .discover_source(&id, &key, request)
+            .await?,
+    ))
+}
+
+async fn create_sql_block(
+    State(connection): State<Connection>,
+    id: Result<Path<String>, PathRejection>,
+    headers: HeaderMap,
+    body: Result<Bytes, BytesRejection>,
+) -> Reply<CreateSqlBlockResponse> {
+    let _admitted = connection.service.admit()?;
+    let id = path_id(id)?;
+    let key = idempotency_key(&headers)?;
+    let request: CreateSqlBlockRequest = parse_body(body)?;
+    Ok(Json(
+        connection
+            .service
+            .create_sql_block(&id, &key, request)
+            .await?,
+    ))
+}
+
+async fn execute_block(
+    State(connection): State<Connection>,
+    id: Result<Path<String>, PathRejection>,
+    headers: HeaderMap,
+) -> Reply<ExecuteBlockResponse> {
+    let _admitted = connection.service.admit()?;
+    let id = path_id(id)?;
+    let key = idempotency_key(&headers)?;
+    Ok(Json(connection.service.execute_block(&id, &key).await?))
+}
+
+async fn show_query(
+    State(connection): State<Connection>,
+    id: Result<Path<String>, PathRejection>,
+) -> Reply<ShowQueryResponse> {
+    let id = path_id(id)?;
+    Ok(Json(connection.service.show_query(&id).await?))
+}
+
+async fn cancel_query(
+    State(connection): State<Connection>,
+    id: Result<Path<String>, PathRejection>,
+    headers: HeaderMap,
+) -> Reply<CancelQueryResponse> {
+    let _admitted = connection.service.admit()?;
+    let id = path_id(id)?;
+    let key = idempotency_key(&headers)?;
+    Ok(Json(connection.service.cancel_query(&id, &key).await?))
+}
+
+async fn show_artifact(
+    State(connection): State<Connection>,
+    id: Result<Path<String>, PathRejection>,
+) -> Reply<ShowArtifactResponse> {
+    let id = path_id(id)?;
+    Ok(Json(connection.service.show_artifact(&id).await?))
+}
+
+async fn artifact_page(
+    State(connection): State<Connection>,
+    id: Result<Path<String>, PathRejection>,
+    RawQuery(query): RawQuery,
+) -> Result<Response, Refusal> {
+    let id = path_id(id)?;
+    let (offset, limit) = page_range(query.as_deref())?;
+    let page = connection.service.artifact_page(&id, offset, limit).await?;
+    Ok((
+        [(
+            CONTENT_TYPE,
+            HeaderValue::from_static(ARROW_STREAM_CONTENT_TYPE),
+        )],
+        page,
+    )
+        .into_response())
+}
+
+async fn delete_artifact(
+    State(connection): State<Connection>,
+    id: Result<Path<String>, PathRejection>,
+    headers: HeaderMap,
+) -> Reply<DeleteArtifactResponse> {
+    let _admitted = connection.service.admit()?;
+    let id = path_id(id)?;
+    let key = idempotency_key(&headers)?;
+    Ok(Json(connection.service.delete_artifact(&id, &key).await?))
+}
+
+async fn enroll(
+    State(connection): State<Connection>,
+    body: Result<Bytes, BytesRejection>,
+) -> Reply<EnrollResponse> {
+    let _admitted = connection.service.admit()?;
+    let request: EnrollRequest = parse_body(body)?;
+    Ok(Json(connection.service.enroll_device(request).await?))
+}
+
+async fn list_devices(State(connection): State<Connection>) -> Reply<ListDevicesResponse> {
+    Ok(Json(connection.service.list_devices().await?))
+}
+
+async fn revoke_device(
+    State(connection): State<Connection>,
+    id: Result<Path<String>, PathRejection>,
+) -> Reply<RevokeDeviceResponse> {
+    let _admitted = connection.service.admit()?;
+    let id = path_id(id)?;
+    Ok(Json(connection.service.revoke_device(&id).await?))
+}
+
+/// The `offset` and `limit` of a page request's query string, each a whole
+/// number when present, else 0 and [`DEFAULT_PAGE_LIMIT`]; other parameters
+/// are ignored.
+fn page_range(query: Option<&str>) -> Result<(u64, u64), Refusal> {
+    let mut offset = 0;
+    let mut limit = DEFAULT_PAGE_LIMIT;
+    for pair in query.unwrap_or_default().split('&') {
+        let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
+        let target = match name {
+            PAGE_OFFSET_PARAM => &mut offset,
+            PAGE_LIMIT_PARAM => &mut limit,
+            _ => continue,
+        };
+        *target = whole_number(value).ok_or_else(|| {
+            Refusal(ErrorBody::new(
+                ErrorCode::InvalidRequest,
+                format!("the {name} of a page must be a whole number"),
+            ))
+        })?;
+    }
+    Ok((offset, limit))
+}
+
+/// `text` as a whole number written with decimal digits only.
+fn whole_number(text: &str) -> Option<u64> {
+    if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    text.parse().ok()
+}
+
+/// The one ID of the path.
+pub(super) fn path_id(id: Result<Path<String>, PathRejection>) -> Result<String, Refusal> {
+    id.map(|Path(id)| id).map_err(|rejection| {
+        Refusal(ErrorBody::new(
+            ErrorCode::InvalidRequest,
+            format!("the path is malformed: {}", rejection.body_text()),
+        ))
+    })
+}
+
+/// The idempotency key of a mutating request.
+fn idempotency_key(headers: &HeaderMap) -> Result<IdempotencyKey, Refusal> {
+    let Some(value) = headers.get(IDEMPOTENCY_KEY_HEADER) else {
+        return Err(Refusal(ErrorBody::new(
+            ErrorCode::MissingIdempotencyKey,
+            "a mutating request needs an Idempotency-Key header",
+        )));
+    };
+    value
+        .to_str()
+        .ok()
+        .and_then(|text| IdempotencyKey::new(text).ok())
+        .ok_or_else(|| Refusal(noetaxis_protocol::InvalidIdempotencyKey.to_error_body()))
+}
+
+/// The JSON body as `T`.
+fn parse_body<T: DeserializeOwned>(body: Result<Bytes, BytesRejection>) -> Result<T, Refusal> {
+    let body = body.map_err(|rejection| {
+        Refusal(ErrorBody::new(
+            ErrorCode::InvalidRequest,
+            format!("the body cannot be read: {}", rejection.body_text()),
+        ))
+    })?;
+    serde_json::from_slice(&body).map_err(|error| {
+        Refusal(ErrorBody::new(
+            ErrorCode::InvalidRequest,
+            format!("the body is not the expected JSON: {error}"),
+        ))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_page_range_takes_whole_numbers_and_defaults() {
+        assert_eq!(page_range(None).unwrap(), (0, DEFAULT_PAGE_LIMIT));
+        assert_eq!(page_range(Some("")).unwrap(), (0, DEFAULT_PAGE_LIMIT));
+        assert_eq!(
+            page_range(Some("offset=16384&limit=100")).unwrap(),
+            (16384, 100)
+        );
+        assert_eq!(page_range(Some("limit=7&other=x")).unwrap(), (0, 7));
+        assert_eq!(page_range(Some("limit=0")).unwrap(), (0, 0));
+        for query in [
+            "offset=-1",
+            "limit=",
+            "limit=1.5",
+            "offset=+3",
+            "limit=ten",
+            "offset",
+        ] {
+            let Refusal(refusal) = page_range(Some(query)).unwrap_err();
+            assert_eq!(refusal.code, ErrorCode::InvalidRequest, "{query}");
+        }
+    }
+}
