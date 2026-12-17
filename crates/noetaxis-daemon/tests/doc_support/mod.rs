@@ -13,7 +13,7 @@
 //! A test function is a `fn` with `#[test]` or `#[tokio::test]` among the
 //! attribute and comment lines right above it ([`test_functions`]), and
 //! [`workspace_tests`] finds every one under `crates/`, each marked as
-//! running or `#[ignore]`d.
+//! running or marked with the `ignore` attribute.
 //!
 //! Every test binary that includes this module uses all of it.
 
@@ -69,7 +69,7 @@ pub fn cited_tests(text: &str) -> BTreeSet<&str> {
 pub enum TestFunction {
     /// It runs in the default run.
     Runs,
-    /// It is `#[ignore]`d.
+    /// It carries the `ignore` attribute.
     Ignored,
 }
 
@@ -93,20 +93,21 @@ pub fn test_functions(source: &str) -> BTreeMap<String, TestFunction> {
         let Some(name) = declared_function(line) else {
             continue;
         };
+        // The text of each attribute right above the `fn`, after its `#[`.
         let attributes: Vec<&str> = lines[..index]
             .iter()
             .rev()
             .map(|line| line.trim())
             .take_while(|line| line.starts_with("#[") || line.starts_with("//"))
-            .filter(|line| line.starts_with("#["))
+            .filter_map(|line| line.strip_prefix("#["))
             .collect();
         let is_test = attributes.iter().any(|attribute| {
-            attribute.starts_with("#[test]") || attribute.starts_with("#[tokio::test")
+            attribute.starts_with("test]") || attribute.starts_with("tokio::test")
         });
         if is_test {
             let ignored = attributes
                 .iter()
-                .any(|attribute| attribute.starts_with("#[ignore"));
+                .any(|attribute| attribute.starts_with("ignore"));
             found.insert(
                 name.to_owned(),
                 if ignored {

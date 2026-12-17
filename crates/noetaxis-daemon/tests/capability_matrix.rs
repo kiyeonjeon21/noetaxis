@@ -10,15 +10,15 @@
 //! underscores ([`doc_support::cited_test`]), and at least one test file, a
 //! backticked path that starts with [`CRATE_PREFIX`] and ends with `.rs`,
 //! relative to `crates/`.
-//! A row names a test that is `#[ignore]`d on purpose, such as the macOS
-//! Keychain test, in double quotes, which the check does not take as a
-//! citation.
+//! A row names a test that carries the `ignore` attribute on purpose, such as
+//! the macOS Keychain test, in double quotes, which the check does not take as
+//! a citation.
 //!
 //! The test fails when a Phase 4 row cites no test or no test file, when a
-//! test it cites is not a test function under `crates/` or is `#[ignore]`d,
-//! when a file it cites does not exist under `crates/`, and when the matrix
-//! has fewer than [`MIN_PHASE_4_ROWS`] Phase 4 rows, so a filter that matches
-//! nothing cannot pass.
+//! test it cites is not a test function under `crates/` or carries the
+//! `ignore` attribute, when a file it cites does not exist under `crates/`,
+//! and when the matrix has fewer than [`MIN_PHASE_4_ROWS`] Phase 4 rows, so a
+//! filter that matches nothing cannot pass.
 
 mod doc_support;
 
