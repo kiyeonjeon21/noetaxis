@@ -2,8 +2,8 @@
 //! protocol.
 //!
 //! IDs are the daemon's opaque strings (`ws_...`, `ses_...`, `blk_...`,
-//! `src_...`), sent and compared as given; a client never builds or
-//! interprets one.
+//! `src_...`, `qry_...`, `art_...`), sent and compared as given; a client
+//! never builds or interprets one.
 //! Times are Unix milliseconds.
 //! Every mutating request carries an [`IdempotencyKey`] in the
 //! [`IDEMPOTENCY_KEY_HEADER`](crate::local::IDEMPOTENCY_KEY_HEADER) header.
@@ -321,6 +321,316 @@ pub struct DiscoverSourceResponse {
     pub seq: u64,
 }
 
+/// The body of creating an SQL block in a session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateSqlBlockRequest {
+    /// The statement, one read-only SQL statement, not empty.
+    pub statement: String,
+    /// The registered source of the session's workspace it reads.
+    pub source_id: String,
+    /// The engine it has to run on, `sqlite`, `duckdb` or `postgres`; absent,
+    /// the daemon routes it to the source's engine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route: Option<String>,
+    /// The most rows of its result, at least 1; absent, no bound.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_rows: Option<u64>,
+    /// How long its statement may run, in milliseconds, at least 1; absent,
+    /// no bound.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub statement_timeout_ms: Option<u64>,
+}
+
+/// The answer to creating an SQL block.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateSqlBlockResponse {
+    /// The new block, in the `draft` lifecycle state.
+    pub block: Block,
+    /// The sequence number of its `block.created` event.
+    pub seq: u64,
+}
+
+/// The execution state of a query.
+///
+/// A state this crate does not know, sent by a newer daemon, deserializes to
+/// [`ExecutionState::Unknown`] with its text kept.
+/// The allowed transitions are those of
+/// [`ExecutionState::can_transition_to`]; every other one is refused.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(from = "String", into = "String")]
+pub enum ExecutionState {
+    /// Recorded and waiting to run.
+    Queued,
+    /// Running on its engine.
+    Running,
+    /// Finished with its result kept as an artifact.
+    Completed,
+    /// Ended with an error.
+    Failed,
+    /// Stopped by a cancel request.
+    Cancelled,
+    /// Stopped because the daemon stopped; it is never run again.
+    Interrupted,
+    /// A state this crate does not know.
+    Unknown(String),
+}
+
+impl ExecutionState {
+    /// Every state this crate knows, in declaration order.
+    pub const KNOWN: [Self; 6] = [
+        Self::Queued,
+        Self::Running,
+        Self::Completed,
+        Self::Failed,
+        Self::Cancelled,
+        Self::Interrupted,
+    ];
+
+    /// The state as it is written on the wire and in the daemon's store.
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Queued => "queued",
+            Self::Running => "running",
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+            Self::Interrupted => "interrupted",
+            Self::Unknown(text) => text,
+        }
+    }
+
+    /// The state written on the wire as `text`, or [`ExecutionState::Unknown`].
+    pub fn parse(text: &str) -> Self {
+        Self::KNOWN
+            .into_iter()
+            .find(|state| state.as_str() == text)
+            .unwrap_or_else(|| Self::Unknown(text.to_owned()))
+    }
+
+    /// Whether this crate knows the state.
+    pub fn is_known(&self) -> bool {
+        !matches!(self, Self::Unknown(_))
+    }
+
+    /// Whether the state is final: `completed`, `failed`, `cancelled` or
+    /// `interrupted`.
+    pub fn is_terminal(&self) -> bool {
+        matches!(
+            self,
+            Self::Completed | Self::Failed | Self::Cancelled | Self::Interrupted
+        )
+    }
+
+    /// Whether a query in this state may move to `next`: `queued` to
+    /// `running`, `failed`, `cancelled` or `interrupted`, and `running` to
+    /// `completed`, `failed`, `cancelled` or `interrupted`; no other pair.
+    pub fn can_transition_to(&self, next: &Self) -> bool {
+        matches!(
+            (self, next),
+            (
+                Self::Queued,
+                Self::Running | Self::Failed | Self::Cancelled | Self::Interrupted
+            ) | (
+                Self::Running,
+                Self::Completed | Self::Failed | Self::Cancelled | Self::Interrupted
+            )
+        )
+    }
+}
+
+impl From<String> for ExecutionState {
+    fn from(text: String) -> Self {
+        Self::parse(&text)
+    }
+}
+
+impl From<ExecutionState> for String {
+    fn from(state: ExecutionState) -> Self {
+        match state {
+            ExecutionState::Unknown(text) => text,
+            known => known.as_str().to_owned(),
+        }
+    }
+}
+
+impl fmt::Display for ExecutionState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// One execution of an SQL block.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Query {
+    /// Its `qry_` ID.
+    pub id: String,
+    /// The workspace it belongs to.
+    pub workspace_id: String,
+    /// The session its block belongs to.
+    pub session_id: String,
+    /// The SQL block it executes.
+    pub block_id: String,
+    /// The registered source it reads.
+    pub source_id: String,
+    /// The statement, as the block held it when the query was created.
+    pub statement: String,
+    /// Its execution state.
+    pub state: ExecutionState,
+    /// The engine it runs on, `sqlite`, `duckdb` or `postgres`; null until
+    /// the daemon has routed it.
+    #[serde(default)]
+    pub engine: Option<String>,
+    /// The row limit it runs with; null for no bound.
+    #[serde(default)]
+    pub max_rows: Option<u64>,
+    /// The statement timeout it runs with, in milliseconds; null for no
+    /// bound.
+    #[serde(default)]
+    pub statement_timeout_ms: Option<u64>,
+    /// Why it failed; null unless it is `failed`.
+    #[serde(default)]
+    pub error: Option<ErrorBody>,
+    /// The artifact of its result; null unless it is `completed`.
+    #[serde(default)]
+    pub artifact_id: Option<String>,
+    /// The table block that shows its result; null unless it is `completed`.
+    #[serde(default)]
+    pub table_block_id: Option<String>,
+    /// When it was created, in the `queued` state.
+    pub created_at: i64,
+    /// When it started running; null if it never ran.
+    #[serde(default)]
+    pub started_at: Option<i64>,
+    /// When it reached its final state; null until then.
+    #[serde(default)]
+    pub finished_at: Option<i64>,
+    /// When its state last changed.
+    pub updated_at: i64,
+}
+
+/// The answer to executing an SQL block.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExecuteBlockResponse {
+    /// The new query, in the `queued` state.
+    pub query: Query,
+    /// The sequence number of its `query.queued` event.
+    pub seq: u64,
+}
+
+/// The answer to showing a query.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShowQueryResponse {
+    /// The query.
+    pub query: Query,
+}
+
+/// The answer to cancelling a query.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CancelQueryResponse {
+    /// The query after the cancel.
+    pub query: Query,
+    /// The sequence number of its `query.cancelled` event, absent when the
+    /// query had already reached its final state and nothing changed.
+    #[serde(default)]
+    pub seq: Option<u64>,
+}
+
+/// The source an artifact's result was read from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArtifactSource {
+    /// The `src_` ID of the source.
+    pub source_id: String,
+    /// The source's name when the result was read.
+    pub name: String,
+    /// The source's kind.
+    pub kind: String,
+    /// The engine the query ran on: `sqlite`, `duckdb` or `postgres`.
+    pub engine: String,
+}
+
+/// One column of an artifact's Arrow schema.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArtifactColumn {
+    /// The column name.
+    pub name: String,
+    /// Its Arrow data type, as Arrow writes it, such as `Int64` or `Utf8`.
+    pub data_type: String,
+    /// Whether it may hold nulls.
+    pub nullable: bool,
+}
+
+/// How the query that produced an artifact ran.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArtifactExecution {
+    /// When the query started running.
+    pub started_at: i64,
+    /// When it completed.
+    pub finished_at: i64,
+    /// How long it ran, in milliseconds.
+    pub duration_ms: u64,
+    /// The block's row limit; null for no bound.
+    #[serde(default)]
+    pub max_rows: Option<u64>,
+    /// The block's statement timeout, in milliseconds; null for no bound.
+    #[serde(default)]
+    pub statement_timeout_ms: Option<u64>,
+    /// The most rows the daemon keeps of one result.
+    pub row_cap: u64,
+    /// The most bytes the daemon keeps of one result.
+    pub byte_cap: u64,
+}
+
+/// The metadata of an artifact: the kept result of a completed query.
+///
+/// It never holds a result row; the rows are read by pages.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Artifact {
+    /// Its `art_` ID.
+    pub id: String,
+    /// The workspace it belongs to.
+    pub workspace_id: String,
+    /// The query that produced it.
+    pub query_id: String,
+    /// The SQL block of that query.
+    pub block_id: String,
+    /// The content type of the kept result,
+    /// [`ARROW_FILE_CONTENT_TYPE`](crate::local::ARROW_FILE_CONTENT_TYPE).
+    pub content_type: String,
+    /// When it was recorded.
+    pub created_at: i64,
+    /// The source its rows were read from.
+    pub source: ArtifactSource,
+    /// The columns of its Arrow schema, in order.
+    pub schema: Vec<ArtifactColumn>,
+    /// How many rows it holds.
+    pub row_count: u64,
+    /// How many bytes its kept file takes.
+    pub byte_size: u64,
+    /// Whether it holds only the first rows of the result, because the result
+    /// passed the row cap or the byte cap.
+    pub truncated: bool,
+    /// How the query ran.
+    pub execution: ArtifactExecution,
+    /// How long it is kept: `keep_until_deleted`, until a delete request.
+    pub retention: String,
+}
+
+/// The answer to showing an artifact.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShowArtifactResponse {
+    /// The artifact's metadata.
+    pub artifact: Artifact,
+}
+
+/// The answer to deleting an artifact.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeleteArtifactResponse {
+    /// The deleted artifact.
+    pub artifact_id: String,
+    /// The sequence number of its `artifact.deleted` event.
+    pub seq: u64,
+}
+
 /// The state of a workspace at one sequence number.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Snapshot {
@@ -337,6 +647,14 @@ pub struct Snapshot {
     /// sources, which reads as none.
     #[serde(default)]
     pub sources: Vec<Source>,
+    /// Its queries, in the order they were created; absent from a snapshot
+    /// of a daemon without queries, which reads as none.
+    #[serde(default)]
+    pub queries: Vec<Query>,
+    /// Its artifacts not deleted, in the order they were recorded; absent
+    /// from a snapshot of a daemon without artifacts, which reads as none.
+    #[serde(default)]
+    pub artifacts: Vec<Artifact>,
 }
 
 /// The answer to listing workspaces.
@@ -578,6 +896,67 @@ mod tests {
         })
     }
 
+    fn query(state: &str) -> Value {
+        let completed = state == "completed";
+        json!({
+            "id": "qry_01jfz8m7r1n5c2h3k4p5q6r7sc",
+            "workspace_id": "ws_01jfz8m7r1n5c2h3k4p5q6r7s8",
+            "session_id": "ses_01jfz8m7r1n5c2h3k4p5q6r7s9",
+            "block_id": "blk_01jfz8m7r1n5c2h3k4p5q6r7sa",
+            "source_id": "src_01jfz8m7r1n5c2h3k4p5q6r7sb",
+            "statement": "SELECT 1",
+            "state": state,
+            "engine": "postgres",
+            "max_rows": 1000,
+            "statement_timeout_ms": null,
+            "error": if state == "failed" {
+                json!({"code": "read_only", "message": "the statement writes"})
+            } else {
+                Value::Null
+            },
+            "artifact_id": if completed { json!("art_01jfz8m7r1n5c2h3k4p5q6r7sd") } else { Value::Null },
+            "table_block_id": if completed { json!("blk_01jfz8m7r1n5c2h3k4p5q6r7se") } else { Value::Null },
+            "created_at": 1,
+            "started_at": if state == "queued" { Value::Null } else { json!(2) },
+            "finished_at": if matches!(state, "queued" | "running") { Value::Null } else { json!(3) },
+            "updated_at": 3,
+        })
+    }
+
+    fn artifact() -> Value {
+        json!({
+            "id": "art_01jfz8m7r1n5c2h3k4p5q6r7sd",
+            "workspace_id": "ws_01jfz8m7r1n5c2h3k4p5q6r7s8",
+            "query_id": "qry_01jfz8m7r1n5c2h3k4p5q6r7sc",
+            "block_id": "blk_01jfz8m7r1n5c2h3k4p5q6r7sa",
+            "content_type": "application/vnd.apache.arrow.file",
+            "created_at": 3,
+            "source": {
+                "source_id": "src_01jfz8m7r1n5c2h3k4p5q6r7sb",
+                "name": "ledger",
+                "kind": "postgres",
+                "engine": "postgres",
+            },
+            "schema": [
+                {"name": "id", "data_type": "Int64", "nullable": false},
+                {"name": "name", "data_type": "Utf8", "nullable": true},
+            ],
+            "row_count": 2,
+            "byte_size": 1234,
+            "truncated": false,
+            "execution": {
+                "started_at": 2,
+                "finished_at": 3,
+                "duration_ms": 1,
+                "max_rows": 1000,
+                "statement_timeout_ms": null,
+                "row_cap": 1_000_000,
+                "byte_cap": 268_435_456,
+            },
+            "retention": "keep_until_deleted",
+        })
+    }
+
     fn snapshot() -> Value {
         json!({
             "seq": 3,
@@ -585,6 +964,8 @@ mod tests {
             "sessions": [session()],
             "blocks": [block()],
             "sources": [source()],
+            "queries": [query("completed")],
+            "artifacts": [artifact()],
         })
     }
 
@@ -694,14 +1075,119 @@ mod tests {
             "seq": 5,
         }));
         parses_ignoring_unknown_fields::<SourceGraph>(source_graph());
+        parses_ignoring_unknown_fields::<CreateSqlBlockRequest>(json!({
+            "statement": "SELECT 1",
+            "source_id": "src_01jfz8m7r1n5c2h3k4p5q6r7sb",
+            "route": "postgres",
+            "max_rows": 1000,
+            "statement_timeout_ms": 30_000,
+        }));
+        parses_ignoring_unknown_fields::<CreateSqlBlockRequest>(json!({
+            "statement": "SELECT 1",
+            "source_id": "src_01jfz8m7r1n5c2h3k4p5q6r7sb",
+        }));
+        parses_ignoring_unknown_fields::<CreateSqlBlockResponse>(
+            json!({"block": block(), "seq": 7}),
+        );
+        for state in [
+            "queued",
+            "running",
+            "completed",
+            "failed",
+            "cancelled",
+            "interrupted",
+        ] {
+            parses_ignoring_unknown_fields::<Query>(query(state));
+            parses_ignoring_unknown_fields::<ShowQueryResponse>(json!({"query": query(state)}));
+        }
+        parses_ignoring_unknown_fields::<ExecuteBlockResponse>(
+            json!({"query": query("queued"), "seq": 8}),
+        );
+        parses_ignoring_unknown_fields::<CancelQueryResponse>(
+            json!({"query": query("cancelled"), "seq": 10}),
+        );
+        parses_ignoring_unknown_fields::<CancelQueryResponse>(
+            json!({"query": query("completed"), "seq": null}),
+        );
+        parses_ignoring_unknown_fields::<Artifact>(artifact());
+        parses_ignoring_unknown_fields::<ShowArtifactResponse>(json!({"artifact": artifact()}));
+        parses_ignoring_unknown_fields::<DeleteArtifactResponse>(json!({
+            "artifact_id": "art_01jfz8m7r1n5c2h3k4p5q6r7sd",
+            "seq": 12,
+        }));
     }
 
     #[test]
-    fn a_snapshot_without_sources_reads_as_none() {
+    fn a_snapshot_without_sources_queries_or_artifacts_reads_as_none() {
         let mut older = snapshot();
-        older.as_object_mut().unwrap().remove("sources");
+        let object = older.as_object_mut().unwrap();
+        object.remove("sources");
+        object.remove("queries");
+        object.remove("artifacts");
         let parsed: Snapshot = serde_json::from_value(older).unwrap();
         assert!(parsed.sources.is_empty());
+        assert!(parsed.queries.is_empty());
+        assert!(parsed.artifacts.is_empty());
+    }
+
+    #[test]
+    fn execution_states_round_trip_and_unknown_states_are_kept() {
+        let names = [
+            "queued",
+            "running",
+            "completed",
+            "failed",
+            "cancelled",
+            "interrupted",
+        ];
+        assert_eq!(names.len(), ExecutionState::KNOWN.len());
+        for (state, name) in ExecutionState::KNOWN.into_iter().zip(names) {
+            assert_eq!(state.as_str(), name);
+            assert!(state.is_known());
+            assert_eq!(serde_json::to_value(&state).unwrap(), json!(name));
+            assert_eq!(
+                serde_json::from_value::<ExecutionState>(json!(name)).unwrap(),
+                state
+            );
+        }
+        let unknown: ExecutionState = serde_json::from_value(json!("paused")).unwrap();
+        assert_eq!(unknown, ExecutionState::Unknown("paused".to_owned()));
+        assert!(!unknown.is_known() && !unknown.is_terminal());
+        assert_eq!(serde_json::to_value(&unknown).unwrap(), json!("paused"));
+    }
+
+    #[test]
+    fn only_the_transitions_of_the_table_are_allowed() {
+        use ExecutionState::{Cancelled, Completed, Failed, Interrupted, Queued, Running};
+        let allowed = [
+            (Queued, Running),
+            (Queued, Failed),
+            (Queued, Cancelled),
+            (Queued, Interrupted),
+            (Running, Completed),
+            (Running, Failed),
+            (Running, Cancelled),
+            (Running, Interrupted),
+        ];
+        let mut states = ExecutionState::KNOWN.to_vec();
+        states.push(ExecutionState::Unknown("paused".to_owned()));
+        for from in &states {
+            for to in &states {
+                let expected = allowed.contains(&(from.clone(), to.clone()));
+                assert_eq!(from.can_transition_to(to), expected, "{from} -> {to}");
+            }
+        }
+        for state in ExecutionState::KNOWN {
+            let terminal = matches!(state, Completed | Failed | Cancelled | Interrupted);
+            assert_eq!(state.is_terminal(), terminal, "{state}");
+            assert_eq!(
+                ExecutionState::KNOWN
+                    .iter()
+                    .any(|next| state.can_transition_to(next)),
+                !terminal,
+                "{state}"
+            );
+        }
     }
 
     #[test]

@@ -481,6 +481,8 @@ pub fn protocol_snapshot(snapshot: &store::Snapshot) -> protocol::Snapshot {
             .iter()
             .map(sources::protocol_source)
             .collect(),
+        queries: Vec::new(),
+        artifacts: Vec::new(),
     }
 }
 

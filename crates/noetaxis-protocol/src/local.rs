@@ -10,7 +10,11 @@
 //! the event stream, and calls the paths below.
 //!
 //! Path templates name their parameters in braces, `{workspace_id}`,
-//! `{session_id}` and `{source_id}`; the functions next to them fill them in.
+//! `{session_id}`, `{source_id}`, `{block_id}`, `{query_id}` and
+//! `{artifact_id}`; the functions next to them fill them in.
+//! A page of an artifact takes its rows by the query parameters
+//! [`PAGE_OFFSET_PARAM`] and [`PAGE_LIMIT_PARAM`] and answers
+//! [`ARROW_STREAM_CONTENT_TYPE`].
 
 /// The file in the state directory that holds the daemon's listening address,
 /// `host:port`, on one line.
@@ -74,6 +78,47 @@ pub const REMOVE_SOURCE_PATH: &str = "/v1/sources/{source_id}/remove";
 
 /// Discovering a source, `POST`.
 pub const DISCOVER_SOURCE_PATH: &str = "/v1/sources/{source_id}/discover";
+
+/// The SQL blocks of a session, `POST` creates one.
+pub const BLOCKS_PATH: &str = "/v1/sessions/{session_id}/blocks";
+
+/// Executing an SQL block, `POST`.
+pub const EXECUTE_BLOCK_PATH: &str = "/v1/blocks/{block_id}/execute";
+
+/// One query, `GET` shows it.
+pub const QUERY_PATH: &str = "/v1/queries/{query_id}";
+
+/// Cancelling a query, `POST`.
+pub const CANCEL_QUERY_PATH: &str = "/v1/queries/{query_id}/cancel";
+
+/// One artifact, `GET` shows its metadata.
+pub const ARTIFACT_PATH: &str = "/v1/artifacts/{artifact_id}";
+
+/// A page of an artifact's rows, `GET` with the query parameters
+/// [`PAGE_OFFSET_PARAM`] and [`PAGE_LIMIT_PARAM`]; it answers an Arrow IPC
+/// stream, [`ARROW_STREAM_CONTENT_TYPE`].
+pub const ARTIFACT_PAGE_PATH: &str = "/v1/artifacts/{artifact_id}/page";
+
+/// Deleting an artifact, `POST`.
+pub const DELETE_ARTIFACT_PATH: &str = "/v1/artifacts/{artifact_id}/delete";
+
+/// The query parameter of [`ARTIFACT_PAGE_PATH`] that holds the index of the
+/// page's first row, from 0; absent, it is 0.
+pub const PAGE_OFFSET_PARAM: &str = "offset";
+
+/// The query parameter of [`ARTIFACT_PAGE_PATH`] that holds the most rows of
+/// the page, at least 1; absent, it is [`DEFAULT_PAGE_LIMIT`].
+pub const PAGE_LIMIT_PARAM: &str = "limit";
+
+/// The most rows of a page whose request has no [`PAGE_LIMIT_PARAM`].
+pub const DEFAULT_PAGE_LIMIT: u64 = 8192;
+
+/// The content type of a page of an artifact: an Arrow IPC stream whose
+/// first message is the schema.
+pub const ARROW_STREAM_CONTENT_TYPE: &str = "application/vnd.apache.arrow.stream";
+
+/// The content type of an artifact as the daemon keeps it: an Arrow IPC file.
+pub const ARROW_FILE_CONTENT_TYPE: &str = "application/vnd.apache.arrow.file";
 
 /// The value of [`AUTHORIZATION_HEADER`] for `token`.
 pub fn bearer(token: &str) -> String {
@@ -147,6 +192,50 @@ pub fn discover_source_path(source_id: &str) -> String {
     DISCOVER_SOURCE_PATH.replace("{source_id}", source_id)
 }
 
+/// [`BLOCKS_PATH`] for `session_id`.
+pub fn blocks_path(session_id: &str) -> String {
+    BLOCKS_PATH.replace("{session_id}", session_id)
+}
+
+/// [`EXECUTE_BLOCK_PATH`] for `block_id`.
+pub fn execute_block_path(block_id: &str) -> String {
+    EXECUTE_BLOCK_PATH.replace("{block_id}", block_id)
+}
+
+/// [`QUERY_PATH`] for `query_id`.
+pub fn query_path(query_id: &str) -> String {
+    QUERY_PATH.replace("{query_id}", query_id)
+}
+
+/// [`CANCEL_QUERY_PATH`] for `query_id`.
+pub fn cancel_query_path(query_id: &str) -> String {
+    CANCEL_QUERY_PATH.replace("{query_id}", query_id)
+}
+
+/// [`ARTIFACT_PATH`] for `artifact_id`.
+pub fn artifact_path(artifact_id: &str) -> String {
+    ARTIFACT_PATH.replace("{artifact_id}", artifact_id)
+}
+
+/// [`ARTIFACT_PAGE_PATH`] for `artifact_id`, without its query parameters.
+pub fn artifact_page_path(artifact_id: &str) -> String {
+    ARTIFACT_PAGE_PATH.replace("{artifact_id}", artifact_id)
+}
+
+/// [`ARTIFACT_PAGE_PATH`] for `artifact_id` with the page of at most `limit`
+/// rows from the row `offset`.
+pub fn artifact_page_uri(artifact_id: &str, offset: u64, limit: u64) -> String {
+    format!(
+        "{}?{PAGE_OFFSET_PARAM}={offset}&{PAGE_LIMIT_PARAM}={limit}",
+        artifact_page_path(artifact_id)
+    )
+}
+
+/// [`DELETE_ARTIFACT_PATH`] for `artifact_id`.
+pub fn delete_artifact_path(artifact_id: &str) -> String {
+    DELETE_ARTIFACT_PATH.replace("{artifact_id}", artifact_id)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -167,6 +256,13 @@ mod tests {
             SOURCE_PATH,
             REMOVE_SOURCE_PATH,
             DISCOVER_SOURCE_PATH,
+            BLOCKS_PATH,
+            EXECUTE_BLOCK_PATH,
+            QUERY_PATH,
+            CANCEL_QUERY_PATH,
+            ARTIFACT_PATH,
+            ARTIFACT_PAGE_PATH,
+            DELETE_ARTIFACT_PATH,
         ] {
             assert!(template.starts_with(&format!("{V1_PREFIX}/")));
         }
@@ -183,6 +279,28 @@ mod tests {
         assert_eq!(source_path("src_c"), "/v1/sources/src_c");
         assert_eq!(remove_source_path("src_c"), "/v1/sources/src_c/remove");
         assert_eq!(discover_source_path("src_c"), "/v1/sources/src_c/discover");
+        assert_eq!(blocks_path("ses_b"), "/v1/sessions/ses_b/blocks");
+        assert_eq!(execute_block_path("blk_d"), "/v1/blocks/blk_d/execute");
+        assert_eq!(query_path("qry_e"), "/v1/queries/qry_e");
+        assert_eq!(cancel_query_path("qry_e"), "/v1/queries/qry_e/cancel");
+        assert_eq!(artifact_path("art_f"), "/v1/artifacts/art_f");
+        assert_eq!(artifact_page_path("art_f"), "/v1/artifacts/art_f/page");
+        assert_eq!(
+            artifact_page_uri("art_f", 16384, 100),
+            "/v1/artifacts/art_f/page?offset=16384&limit=100"
+        );
+        assert_eq!(delete_artifact_path("art_f"), "/v1/artifacts/art_f/delete");
+    }
+
+    #[test]
+    fn arrow_content_types_name_the_ipc_formats() {
+        assert_eq!(
+            ARROW_STREAM_CONTENT_TYPE,
+            "application/vnd.apache.arrow.stream"
+        );
+        assert_eq!(ARROW_FILE_CONTENT_TYPE, "application/vnd.apache.arrow.file");
+        assert_eq!((PAGE_OFFSET_PARAM, PAGE_LIMIT_PARAM), ("offset", "limit"));
+        assert_eq!(DEFAULT_PAGE_LIMIT, 8192);
     }
 
     #[test]

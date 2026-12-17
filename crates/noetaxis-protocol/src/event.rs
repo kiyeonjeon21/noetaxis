@@ -1,7 +1,8 @@
 //! Events and the event stream of a workspace.
 //!
-//! Every committed state transition of a workspace, or of a session or block
-//! in it, is one [`Event`] with the next number of the workspace's sequence.
+//! Every committed state transition of a workspace, or of a session, block,
+//! source, query or artifact in it, is one [`Event`] with the next number of
+//! the workspace's sequence.
 //! A client follows a workspace by opening its event stream, a WebSocket,
 //! and sending [`ClientMessage::Subscribe`] with the versions it speaks and
 //! the sequence number it has seen; the daemon answers
@@ -54,13 +55,40 @@ pub enum EventType {
     /// A source was discovered; the payload has the recorded `revision` and
     /// the counts of `tables` and `relationships`.
     SourceDiscovered,
+    /// A query was created in the `queued` state; the payload has its
+    /// `block_id`, `source_id` and `state` and its SQL block's new
+    /// `block_lifecycle` and `block_version`.
+    QueryQueued,
+    /// A query started running; the payload has its `block_id` and `state`
+    /// and its SQL block's new `block_lifecycle` and `block_version`.
+    QueryRunning,
+    /// A query completed; the payload has its `block_id`, `state`,
+    /// `block_lifecycle` and `block_version`, the `artifact_id` and
+    /// `table_block_id` of its result and the result's `row_count`.
+    QueryCompleted,
+    /// A query failed; the payload has its `block_id`, `state`,
+    /// `block_lifecycle` and `block_version` and the `error_code`.
+    QueryFailed,
+    /// A query was cancelled; the payload has its `block_id`, `state`,
+    /// `block_lifecycle` and `block_version`.
+    QueryCancelled,
+    /// A query was interrupted by a stop of the daemon; the payload has its
+    /// `block_id`, `state`, `block_lifecycle` and `block_version`.
+    QueryInterrupted,
+    /// An artifact was recorded; the payload has its `query_id`, `block_id`,
+    /// `row_count`, `byte_size` and `truncated`.
+    ArtifactCreated,
+    /// An artifact was deleted; the payload has its `query_id` and the
+    /// `table_block_id` and new `table_block_version` of the table block
+    /// that showed it.
+    ArtifactDeleted,
     /// A type this crate does not know; a client skips the event.
     Unknown(String),
 }
 
 impl EventType {
     /// Every type this crate knows, in declaration order.
-    pub const KNOWN: [Self; 10] = [
+    pub const KNOWN: [Self; 18] = [
         Self::WorkspaceCreated,
         Self::WorkspaceRenamed,
         Self::SessionCreated,
@@ -71,6 +99,14 @@ impl EventType {
         Self::SourceRegistered,
         Self::SourceRemoved,
         Self::SourceDiscovered,
+        Self::QueryQueued,
+        Self::QueryRunning,
+        Self::QueryCompleted,
+        Self::QueryFailed,
+        Self::QueryCancelled,
+        Self::QueryInterrupted,
+        Self::ArtifactCreated,
+        Self::ArtifactDeleted,
     ];
 
     /// The type as it is written on the wire, the same text the daemon's
@@ -87,6 +123,14 @@ impl EventType {
             Self::SourceRegistered => "source.registered",
             Self::SourceRemoved => "source.removed",
             Self::SourceDiscovered => "source.discovered",
+            Self::QueryQueued => "query.queued",
+            Self::QueryRunning => "query.running",
+            Self::QueryCompleted => "query.completed",
+            Self::QueryFailed => "query.failed",
+            Self::QueryCancelled => "query.cancelled",
+            Self::QueryInterrupted => "query.interrupted",
+            Self::ArtifactCreated => "artifact.created",
+            Self::ArtifactDeleted => "artifact.deleted",
             Self::Unknown(text) => text,
         }
     }
@@ -138,8 +182,8 @@ pub struct Event {
     /// What the transition did.
     #[serde(rename = "type")]
     pub event_type: EventType,
-    /// The ID of the workspace, session, block or source the transition
-    /// changed.
+    /// The ID of the workspace, session, block, source, query or artifact the
+    /// transition changed.
     pub subject_id: String,
     /// The details of the transition, a JSON object whose keys the type
     /// defines.
@@ -246,7 +290,8 @@ pub enum DisconnectReason {
     UnknownWorkspace,
     /// The client sent a message the daemon does not expect.
     InvalidRequest,
-    /// The daemon is stopping.
+    /// The daemon is stopping; it sent every event it committed before the
+    /// close.
     GoingAway,
     /// The daemon failed.
     Internal,
@@ -335,6 +380,14 @@ mod tests {
             "source.registered",
             "source.removed",
             "source.discovered",
+            "query.queued",
+            "query.running",
+            "query.completed",
+            "query.failed",
+            "query.cancelled",
+            "query.interrupted",
+            "artifact.created",
+            "artifact.deleted",
         ];
         assert_eq!(names.len(), EventType::KNOWN.len());
         for (event_type, name) in EventType::KNOWN.into_iter().zip(names) {

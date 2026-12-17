@@ -59,6 +59,26 @@ pub enum ErrorCode {
     /// Discovery of a reachable source failed, or its result could not be
     /// recorded.
     DiscoveryFailed,
+    /// No block has the requested ID.
+    UnknownBlock,
+    /// No query has the requested ID.
+    UnknownQuery,
+    /// No artifact has the requested ID, or it was deleted.
+    UnknownArtifact,
+    /// The statement would write to its source or is more than one
+    /// statement; the daemon only reads.
+    ReadOnly,
+    /// The result has more rows than the block's row limit.
+    RowLimit,
+    /// The statement ran longer than the block's statement timeout.
+    StatementTimeout,
+    /// The source or its engine refused or failed the statement.
+    QueryFailed,
+    /// Keeping the result would take the workspace's artifacts past its
+    /// storage quota.
+    QuotaExceeded,
+    /// The daemon is stopping and accepts no new work.
+    ShuttingDown,
     /// The daemon failed.
     /// A mutating request may or may not have taken effect; a retry with the
     /// same idempotency key settles which.
@@ -69,7 +89,7 @@ pub enum ErrorCode {
 
 impl ErrorCode {
     /// Every code this crate knows, in declaration order.
-    pub const KNOWN: [Self; 17] = [
+    pub const KNOWN: [Self; 26] = [
         Self::Unauthenticated,
         Self::UnsupportedVersion,
         Self::InvalidRequest,
@@ -86,6 +106,15 @@ impl ErrorCode {
         Self::SourceUnavailable,
         Self::SecretUnavailable,
         Self::DiscoveryFailed,
+        Self::UnknownBlock,
+        Self::UnknownQuery,
+        Self::UnknownArtifact,
+        Self::ReadOnly,
+        Self::RowLimit,
+        Self::StatementTimeout,
+        Self::QueryFailed,
+        Self::QuotaExceeded,
+        Self::ShuttingDown,
         Self::Internal,
     ];
 
@@ -108,6 +137,15 @@ impl ErrorCode {
             Self::SourceUnavailable => "source_unavailable",
             Self::SecretUnavailable => "secret_unavailable",
             Self::DiscoveryFailed => "discovery_failed",
+            Self::UnknownBlock => "unknown_block",
+            Self::UnknownQuery => "unknown_query",
+            Self::UnknownArtifact => "unknown_artifact",
+            Self::ReadOnly => "read_only",
+            Self::RowLimit => "row_limit",
+            Self::StatementTimeout => "statement_timeout",
+            Self::QueryFailed => "query_failed",
+            Self::QuotaExceeded => "quota_exceeded",
+            Self::ShuttingDown => "shutting_down",
             Self::Internal => "internal",
             Self::Unknown(code) => code,
         }
@@ -132,11 +170,21 @@ impl ErrorCode {
             Self::UnknownWorkspace
             | Self::UnknownSession
             | Self::UnknownSource
+            | Self::UnknownBlock
+            | Self::UnknownQuery
+            | Self::UnknownArtifact
             | Self::NotFound => 404,
             Self::IdempotencyKeyReused | Self::SessionClosed | Self::SourceNameTaken => 409,
             Self::ResnapshotRequired => 410,
-            Self::SourceUnavailable | Self::SecretUnavailable => 422,
+            Self::SourceUnavailable
+            | Self::SecretUnavailable
+            | Self::ReadOnly
+            | Self::RowLimit
+            | Self::StatementTimeout
+            | Self::QueryFailed => 422,
             Self::DiscoveryFailed | Self::Internal | Self::Unknown(_) => 500,
+            Self::ShuttingDown => 503,
+            Self::QuotaExceeded => 507,
         }
     }
 }
@@ -240,12 +288,12 @@ mod tests {
     #[test]
     fn an_unknown_code_deserializes_to_the_catch_all_and_keeps_its_text() {
         let body: ErrorBody =
-            serde_json::from_str(r#"{"code": "quota_exceeded", "message": "too many"}"#).unwrap();
-        assert_eq!(body.code, ErrorCode::Unknown("quota_exceeded".to_owned()));
+            serde_json::from_str(r#"{"code": "rate_limited", "message": "too many"}"#).unwrap();
+        assert_eq!(body.code, ErrorCode::Unknown("rate_limited".to_owned()));
         assert_eq!(body.code.http_status(), 500);
         assert_eq!(
             serde_json::to_value(&body).unwrap(),
-            serde_json::json!({"code": "quota_exceeded", "message": "too many"})
+            serde_json::json!({"code": "rate_limited", "message": "too many"})
         );
     }
 
@@ -280,6 +328,15 @@ mod tests {
         assert_eq!(ErrorCode::SourceUnavailable.http_status(), 422);
         assert_eq!(ErrorCode::SecretUnavailable.http_status(), 422);
         assert_eq!(ErrorCode::DiscoveryFailed.http_status(), 500);
+        assert_eq!(ErrorCode::UnknownBlock.http_status(), 404);
+        assert_eq!(ErrorCode::UnknownQuery.http_status(), 404);
+        assert_eq!(ErrorCode::UnknownArtifact.http_status(), 404);
+        assert_eq!(ErrorCode::ReadOnly.http_status(), 422);
+        assert_eq!(ErrorCode::RowLimit.http_status(), 422);
+        assert_eq!(ErrorCode::StatementTimeout.http_status(), 422);
+        assert_eq!(ErrorCode::QueryFailed.http_status(), 422);
+        assert_eq!(ErrorCode::QuotaExceeded.http_status(), 507);
+        assert_eq!(ErrorCode::ShuttingDown.http_status(), 503);
     }
 
     #[test]
@@ -291,6 +348,29 @@ mod tests {
             (ErrorCode::SourceUnavailable, "source_unavailable"),
             (ErrorCode::SecretUnavailable, "secret_unavailable"),
             (ErrorCode::DiscoveryFailed, "discovery_failed"),
+        ] {
+            assert!(ErrorCode::KNOWN.contains(&code));
+            assert_eq!(code.as_str(), name);
+            assert_eq!(ErrorCode::parse(name), code);
+            assert_eq!(
+                serde_json::from_str::<ErrorCode>(&format!("\"{name}\"")).unwrap(),
+                code
+            );
+        }
+    }
+
+    #[test]
+    fn query_and_artifact_codes_have_their_wire_names() {
+        for (code, name) in [
+            (ErrorCode::UnknownBlock, "unknown_block"),
+            (ErrorCode::UnknownQuery, "unknown_query"),
+            (ErrorCode::UnknownArtifact, "unknown_artifact"),
+            (ErrorCode::ReadOnly, "read_only"),
+            (ErrorCode::RowLimit, "row_limit"),
+            (ErrorCode::StatementTimeout, "statement_timeout"),
+            (ErrorCode::QueryFailed, "query_failed"),
+            (ErrorCode::QuotaExceeded, "quota_exceeded"),
+            (ErrorCode::ShuttingDown, "shutting_down"),
         ] {
             assert!(ErrorCode::KNOWN.contains(&code));
             assert_eq!(code.as_str(), name);
