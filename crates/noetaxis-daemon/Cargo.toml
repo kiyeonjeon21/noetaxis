@@ -12,15 +12,28 @@ name = "noetaxisd"
 path = "src/main.rs"
 
 [dependencies]
+axum.workspace = true
 clap.workspace = true
 getrandom.workspace = true
+hyper = { workspace = true, features = ["server", "http1"] }
+hyper-util = { workspace = true, features = ["tokio", "service"] }
 noetaxis-core = { path = "../noetaxis-core", features = ["sqlite", "duckdb", "postgres"] }
+noetaxis-protocol = { path = "../noetaxis-protocol" }
 rusqlite.workspace = true
+serde.workspace = true
 serde_json.workspace = true
+subtle.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "sync", "macros"] }
 
 # The PostgreSQL tests load the fixture with the shared support module of the
 # core tests, which drives a raw driver client.
+#
+# The protocol tests talk to a real daemon with a client of their own: one
+# HTTP/1.1 connection per client and a WebSocket handshake.
 [dev-dependencies]
+http-body-util.workspace = true
+hyper = { workspace = true, features = ["client", "http1"] }
+hyper-util = { workspace = true, features = ["tokio"] }
 tokio-postgres.workspace = true
+tokio-tungstenite = { workspace = true, features = ["handshake"] }

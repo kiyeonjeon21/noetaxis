@@ -32,6 +32,7 @@
 //! every record and every answer stays one line.
 
 use std::fmt::{self, Display};
+use std::net::SocketAddr;
 use std::path::Path;
 
 use crate::id::{IdError, SessionId, WorkspaceId};
@@ -93,12 +94,15 @@ pub enum ControlError {
     Store(#[from] StoreError),
 }
 
-/// What a command committed: the ID of the record it changed and the
-/// sequence number of its event, `None` when it changed nothing.
+/// What a command committed: the ID of the record it changed, the workspace
+/// whose sequence the change belongs to, and the sequence number of its
+/// event, `None` when it changed nothing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Ack {
     /// The ID of the workspace or session.
     pub id: String,
+    /// The workspace the record is or belongs to.
+    pub workspace_id: WorkspaceId,
     /// The sequence number of the event the command committed.
     pub seq: Option<u64>,
 }
@@ -152,19 +156,23 @@ impl Command {
         match self {
             Self::CreateWorkspace { name } => {
                 let committed = store.create_workspace(name)?;
-                Ok(ack(committed.record.id.as_str(), &committed))
+                let record = &committed.record;
+                Ok(ack(record.id.as_str(), &record.id, &committed))
             }
             Self::RenameWorkspace { id, name } => {
                 let committed = store.rename_workspace(id, name)?;
-                Ok(ack(committed.record.id.as_str(), &committed))
+                let record = &committed.record;
+                Ok(ack(record.id.as_str(), &record.id, &committed))
             }
             Self::CreateSession { workspace_id } => {
                 let committed = store.create_session(workspace_id)?;
-                Ok(ack(committed.record.id.as_str(), &committed))
+                let record = &committed.record;
+                Ok(ack(record.id.as_str(), &record.workspace_id, &committed))
             }
             Self::CloseSession { id } => {
                 let committed = store.close_session(id)?;
-                Ok(ack(committed.record.id.as_str(), &committed))
+                let record = &committed.record;
+                Ok(ack(record.id.as_str(), &record.workspace_id, &committed))
             }
         }
     }
@@ -172,11 +180,24 @@ impl Command {
 
 /// The answer to the command line `line`, applied to `store`: its [`Ack`]
 /// or an [`error_line`]; `None` for a blank line.
-pub fn respond(store: &Store, line: &str) -> Option<String> {
+///
+/// When the command committed an event, `committed` is called with the
+/// event's workspace and sequence number after the commit and before the
+/// answer is returned.
+pub fn respond(
+    store: &Store,
+    line: &str,
+    committed: impl FnOnce(&WorkspaceId, u64),
+) -> Option<String> {
     let answer = match Command::parse(line) {
         Ok(None) => return None,
         Ok(Some(command)) => match command.apply(store) {
-            Ok(ack) => ack.to_string(),
+            Ok(ack) => {
+                if let Some(seq) = ack.seq {
+                    committed(&ack.workspace_id, seq);
+                }
+                ack.to_string()
+            }
             Err(error) => error_line(&error),
         },
         Err(error) => error_line(&error),
@@ -184,10 +205,18 @@ pub fn respond(store: &Store, line: &str) -> Option<String> {
     Some(answer)
 }
 
-/// The line `noetaxisd run` prints once its state directory is locked and
-/// its store is open and migrated.
-pub fn readiness_line(state_dir: &Path) -> String {
-    format!("noetaxisd ready state-dir={}", state_dir.display())
+/// The line `noetaxisd run` prints once its state directory is locked, its
+/// store is open and migrated, and its listener is bound to `address`, whose
+/// address and local token files are written:
+/// `noetaxisd ready listen=<HOST:PORT> state-dir=<DIR>`.
+///
+/// The state directory comes last, so a directory with spaces in its path
+/// stays the rest of the line.
+pub fn readiness_line(address: SocketAddr, state_dir: &Path) -> String {
+    format!(
+        "noetaxisd ready listen={address} state-dir={}",
+        state_dir.display()
+    )
 }
 
 /// `error: <message>`, on one line.
@@ -215,9 +244,10 @@ pub fn event_line(event: &Event) -> String {
     format!("event {} {} {}", event.seq, event.kind, event.subject_id)
 }
 
-fn ack<T>(id: &str, committed: &Committed<T>) -> Ack {
+fn ack<T>(id: &str, workspace_id: &WorkspaceId, committed: &Committed<T>) -> Ack {
     Ack {
         id: id.to_owned(),
+        workspace_id: workspace_id.clone(),
         seq: committed.event.as_ref().map(|event| event.seq),
     }
 }
@@ -308,21 +338,24 @@ mod tests {
 
     #[test]
     fn acks_and_records_print_as_documented() {
+        let workspace_id = WorkspaceId::mint().unwrap();
         let ack = Ack {
             id: "ws_x".to_owned(),
+            workspace_id: workspace_id.clone(),
             seq: Some(3),
         };
         assert_eq!(ack.to_string(), "ok ws_x seq=3");
         let ack = Ack {
             id: "ws_x".to_owned(),
+            workspace_id,
             seq: None,
         };
         assert_eq!(ack.to_string(), "ok ws_x unchanged");
         assert_eq!(escape("a\\b\nc\td"), "a\\\\b\\nc\\td");
         assert_eq!(error_line(&"two\nlines"), "error: two\\nlines".to_owned());
         assert_eq!(
-            readiness_line(Path::new("/x/y")),
-            "noetaxisd ready state-dir=/x/y"
+            readiness_line("127.0.0.1:4100".parse().unwrap(), Path::new("/x/y z")),
+            "noetaxisd ready listen=127.0.0.1:4100 state-dir=/x/y z"
         );
     }
 }

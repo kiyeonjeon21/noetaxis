@@ -15,6 +15,16 @@
 //!   online backups.
 //! - [`control`]: the workspace and session commands of `noetaxisd`, read as
 //!   lines by its foreground run, and the lines it prints for them.
+//! - [`service`]: the operations of the session protocol over the store,
+//!   negotiation, workspaces, sessions, snapshots, attach and detach, with
+//!   idempotency keys and the per-workspace signal that events committed;
+//!   it knows no transport.
+//! - [`local_auth`]: the local token and the owner-only files in the state
+//!   directory through which a local client finds and authenticates to the
+//!   daemon.
+//! - [`transport`]: the loopback listener and the HTTP side of the protocol,
+//!   which checks the local token and calls the service; the only module
+//!   that knows the HTTP and WebSocket crates.
 
 #![cfg_attr(
     not(test),
@@ -31,5 +41,8 @@
 pub mod control;
 pub mod execution;
 pub mod id;
+pub mod local_auth;
+pub mod service;
 pub mod state_dir;
 pub mod store;
+pub mod transport;

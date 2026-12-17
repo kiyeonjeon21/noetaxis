@@ -14,6 +14,7 @@
 
 use std::error::Error;
 use std::io::{self, BufRead, Write};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -22,8 +23,12 @@ use std::thread;
 use clap::{CommandFactory, Parser, Subcommand};
 use noetaxis_daemon::control::{self, Command};
 use noetaxis_daemon::id::{SessionId, WorkspaceId};
+use noetaxis_daemon::local_auth::{self, LocalToken};
+use noetaxis_daemon::service::Service;
 use noetaxis_daemon::state_dir::{self, Environment, Platform, StateDirLock};
 use noetaxis_daemon::store::Store;
+use noetaxis_daemon::transport::{self, Listener};
+use tokio::sync::oneshot;
 
 /// The noetaxis daemon.
 ///
@@ -53,14 +58,23 @@ enum Commands {
     /// Runs the daemon in the foreground until it is terminated.
     ///
     /// It creates and locks the state directory, opens and migrates the
-    /// store, then prints the readiness line `noetaxisd ready state-dir=<DIR>`
-    /// on stdout. A second daemon on the same state directory fails at once.
-    /// While it runs, it reads one command per line on stdin (`workspace
-    /// create <NAME>`, `workspace rename <ID> <NAME>`, `session create
-    /// <WORKSPACE_ID>`, `session close <ID>`) and answers each with `ok <ID>
-    /// seq=<N>` or `error: <MESSAGE>` on stdout once the store committed it.
-    /// The end of stdin does not stop it.
-    Run,
+    /// store, listens for local clients of the session protocol on a loopback
+    /// address, writes that address and a new local token to the owner-only
+    /// files listen-address and local-token in the state directory, then
+    /// prints the readiness line `noetaxisd ready listen=<HOST:PORT>
+    /// state-dir=<DIR>` on stdout. A second daemon on the same state
+    /// directory fails at once. Every client request must carry the token as
+    /// `Authorization: Bearer <TOKEN>`. While it runs, it also reads one
+    /// command per line on stdin (`workspace create <NAME>`, `workspace
+    /// rename <ID> <NAME>`, `session create <WORKSPACE_ID>`, `session close
+    /// <ID>`) and answers each with `ok <ID> seq=<N>` or `error: <MESSAGE>` on
+    /// stdout once the store committed it. The end of stdin does not stop it.
+    Run {
+        /// The loopback address to listen on; port 0 lets the operating
+        /// system choose a free port. A non-loopback address is refused.
+        #[arg(long, value_name = "ADDR", default_value = "127.0.0.1:0")]
+        listen: SocketAddr,
+    },
 
     /// Prints the state directory and exits, without creating it or starting
     /// a daemon.
@@ -157,7 +171,7 @@ fn main() -> ExitCode {
 fn execute(flag: Option<&Path>, command: Commands) -> Result<(), Failure> {
     let state_dir = state_dir::resolve(flag, &Environment::from_process(), Platform::current())?;
     match command {
-        Commands::Run => run(&state_dir),
+        Commands::Run { listen } => run(&state_dir, listen),
         Commands::StateDir => print(&state_dir.display().to_string()),
         Commands::Workspace(command) => workspace(&Store::open(&state_dir)?, command),
         Commands::Session(command) => session(&Store::open(&state_dir)?, command),
@@ -168,30 +182,61 @@ fn execute(flag: Option<&Path>, command: Commands) -> Result<(), Failure> {
     }
 }
 
-/// The foreground daemon: it holds the lock and the store until the process
-/// is terminated.
-fn run(state_dir: &Path) -> Result<(), Failure> {
+/// The foreground daemon: it holds the lock, the store and the listener
+/// until the process is terminated.
+fn run(state_dir: &Path, listen: SocketAddr) -> Result<(), Failure> {
+    transport::check_loopback(listen)?;
     state_dir::create(state_dir)?;
     let _lock = StateDirLock::acquire(state_dir)?;
     let store = Arc::new(Store::open(state_dir)?);
-    print(&control::readiness_line(state_dir))?;
+    let service = Arc::new(Service::new(Arc::clone(&store)));
+    let token = Arc::new(LocalToken::mint()?);
 
-    let control_store = Arc::clone(&store);
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .thread_name("noetaxisd-worker")
+        .enable_all()
+        .build()
+        .map_err(|error| format!("cannot start the async runtime: {error}"))?;
+    let (bound, address) = oneshot::channel();
+    let server_service = Arc::clone(&service);
+    let server_token = Arc::clone(&token);
+    runtime.spawn(async move {
+        match Listener::bind(listen).await {
+            Ok(listener) => {
+                if bound.send(Ok(listener.address())).is_ok() {
+                    transport::serve(listener, server_service, server_token).await;
+                }
+            }
+            Err(error) => {
+                // When the receiver is gone, run has already failed.
+                let _ = bound.send(Err(error));
+            }
+        }
+    });
+    let address = address
+        .blocking_recv()
+        .map_err(|_| "the listener task ended before it was bound")??;
+    local_auth::publish(state_dir, address, &token)?;
+    print(&control::readiness_line(address, state_dir))?;
+
     thread::Builder::new()
         .name("control".to_owned())
-        .spawn(move || answer_commands(&control_store))
+        .spawn(move || answer_commands(&store, &service))
         .map_err(|error| format!("cannot start the control thread: {error}"))?;
     loop {
         thread::park();
     }
 }
 
-/// Answers the command lines on stdin until it ends or stdout is gone.
-fn answer_commands(store: &Store) {
+/// Answers the command lines on stdin until it ends or stdout is gone,
+/// raising the advanced signal of the service after each commit.
+fn answer_commands(store: &Store, service: &Service) {
     let mut stdout = io::stdout();
     for line in io::stdin().lock().lines() {
         let answer = match line {
-            Ok(line) => control::respond(store, &line),
+            Ok(line) => control::respond(store, &line, |workspace_id, seq| {
+                service.advanced(workspace_id, seq);
+            }),
             Err(error) if error.kind() == io::ErrorKind::InvalidData => {
                 Some(control::error_line(&"the command is not UTF-8"))
             }

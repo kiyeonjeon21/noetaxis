@@ -16,6 +16,7 @@ mod scratch_support;
 
 use std::fs::{self, File, TryLockError};
 use std::io::{BufRead, BufReader, Read, Write};
+use std::net::SocketAddr;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
@@ -28,6 +29,7 @@ use noetaxis_daemon::control::readiness_line;
 use noetaxis_daemon::id::{SessionId, WorkspaceId};
 use noetaxis_daemon::state_dir::LOCK_FILE;
 use noetaxis_daemon::store::{DATABASE_FILE, SCHEMA_VERSION};
+use noetaxis_protocol::local::{ADDRESS_FILE, TOKEN_FILE};
 use rusqlite::{Connection, OpenFlags};
 
 use scratch_support::Scratch;
@@ -216,11 +218,20 @@ impl Daemon {
         }
     }
 
-    fn expect_ready(&self) {
-        assert_eq!(
-            self.line("the readiness line"),
-            readiness_line(&self.state_dir)
-        );
+    /// Reads the readiness line, which names a loopback address with the
+    /// port the operating system chose and the state directory, and
+    /// returns the address.
+    fn expect_ready(&self) -> SocketAddr {
+        let line = self.line("the readiness line");
+        let address = line
+            .strip_prefix("noetaxisd ready listen=")
+            .and_then(|rest| rest.split_once(' '))
+            .and_then(|(address, _)| address.parse::<SocketAddr>().ok())
+            .unwrap_or_else(|| panic!("not a readiness line: {line}"));
+        assert!(address.ip().is_loopback(), "{line}");
+        assert_ne!(address.port(), 0, "{line}");
+        assert_eq!(line, readiness_line(address, &self.state_dir));
+        address
     }
 
     /// The next stdout line.
@@ -502,6 +513,8 @@ fn state_files_are_owner_only_under_a_permissive_umask() {
         side_file(&database, "-wal"),
         side_file(&database, "-shm"),
         state_dir.join(LOCK_FILE),
+        state_dir.join(ADDRESS_FILE),
+        state_dir.join(TOKEN_FILE),
     ] {
         assert!(file.exists(), "{}", file.display());
         assert_eq!(mode(&file), 0o600, "{}", file.display());

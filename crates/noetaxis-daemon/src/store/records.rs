@@ -248,7 +248,13 @@ impl BlockConfig {
 
     /// The configuration as the JSON text of the `config` column.
     pub(super) fn to_json(&self) -> String {
-        let value = match self {
+        self.to_value().to_string()
+    }
+
+    /// The configuration as the JSON object of the `config` column, which is
+    /// also its form on the wire.
+    pub fn to_value(&self) -> Value {
+        match self {
             Self::Sql(sql) => json!({
                 "statement": sql.statement,
                 "source_id": sql.source_id.as_ref().map(SourceId::as_str),
@@ -266,8 +272,7 @@ impl BlockConfig {
                     .collect::<Vec<_>>(),
                 "row_count": table.row_count,
             }),
-        };
-        value.to_string()
+        }
     }
 
     /// Reads the configuration of a block of `block_type` from the JSON text
