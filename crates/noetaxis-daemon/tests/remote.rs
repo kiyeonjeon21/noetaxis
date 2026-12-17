@@ -34,7 +34,7 @@ use std::time::{Duration, Instant};
 use noetaxis_daemon::tls_identity::{CERTIFICATE_FILE, KEY_FILE};
 use noetaxis_protocol::local::{
     NEGOTIATE_PATH, TOKEN_FILE, WORKSPACES_PATH, attach_session_path, bearer, events_path,
-    sessions_path, sources_path,
+    sessions_path, sources_path, workspace_path,
 };
 use noetaxis_protocol::remote::{
     DEVICES_PATH, ENROLL_PATH, REMOTE_ADDRESS_FILE, device_authorization, revoke_device_path,
@@ -42,7 +42,7 @@ use noetaxis_protocol::remote::{
 use noetaxis_protocol::{
     AttachResponse, CreateSessionResponse, CreateWorkspaceResponse, EnrollResponse, ErrorCode,
     EventType, ListDevicesResponse, ListSourcesResponse, ListWorkspacesResponse, NegotiateResponse,
-    RevokeDeviceResponse,
+    RevokeDeviceResponse, ShowWorkspaceResponse,
 };
 use serde_json::{Value, json};
 
@@ -139,6 +139,7 @@ fn a_device_enrolls_over_tls_and_then_lists_attaches_and_follows_as_itself() {
     assert_eq!(local_follower.event(), live);
 }
 
+/// Section 9 label: state recovery.
 #[test]
 fn a_used_an_expired_or_an_invalid_token_is_refused_with_its_code_and_enrolls_nothing() {
     let dir = scratch("refused-tokens");
@@ -156,7 +157,8 @@ fn a_used_an_expired_or_an_invalid_token_is_refused_with_its_code_and_enrolls_no
     assert!(!again.body.contains(payload.token()), "{}", again.body);
 
     let short = remote.token("1");
-    // The one fixed wait: past the token's one-second lifetime.
+    // A deliberate wall-clock wait past the token's one-second lifetime,
+    // which only the clock ends; it waits for no state of the daemon.
     thread::sleep(Duration::from_millis(1500));
     let expired = remote.enroll(short.token(), "late");
     assert_eq!(
@@ -634,15 +636,15 @@ fn a_device_registering_a_source_with_an_env_or_file_credential_is_refused_witho
     let key_pem = fs::read_to_string(&key_file).unwrap();
     let local_token = remote.daemon.token().to_owned();
     let cases = [
-        ("env", "env", json!({ "type": "env", "name": LURED_VAR })),
+        ("env", "an env", json!({ "type": "env", "name": LURED_VAR })),
         (
             "tls-key",
-            "file",
+            "a file",
             json!({ "type": "file", "path": key_file.to_str().unwrap() }),
         ),
         (
             "local-token",
-            "file",
+            "a file",
             json!({ "type": "file", "path": token_file.to_str().unwrap() }),
         ),
     ];
@@ -655,7 +657,9 @@ fn a_device_registering_a_source_with_an_env_or_file_credential_is_refused_witho
         let refusal = reply.error(400);
         assert_eq!(refusal.code, ErrorCode::InvalidRequest, "{name}");
         assert!(
-            refusal.message.contains(&format!("{form} credential")),
+            refusal.message.contains(&format!(
+                "cannot register source {name} with {form} credential, which the daemon"
+            )),
             "{name}: {}",
             refusal.message
         );
@@ -699,4 +703,153 @@ fn a_device_registering_a_source_with_an_env_or_file_credential_is_refused_witho
     );
     assert_eq!(local.error(422).code, ErrorCode::SourceUnavailable);
     assert_eq!(lure.connections(), 2);
+}
+
+/// The content of the data file a test plants inside the state directory;
+/// no refusal may hold it.
+const PLANTED_ROW: &str = "planted-state-row-7f3a";
+
+/// The first bytes of every SQLite database file, the store's included; no
+/// refusal may hold them.
+const SQLITE_HEADER: &str = "SQLite format 3";
+
+/// The paths outside the state directory `state_dir` of a test in `dir`
+/// that lead into it, as `(name, kind, location)`: the store file itself,
+/// the store through a link that lives outside, a `..` path into the state
+/// directory, the state directory and its graph directory as `csv`
+/// directories, and a directory outside holding a `.csv` link into it.
+///
+/// It plants `planted.csv` in the state directory, so the directory sources
+/// hold a data file to read, and a plain `.csv` file in the directory
+/// outside, so that directory is a source that would otherwise open.
+fn state_dir_locations(dir: &Path, state_dir: &Path) -> Vec<(&'static str, &'static str, String)> {
+    let text = |path: &Path| path.to_str().unwrap().to_owned();
+    let store = state_dir.join(noetaxis_daemon::store::DATABASE_FILE);
+    let planted = state_dir.join("planted.csv");
+    fs::write(&planted, format!("secret\n{PLANTED_ROW}\n")).unwrap();
+    let outside = dir.join("outside");
+    fs::create_dir(&outside).unwrap();
+    std::os::unix::fs::symlink(&store, outside.join("store-link.sqlite3")).unwrap();
+    let data = dir.join("data");
+    fs::create_dir(&data).unwrap();
+    fs::write(data.join("plain.csv"), "n\n1\n").unwrap();
+    std::os::unix::fs::symlink(&planted, data.join("peek.csv")).unwrap();
+    let dotted = outside
+        .join("..")
+        .join(state_dir.file_name().unwrap())
+        .join(noetaxis_daemon::store::DATABASE_FILE);
+    vec![
+        ("store-file", "sqlite", text(&store)),
+        (
+            "store-link",
+            "sqlite",
+            text(&outside.join("store-link.sqlite3")),
+        ),
+        ("dot-dot", "sqlite", text(&dotted)),
+        ("state-dir", "csv", text(state_dir)),
+        (
+            "graphs-dir",
+            "csv",
+            text(&state_dir.join(noetaxis_daemon::state_dir::GRAPHS_DIR)),
+        ),
+        ("data-file-link", "csv", text(&data)),
+    ]
+}
+
+/// Registers every location of [`state_dir_locations`] through `post`, which
+/// sends a registration body to the sources of the workspace `workspace_id`
+/// under a key as one caller, and asserts that each is refused with
+/// `invalid_request` without the location or any content of the state
+/// directory in the answer, and that no source and no event is recorded.
+fn assert_state_dir_sources_refused(
+    remote: &RemoteDaemon,
+    dir: &Path,
+    workspace_id: &str,
+    mut post: impl FnMut(&str, &str) -> Reply,
+) {
+    let state_dir = dir.join("state");
+    let mut local = remote.daemon.client();
+    let last_seq = |local: &mut Client| {
+        local
+            .get(&workspace_path(workspace_id))
+            .json::<ShowWorkspaceResponse>()
+            .workspace
+            .last_seq
+    };
+    let before = last_seq(&mut local);
+    for (name, kind, location) in state_dir_locations(dir, &state_dir) {
+        let body = json!({ "name": name, "kind": kind, "location": location }).to_string();
+        let reply = post(&format!("contained-{name}"), &body);
+        let refusal = reply.error(400);
+        assert_eq!(refusal.code, ErrorCode::InvalidRequest, "{name}");
+        assert!(
+            refusal
+                .message
+                .contains(&format!("{kind} source {name} cannot be registered")),
+            "{name}: {}",
+            refusal.message
+        );
+        assert!(
+            refusal.message.contains("daemon's state directory"),
+            "{name}: {}",
+            refusal.message
+        );
+        for leak in [location.as_str(), PLANTED_ROW, SQLITE_HEADER] {
+            assert!(!reply.body.contains(leak), "{name}: {}", reply.body);
+        }
+    }
+    let listed: ListSourcesResponse = local.get(&sources_path(workspace_id)).json();
+    assert!(listed.sources.is_empty(), "{listed:?}");
+    assert_eq!(last_seq(&mut local), before, "no event was recorded");
+
+    // The directory outside opens once it no longer links into the state
+    // directory, so the refusal above was the containment's.
+    fs::remove_file(dir.join("data").join("peek.csv")).unwrap();
+    let data = dir.join("data");
+    let body = json!({ "name": "outside", "kind": "csv", "location": data.to_str().unwrap() });
+    let registered = post("contained-outside", &body.to_string());
+    assert_eq!(registered.status, 200, "{}", registered.body);
+}
+
+/// The registrations a local client sends with the local token, which may
+/// name the daemon's files, are refused as an enrolled device's are.
+#[test]
+fn a_local_client_cannot_register_a_source_that_resolves_into_the_state_directory() {
+    let dir = scratch("contained-local");
+    let remote = start(&dir.join("state"));
+    let mut local = remote.daemon.client();
+    let workspace = local
+        .post(
+            WORKSPACES_PATH,
+            Some("contained-ws"),
+            r#"{"name":"contained"}"#,
+        )
+        .json::<CreateWorkspaceResponse>()
+        .workspace;
+    let sources = sources_path(&workspace.id);
+    assert_state_dir_sources_refused(&remote, &dir, &workspace.id, |key, body| {
+        local.post(&sources, Some(key), body)
+    });
+}
+
+/// An enrolled device, which may not make the daemon read its own files,
+/// is refused over TLS on the remote listener the same way.
+#[test]
+fn an_enrolled_device_cannot_register_a_source_that_resolves_into_the_state_directory() {
+    let dir = scratch("contained-device");
+    let remote = start(&dir.join("state"));
+    let device = remote.enrolled("nosy");
+    let mut client = remote.connect(Some(&device.authorization()));
+    let workspace = client
+        .post(
+            WORKSPACES_PATH,
+            Some("contained-ws"),
+            r#"{"name":"contained"}"#,
+        )
+        .json::<CreateWorkspaceResponse>()
+        .workspace;
+    let sources = sources_path(&workspace.id);
+    assert_state_dir_sources_refused(&remote, &dir, &workspace.id, |key, body| {
+        client.post(&sources, Some(key), body)
+    });
 }

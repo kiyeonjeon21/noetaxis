@@ -9,7 +9,9 @@
 //! that ran; cancelling a running query on SQLite and on DuckDB; cancelling a
 //! query that already ended; a query that waits on the per-source limit; an
 //! SQL block whose older query is cancelled behind a newer one following the
-//! newer one; retried idempotency keys; and the refusals of the new routes.
+//! newer one; retried idempotency keys; the refusals of the new routes; and
+//! sources retargeted into the daemon's state directory after their
+//! registration, refused by discovery and failing their query.
 //! The PostgreSQL queries are covered by `tests/queries_postgres.rs`, the
 //! pages, caps and quota by `tests/artifacts.rs`.
 //!
@@ -39,7 +41,7 @@ use noetaxis_core::{Connection, Connector, QueryOptions, RecordBatch, SourceConf
 use noetaxis_protocol::local::{self, ARROW_FILE_CONTENT_TYPE};
 use noetaxis_protocol::{
     ArtifactSource, CancelQueryResponse, CreateSqlBlockResponse, DeleteArtifactResponse, ErrorCode,
-    Event, EventType, ExecuteBlockResponse, ExecutionState, Query, Snapshot,
+    Event, EventType, ExecuteBlockResponse, ExecutionState, Query, ShowSourceResponse, Snapshot,
 };
 use serde_json::json;
 
@@ -1056,4 +1058,117 @@ fn the_new_routes_refuse_bad_requests_and_clients_without_the_local_token() {
     // holds the readiness line alone.
     assert_eq!(stopped.stdout, format!("{readiness}\n"));
     assert_eq!(stopped.stderr, "");
+}
+
+/// The content of the data file a test plants inside the state directory;
+/// no refusal may hold it.
+const PLANTED_ROW: &str = "planted-state-row-91c4";
+
+/// The first bytes of every SQLite database file, the store's included; no
+/// refusal may hold them.
+const SQLITE_HEADER: &str = "SQLite format 3";
+
+/// Points the symbolic link `link` at `target` instead.
+fn retarget(link: &Path, target: &Path) {
+    fs::remove_file(link).unwrap();
+    std::os::unix::fs::symlink(target, link).unwrap();
+}
+
+#[test]
+fn a_source_retargeted_into_the_state_directory_is_refused_by_discovery_and_its_query_fails() {
+    let dir = scratch("retargeted-into-state");
+    let state_dir = dir.join("state");
+    let daemon = Daemon::start(&state_dir);
+    let mut desk = Desk::open(&daemon, "retargeted-into-state");
+
+    // Three sources registered at allowed targets through links: an SQLite
+    // file, a CSV directory, and a CSV directory holding a linked data file.
+    let database = sample_copy(&dir);
+    let shop_link = dir.join("shop-link.db");
+    std::os::unix::fs::symlink(&database, &shop_link).unwrap();
+    let shop = sqlite_source(&mut desk, "shop", &shop_link);
+    let activity_link = dir.join("activity-link");
+    std::os::unix::fs::symlink(csv_dir(), &activity_link).unwrap();
+    let activity = desk.register(
+        &json!({ "name": "activity", "kind": "csv", "location": path_text(&activity_link) }),
+    );
+    let mixed_dir = dir.join("mixed");
+    fs::create_dir(&mixed_dir).unwrap();
+    fs::write(mixed_dir.join("a.csv"), "n\n1\n").unwrap();
+    fs::write(dir.join("b-real.csv"), "m\n2\n").unwrap();
+    let data_link = mixed_dir.join("b.csv");
+    std::os::unix::fs::symlink(dir.join("b-real.csv"), &data_link).unwrap();
+    let mixed = desk
+        .register(&json!({ "name": "mixed", "kind": "csv", "location": path_text(&mixed_dir) }));
+
+    // Each link now leads into the state directory: the store, the graph
+    // directory with a planted data file, and that data file.
+    let graphs = state_dir.join("graphs");
+    let planted = graphs.join("planted.csv");
+    fs::write(&planted, format!("secret\n{PLANTED_ROW}\n")).unwrap();
+    retarget(&shop_link, &state_dir.join("store.sqlite3"));
+    retarget(&activity_link, &graphs);
+    retarget(&data_link, &planted);
+
+    for (name, source_id) in [("shop", &shop), ("activity", &activity), ("mixed", &mixed)] {
+        let cursor = desk.last_seq();
+        let reply = desk.client.post(
+            &local::discover_source_path(source_id),
+            Some(&key("discover")),
+            "{}",
+        );
+        let refusal = reply.error(422);
+        assert_eq!(refusal.code, ErrorCode::SourceUnavailable, "{name}");
+        assert!(
+            refusal.message.contains(&format!("source {name} ")),
+            "{name}: {}",
+            refusal.message
+        );
+        assert!(
+            refusal.message.contains("daemon's state directory"),
+            "{name}: {}",
+            refusal.message
+        );
+        for leak in [PLANTED_ROW, SQLITE_HEADER] {
+            assert!(!reply.body.contains(leak), "{name}: {}", reply.body);
+        }
+        assert_eq!(
+            desk.last_seq(),
+            cursor,
+            "{name}: discovery recorded nothing"
+        );
+        let shown: ShowSourceResponse = desk.client.get(&local::source_path(source_id)).json();
+        assert_eq!(shown.graph, None, "{name}");
+
+        let query = desk.run(source_id, "SELECT 1 AS one", &json!({}));
+        assert_eq!(query.state, ExecutionState::Failed, "{name}");
+        let error = query.error.clone().unwrap();
+        assert_eq!(error.code, ErrorCode::SourceUnavailable, "{name}");
+        assert!(
+            error.message.contains("daemon's state directory"),
+            "{name}: {}",
+            error.message
+        );
+        for leak in [PLANTED_ROW, SQLITE_HEADER] {
+            assert!(!error.message.contains(leak), "{name}: {}", error.message);
+        }
+        assert_eq!(query.started_at, None, "{name}");
+        assert_eq!((&query.artifact_id, &query.table_block_id), (&None, &None));
+        assert_eq!(
+            query_event_types(&daemon, &desk, cursor, &query.id),
+            [EventType::QueryQueued, EventType::QueryFailed],
+            "{name}"
+        );
+    }
+    assert_eq!(entries(&state_dir.join("artifacts")), Vec::<String>::new());
+
+    // Pointed back outside, the source opens again: the refusals were the
+    // containment's.
+    retarget(&shop_link, &database);
+    let discovered = desk.client.post(
+        &local::discover_source_path(&shop),
+        Some(&key("discover")),
+        "{}",
+    );
+    assert_eq!(discovered.status, 200, "{}", discovered.body);
 }

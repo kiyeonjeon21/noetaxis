@@ -18,7 +18,9 @@
 //! blocking thread, and submits the statement with the block's limits as
 //! [`QueryOptions`] to the [`ExecutionHost`].
 //! A source that cannot be resolved ends the query `failed` with
-//! `source_unavailable` or `secret_unavailable`.
+//! `source_unavailable` or `secret_unavailable`; a source that resolves into
+//! the daemon's state directory is one that cannot, and no connector is
+//! built for it (see "The state directory" in the sources module).
 //!
 //! The driver records `running` only once the host reports that the
 //! statement was handed to the engine ([`Execution::executing`]): the
@@ -95,6 +97,7 @@
 
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -227,6 +230,8 @@ struct Driver {
     store: Arc<Store>,
     signals: Signals,
     secrets: Resolver,
+    /// The state directory, into which no source may resolve.
+    state_dir: PathBuf,
     execution: ExecutionHost,
     artifacts: ArtifactDir,
     caps: Caps,
@@ -386,6 +391,7 @@ impl Service {
                 store: Arc::clone(&self.store),
                 signals: self.advanced.clone(),
                 secrets: self.sources.secrets(),
+                state_dir: self.sources.state_dir(),
                 execution: self.queries.execution.clone(),
                 artifacts: self.queries.artifacts.clone(),
                 caps: self.queries.caps,
@@ -472,8 +478,8 @@ impl Driver {
     async fn run(self, query: store::Query, source: store::Source, limits: BlockLimits) {
         let id = query.id.clone();
         let provenance = provenance(&query, &source);
-        let secrets = self.secrets.clone();
-        let resolved = off_thread(move || source_configs(&secrets, &source)).await;
+        let (secrets, state_dir) = (self.secrets.clone(), self.state_dir.clone());
+        let resolved = off_thread(move || source_configs(&secrets, &state_dir, &source)).await;
         let configs = match resolved {
             Ok(configs) => configs,
             Err(refusal) => {

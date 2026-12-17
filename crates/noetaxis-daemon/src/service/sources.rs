@@ -38,10 +38,28 @@
 //! included, as a password.
 //! A device gives a password with a `password` credential or in the URL.
 //!
+//! # The state directory
+//!
+//! No source may read the daemon's own state directory, whoever registers
+//! it: the store, the graphs, the artifacts, the stored secrets, the TLS key
+//! and the local token are all there.
+//! A path location, and each data file of a `csv`, `parquet` or `json`
+//! directory, is canonicalized and compared with the canonicalized state
+//! directory component by component, so a symbolic link or a `..` segment
+//! counts by where it leads.
+//! A registration that resolves into it is refused with `invalid_request`
+//! before anything is looked up, read or stored, and a registered source
+//! that resolves into it later, for example through a link retargeted after
+//! its registration, is refused with `source_unavailable` each time it
+//! opens, for discovery and for a query, before any connector is built.
+//! The check and the opening are two steps, so a link retargeted between
+//! them is caught at the next opening.
+//!
 //! # Registering
 //!
 //! The request is checked first (kind, absolute path, URL, and the
-//! credential's form against the [`Caller`]), then, in order:
+//! credential's form against the [`Caller`]), then whether its location
+//! resolves into the state directory, then, in order:
 //! the idempotency key is looked up and a known key answered with its stored
 //! response; the workspace and the name are checked; the credential is
 //! resolved; the source is opened; a supplied password is stored in the
@@ -243,19 +261,27 @@ impl SourceHost {
     pub(super) fn secrets(&self) -> Resolver {
         self.secrets.clone()
     }
+
+    /// The state directory, into which no source may resolve.
+    pub(super) fn state_dir(&self) -> PathBuf {
+        self.state_dir.clone()
+    }
 }
 
 /// The core configurations that open the registered source `source`, its
 /// credential read through `secrets`, as discovery opens it; a file kind's
 /// directory is read now, so this runs on a blocking thread.
+/// A source that resolves into the state directory `state_dir` is refused
+/// with `source_unavailable`.
 pub(super) fn source_configs(
     secrets: &Resolver,
+    state_dir: &Path,
     source: &store::Source,
 ) -> Result<Vec<SourceConfig>, ErrorBody> {
     let secret = reference(source)
         .map(|reference| secrets.resolve(&reference).map_err(secret_error))
         .transpose()?;
-    Target::of(source).configs(secret)
+    Target::of(source).configs(secret, state_dir)
 }
 
 /// The engine a source of `kind` runs on: SQLite and PostgreSQL natively,
@@ -409,9 +435,62 @@ impl Target {
         ErrorBody::new(ErrorCode::SourceUnavailable, message)
     }
 
+    /// Whether the source has a path location: every kind but PostgreSQL.
+    fn reads_a_path(&self) -> bool {
+        self.kind != SourceKind::Postgres
+    }
+
+    /// Whether the source has a file kind, whose location may be a
+    /// directory of data files.
+    fn reads_data_files(&self) -> bool {
+        matches!(
+            self.kind,
+            SourceKind::Csv | SourceKind::Parquet | SourceKind::Json
+        )
+    }
+
+    /// Whether the source would read a path that resolves into the state
+    /// directory `state_dir`, checked on registration: its location, or a
+    /// data file of its directory.
+    ///
+    /// A location whose data files cannot be listed reads none; registering
+    /// it is refused afterwards as it always was.
+    fn reaches_state_dir(&self, state_dir: &Path) -> bool {
+        if !self.reads_a_path() {
+            return false;
+        }
+        if resolves_into(state_dir, Path::new(&self.location)) {
+            return true;
+        }
+        self.reads_data_files()
+            && self.data_files().is_ok_and(|files| {
+                files
+                    .iter()
+                    .any(|file| resolves_into(state_dir, Path::new(file)))
+            })
+    }
+
+    /// The refusal of a source that resolves into the state directory when
+    /// it opens.
+    fn contained(&self) -> ErrorBody {
+        self.unavailable(STATE_DIR_REFUSAL)
+    }
+
     /// The core configurations of the source, with the password `secret`
     /// for PostgreSQL; a file kind's directory is read now.
-    fn configs(&self, secret: Option<Secret>) -> Result<Vec<SourceConfig>, ErrorBody> {
+    ///
+    /// A source whose location, or a data file of its directory, resolves
+    /// into the state directory `state_dir` is refused with
+    /// `source_unavailable` before any configuration is built: see
+    /// [`resolves_into`].
+    fn configs(
+        &self,
+        secret: Option<Secret>,
+        state_dir: &Path,
+    ) -> Result<Vec<SourceConfig>, ErrorBody> {
+        if self.reads_a_path() && resolves_into(state_dir, Path::new(&self.location)) {
+            return Err(self.contained());
+        }
         let config = |kind, location: &str| {
             SourceConfig::new(self.name.as_str(), kind, location)
                 .map_err(|error| ErrorBody::new(ErrorCode::InvalidRequest, error.to_string()))
@@ -426,11 +505,19 @@ impl Target {
                     None => config,
                 }]
             }
-            SourceKind::Csv | SourceKind::Parquet | SourceKind::Json => self
-                .data_files()?
-                .iter()
-                .map(|file| config(noetaxis_core::SourceKind::File, file))
-                .collect::<Result<_, _>>()?,
+            SourceKind::Csv | SourceKind::Parquet | SourceKind::Json => {
+                let files = self.data_files()?;
+                if files
+                    .iter()
+                    .any(|file| resolves_into(state_dir, Path::new(file)))
+                {
+                    return Err(self.contained());
+                }
+                files
+                    .iter()
+                    .map(|file| config(noetaxis_core::SourceKind::File, file))
+                    .collect::<Result<_, _>>()?
+            }
         })
     }
 
@@ -531,6 +618,35 @@ fn has_extension(path: &Path, extension: &str) -> bool {
     path.extension()
         .and_then(|found| found.to_str())
         .is_some_and(|found| found.eq_ignore_ascii_case(extension))
+}
+
+/// Why a source that resolves into the state directory is refused; it names
+/// no path of the state directory and nothing of its files.
+const STATE_DIR_REFUSAL: &str =
+    "its location resolves into the daemon's state directory, which no source may read";
+
+/// Whether the path `path` resolves into the state directory `state_dir`:
+/// both are canonicalized, so a symbolic link or a `..` segment counts by
+/// where it leads, and the canonical path is the state directory or lies
+/// under it, compared component by component (a sibling such as
+/// `state-other` is outside).
+///
+/// A path that does not exist resolves nowhere, so it is not inside; the
+/// source that names it is refused as missing when it opens.
+/// A state directory that cannot be canonicalized counts every existing
+/// path as inside, so the check never lets a path through for that reason.
+/// It reads the file system, so it runs on a blocking thread.
+///
+/// The check and the opening that follows are two steps: a link changed
+/// between them is caught at the next opening, not at this one.
+fn resolves_into(state_dir: &Path, path: &Path) -> bool {
+    let Ok(path) = fs::canonicalize(path) else {
+        return false;
+    };
+    match fs::canonicalize(state_dir) {
+        Ok(state_dir) => path.starts_with(state_dir),
+        Err(_) => true,
+    }
 }
 
 /// Every table of `metadata`, the views named in `stems` first in that
@@ -811,6 +927,19 @@ impl Service {
         let workspace = parse_workspace_id(workspace_id)?;
         let registration = self.check(request, caller)?;
         *location = Some(registration.location.clone());
+        let target = Target {
+            name: registration.name.clone(),
+            kind: registration.kind,
+            location: registration.location.clone(),
+        };
+        let state_dir = self.sources.state_dir.clone();
+        if off_thread(move || Ok(target.reaches_state_dir(&state_dir))).await? {
+            // The location is not echoed, as in `check`.
+            return Err(invalid(format!(
+                "{} source {} cannot be registered: {STATE_DIR_REFUSAL}",
+                registration.kind, registration.name
+            )));
+        }
         let fingerprint = fingerprint(
             "register_source",
             registration.parameters(workspace.as_str()),
@@ -847,6 +976,7 @@ impl Service {
             location: location.clone(),
         };
         let secrets = self.sources.secrets.clone();
+        let state_dir = self.sources.state_dir.clone();
         let (reference, stored) = off_thread(move || {
             let secret = match &credential {
                 Credential::None => None,
@@ -855,7 +985,7 @@ impl Service {
                 }
                 Credential::Password(password) => Some(password.clone()),
             };
-            let configs = target.configs(secret)?;
+            let configs = target.configs(secret, &state_dir)?;
             target.with_connection(configs, |_| Ok(()))?;
             match credential {
                 Credential::None => Ok((None, false)),
@@ -913,15 +1043,15 @@ impl Service {
         } = request;
         if caller == Caller::Device {
             let form = match &credential {
-                Some(SourceCredential::Env { .. }) => Some("env"),
-                Some(SourceCredential::File { .. }) => Some("file"),
+                Some(SourceCredential::Env { .. }) => Some("an env credential"),
+                Some(SourceCredential::File { .. }) => Some("a file credential"),
                 Some(SourceCredential::Password { .. }) | None => None,
             };
             if let Some(form) = form {
                 return Err(invalid(format!(
-                    "an enrolled device cannot register source {name} with an {form} \
-                     credential, which the daemon would read from its own environment or \
-                     files; give the password with a password credential instead"
+                    "an enrolled device cannot register source {name} with {form}, which the \
+                     daemon would read from its own environment or files; give the password \
+                     with a password credential instead"
                 )));
             }
         }
@@ -1081,12 +1211,13 @@ impl Service {
         let credential = reference(&source);
         let secrets = self.sources.secrets.clone();
         let graphs_dir = self.sources.graphs_dir.clone();
+        let state_dir = self.sources.state_dir.clone();
         let path = self.sources.graph_path(&source.id);
         let discovered = off_thread(move || {
             let secret = credential
                 .map(|reference| secrets.resolve(&reference).map_err(secret_error))
                 .transpose()?;
-            let configs = target.configs(secret)?;
+            let configs = target.configs(secret, &state_dir)?;
             let stems = Target::stems(&configs);
             let name = target.name.clone();
             let failed = |cause: &dyn fmt::Display| discovery_failed(&name, cause);
@@ -1206,7 +1337,109 @@ impl Service {
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::symlink;
+
     use super::*;
+
+    /// A fresh directory for the test `name`, under the `tmp` directory of
+    /// the target directory (the test binary is
+    /// `<target>/<profile>/deps/<binary>` or one level deeper with a target
+    /// triple), unique to this process.
+    fn scratch(name: &str) -> PathBuf {
+        let binary = std::env::current_exe().unwrap();
+        let target = binary.ancestors().nth(3).unwrap();
+        let dir = target
+            .join("tmp/noetaxis-daemon-sources-unit")
+            .join(format!("{name}-{}", std::process::id()));
+        if dir.exists() {
+            fs::remove_dir_all(&dir).unwrap();
+        }
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// A state directory with a store file and a graph directory, in a
+    /// fresh scratch directory, and that scratch directory.
+    fn state_dir(name: &str) -> (PathBuf, PathBuf) {
+        let dir = scratch(name);
+        let state = dir.join("state");
+        fs::create_dir_all(state.join(GRAPHS_DIR)).unwrap();
+        fs::write(state.join("store.sqlite3"), "store").unwrap();
+        (dir, state)
+    }
+
+    #[test]
+    fn the_state_directory_and_every_path_under_it_resolve_into_it() {
+        let (dir, state) = state_dir("contained-inside");
+        assert!(resolves_into(&state, &state));
+        assert!(resolves_into(&state, &state.join("store.sqlite3")));
+        assert!(resolves_into(&state, &state.join(GRAPHS_DIR)));
+        // A `..` counts by where it leads.
+        let around = dir.join("elsewhere/../state/store.sqlite3");
+        fs::create_dir(dir.join("elsewhere")).unwrap();
+        assert!(resolves_into(&state, &around));
+        // So does a link that lives outside, to a file or to the directory.
+        symlink(state.join("store.sqlite3"), dir.join("link.sqlite3")).unwrap();
+        assert!(resolves_into(&state, &dir.join("link.sqlite3")));
+        symlink(&state, dir.join("state-link")).unwrap();
+        assert!(resolves_into(&state, &dir.join("state-link")));
+        // And a state directory named through a link holds the same paths.
+        assert!(resolves_into(
+            &dir.join("state-link"),
+            &state.join("store.sqlite3")
+        ));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_path_outside_a_sibling_with_a_common_prefix_and_a_missing_path_do_not_resolve_into_it() {
+        let (dir, state) = state_dir("contained-outside");
+        fs::write(dir.join("data.csv"), "a\n1\n").unwrap();
+        assert!(!resolves_into(&state, &dir.join("data.csv")));
+        assert!(!resolves_into(&state, &dir));
+        // A sibling whose name starts with the state directory's name.
+        let sibling = dir.join("state-other");
+        fs::create_dir(&sibling).unwrap();
+        fs::write(sibling.join("store.sqlite3"), "other").unwrap();
+        assert!(!resolves_into(&state, &sibling));
+        assert!(!resolves_into(&state, &sibling.join("store.sqlite3")));
+        // A link from inside the state directory to a file outside counts
+        // by its target.
+        symlink(dir.join("data.csv"), state.join("out.csv")).unwrap();
+        assert!(!resolves_into(&state, &state.join("out.csv")));
+        // A path that does not exist resolves nowhere, inside or outside.
+        assert!(!resolves_into(&state, &dir.join("missing.db")));
+        assert!(!resolves_into(&state, &state.join("missing.db")));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_directory_source_reaches_the_state_directory_through_a_data_file_link() {
+        let (dir, state) = state_dir("contained-data-file");
+        fs::write(state.join("planted.csv"), "a\n1\n").unwrap();
+        let data = dir.join("data");
+        fs::create_dir(&data).unwrap();
+        fs::write(data.join("plain.csv"), "a\n1\n").unwrap();
+        let target = |kind, location: &Path| Target {
+            name: "probe".to_owned(),
+            kind,
+            location: location.to_str().unwrap().to_owned(),
+        };
+        assert!(!target(SourceKind::Csv, &data).reaches_state_dir(&state));
+        symlink(state.join("planted.csv"), data.join("peek.csv")).unwrap();
+        assert!(target(SourceKind::Csv, &data).reaches_state_dir(&state));
+        // A kind whose files the directory does not hold reads none of them.
+        assert!(!target(SourceKind::Parquet, &data).reaches_state_dir(&state));
+        let refusal = target(SourceKind::Csv, &data)
+            .configs(None, &state)
+            .unwrap_err();
+        assert_eq!(refusal.code, ErrorCode::SourceUnavailable);
+        assert!(refusal.message.contains("state directory"), "{refusal:?}");
+        // A PostgreSQL URL is no path.
+        let url = Path::new("postgres://reader@db/shop");
+        assert!(!target(SourceKind::Postgres, url).reaches_state_dir(&state));
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn graph_files_and_their_sidecars_name_their_source() {
