@@ -1,0 +1,7 @@
+# The Rust version of local builds and of CI, so a new Rust release, with its new
+# clippy lints, changes nothing until this file does. The oldest version the crates
+# support is rust-version in Cargo.toml.
+[toolchain]
+channel = "1.100.1"
+profile = "minimal"
+components = ["rustfmt", "clippy"]

@@ -75,12 +75,12 @@ jobs:
       - name: Enable TLS on the PostgreSQL service
         run: bash scripts/postgres-fixture.sh enable-tls "${{ job.services.postgres.id }}"
 
-      # The workspace needs rust-version 1.89 and edition 2024; the current stable
-      # toolchain satisfies both, with rustfmt and clippy for the checks below.
+      # Without a name, rustup installs the version and components of
+      # rust-toolchain.toml, which every cargo command below then uses.
       - name: Setup Rust
         run: |
-          rustup toolchain install stable --profile minimal --component rustfmt,clippy
-          rustup default stable
+          rustup toolchain install
+          rustc --version
 
       - name: Format
         run: cargo fmt --check
@@ -236,8 +236,8 @@ jobs:
       # The same toolchain setup as the rust job.
       - name: Setup Rust
         run: |
-          rustup toolchain install stable --profile minimal --component rustfmt,clippy
-          rustup default stable
+          rustup toolchain install
+          rustc --version
 
       - name: Lint core with only the duckdb feature
         run: cargo clippy -p noetaxis-core --no-default-features --features duckdb --all-targets -- -D warnings

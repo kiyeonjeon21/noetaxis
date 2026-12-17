@@ -4,7 +4,7 @@ Thanks for your interest in contributing to Noetaxis!
 
 ## Development setup
 
-You need a stable Rust toolchain, 1.89 or later, and a C++ compiler, which builds the embedded DuckDB.
+You need [rustup](https://rustup.rs), which installs the Rust version pinned in `rust-toolchain.toml`, and a C++ compiler, which builds the embedded DuckDB.
 
 ```bash
 git clone https://github.com/kiyeonjeon21/noetaxis.git
