@@ -1,5 +1,5 @@
-//! The local transport: the daemon's loopback listener and the HTTP side of
-//! the session protocol on it.
+//! The local transport: the daemon's loopback listener and the session
+//! protocol on it, HTTP requests and the WebSocket event stream.
 //!
 //! This module and its children are the only code that knows axum, hyper or
 //! tungstenite; they carry the protocol types between the socket and the
@@ -15,9 +15,12 @@
 //! - `auth` refuses every request, the negotiation and every upgrade
 //!   included, that does not carry the local token, before any route runs.
 //! - `http` maps the paths of [`noetaxis_protocol::local`] to the service.
+//! - `ws` upgrades the event stream path to a WebSocket and carries one
+//!   subscription of the service on it, in a task of its own.
 
 mod auth;
 mod http;
+mod ws;
 
 use std::io;
 use std::net::SocketAddr;

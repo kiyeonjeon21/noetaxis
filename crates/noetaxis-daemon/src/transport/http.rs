@@ -17,7 +17,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use noetaxis_protocol::local::{
-    ATTACH_SESSION_PATH, BEARER_SCHEME, CLOSE_SESSION_PATH, DETACH_SESSION_PATH,
+    ATTACH_SESSION_PATH, BEARER_SCHEME, CLOSE_SESSION_PATH, DETACH_SESSION_PATH, EVENTS_PATH,
     IDEMPOTENCY_KEY_HEADER, NEGOTIATE_PATH, RENAME_WORKSPACE_PATH, SESSIONS_PATH, SNAPSHOT_PATH,
     WORKSPACE_PATH, WORKSPACES_PATH,
 };
@@ -61,7 +61,8 @@ impl IntoResponse for Refusal {
 /// The answer of a route.
 type Reply<T> = Result<Json<T>, Refusal>;
 
-/// The routes of protocol version 1, without the local token check.
+/// The routes of protocol version 1, the event stream of `ws` included,
+/// without the local token check.
 pub(super) fn router() -> Router<Connection> {
     Router::new()
         .route(NEGOTIATE_PATH, post(negotiate))
@@ -70,6 +71,7 @@ pub(super) fn router() -> Router<Connection> {
         .route(RENAME_WORKSPACE_PATH, post(rename_workspace))
         .route(SESSIONS_PATH, get(list_sessions).post(create_session))
         .route(SNAPSHOT_PATH, get(snapshot))
+        .route(EVENTS_PATH, get(super::ws::events))
         .route(CLOSE_SESSION_PATH, post(close_session))
         .route(ATTACH_SESSION_PATH, post(attach))
         .route(DETACH_SESSION_PATH, post(detach))
@@ -197,7 +199,7 @@ async fn detach(
 }
 
 /// The one ID of the path.
-fn path_id(id: Result<Path<String>, PathRejection>) -> Result<String, Refusal> {
+pub(super) fn path_id(id: Result<Path<String>, PathRejection>) -> Result<String, Refusal> {
     id.map(|Path(id)| id).map_err(|rejection| {
         Refusal(ErrorBody::new(
             ErrorCode::InvalidRequest,

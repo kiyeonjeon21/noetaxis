@@ -15,8 +15,10 @@
 use std::error::Error;
 use std::io::{self, BufRead, Write};
 use std::net::SocketAddr;
+use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::str::FromStr;
 use std::sync::Arc;
 use std::thread;
 
@@ -24,7 +26,9 @@ use clap::{CommandFactory, Parser, Subcommand};
 use noetaxis_daemon::control::{self, Command};
 use noetaxis_daemon::id::{SessionId, WorkspaceId};
 use noetaxis_daemon::local_auth::{self, LocalToken};
-use noetaxis_daemon::service::Service;
+use noetaxis_daemon::service::{
+    DEFAULT_EVENT_RETENTION, EVENT_BUFFER, EVENT_BUFFER_VAR, EVENT_RETENTION_VAR, Service,
+};
 use noetaxis_daemon::state_dir::{self, Environment, Platform, StateDirLock};
 use noetaxis_daemon::store::Store;
 use noetaxis_daemon::transport::{self, Listener};
@@ -74,6 +78,24 @@ enum Commands {
         /// system choose a free port. A non-loopback address is refused.
         #[arg(long, value_name = "ADDR", default_value = "127.0.0.1:0")]
         listen: SocketAddr,
+
+        /// How many of the latest events of each workspace the store keeps;
+        /// each write deletes the older events of its workspace.
+        ///
+        /// A client whose event cursor is older is told to take a new
+        /// snapshot. Without this flag, the NOETAXIS_EVENT_RETENTION
+        /// environment variable sets it; the default is 100000.
+        #[arg(long, value_name = "N")]
+        event_retention: Option<NonZeroU64>,
+
+        /// How many events the daemon queues for one event stream.
+        ///
+        /// A live client that falls this many events behind is disconnected
+        /// with the reason slow_consumer. Without this flag, the
+        /// NOETAXIS_EVENT_BUFFER environment variable sets it; the default is
+        /// 1024.
+        #[arg(long, value_name = "N")]
+        event_buffer: Option<NonZeroUsize>,
     },
 
     /// Prints the state directory and exits, without creating it or starting
@@ -171,7 +193,22 @@ fn main() -> ExitCode {
 fn execute(flag: Option<&Path>, command: Commands) -> Result<(), Failure> {
     let state_dir = state_dir::resolve(flag, &Environment::from_process(), Platform::current())?;
     match command {
-        Commands::Run { listen } => run(&state_dir, listen),
+        Commands::Run {
+            listen,
+            event_retention,
+            event_buffer,
+        } => {
+            let settings = Settings {
+                listen,
+                event_retention: setting(
+                    event_retention,
+                    EVENT_RETENTION_VAR,
+                    DEFAULT_EVENT_RETENTION,
+                )?,
+                event_buffer: setting(event_buffer, EVENT_BUFFER_VAR, EVENT_BUFFER)?,
+            };
+            run(&state_dir, &settings)
+        }
         Commands::StateDir => print(&state_dir.display().to_string()),
         Commands::Workspace(command) => workspace(&Store::open(&state_dir)?, command),
         Commands::Session(command) => session(&Store::open(&state_dir)?, command),
@@ -182,14 +219,39 @@ fn execute(flag: Option<&Path>, command: Commands) -> Result<(), Failure> {
     }
 }
 
+/// The settings of `noetaxisd run`.
+struct Settings {
+    listen: SocketAddr,
+    event_retention: NonZeroU64,
+    event_buffer: NonZeroUsize,
+}
+
+/// The value of a setting: the flag's `flag`, else the environment
+/// variable `var`, else `default`.
+fn setting<T: FromStr>(flag: Option<T>, var: &str, default: T) -> Result<T, Failure> {
+    if let Some(value) = flag {
+        return Ok(value);
+    }
+    match std::env::var_os(var) {
+        None => Ok(default),
+        Some(value) => value
+            .to_str()
+            .and_then(|text| text.parse().ok())
+            .ok_or_else(|| format!("{var} must be a positive integer, not {value:?}").into()),
+    }
+}
+
 /// The foreground daemon: it holds the lock, the store and the listener
 /// until the process is terminated.
-fn run(state_dir: &Path, listen: SocketAddr) -> Result<(), Failure> {
+fn run(state_dir: &Path, settings: &Settings) -> Result<(), Failure> {
+    let listen = settings.listen;
     transport::check_loopback(listen)?;
     state_dir::create(state_dir)?;
     let _lock = StateDirLock::acquire(state_dir)?;
-    let store = Arc::new(Store::open(state_dir)?);
-    let service = Arc::new(Service::new(Arc::clone(&store)));
+    let store =
+        Arc::new(Store::open(state_dir)?.with_event_retention(Some(settings.event_retention)));
+    let service =
+        Arc::new(Service::new(Arc::clone(&store)).with_event_buffer(settings.event_buffer));
     let token = Arc::new(LocalToken::mint()?);
 
     let runtime = tokio::runtime::Builder::new_multi_thread()

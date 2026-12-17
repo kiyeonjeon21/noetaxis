@@ -1,10 +1,10 @@
 //! The workspace service: the operations of the session protocol over the
 //! store, with no transport.
 //!
-//! [`Service`] answers every request of protocol version 1 that is not the
-//! event stream: negotiation, listing, showing, creating and renaming
-//! workspaces, listing, creating and closing sessions, snapshots, and attach
-//! and detach.
+//! [`Service`] answers every request of protocol version 1: negotiation,
+//! listing, showing, creating and renaming workspaces, listing, creating and
+//! closing sessions, snapshots, attach and detach, and, in [`stream`], the
+//! subscriptions of the event stream.
 //! It takes and returns the types of `noetaxis-protocol` and refuses with
 //! its structured [`ErrorBody`]; the transport only carries them.
 //!
@@ -44,8 +44,12 @@
 //! service and by the control lines of `noetaxisd run`
 //! ([`Service::advanced`]); it carries no event, so a watcher reads the
 //! events from the store, where they already are.
+//! The feeders of [`stream`] are its watchers.
+
+pub mod stream;
 
 use std::collections::{HashMap, HashSet};
+use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -65,12 +69,18 @@ use tokio::task;
 use crate::id::{SessionId, WorkspaceId};
 use crate::store::{self, Committed, KeyedWrite, SessionState, Store, StoreError};
 
+pub use stream::{
+    DEFAULT_EVENT_RETENTION, EVENT_BUFFER, EVENT_BUFFER_VAR, EVENT_RETENTION_VAR,
+    EXTERNAL_COMMIT_CHECK, Next, StreamEnd, SubscribeAnswer, Subscription,
+};
+
 /// The session operations of the protocol over one store.
 #[derive(Debug)]
 pub struct Service {
     store: Arc<Store>,
     advanced: Mutex<HashMap<WorkspaceId, watch::Sender<u64>>>,
     presence: Arc<Presence>,
+    event_buffer: NonZeroUsize,
 }
 
 /// Which client connections are attached to which sessions.
@@ -126,13 +136,22 @@ impl Drop for ClientConnection {
 }
 
 impl Service {
-    /// The service over `store`.
+    /// The service over `store`, whose subscriptions queue at most
+    /// [`EVENT_BUFFER`] events.
     pub fn new(store: Arc<Store>) -> Self {
         Self {
             store,
             advanced: Mutex::new(HashMap::new()),
             presence: Arc::new(Presence::default()),
+            event_buffer: EVENT_BUFFER,
         }
+    }
+
+    /// The service with subscriptions that queue at most `event_buffer`
+    /// events; see "Slow subscribers" in [`stream`].
+    pub fn with_event_buffer(mut self, event_buffer: NonZeroUsize) -> Self {
+        self.event_buffer = event_buffer;
+        self
     }
 
     /// A new client connection, with no session attached.

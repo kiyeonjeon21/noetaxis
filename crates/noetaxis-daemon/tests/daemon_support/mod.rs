@@ -6,6 +6,9 @@
 //! daemon a free port of its own, waits with a generous deadline for its
 //! readiness line, parses the listening address from it and reads the local
 //! token from the token file of the state directory.
+//! [`Daemon::start_with`] does the same with the flags and environment
+//! variables a test adds, such as `--event-retention`; the settings of `run`
+//! are removed from the inherited environment, so only a test sets them.
 //! No fixed sleep gates an assertion: every wait is for a line, a response or
 //! an exit.
 //! A daemon is killed and waited for when it is dropped.
@@ -67,16 +70,25 @@ impl Daemon {
     /// Spawns `noetaxisd run` on `state_dir` with an ephemeral loopback port
     /// and waits for its readiness line.
     pub fn start(state_dir: &Path) -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_noetaxisd"))
+        Self::start_with(state_dir, |_| {})
+    }
+
+    /// [`Daemon::start`] with the arguments after `run --listen
+    /// 127.0.0.1:0` and the environment variables `configure` adds.
+    pub fn start_with(state_dir: &Path, configure: impl FnOnce(&mut Command)) -> Self {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_noetaxisd"));
+        command
             .arg("--state-dir")
             .arg(state_dir)
             .args(["run", "--listen", "127.0.0.1:0"])
             .env_remove("NOETAXIS_STATE_DIR")
+            .env_remove("NOETAXIS_EVENT_RETENTION")
+            .env_remove("NOETAXIS_EVENT_BUFFER")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
+            .stderr(Stdio::piped());
+        configure(&mut command);
+        let mut child = command.spawn().unwrap();
         let stdout = child.stdout.take().unwrap();
         let (line_sender, stdout_lines) = mpsc::channel();
         thread::spawn(move || {
