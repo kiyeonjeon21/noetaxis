@@ -140,9 +140,14 @@ jobs:
       # compiled metrics run on DuckDB in crates/noetaxis-core/tests/duckdb_metric.rs.
       # The daemon crate, noetaxis-daemon, is a workspace member, so the Lint step
       # also lints it and the Test step also builds and runs its tests: the execution
-      # host on SQLite and DuckDB, the noetaxisd binary, and its PostgreSQL tests,
-      # which use the same two fixture variables against the service container and
-      # fail under CI without them. Its features are unified with the CLI's in both
+      # host on SQLite and DuckDB, the state directory, migration, store and WAL tests
+      # of its workspace store (tests/state_dir.rs, store_migrations.rs, store.rs and
+      # store_wal.rs), the process tests that spawn the real noetaxisd on state
+      # directories under the target tmp dir (tests/noetaxisd.rs and process.rs, among
+      # them the SIGKILL and online backup tests that ADR 0017 names in "Results"),
+      # and its PostgreSQL tests, which use the same two fixture variables against
+      # the service container and fail under CI without them. Its features are
+      # unified with the CLI's in both
       # steps, so it adds no libduckdb-sys build unit and no DuckDB compile. No step
       # is added for it: cargo test -p noetaxis-daemon would only rebuild the core
       # without the graph-store feature and run the same tests again.

@@ -21,3 +21,5 @@ Upstream facts in these records come from [technology-evaluation.md](../architec
 | [0014](0014-knowledge-status-and-revision-semantics.md) | Knowledge status and revision semantics | Accepted (2026-12-16) |
 | [0015](0015-datactx-import-and-portable-graph-export.md) | `.datactx` import and portable graph export | Accepted (2026-12-16) |
 | [0016](0016-daemon-crate-boundary-and-process-model.md) | Daemon crate boundary and process model | Accepted (2026-12-17) |
+| [0017](0017-workspace-store-and-state-directory.md) | Workspace store and state directory | Accepted (2026-12-17) |
+| [0018](0018-identity-format-and-event-sequence.md) | Identity format and event sequence | Accepted (2026-12-17) |

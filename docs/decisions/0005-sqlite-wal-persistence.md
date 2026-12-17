@@ -2,6 +2,8 @@
 
 Status: Accepted (2026-12-15)
 
+Note (2026-12-17): [ADR 0017](0017-workspace-store-and-state-directory.md) implements this store and records, in its "Results" section, the test and outcome of each WAL property listed here; host power loss remains not verified.
+
 ## Context
 
 The persistent workspace is the product: workspaces, sessions, blocks, events, queries, execution states, artifact references, approvals and knowledge revisions all have to outlive a client connection, and many of them a daemon restart (ADR 0006).

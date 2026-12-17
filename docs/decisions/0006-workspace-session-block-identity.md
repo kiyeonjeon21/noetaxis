@@ -2,6 +2,8 @@
 
 Status: Accepted (2026-12-15)
 
+Note (2026-12-17): [ADR 0018](0018-identity-format-and-event-sequence.md) fixes the ID format, the event sequence and session close and retention, and decides or defers each item of "Left open for Phase 4".
+
 ## Context
 
 The master prompt requires that each workspace, session, block, query and artifact have a stable identity, that workspace persistence be independent of application windows, that persistent state be separated from transient presentation state, and that several clients can present the same workspace with different layouts (section 11).

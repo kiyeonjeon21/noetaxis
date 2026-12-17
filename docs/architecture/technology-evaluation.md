@@ -584,6 +584,46 @@ Sources:
 3. `~/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/tokio-macros-2.7.2/Cargo.toml`, fields `license` and `rust-version` (checked 2026-12-17)
 4. `~/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/clap-4.6.10/Cargo.toml`, fields `license` and `rust-version` (checked 2026-12-17)
 
+### The workspace store milestone (2026-12-17)
+
+The second Phase 4 milestone adds the state directory, the minted IDs and the workspace store to `noetaxis-daemon`; [ADR 0017](../decisions/0017-workspace-store-and-state-directory.md) and [ADR 0018](../decisions/0018-identity-format-and-event-sequence.md) record the decisions.
+It adds one crate to the daemon's dependencies, `getrandom`, pinned once in the root `[workspace.dependencies]` as `getrandom = "0.4"` with no feature.
+`getrandom` 0.4.4 was already in `Cargo.lock` through `ahash`, so the pin adds no package.
+The daemon also depends on `rusqlite` directly, through the existing root pin, and enables no `rusqlite` feature beyond the pinned `bundled`, `column_decltype` and `hooks`; in particular not `backup`.
+`Cargo.lock` still holds exactly one `rusqlite` (0.44.0) and one `libsqlite3-sys` (0.41.0).
+
+| Crate | Version | Released | License | MSRV | Source | Checked |
+| --- | --- | --- | --- | --- | --- | --- |
+| `getrandom` | 0.4.4 | not verified | MIT OR Apache-2.0 [5] | 1.85 [5] | crates.io | 2026-12-17 |
+
+The MSRV is below the workspace's 1.89, so it raises nothing.
+
+Each behavior ADR 0017 and ADR 0018 rely on, with the evidence on each line.
+SQLite source lines are in `libsqlite3-sys-0.41.0/sqlite3/sqlite3.c`, the bundled SQLite 3.55.0, relative to the registry directory above; test names are tests of `noetaxis-daemon`, run with `cargo test -p noetaxis-daemon`.
+
+- `getrandom::fill` fills a buffer from the operating system's generator (`getrandom-0.4.4/src/lib.rs`, line 88): on macOS through `CCRandomGenerateBytes` (`src/backends.rs`, lines 132 to 140; `src/backends/apple.rs`, lines 1 to 16), and on Linux through the `getrandom` system call with a `/dev/urandom` fallback for older kernels (`src/backends.rs`, lines 59 to 106; `src/backends/linux_android_with_fallback.rs`, line 1).
+  The ID minting uses it for the 80 random bits of every ID; `many_minted_ids_are_distinct` (in `src/id.rs`) mints 100,000 distinct IDs.
+- `rusqlite`'s `Connection::set_db_config` and `DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE` are in the `config` module, which no feature gates (`rusqlite-0.44.0/src/config.rs`, lines 28 and 126; `src/lib.rs`, line 120).
+  The store disables the checkpoint on close until it has checked the schema version; `a_newer_database_is_refused_with_found_and_supported_versions_and_unchanged_bytes` and `run_refuses_a_newer_schema_store_with_one_error_line_and_unchanged_bytes` show a refused database keeps its bytes and gets no `-wal` file.
+- With `synchronous=FULL` in WAL mode, a commit syncs the WAL file; with `NORMAL` it does not (`sqlite3.c`, lines 60889 to 60899, 63988, 64011 to 64014 and 72543 to 72560).
+  On macOS a sync is `fsync` unless `PRAGMA fullfsync` is set (lines 45733 to 45738), and the store does not set it; durability across host power loss is not verified.
+  `the_store_is_in_wal_mode_with_full_synchronous_and_explicit_settings` reads the settings back, and `commits_of_a_daemon_survive_its_sigkill_and_a_restart_shows_them_unchanged` shows acknowledged commits survive SIGKILL of the process.
+- After a WAL restart, the first commit truncates the WAL file to `journal_size_limit`, or to the size of that commit if larger (lines 72564 to 72575); when the last connection closes, the WAL is checkpointed and removed (lines 70859 to 70863).
+  `the_wal_stays_within_its_bound_after_a_long_burst_with_an_intermittent_reader` shows the WAL at most 8 MiB after a long burst.
+- SQLite's Unix VFS creates the WAL and journal files with the permissions of their database file (lines 48354 to 48368) and the shared memory file likewise (line 46951).
+  `state_files_are_owner_only_under_a_permissive_umask` shows the database, `-wal`, `-shm`, lock and backup files at 0600 and the directory at 0700 under umask 000.
+- `VACUUM INTO` reads the source database in a read transaction rather than the exclusive one of a plain `VACUUM` (line 166113), refuses an output file that is not empty (lines 166077 to 166084), and lets a read-only connection create and write its output (lines 166025 to 166027).
+  `a_backup_taken_under_concurrent_writes_restores_in_a_fresh_state_directory` and `an_online_backup_taken_while_the_daemon_commits_restores_with_the_same_ids_and_seqs` show a backup taken while writes continue restores with every write committed before it began, and `a_backup_refuses_a_destination_with_content` shows a file with content refused unchanged.
+- `std::fs::File::try_lock` is stable since Rust 1.89.0, takes an exclusive `flock` with `LOCK_EX` and `LOCK_NB` on Unix, returns `TryLockError::WouldBlock` when another handle holds a lock, and is released when the file is closed (the `std` documentation of `File::try_lock` and `File::lock` shipped with the local rustc 1.94.1 toolchain, `share/doc/rust/html/std/fs/struct.File.html`; the `std` source is not installed locally and was not read).
+  `the_lock_is_exclusive_and_names_the_state_directory`, `the_lock_is_released_when_dropped` and `a_second_daemon_on_a_held_state_directory_exits_with_one_error_line` show the exclusion, and the restart in `commits_of_a_daemon_survive_its_sigkill_and_a_restart_shows_them_unchanged` shows the kernel releases the lock of a killed process.
+  Its behavior on a network filesystem is not verified.
+
+Not added in this milestone: `uuid`, whose version 1 would add a package for what `getrandom` and a fixed encoding give, so its version, license and MSRV are not recorded.
+
+Sources:
+
+5. `~/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/getrandom-0.4.4/Cargo.toml`, fields `license` and `rust-version` (checked 2026-12-17)
+
 ## Arrow version compatibility
 
 Latest release of each crate and the arrow-rs major it depends on:
