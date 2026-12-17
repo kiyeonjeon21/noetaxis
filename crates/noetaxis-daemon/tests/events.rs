@@ -618,20 +618,16 @@ fn a_client_that_stops_reading_is_disconnected_as_slow_while_others_keep_up_and_
     slow.subscribe(1);
     assert_eq!(slow.subscribed().latest_seq, 1);
     let (mut fast, _) = follow(&daemon, &id, 1);
-    let fast_reader = thread::spawn(move || {
-        let events: Vec<Event> = (2..=last_seq).map(|_| fast.event()).collect();
-        (fast, events)
-    });
 
     // The slow client reads nothing while the events are committed; every
-    // request is still answered.
+    // request is still answered, and the other client receives each event.
+    // It reads each one before the next rename, so however busy the machine
+    // is, it never falls the buffer behind itself.
     for index in 1..=RENAMES {
         let seq = rename(&mut client, &format!("rename-{index}"), &id, &name(index));
         assert_eq!(seq, 1 + index);
-    }
-    let (mut fast, events) = fast_reader.join().unwrap();
-    for (event, index) in events.iter().zip(1..) {
-        assert_eq!(event.seq, 1 + index);
+        let event = fast.event();
+        assert_eq!(event.seq, seq);
         assert_eq!(event.event_type, EventType::WorkspaceRenamed);
         assert_eq!(event.payload["to"], json!(name(index)));
     }
@@ -676,6 +672,79 @@ fn a_client_that_stops_reading_is_disconnected_as_slow_while_others_keep_up_and_
         stopped.stdout
     );
     assert!(stopped.stderr.is_empty(), "{}", stopped.stderr);
+}
+
+#[test]
+fn a_reading_client_replaying_more_than_the_buffer_under_a_writer_reaches_live_events() {
+    // The backlog's renames carry 64 KiB names, so its replay fills the
+    // sockets and the queue of 8 events; the writer's names are short, so
+    // the live events cost the follower little to read.
+    const BACKLOG: u64 = 48;
+    const NAME_BYTES: usize = 64 * 1024;
+    const LIVE: u64 = 200;
+    let dir = scratch("backlog-then-live");
+    let daemon = Daemon::start_with(&dir.join("state"), |command| {
+        command.env("NOETAXIS_EVENT_BUFFER", "8");
+    });
+    let mut client = daemon.client();
+    let id = create_workspace(&mut client, "workspace", "backlog");
+    for index in 1..=BACKLOG {
+        let name = format!("{index:03}-{}", "x".repeat(NAME_BYTES));
+        assert_eq!(
+            rename(&mut client, &format!("backlog-{index}"), &id, &name),
+            1 + index
+        );
+    }
+
+    // A writer commits renames from before the follower subscribes until
+    // the follower has received LIVE events past its replay.
+    let (started, writer_started) = mpsc::channel();
+    let (stop, stopped) = mpsc::channel::<()>();
+    let writer = {
+        let (address, authorization) = (daemon.address(), bearer(daemon.token()));
+        let id = id.clone();
+        thread::spawn(move || {
+            let mut client = Client::connect(address, Some(&authorization));
+            let mut last = 0;
+            for index in 0.. {
+                last = rename(
+                    &mut client,
+                    &format!("live-{index}"),
+                    &id,
+                    &format!("live-{index}"),
+                );
+                if index == 0 {
+                    started.send(()).unwrap();
+                }
+                if stopped.try_recv().is_ok() {
+                    break;
+                }
+            }
+            last
+        })
+    };
+    writer_started.recv_timeout(DEADLINE).unwrap();
+
+    let (mut follower, subscribed) = follow(&daemon, &id, 1);
+    assert!(subscribed.latest_seq > 1 + BACKLOG, "{subscribed:?}");
+    let mut received = 1;
+    let mut next = |follower: &mut Follower| match follower.receive() {
+        Received::Message(ServerMessage::Event(frame)) => {
+            assert_eq!(frame.event.seq, received + 1);
+            received = frame.event.seq;
+            received
+        }
+        other => panic!("expected event {}, got {other:?}", received + 1),
+    };
+    while next(&mut follower) < subscribed.latest_seq + LIVE {}
+    stop.send(()).unwrap();
+    let last = writer.join().unwrap();
+    while next(&mut follower) < last {}
+
+    // Still live: the next commit is the next event.
+    let after = rename(&mut client, "after", &id, "after");
+    assert_eq!(after, last + 1);
+    assert_eq!(next(&mut follower), after);
 }
 
 #[test]

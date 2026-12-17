@@ -165,8 +165,11 @@ Every mutating request carries an `Idempotency-Key` header of 1 to 128 printable
 Each subscription queues at most the event buffer: `noetaxisd run --event-buffer <N>`, else the `NOETAXIS_EVENT_BUFFER` environment variable, else 1024 events (`service::EVENT_BUFFER`).
 Each WebSocket connection runs in its own task with its own subscription and queue, so a slow connection holds back no other stream and no HTTP request.
 
-- The events up to the subscription's `latest_seq` are replay: the feeder waits for room in the queue, so a client can replay any retained range at its own pace.
-- A later, live event that finds the queue full ends the subscription with `slow_consumer` instead of waiting.
+- Until the client has taken its backlog, the feeder waits for room in the queue, so a client can replay any retained range at its own pace.
+  The backlog is every event the feeder queued before it caught up with the store, that is before a read returned no event or reached the workspace's latest `seq` of that read; it includes the events committed while the client replays, not only those up to `latest_seq`.
+  The backlog is taken first, so it is gone once the queue holds no more events than the feeder queued since it caught up.
+- After that the client is live: an event that finds the queue full, which then holds only events committed after the backlog, ends the subscription with `slow_consumer` instead of waiting.
+  So a client that reads steadily through a backlog longer than the buffer while writers commit is never cut at the boundary between replay and live events.
 - The connection's writer waits for the socket to take each event frame and watches for the end at the same time, so a client that stopped reading is cut off even while a frame is pending.
   A frame the socket already took goes out before the close, so the client receives a prefix of the stream in order and then the close 4000 `slow_consumer`.
 - Writing the close and reading the client's reply is bounded by 30 seconds (`transport::ws::WRITE_TIMEOUT`); a client that takes neither loses the connection without the close.
@@ -187,6 +190,7 @@ Storing the canonical request text as the fingerprint costs its size per key, wh
 - Retention is applied by the daemon's writes only: a workspace written only by administrative commands keeps every event until the daemon next writes to it.
 - The event buffer is a count of events, not of bytes; a workspace with very large events holds up to that many of them per subscription.
 - A client that falls more than the event buffer behind while live is disconnected even if it would have caught up; the buffer setting is the knob.
+- A client that stops reading before it has taken its backlog is not disconnected: its feeder keeps waiting for room, holding only its own task and its bounded queue.
 - Idempotency keys expire with the events of their workspace, not after a duration; a workspace that is never written again keeps its keys.
 - The stream carries no heartbeat; a client detects a dead daemon by its connection ending.
 
@@ -207,6 +211,7 @@ Tests of this decision against a real `noetaxisd` process over real sockets, eac
 - `snapshot_then_follow_under_concurrent_writers_receives_every_later_event_once_in_order`: four writer connections commit while a client takes a snapshot and follows from its `seq`; it receives every later `seq` once and in order, and the snapshot plus the events equals the final snapshot.
 - `a_cursor_older_than_retention_is_told_to_resnapshot_and_then_follows_from_a_snapshot`: with `--event-retention 3`, older cursors and cursors beyond the latest get `resnapshot_required` and the close 4001, the oldest followable cursor replays, and a client that takes a snapshot follows from it.
 - `a_client_that_stops_reading_is_disconnected_as_slow_while_others_keep_up_and_it_catches_up`: with `NOETAXIS_EVENT_BUFFER=8` and 64 KiB names, a client that stops reading is closed with 4000 `slow_consumer` after an in-order prefix, a second client receives every event in order, every request is answered, and the first client catches up by replay with no gap or duplicate.
+- `a_reading_client_replaying_more_than_the_buffer_under_a_writer_reaches_live_events`: with `NOETAXIS_EVENT_BUFFER=8`, a backlog of 48 renames with 64 KiB names and a writer committing throughout, a client that reads steadily replays the backlog, receives 200 events past its `latest_seq` and then every commit up to the last, in order and without a close.
 - `every_streamed_event_is_already_stored_and_commits_from_beside_the_daemon_reach_the_stream`: every received event is already in `noetaxisd workspace show`, refused mutations, an unchanged rename and attach and detach send nothing and the next `seq` is contiguous, and an event committed by `noetaxisd session create` beside the daemon reaches the live stream in order.
 - `run_refuses_event_settings_that_are_not_positive_integers_before_it_starts`: the flags and environment variables of retention and the event buffer, and that the flag wins.
 - `a_write_that_fails_before_its_commit_sends_no_event_to_a_subscription`: in process, a write failed through `Store::set_before_commit` sends nothing to a subscription, whose next event is the next committed one.

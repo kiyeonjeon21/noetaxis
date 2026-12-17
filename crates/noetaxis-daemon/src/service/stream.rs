@@ -38,11 +38,22 @@
 //!
 //! The queue holds at most the service's event buffer, [`EVENT_BUFFER`]
 //! unless `noetaxisd run` sets another.
-//! The events up to `latest_seq` are replay: the feeder waits for room in
-//! the queue for them.
-//! A later event finding the queue full ends the subscription with
-//! [`StreamEnd::SlowConsumer`] instead of holding the daemon back; the
-//! subscriber reconnects and replays from its cursor.
+//! Until the subscriber has taken its backlog, the feeder waits for room in
+//! the queue, so a subscriber replays at its own pace:
+//!
+//! - The feeder has caught up once a read returned no event or reached the
+//!   workspace's latest sequence number in that read; events committed
+//!   while it replays are backlog too, not only those up to `latest_seq`.
+//! - The events it queued before catching up are still backlog while the
+//!   subscriber has not taken them all.
+//!   They are taken first, so with `live` events queued since the catch-up
+//!   and `queued` events in the queue, `queued - live` of them remain.
+//!
+//! Once no backlog event remains queued, the subscriber is live: an event
+//! that finds the queue full, which then holds only events committed after
+//! the catch-up, ends the subscription with [`StreamEnd::SlowConsumer`]
+//! instead of holding the daemon back; the subscriber reconnects and
+//! replays from its cursor.
 
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::sync::Arc;
@@ -98,8 +109,8 @@ pub enum SubscribeAnswer {
 /// Why a subscription ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StreamEnd {
-    /// The subscriber was live and its queue was full when a new event was
-    /// to be queued.
+    /// The subscriber was live and its queue was full of events committed
+    /// after its backlog when a new event was to be queued.
     SlowConsumer,
     /// Retention deleted events after the feeder's cursor before it read
     /// them.
@@ -147,7 +158,9 @@ impl Subscription {
     }
 
     /// The workspace's latest sequence number when the subscription was
-    /// accepted: the events up to it are replay, the later ones live.
+    /// accepted: the events up to it are replay; the later ones are live
+    /// once the subscriber has taken its backlog (see "Slow subscribers" in
+    /// the module documentation).
     pub fn latest_seq(&self) -> u64 {
         self.latest_seq
     }
@@ -252,7 +265,7 @@ impl Service {
             store: Arc::clone(&self.store),
             workspace_id: id,
             cursor: after,
-            replay_until: latest,
+            live: None,
             page: READ_PAGE.min(self.event_buffer.get()),
             events: sender,
             advanced,
@@ -274,8 +287,9 @@ struct Feeder {
     workspace_id: WorkspaceId,
     /// The sequence number of the last event queued.
     cursor: u64,
-    /// The last sequence number of the replay.
-    replay_until: u64,
+    /// How many events were queued since the feeder caught up with the
+    /// store, or `None` while it has not.
+    live: Option<usize>,
     page: usize,
     events: mpsc::Sender<protocol::Event>,
     advanced: watch::Receiver<u64>,
@@ -296,8 +310,8 @@ impl Feeder {
         check.set_missed_tick_behavior(MissedTickBehavior::Delay);
         loop {
             self.advanced.borrow_and_update();
-            let events = match self.read().await {
-                Ok(EventsAfter::Events { events, .. }) => events,
+            let (events, latest) = match self.read().await {
+                Ok(EventsAfter::Events { events, latest, .. }) => (events, latest),
                 Ok(EventsAfter::TooOld {
                     first_retained,
                     latest,
@@ -311,6 +325,7 @@ impl Feeder {
                 Err(error) => return Some(StreamEnd::Failed(error)),
             };
             if events.is_empty() {
+                self.caught_up();
                 tokio::select! {
                     changed = self.advanced.changed() => {
                         if changed.is_err() {
@@ -333,7 +348,7 @@ impl Feeder {
                     ))));
                 }
                 let event = protocol_event(&event);
-                if seq <= self.replay_until {
+                if self.backlog_queued() {
                     if self.events.send(event).await.is_err() {
                         return None;
                     }
@@ -344,9 +359,31 @@ impl Feeder {
                         Err(TrySendError::Closed(_)) => return None,
                     }
                 }
+                if let Some(live) = self.live.as_mut() {
+                    *live = live.saturating_add(1);
+                }
                 self.cursor = seq;
             }
+            if self.cursor >= latest {
+                self.caught_up();
+            }
         }
+    }
+
+    /// Marks the feeder as caught up with the store, once.
+    fn caught_up(&mut self) {
+        self.live.get_or_insert(0);
+    }
+
+    /// Whether the queue may still hold an event of the backlog, so the next
+    /// event waits for room; see "Slow subscribers" in the module
+    /// documentation.
+    fn backlog_queued(&self) -> bool {
+        let queued = self
+            .events
+            .max_capacity()
+            .saturating_sub(self.events.capacity());
+        self.live.is_none_or(|live| queued > live)
     }
 
     /// The next page of events after the cursor, read on a blocking thread.
