@@ -13,7 +13,7 @@
 #
 # It measures, in a scratch directory made with mktemp -d under
 # target/tmp/perf-baseline/:
-#   1. startup time to ready: the time from spawning
+#   1. startup time to ready: the time from a clock reading right before spawning
 #      `noetaxisd run --listen 127.0.0.1:0 --secret-backend file --state-dir <DIR>`,
 #      stdin from /dev/null, to its stdout line starting `noetaxisd ready `, read
 #      through a FIFO with a blocking read; the median of N starts, each on a new
@@ -126,6 +126,8 @@ daemon_pid=""
 clock_pid=""
 # The latest reading of the clock, in microseconds.
 clock_us=0
+# The clock reading taken right before the latest daemon was spawned, in microseconds.
+spawned_us=0
 
 # Stops the running daemon, if any: SIGTERM, then a wait on its PID.
 stop_daemon() {
@@ -199,11 +201,15 @@ as_ms() {
 }
 
 # Starts a daemon on the new state directory $1 and returns once it printed its
-# readiness line, setting daemon_pid. Its stdout stays open on file descriptor 3.
+# readiness line, setting daemon_pid, and spawned_us to the clock reading taken right
+# before the spawn, after this function's own setup. The daemon's stdout stays open
+# on file descriptor 3.
 start_daemon() {
   local state_dir="$1" line
   rm -f "$FIFO"
   mkfifo "$FIFO"
+  read_clock
+  spawned_us=$clock_us
   "$DAEMON" run --listen 127.0.0.1:0 --secret-backend file --state-dir "$state_dir" \
     </dev/null >"$FIFO" 2>>"${SCRATCH}/noetaxisd.log" 4>&- 5<&- &
   daemon_pid=$!
@@ -275,12 +281,10 @@ done
 startup=()
 rss=()
 for number in $(seq 1 "$RUNS"); do
-  read_clock
-  started=$clock_us
   start_daemon "${SCRATCH}/start-${number}"
   read_clock
   ended=$clock_us
-  startup+=($((ended - started)))
+  startup+=($((ended - spawned_us)))
   resident="$(ps -o rss= -p "$daemon_pid" | tr -d ' ')"
   [[ "$resident" =~ ^[0-9]+$ ]] || die "ps printed no resident size for ${daemon_pid}"
   rss+=("$resident")

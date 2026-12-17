@@ -14,8 +14,8 @@ const RECORD: &str = "docs/performance/phase-4-baseline.md";
 /// The script, relative to the repository root.
 const SCRIPT: &str = "scripts/perf-baseline.sh";
 
-/// The label of every value the script prints, each the start of one of its
-/// output lines: the four measurements (the fourth as the protocol latency,
+/// The label of every value the script prints, in order, each the start of one
+/// of its output lines: the four measurements (the fourth as the protocol latency,
 /// the CLI latency and their difference) and the clock overhead every timed
 /// interval holds.
 const LABELS: [&str; 7] = [
@@ -27,6 +27,11 @@ const LABELS: [&str; 7] = [
     "protocol minus CLI latency",
     "clock overhead",
 ];
+
+/// The start of a line of the script that prints a labeled value. The script
+/// prints them at its top level, so the indented `printf` lines of its
+/// functions, such as the one of its log, do not match.
+const PRINTED_VALUE: &str = "printf '";
 
 /// The length of a full commit hash in hexadecimal digits.
 const COMMIT_HASH_LENGTH: usize = 40;
@@ -49,6 +54,17 @@ fn holds_commit_hash(text: &str) -> bool {
         .any(|run| run.len() == COMMIT_HASH_LENGTH)
 }
 
+/// The labels of the values `script` prints, in order: the text before the
+/// first `: ` of each line that starts with [`PRINTED_VALUE`].
+fn printed_labels(script: &str) -> Vec<&str> {
+    script
+        .lines()
+        .filter_map(|line| line.strip_prefix(PRINTED_VALUE))
+        .filter_map(|format| format.split_once(": "))
+        .map(|(label, _)| label)
+        .collect()
+}
+
 #[test]
 fn the_performance_baseline_record_names_its_commit_its_script_and_every_measurement_the_script_prints()
  {
@@ -63,10 +79,13 @@ fn the_performance_baseline_record_names_its_commit_its_script_and_every_measure
     if !record.contains(SCRIPT) {
         problems.push(format!("{RECORD} does not name {SCRIPT}"));
     }
-    for label in LABELS {
-        if !script.contains(&format!("'{label}: ")) {
-            problems.push(format!("{SCRIPT} prints no line labeled `{label}`"));
-        }
+    let printed = printed_labels(&script);
+    if printed != LABELS {
+        problems.push(format!(
+            "{SCRIPT} prints the labels {printed:?}, not {LABELS:?}"
+        ));
+    }
+    for label in printed {
         if !record.contains(label) {
             problems.push(format!("{RECORD} does not name `{label}`"));
         }
