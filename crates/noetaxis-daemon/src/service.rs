@@ -465,6 +465,7 @@ pub fn protocol_snapshot(snapshot: &store::Snapshot) -> protocol::Snapshot {
         workspace: workspace(&snapshot.workspace),
         sessions: snapshot.sessions.iter().map(session).collect(),
         blocks: snapshot.blocks.iter().map(block).collect(),
+        sources: Vec::new(),
     }
 }
 

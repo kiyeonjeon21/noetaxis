@@ -10,7 +10,8 @@
 //! - [`version`]: protocol versions and their [`negotiate`] function.
 //! - [`error`]: the structured [`ErrorBody`] and its stable [`ErrorCode`].
 //! - [`message`]: the records and the HTTP request and response bodies,
-//!   [`Snapshot`] and the [`IdempotencyKey`] of mutating requests.
+//!   [`Snapshot`], the registered [`Source`] with its [`CredentialRef`], and
+//!   the [`IdempotencyKey`] of mutating requests.
 //! - [`event`]: the [`Event`] envelope and the messages of the event stream.
 //! - [`local`]: the local transport's file names, headers and paths.
 //!
@@ -43,9 +44,12 @@ pub use event::{
 };
 pub use message::{
     AttachResponse, Block, CloseSessionResponse, CreateSessionRequest, CreateSessionResponse,
-    CreateWorkspaceRequest, CreateWorkspaceResponse, DetachResponse, IdempotencyKey,
-    InvalidIdempotencyKey, ListSessionsResponse, ListWorkspacesResponse, RenameWorkspaceRequest,
-    RenameWorkspaceResponse, Session, SessionState, ShowWorkspaceResponse, Snapshot, Workspace,
+    CreateWorkspaceRequest, CreateWorkspaceResponse, CredentialRef, DetachResponse,
+    DiscoverSourceRequest, DiscoverSourceResponse, GraphEndpoint, GraphRelationship, GraphTable,
+    IdempotencyKey, InvalidIdempotencyKey, ListSessionsResponse, ListSourcesResponse,
+    ListWorkspacesResponse, RegisterSourceRequest, RegisterSourceResponse, RemoveSourceResponse,
+    RenameWorkspaceRequest, RenameWorkspaceResponse, Session, SessionState, ShowSourceResponse,
+    ShowWorkspaceResponse, Snapshot, Source, SourceCredential, SourceGraph, Workspace,
 };
 pub use version::{
     NegotiateRequest, NegotiateResponse, PROTOCOL_VERSION, ProtocolVersion, SUPPORTED_VERSIONS,

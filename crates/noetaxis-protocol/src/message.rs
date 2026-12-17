@@ -1,8 +1,9 @@
 //! The records and the request and response bodies of the HTTP side of the
 //! protocol.
 //!
-//! IDs are the daemon's opaque strings (`ws_...`, `ses_...`, `blk_...`),
-//! sent and compared as given; a client never builds or interprets one.
+//! IDs are the daemon's opaque strings (`ws_...`, `ses_...`, `blk_...`,
+//! `src_...`), sent and compared as given; a client never builds or
+//! interprets one.
 //! Times are Unix milliseconds.
 //! Every mutating request carries an [`IdempotencyKey`] in the
 //! [`IDEMPOTENCY_KEY_HEADER`](crate::local::IDEMPOTENCY_KEY_HEADER) header.
@@ -81,6 +82,245 @@ pub struct Block {
     pub updated_at: i64,
 }
 
+/// A data source registered in a workspace.
+///
+/// It never holds a secret: its location is free of any password and its
+/// credential is a reference to where the daemon reads one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Source {
+    /// Its `src_` ID.
+    pub id: String,
+    /// The workspace it belongs to for its whole life.
+    pub workspace_id: String,
+    /// Its name, unique among the workspace's sources.
+    pub name: String,
+    /// Its kind: `sqlite`, `duckdb`, `csv`, `parquet`, `json` or `postgres`.
+    pub kind: String,
+    /// Where it is: an absolute file or directory path, or a PostgreSQL URL
+    /// without a password.
+    pub location: String,
+    /// Where the daemon reads its password, if it needs one.
+    #[serde(default)]
+    pub credential: Option<CredentialRef>,
+    /// When it was registered.
+    pub created_at: i64,
+    /// When it last changed.
+    pub updated_at: i64,
+}
+
+/// Where the daemon reads a source's password: a reference, never the
+/// password itself.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum CredentialRef {
+    /// An environment variable of the daemon, read when it connects.
+    Env {
+        /// The variable's name.
+        name: String,
+    },
+    /// A file only its owner can read, read when the daemon connects.
+    File {
+        /// The file's absolute path.
+        path: String,
+    },
+    /// The daemon's secret backend, which holds the password the client
+    /// supplied at registration.
+    Stored {
+        /// The backend that holds it: `keychain` or `file`.
+        backend: String,
+    },
+    /// A reference type this crate does not know.
+    #[serde(other)]
+    Unknown,
+}
+
+/// The credential a client supplies when it registers a source.
+///
+/// The `env` and `file` forms are references the daemon keeps as given; the
+/// `password` form carries the password itself, which the daemon moves to its
+/// secret backend and keeps only a [`CredentialRef::Stored`] reference to.
+/// Its [`Debug`](fmt::Debug) never shows the password.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum SourceCredential {
+    /// An environment variable of the daemon, read when it connects.
+    Env {
+        /// The variable's name.
+        name: String,
+    },
+    /// A file only its owner can read, read when the daemon connects.
+    File {
+        /// The file's absolute path.
+        path: String,
+    },
+    /// The password itself.
+    Password {
+        /// The password.
+        value: String,
+    },
+}
+
+impl fmt::Debug for SourceCredential {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Env { name } => f.debug_struct("Env").field("name", name).finish(),
+            Self::File { path } => f.debug_struct("File").field("path", path).finish(),
+            Self::Password { .. } => f
+                .debug_struct("Password")
+                .field("value", &Redacted)
+                .finish(),
+        }
+    }
+}
+
+/// What a [`Debug`](fmt::Debug) shows in place of a value that may hold a
+/// secret.
+struct Redacted;
+
+impl fmt::Debug for Redacted {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("[REDACTED]")
+    }
+}
+
+/// The body of registering a source.
+///
+/// Its [`Debug`](fmt::Debug) shows a URL location as `[REDACTED]`, since a
+/// client may send a PostgreSQL URL with a password in it, and the credential
+/// as [`SourceCredential`] shows it.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegisterSourceRequest {
+    /// Its name, not empty and unique among the workspace's sources.
+    pub name: String,
+    /// Its kind: `sqlite`, `duckdb`, `csv`, `parquet`, `json` or `postgres`.
+    pub kind: String,
+    /// Where it is: an absolute file or directory path, or a PostgreSQL URL.
+    pub location: String,
+    /// Its credential, if it needs one beyond what the location says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential: Option<SourceCredential>,
+}
+
+impl fmt::Debug for RegisterSourceRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let location: &dyn fmt::Debug = if self.location.contains("://") {
+            &Redacted
+        } else {
+            &self.location
+        };
+        f.debug_struct("RegisterSourceRequest")
+            .field("name", &self.name)
+            .field("kind", &self.kind)
+            .field("location", location)
+            .field("credential", &self.credential)
+            .finish()
+    }
+}
+
+/// The answer to registering a source.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegisterSourceResponse {
+    /// The new source.
+    pub source: Source,
+    /// The sequence number of its `source.registered` event.
+    pub seq: u64,
+}
+
+/// The answer to listing the sources of a workspace.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListSourcesResponse {
+    /// Its sources, in the order they were registered.
+    pub sources: Vec<Source>,
+}
+
+/// One table of a source's graph.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GraphTable {
+    /// The schema it is in, `main` for a source without schemas.
+    pub schema: String,
+    /// Its name.
+    pub name: String,
+}
+
+/// One end of a relationship: a column of a table.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GraphEndpoint {
+    /// The schema of the table.
+    pub schema: String,
+    /// The table's name.
+    pub table: String,
+    /// The column's name.
+    pub column: String,
+}
+
+/// One relationship of a source's graph, from a referencing column to the
+/// key column it refers to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GraphRelationship {
+    /// Its key, `from_table.from_column->to_table.to_column`.
+    pub key: String,
+    /// The referencing column.
+    pub from: GraphEndpoint,
+    /// The referenced key column.
+    pub to: GraphEndpoint,
+    /// How discovery found it: `declared` by the source or `inferred`.
+    pub kind: String,
+    /// Where it stands: `declared`, `inferred` or `approved`.
+    pub status: String,
+    /// Discovery's confidence, from 0 to 100, when it has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confidence: Option<u32>,
+}
+
+/// The tables and relationships of a source's latest recorded discovery.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceGraph {
+    /// The number of the recorded revision, 1 for the first discovery.
+    pub revision: u64,
+    /// Its tables.
+    pub tables: Vec<GraphTable>,
+    /// Its relationships.
+    pub relationships: Vec<GraphRelationship>,
+}
+
+/// The answer to showing a source.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShowSourceResponse {
+    /// The source.
+    pub source: Source,
+    /// Its latest recorded discovery, absent before the first one.
+    #[serde(default)]
+    pub graph: Option<SourceGraph>,
+}
+
+/// The answer to removing a source.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoveSourceResponse {
+    /// The source as it was before the removal.
+    pub source: Source,
+    /// The sequence number of its `source.removed` event.
+    pub seq: u64,
+}
+
+/// The body of discovering a source; it has no field in version 1.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiscoverSourceRequest {}
+
+/// The answer to discovering a source.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiscoverSourceResponse {
+    /// The source discovered.
+    pub source_id: String,
+    /// The number of the revision the discovery recorded.
+    pub revision: u64,
+    /// How many tables it recorded.
+    pub tables: u64,
+    /// How many relationships it recorded.
+    pub relationships: u64,
+    /// The sequence number of its `source.discovered` event.
+    pub seq: u64,
+}
+
 /// The state of a workspace at one sequence number.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Snapshot {
@@ -93,6 +333,10 @@ pub struct Snapshot {
     pub sessions: Vec<Session>,
     /// Its blocks.
     pub blocks: Vec<Block>,
+    /// Its registered sources; absent from a snapshot of a daemon without
+    /// sources, which reads as none.
+    #[serde(default)]
+    pub sources: Vec<Source>,
 }
 
 /// The answer to listing workspaces.
@@ -303,12 +547,44 @@ mod tests {
         })
     }
 
+    fn source() -> Value {
+        json!({
+            "id": "src_01jfz8m7r1n5c2h3k4p5q6r7sb",
+            "workspace_id": "ws_01jfz8m7r1n5c2h3k4p5q6r7s8",
+            "name": "ledger",
+            "kind": "postgres",
+            "location": "postgresql://reader@db.internal:5432/ledger",
+            "credential": {"type": "stored", "backend": "file"},
+            "created_at": 1,
+            "updated_at": 1,
+        })
+    }
+
+    fn source_graph() -> Value {
+        json!({
+            "revision": 2,
+            "tables": [
+                {"schema": "main", "name": "users"},
+                {"schema": "main", "name": "payments"},
+            ],
+            "relationships": [{
+                "key": "payments.user_id->users.id",
+                "from": {"schema": "main", "table": "payments", "column": "user_id"},
+                "to": {"schema": "main", "table": "users", "column": "id"},
+                "kind": "inferred",
+                "status": "inferred",
+                "confidence": 92,
+            }],
+        })
+    }
+
     fn snapshot() -> Value {
         json!({
             "seq": 3,
             "workspace": workspace(),
             "sessions": [session()],
             "blocks": [block()],
+            "sources": [source()],
         })
     }
 
@@ -384,6 +660,118 @@ mod tests {
             json!({"session": session(), "snapshot": snapshot()}),
         );
         parses_ignoring_unknown_fields::<DetachResponse>(json!({"session": session()}));
+        parses_ignoring_unknown_fields::<Source>(source());
+        parses_ignoring_unknown_fields::<RegisterSourceRequest>(json!({
+            "name": "ledger",
+            "kind": "postgres",
+            "location": "postgresql://reader@db.internal:5432/ledger",
+            "credential": {"type": "env", "name": "LEDGER_PGPASS"},
+        }));
+        parses_ignoring_unknown_fields::<RegisterSourceRequest>(json!({
+            "name": "events",
+            "kind": "csv",
+            "location": "/data/events",
+        }));
+        parses_ignoring_unknown_fields::<RegisterSourceResponse>(
+            json!({"source": source(), "seq": 4}),
+        );
+        parses_ignoring_unknown_fields::<ListSourcesResponse>(json!({"sources": [source()]}));
+        parses_ignoring_unknown_fields::<ShowSourceResponse>(
+            json!({"source": source(), "graph": source_graph()}),
+        );
+        parses_ignoring_unknown_fields::<ShowSourceResponse>(
+            json!({"source": source(), "graph": null}),
+        );
+        parses_ignoring_unknown_fields::<RemoveSourceResponse>(
+            json!({"source": source(), "seq": 6}),
+        );
+        parses_ignoring_unknown_fields::<DiscoverSourceRequest>(json!({}));
+        parses_ignoring_unknown_fields::<DiscoverSourceResponse>(json!({
+            "source_id": "src_01jfz8m7r1n5c2h3k4p5q6r7sb",
+            "revision": 2,
+            "tables": 2,
+            "relationships": 1,
+            "seq": 5,
+        }));
+        parses_ignoring_unknown_fields::<SourceGraph>(source_graph());
+    }
+
+    #[test]
+    fn a_snapshot_without_sources_reads_as_none() {
+        let mut older = snapshot();
+        older.as_object_mut().unwrap().remove("sources");
+        let parsed: Snapshot = serde_json::from_value(older).unwrap();
+        assert!(parsed.sources.is_empty());
+    }
+
+    #[test]
+    fn credentials_are_tagged_by_type_and_unknown_references_are_kept_as_unknown() {
+        for (value, credential) in [
+            (
+                json!({"type": "env", "name": "PGPASS"}),
+                CredentialRef::Env {
+                    name: "PGPASS".to_owned(),
+                },
+            ),
+            (
+                json!({"type": "file", "path": "/home/a/.ledger"}),
+                CredentialRef::File {
+                    path: "/home/a/.ledger".to_owned(),
+                },
+            ),
+            (
+                json!({"type": "stored", "backend": "keychain"}),
+                CredentialRef::Stored {
+                    backend: "keychain".to_owned(),
+                },
+            ),
+        ] {
+            assert_eq!(
+                serde_json::from_value::<CredentialRef>(value.clone()).unwrap(),
+                credential
+            );
+            assert_eq!(serde_json::to_value(&credential).unwrap(), value);
+        }
+        assert_eq!(
+            serde_json::from_value::<CredentialRef>(json!({"type": "vault", "path": "x"})).unwrap(),
+            CredentialRef::Unknown
+        );
+        let password: SourceCredential =
+            serde_json::from_value(json!({"type": "password", "value": "s3cr3t"})).unwrap();
+        assert_eq!(
+            password,
+            SourceCredential::Password {
+                value: "s3cr3t".to_owned()
+            }
+        );
+    }
+
+    #[test]
+    fn debug_never_shows_a_supplied_password_or_a_url_location() {
+        let request = RegisterSourceRequest {
+            name: "ledger".to_owned(),
+            kind: "postgres".to_owned(),
+            location: "postgresql://reader:url-s3cr3t@db/ledger".to_owned(),
+            credential: Some(SourceCredential::Password {
+                value: "s3cr3t-value".to_owned(),
+            }),
+        };
+        let shown = format!("{request:?} {:#?}", request.credential);
+        assert!(!shown.contains("s3cr3t"), "{shown}");
+        assert!(shown.contains("[REDACTED]"), "{shown}");
+        let file = RegisterSourceRequest {
+            name: "events".to_owned(),
+            kind: "csv".to_owned(),
+            location: "/data/events".to_owned(),
+            credential: Some(SourceCredential::Env {
+                name: "PGPASS".to_owned(),
+            }),
+        };
+        let shown = format!("{file:?}");
+        assert!(
+            shown.contains("/data/events") && shown.contains("PGPASS"),
+            "{shown}"
+        );
     }
 
     #[test]

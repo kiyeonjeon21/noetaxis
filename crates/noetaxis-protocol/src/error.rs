@@ -44,6 +44,21 @@ pub enum ErrorCode {
     ResnapshotRequired,
     /// No route has the requested path and method.
     NotFound,
+    /// No source has the requested ID, or it was removed.
+    UnknownSource,
+    /// The workspace already has a source with the requested name.
+    SourceNameTaken,
+    /// The requested source kind is not one the daemon supports.
+    UnsupportedSourceKind,
+    /// The source cannot be reached or opened read-only: a missing file, an
+    /// unreachable server or a refused login.
+    SourceUnavailable,
+    /// The source's credential cannot be read or stored: an unset variable,
+    /// an unreadable file or a secret backend that failed.
+    SecretUnavailable,
+    /// Discovery of a reachable source failed, or its result could not be
+    /// recorded.
+    DiscoveryFailed,
     /// The daemon failed.
     /// A mutating request may or may not have taken effect; a retry with the
     /// same idempotency key settles which.
@@ -54,7 +69,7 @@ pub enum ErrorCode {
 
 impl ErrorCode {
     /// Every code this crate knows, in declaration order.
-    pub const KNOWN: [Self; 11] = [
+    pub const KNOWN: [Self; 17] = [
         Self::Unauthenticated,
         Self::UnsupportedVersion,
         Self::InvalidRequest,
@@ -65,6 +80,12 @@ impl ErrorCode {
         Self::SessionClosed,
         Self::ResnapshotRequired,
         Self::NotFound,
+        Self::UnknownSource,
+        Self::SourceNameTaken,
+        Self::UnsupportedSourceKind,
+        Self::SourceUnavailable,
+        Self::SecretUnavailable,
+        Self::DiscoveryFailed,
         Self::Internal,
     ];
 
@@ -81,6 +102,12 @@ impl ErrorCode {
             Self::SessionClosed => "session_closed",
             Self::ResnapshotRequired => "resnapshot_required",
             Self::NotFound => "not_found",
+            Self::UnknownSource => "unknown_source",
+            Self::SourceNameTaken => "source_name_taken",
+            Self::UnsupportedSourceKind => "unsupported_source_kind",
+            Self::SourceUnavailable => "source_unavailable",
+            Self::SecretUnavailable => "secret_unavailable",
+            Self::DiscoveryFailed => "discovery_failed",
             Self::Internal => "internal",
             Self::Unknown(code) => code,
         }
@@ -98,11 +125,18 @@ impl ErrorCode {
     pub fn http_status(&self) -> u16 {
         match self {
             Self::Unauthenticated => 401,
-            Self::UnsupportedVersion | Self::InvalidRequest | Self::MissingIdempotencyKey => 400,
-            Self::UnknownWorkspace | Self::UnknownSession | Self::NotFound => 404,
-            Self::IdempotencyKeyReused | Self::SessionClosed => 409,
+            Self::UnsupportedVersion
+            | Self::InvalidRequest
+            | Self::MissingIdempotencyKey
+            | Self::UnsupportedSourceKind => 400,
+            Self::UnknownWorkspace
+            | Self::UnknownSession
+            | Self::UnknownSource
+            | Self::NotFound => 404,
+            Self::IdempotencyKeyReused | Self::SessionClosed | Self::SourceNameTaken => 409,
             Self::ResnapshotRequired => 410,
-            Self::Internal | Self::Unknown(_) => 500,
+            Self::SourceUnavailable | Self::SecretUnavailable => 422,
+            Self::DiscoveryFailed | Self::Internal | Self::Unknown(_) => 500,
         }
     }
 }
@@ -240,5 +274,31 @@ mod tests {
         assert_eq!(ErrorCode::UnknownSession.http_status(), 404);
         assert_eq!(ErrorCode::IdempotencyKeyReused.http_status(), 409);
         assert_eq!(ErrorCode::ResnapshotRequired.http_status(), 410);
+        assert_eq!(ErrorCode::UnknownSource.http_status(), 404);
+        assert_eq!(ErrorCode::SourceNameTaken.http_status(), 409);
+        assert_eq!(ErrorCode::UnsupportedSourceKind.http_status(), 400);
+        assert_eq!(ErrorCode::SourceUnavailable.http_status(), 422);
+        assert_eq!(ErrorCode::SecretUnavailable.http_status(), 422);
+        assert_eq!(ErrorCode::DiscoveryFailed.http_status(), 500);
+    }
+
+    #[test]
+    fn source_codes_have_their_wire_names() {
+        for (code, name) in [
+            (ErrorCode::UnknownSource, "unknown_source"),
+            (ErrorCode::SourceNameTaken, "source_name_taken"),
+            (ErrorCode::UnsupportedSourceKind, "unsupported_source_kind"),
+            (ErrorCode::SourceUnavailable, "source_unavailable"),
+            (ErrorCode::SecretUnavailable, "secret_unavailable"),
+            (ErrorCode::DiscoveryFailed, "discovery_failed"),
+        ] {
+            assert!(ErrorCode::KNOWN.contains(&code));
+            assert_eq!(code.as_str(), name);
+            assert_eq!(ErrorCode::parse(name), code);
+            assert_eq!(
+                serde_json::from_str::<ErrorCode>(&format!("\"{name}\"")).unwrap(),
+                code
+            );
+        }
     }
 }

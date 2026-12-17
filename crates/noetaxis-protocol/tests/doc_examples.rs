@@ -21,10 +21,13 @@ use std::path::{Path, PathBuf};
 
 use noetaxis_protocol::{
     AttachResponse, Block, ClientMessage, CloseSessionResponse, CreateSessionRequest,
-    CreateSessionResponse, CreateWorkspaceRequest, CreateWorkspaceResponse, DetachResponse,
-    ErrorBody, Event, ListSessionsResponse, ListWorkspacesResponse, NegotiateRequest,
-    NegotiateResponse, RenameWorkspaceRequest, RenameWorkspaceResponse, ServerMessage, Session,
-    ShowWorkspaceResponse, Snapshot, Workspace,
+    CreateSessionResponse, CreateWorkspaceRequest, CreateWorkspaceResponse, CredentialRef,
+    DetachResponse, DiscoverSourceRequest, DiscoverSourceResponse, ErrorBody, Event, GraphEndpoint,
+    GraphRelationship, GraphTable, ListSessionsResponse, ListSourcesResponse,
+    ListWorkspacesResponse, NegotiateRequest, NegotiateResponse, RegisterSourceRequest,
+    RegisterSourceResponse, RemoveSourceResponse, RenameWorkspaceRequest, RenameWorkspaceResponse,
+    ServerMessage, Session, ShowSourceResponse, ShowWorkspaceResponse, Snapshot, Source,
+    SourceCredential, SourceGraph, Workspace,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -66,6 +69,20 @@ const TYPES: &[(&str, Checker)] = &[
     ("CloseSessionResponse", check::<CloseSessionResponse>),
     ("AttachResponse", check::<AttachResponse>),
     ("DetachResponse", check::<DetachResponse>),
+    ("Source", check::<Source>),
+    ("CredentialRef", check::<CredentialRef>),
+    ("SourceCredential", check::<SourceCredential>),
+    ("GraphTable", check::<GraphTable>),
+    ("GraphEndpoint", check::<GraphEndpoint>),
+    ("GraphRelationship", check::<GraphRelationship>),
+    ("SourceGraph", check::<SourceGraph>),
+    ("RegisterSourceRequest", check::<RegisterSourceRequest>),
+    ("RegisterSourceResponse", check::<RegisterSourceResponse>),
+    ("ListSourcesResponse", check::<ListSourcesResponse>),
+    ("ShowSourceResponse", check::<ShowSourceResponse>),
+    ("RemoveSourceResponse", check::<RemoveSourceResponse>),
+    ("DiscoverSourceRequest", check::<DiscoverSourceRequest>),
+    ("DiscoverSourceResponse", check::<DiscoverSourceResponse>),
     ("Event", check::<Event>),
     ("ClientMessage", check::<ClientMessage>),
     ("ServerMessage", check::<ServerMessage>),

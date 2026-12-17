@@ -1,6 +1,6 @@
 # The noetaxis session protocol
 
-The session protocol is how a client talks to the noetaxis daemon, `noetaxisd`: it negotiates a version, lists, creates, renames and closes workspaces and sessions, attaches to a session, takes a snapshot of a workspace and follows the workspace's events.
+The session protocol is how a client talks to the noetaxis daemon, `noetaxisd`: it negotiates a version, lists, creates, renames and closes workspaces and sessions, attaches to a session, registers, lists, shows, discovers and removes the data sources of a workspace, takes a snapshot of a workspace and follows the workspace's events.
 The wire types live in the `noetaxis-protocol` crate (`crates/noetaxis-protocol`), which the daemon and every client share and which holds no daemon internals.
 The minimal client is the `noetaxis daemon` group of subcommands of the `noetaxis` binary.
 
@@ -30,6 +30,7 @@ Every JSON example is preceded by a marker comment that names the protocol type 
 The test `crates/noetaxis-protocol/tests/doc_examples.rs` reads every document in this directory, parses every example as the type its marker names and checks that it serializes back to the same JSON value, so a document cannot drift from the code.
 A marker that ends in `, unknown fields` only has to parse; it marks the examples that show what a reader ignores or skips.
 This index is the only document the test allows to hold no example.
+No example holds a password: the protocol carries one only in a client's registration request, which the documents describe in prose.
 
 ## Decisions
 

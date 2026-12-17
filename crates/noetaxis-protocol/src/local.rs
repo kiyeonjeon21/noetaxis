@@ -9,8 +9,8 @@
 //! [`BEARER_SCHEME`]) on every HTTP request and on the WebSocket upgrade of
 //! the event stream, and calls the paths below.
 //!
-//! Path templates name their parameters in braces, `{workspace_id}` and
-//! `{session_id}`; the functions next to them fill them in.
+//! Path templates name their parameters in braces, `{workspace_id}`,
+//! `{session_id}` and `{source_id}`; the functions next to them fill them in.
 
 /// The file in the state directory that holds the daemon's listening address,
 /// `host:port`, on one line.
@@ -62,6 +62,18 @@ pub const ATTACH_SESSION_PATH: &str = "/v1/sessions/{session_id}/attach";
 
 /// Detaching from a session, `POST`.
 pub const DETACH_SESSION_PATH: &str = "/v1/sessions/{session_id}/detach";
+
+/// The sources of a workspace: `GET` lists them, `POST` registers one.
+pub const SOURCES_PATH: &str = "/v1/workspaces/{workspace_id}/sources";
+
+/// One source, `GET` shows it with its latest recorded discovery.
+pub const SOURCE_PATH: &str = "/v1/sources/{source_id}";
+
+/// Removing a source, `POST`.
+pub const REMOVE_SOURCE_PATH: &str = "/v1/sources/{source_id}/remove";
+
+/// Discovering a source, `POST`.
+pub const DISCOVER_SOURCE_PATH: &str = "/v1/sources/{source_id}/discover";
 
 /// The value of [`AUTHORIZATION_HEADER`] for `token`.
 pub fn bearer(token: &str) -> String {
@@ -115,6 +127,26 @@ pub fn detach_session_path(session_id: &str) -> String {
     DETACH_SESSION_PATH.replace("{session_id}", session_id)
 }
 
+/// [`SOURCES_PATH`] for `workspace_id`.
+pub fn sources_path(workspace_id: &str) -> String {
+    SOURCES_PATH.replace("{workspace_id}", workspace_id)
+}
+
+/// [`SOURCE_PATH`] for `source_id`.
+pub fn source_path(source_id: &str) -> String {
+    SOURCE_PATH.replace("{source_id}", source_id)
+}
+
+/// [`REMOVE_SOURCE_PATH`] for `source_id`.
+pub fn remove_source_path(source_id: &str) -> String {
+    REMOVE_SOURCE_PATH.replace("{source_id}", source_id)
+}
+
+/// [`DISCOVER_SOURCE_PATH`] for `source_id`.
+pub fn discover_source_path(source_id: &str) -> String {
+    DISCOVER_SOURCE_PATH.replace("{source_id}", source_id)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -131,6 +163,10 @@ mod tests {
             CLOSE_SESSION_PATH,
             ATTACH_SESSION_PATH,
             DETACH_SESSION_PATH,
+            SOURCES_PATH,
+            SOURCE_PATH,
+            REMOVE_SOURCE_PATH,
+            DISCOVER_SOURCE_PATH,
         ] {
             assert!(template.starts_with(&format!("{V1_PREFIX}/")));
         }
@@ -143,6 +179,10 @@ mod tests {
         assert_eq!(close_session_path("ses_b"), "/v1/sessions/ses_b/close");
         assert_eq!(attach_session_path("ses_b"), "/v1/sessions/ses_b/attach");
         assert_eq!(detach_session_path("ses_b"), "/v1/sessions/ses_b/detach");
+        assert_eq!(sources_path("ws_a"), "/v1/workspaces/ws_a/sources");
+        assert_eq!(source_path("src_c"), "/v1/sources/src_c");
+        assert_eq!(remove_source_path("src_c"), "/v1/sources/src_c/remove");
+        assert_eq!(discover_source_path("src_c"), "/v1/sources/src_c/discover");
     }
 
     #[test]

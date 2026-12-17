@@ -47,13 +47,20 @@ pub enum EventType {
     /// A block's lifecycle state changed; the payload has the state `from`
     /// and `to` and the new `version`.
     BlockStateChanged,
+    /// A source was registered; the payload has its `name` and `kind`.
+    SourceRegistered,
+    /// A source was removed; the payload has its `name` and `kind`.
+    SourceRemoved,
+    /// A source was discovered; the payload has the recorded `revision` and
+    /// the counts of `tables` and `relationships`.
+    SourceDiscovered,
     /// A type this crate does not know; a client skips the event.
     Unknown(String),
 }
 
 impl EventType {
     /// Every type this crate knows, in declaration order.
-    pub const KNOWN: [Self; 7] = [
+    pub const KNOWN: [Self; 10] = [
         Self::WorkspaceCreated,
         Self::WorkspaceRenamed,
         Self::SessionCreated,
@@ -61,6 +68,9 @@ impl EventType {
         Self::BlockCreated,
         Self::BlockConfigUpdated,
         Self::BlockStateChanged,
+        Self::SourceRegistered,
+        Self::SourceRemoved,
+        Self::SourceDiscovered,
     ];
 
     /// The type as it is written on the wire, the same text the daemon's
@@ -74,6 +84,9 @@ impl EventType {
             Self::BlockCreated => "block.created",
             Self::BlockConfigUpdated => "block.config_updated",
             Self::BlockStateChanged => "block.state_changed",
+            Self::SourceRegistered => "source.registered",
+            Self::SourceRemoved => "source.removed",
+            Self::SourceDiscovered => "source.discovered",
             Self::Unknown(text) => text,
         }
     }
@@ -125,7 +138,8 @@ pub struct Event {
     /// What the transition did.
     #[serde(rename = "type")]
     pub event_type: EventType,
-    /// The ID of the workspace, session or block the transition changed.
+    /// The ID of the workspace, session, block or source the transition
+    /// changed.
     pub subject_id: String,
     /// The details of the transition, a JSON object whose keys the type
     /// defines.
@@ -318,7 +332,11 @@ mod tests {
             "block.created",
             "block.config_updated",
             "block.state_changed",
+            "source.registered",
+            "source.removed",
+            "source.discovered",
         ];
+        assert_eq!(names.len(), EventType::KNOWN.len());
         for (event_type, name) in EventType::KNOWN.into_iter().zip(names) {
             assert_eq!(event_type.as_str(), name);
             assert!(event_type.is_known());
