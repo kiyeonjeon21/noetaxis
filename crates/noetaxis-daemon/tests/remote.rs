@@ -4,7 +4,9 @@
 //! 127.0.0.1 for a request and for the WebSocket upgrade; plain text on the
 //! remote port; a non-loopback `--listen` still refused; the certificate and
 //! a device credential across a restart; a stalled connection that holds
-//! back no other; and the device operations split between the listeners.
+//! back no other; the device operations split between the listeners; and a
+//! device's source registration that may not make the daemon read its own
+//! environment or files as a password.
 //!
 //! Each test runs its own daemon on its own state directory under
 //! `CARGO_TARGET_TMPDIR`, with both listeners on ports the operating system
@@ -20,27 +22,29 @@ mod scratch_support;
 
 use std::fs;
 use std::io::{ErrorKind, Read, Write};
-use std::net::TcpStream;
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use noetaxis_daemon::tls_identity::{CERTIFICATE_FILE, KEY_FILE};
 use noetaxis_protocol::local::{
-    NEGOTIATE_PATH, WORKSPACES_PATH, attach_session_path, bearer, events_path, sessions_path,
+    NEGOTIATE_PATH, TOKEN_FILE, WORKSPACES_PATH, attach_session_path, bearer, events_path,
+    sessions_path, sources_path,
 };
 use noetaxis_protocol::remote::{
     DEVICES_PATH, ENROLL_PATH, REMOTE_ADDRESS_FILE, device_authorization, revoke_device_path,
 };
 use noetaxis_protocol::{
     AttachResponse, CreateSessionResponse, CreateWorkspaceResponse, EnrollResponse, ErrorCode,
-    EventType, ListDevicesResponse, ListWorkspacesResponse, NegotiateResponse,
+    EventType, ListDevicesResponse, ListSourcesResponse, ListWorkspacesResponse, NegotiateResponse,
     RevokeDeviceResponse,
 };
-use serde_json::json;
+use serde_json::{Value, json};
 
 use daemon_support::{Client, Daemon, Reply, websocket_handshake};
 use remote_support::{Device, Follower, RemoteDaemon, TlsClient};
@@ -535,4 +539,164 @@ fn device_operations_are_split_between_the_listeners() {
         .connect(Some(&device.authorization()))
         .get(WORKSPACES_PATH);
     assert_eq!(refused.error(401).code, ErrorCode::DeviceRevoked);
+}
+
+/// The environment variable of the daemon a device tries to read.
+const LURED_VAR: &str = "NOETAXIS_TEST_LURED_SECRET";
+
+/// The value of [`LURED_VAR`].
+const LURED_VALUE: &str = "lured-environment-secret-0c1d";
+
+/// A TCP server a device controls, standing in for a PostgreSQL server that
+/// asks for the password in clear: a thread of its own accepts every
+/// connection, counts it and drops it, so a daemon that connects fails at
+/// once instead of waiting for an answer.
+struct Lure {
+    address: SocketAddr,
+    connections: Arc<AtomicUsize>,
+    stop: Arc<AtomicBool>,
+}
+
+impl Lure {
+    fn bind() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let connections = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (counted, stopped) = (Arc::clone(&connections), Arc::clone(&stop));
+        thread::spawn(move || {
+            while !stopped.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    // Counted before it is dropped, so the daemon's attempt
+                    // fails only once it is counted.
+                    Ok(_) => {
+                        counted.fetch_add(1, Ordering::SeqCst);
+                    }
+                    Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(error) => panic!("the lure cannot accept: {error}"),
+                }
+            }
+        });
+        Self {
+            address,
+            connections,
+            stop,
+        }
+    }
+
+    /// A PostgreSQL URL of the server, without TLS, as an attacker writes
+    /// it.
+    fn url(&self) -> String {
+        format!("postgres://reader@{}/shop?sslmode=disable", self.address)
+    }
+
+    /// How many connections reached the server so far.
+    fn connections(&self) -> usize {
+        self.connections.load(Ordering::SeqCst)
+    }
+}
+
+impl Drop for Lure {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+    }
+}
+
+/// A PostgreSQL source registration body named `name` at `url` with the
+/// credential `credential`.
+fn postgres_source(name: &str, url: &str, credential: Value) -> String {
+    json!({ "name": name, "kind": "postgres", "location": url, "credential": credential })
+        .to_string()
+}
+
+#[test]
+fn a_device_registering_a_source_with_an_env_or_file_credential_is_refused_without_connecting() {
+    let dir = scratch("credential-references");
+    let state_dir = dir.join("state");
+    let remote = RemoteDaemon::start_with(&state_dir, |command| {
+        command.env(LURED_VAR, LURED_VALUE);
+    });
+    let device = remote.enrolled("curious");
+    let mut client = remote.connect(Some(&device.authorization()));
+    let workspace = client
+        .post(WORKSPACES_PATH, Some("lure-ws"), r#"{"name":"lure"}"#)
+        .json::<CreateWorkspaceResponse>()
+        .workspace;
+    let sources = sources_path(&workspace.id);
+    let lure = Lure::bind();
+    let url = lure.url();
+
+    let key_file = state_dir.join(KEY_FILE);
+    let token_file = state_dir.join(TOKEN_FILE);
+    let key_pem = fs::read_to_string(&key_file).unwrap();
+    let local_token = remote.daemon.token().to_owned();
+    let cases = [
+        ("env", "env", json!({ "type": "env", "name": LURED_VAR })),
+        (
+            "tls-key",
+            "file",
+            json!({ "type": "file", "path": key_file.to_str().unwrap() }),
+        ),
+        (
+            "local-token",
+            "file",
+            json!({ "type": "file", "path": token_file.to_str().unwrap() }),
+        ),
+    ];
+    for (name, form, credential) in &cases {
+        let reply = client.post(
+            &sources,
+            Some(&format!("lure-{name}")),
+            &postgres_source(name, &url, credential.clone()),
+        );
+        let refusal = reply.error(400);
+        assert_eq!(refusal.code, ErrorCode::InvalidRequest, "{name}");
+        assert!(
+            refusal.message.contains(&format!("{form} credential")),
+            "{name}: {}",
+            refusal.message
+        );
+        assert!(refusal.message.contains("password credential"), "{name}");
+        for secret in [LURED_VALUE, local_token.as_str(), key_pem.as_str()] {
+            assert!(!reply.body.contains(secret), "{name}: {}", reply.body);
+        }
+        // The refusal came before any connection to the device's server.
+        assert_eq!(lure.connections(), 0, "{name}");
+    }
+    // A retry with the same key is refused the same way: nothing was kept.
+    let (name, _, credential) = &cases[0];
+    let again = client.post(
+        &sources,
+        Some(&format!("lure-{name}")),
+        &postgres_source(name, &url, credential.clone()),
+    );
+    assert_eq!(again.error(400).code, ErrorCode::InvalidRequest);
+    assert_eq!(lure.connections(), 0);
+    let listed: ListSourcesResponse = client.get(&sources).json();
+    assert!(listed.sources.is_empty(), "{listed:?}");
+
+    // The device may still give a password itself: that registration does
+    // reach its server, which is how the lure would have seen the others.
+    let given = client.post(
+        &sources,
+        Some("lure-password"),
+        &postgres_source(
+            "own-password",
+            &url,
+            json!({ "type": "password", "value": "the device's own" }),
+        ),
+    );
+    assert_eq!(given.error(422).code, ErrorCode::SourceUnavailable);
+    assert_eq!(lure.connections(), 1);
+    // And a local client may still name the daemon's environment.
+    let local = remote.daemon.client().post(
+        &sources,
+        Some("lure-local-env"),
+        &postgres_source("local-env", &url, cases[0].2.clone()),
+    );
+    assert_eq!(local.error(422).code, ErrorCode::SourceUnavailable);
+    assert_eq!(lure.connections(), 2);
 }

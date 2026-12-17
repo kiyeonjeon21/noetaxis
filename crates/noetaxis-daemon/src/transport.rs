@@ -23,6 +23,10 @@
 //!   its TLS handshake in a task of its own (`tls`), and only a completed
 //!   handshake reaches the same HTTP/1.1 serving, through the remote router
 //!   behind the device credential check (`device`).
+//!   Each connection's state names its caller, a device on the remote
+//!   listener and a local client on the local one, so a route that treats
+//!   them apart, such as the source registration, never takes a device for
+//!   a local client.
 //!   There is no plain-text path and no way to turn the device check off.
 //!   Beside the accept loop it runs the service's revocation watch
 //!   ([`Service::follow_revocations`]), which ends the event streams of a
@@ -65,6 +69,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::TlsAcceptor;
 
 use crate::local_auth::LocalToken;
+use crate::service::sources::Caller;
 use crate::service::{ClientConnection, Service};
 
 pub use tls::{HANDSHAKE_TIMEOUT, server_config};
@@ -168,11 +173,14 @@ impl RemoteListener {
     }
 }
 
-/// The state of one connection's requests: the service and the connection.
+/// The state of one connection's requests: the service, the connection,
+/// and who is on the other end, which the listener decides: a local client
+/// on the local listener, an enrolled device on the remote one.
 #[derive(Debug, Clone)]
 struct Connection {
     service: Arc<Service>,
     client: Arc<ClientConnection>,
+    caller: Caller,
 }
 
 /// Accepts and serves connections on `listener` until the service stops
@@ -181,7 +189,7 @@ pub async fn serve(listener: Listener, service: Arc<Service>, token: Arc<LocalTo
     let router =
         http::local_router().layer(middleware::from_fn_with_state(token, auth::require_token));
     while let Some((stream, _)) = accept(&listener.listener, &service).await {
-        let app = app(&router, &service);
+        let app = app(&router, &service, Caller::Local);
         tokio::spawn(serve_http(stream, app, Arc::clone(&service)));
     }
 }
@@ -208,7 +216,7 @@ pub async fn serve_remote(
             // that stalls holds back no other.
             tokio::spawn(async move {
                 if let Some(stream) = tls::handshake(&acceptor, stream, peer, &service).await {
-                    let app = app(&router, &service);
+                    let app = app(&router, &service, Caller::Device);
                     serve_http(stream, app, service).await;
                 }
             });
@@ -245,11 +253,17 @@ async fn accept(listener: &TcpListener, service: &Service) -> Option<(TcpStream,
     }
 }
 
-/// The router of one new connection, with its own [`ClientConnection`].
-fn app(router: &Router<Connection>, service: &Arc<Service>) -> TowerToHyperService<Router> {
+/// The router of one new connection of `caller`, with its own
+/// [`ClientConnection`].
+fn app(
+    router: &Router<Connection>,
+    service: &Arc<Service>,
+    caller: Caller,
+) -> TowerToHyperService<Router> {
     let connection = Connection {
         service: Arc::clone(service),
         client: Arc::new(service.connect()),
+        caller,
     };
     TowerToHyperService::new(router.clone().with_state(connection))
 }

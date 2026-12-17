@@ -12,6 +12,11 @@
 //! remote listener the enrollment ([`local_router`], [`remote_router`]); the
 //! enrollment and the revoke take no idempotency key, as
 //! [`noetaxis_protocol::remote`] explains.
+//! The source registration passes the connection's caller to the service,
+//! which refuses an `env` or `file` credential from a device
+//! ([`Caller`]).
+//!
+//! [`Caller`]: crate::service::sources::Caller
 //!
 //! A mutating request holds an admission of the service ([`Service::admit`])
 //! from before it reads its request until it is answered, so a shutdown
@@ -282,7 +287,7 @@ async fn register_source(
     Ok(Json(
         connection
             .service
-            .register_source(&id, &key, request)
+            .register_source(&id, &key, request, connection.caller)
             .await?,
     ))
 }

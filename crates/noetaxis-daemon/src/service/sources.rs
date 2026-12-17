@@ -26,9 +26,22 @@
 //!   recorded, is stored in the secret backend as an item of its own, whose
 //!   ID ([`ITEM_PREFIX`] and a fresh minted body) the reference names.
 //!
+//! An `env` or `file` credential is read from the daemon's own environment
+//! and file system and sent to the server of the URL, so only a client of
+//! the local listener, which runs as the daemon's user, may give one.
+//! A registration from an enrolled device on the remote listener
+//! ([`Caller::Device`]) with such a credential is refused with
+//! `invalid_request` before anything else is done: the key is not looked
+//! up, the credential is not read and no connection is attempted.
+//! Otherwise a device could name any server it controls and receive the
+//! daemon's environment variables and files, its TLS key and local token
+//! included, as a password.
+//! A device gives a password with a `password` credential or in the URL.
+//!
 //! # Registering
 //!
-//! The request is checked first (kind, absolute path, URL), then, in order:
+//! The request is checked first (kind, absolute path, URL, and the
+//! credential's form against the [`Caller`]), then, in order:
 //! the idempotency key is looked up and a known key answered with its stored
 //! response; the workspace and the name are checked; the credential is
 //! resolved; the source is opened; a supplied password is stored in the
@@ -306,6 +319,19 @@ fn graph_source(name: &str) -> Option<&str> {
         .unwrap_or(name);
     let id = database.strip_suffix(GRAPH_EXTENSION)?;
     SourceId::parse(id).ok().map(|_| id)
+}
+
+/// Who asks the service to register a source; see "Credentials" in the
+/// module documentation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Caller {
+    /// A client of the local listener, with the local token: it runs as
+    /// the daemon's user and may name the daemon's environment variables
+    /// and files.
+    Local,
+    /// An enrolled device on the remote listener: it may not make the
+    /// daemon read its own environment or files.
+    Device,
 }
 
 /// A credential of a registration, checked.
@@ -736,19 +762,21 @@ impl Service {
     }
 
     /// Registers a source in the workspace `workspace_id` under the
-    /// idempotency key `key`; see "Registering" in the module documentation.
+    /// idempotency key `key` for `caller`; see "Credentials" and
+    /// "Registering" in the module documentation.
     pub async fn register_source(
         &self,
         workspace_id: &str,
         key: &IdempotencyKey,
         request: RegisterSourceRequest,
+        caller: Caller,
     ) -> Result<RegisterSourceResponse, ErrorBody> {
         let name = request.name.clone();
         // A kind that is none of the six is not logged as sent.
         let kind = SourceKind::parse(&request.kind).map_or("", SourceKind::as_str);
         let mut location = None;
         let answer = self
-            .register_checked(workspace_id, key, request, &mut location)
+            .register_checked(workspace_id, key, request, caller, &mut location)
             .await;
         match &answer {
             Ok(registered) => tracing::info!(
@@ -777,10 +805,11 @@ impl Service {
         workspace_id: &str,
         key: &IdempotencyKey,
         request: RegisterSourceRequest,
+        caller: Caller,
         location: &mut Option<String>,
     ) -> Result<RegisterSourceResponse, ErrorBody> {
         let workspace = parse_workspace_id(workspace_id)?;
-        let registration = self.check(request)?;
+        let registration = self.check(request, caller)?;
         *location = Some(registration.location.clone());
         let fingerprint = fingerprint(
             "register_source",
@@ -869,15 +898,33 @@ impl Service {
         self.answer(&written?)
     }
 
-    /// Checks a registration request without touching the store or the
-    /// source.
-    fn check(&self, request: RegisterSourceRequest) -> Result<Registration, ErrorBody> {
+    /// Checks a registration request of `caller` without touching the store,
+    /// the source or a credential.
+    fn check(
+        &self,
+        request: RegisterSourceRequest,
+        caller: Caller,
+    ) -> Result<Registration, ErrorBody> {
         let RegisterSourceRequest {
             name,
             kind,
             location,
             credential,
         } = request;
+        if caller == Caller::Device {
+            let form = match &credential {
+                Some(SourceCredential::Env { .. }) => Some("env"),
+                Some(SourceCredential::File { .. }) => Some("file"),
+                Some(SourceCredential::Password { .. }) | None => None,
+            };
+            if let Some(form) = form {
+                return Err(invalid(format!(
+                    "an enrolled device cannot register source {name} with an {form} \
+                     credential, which the daemon would read from its own environment or \
+                     files; give the password with a password credential instead"
+                )));
+            }
+        }
         let kind = parse_kind(&kind)?;
         if name.trim().is_empty() {
             return Err(store_error(StoreError::EmptySourceName));
