@@ -181,6 +181,7 @@ pub use records::{
     QueryCompletion, QueryError, Session, SessionState, Snapshot, Source, SourceDiscovery,
     SourceKind, SqlBlock, TableBlock, TableColumn, Workspace,
 };
+pub(crate) use records::{engine_from_name, engine_name};
 
 use crate::id::{
     self, ArtifactId, BlockId, EventId, IdError, IdKind, QueryId, SessionId, SourceId, WorkspaceId,

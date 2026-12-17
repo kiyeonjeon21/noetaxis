@@ -1001,8 +1001,8 @@ pub enum EventsAfter {
     },
 }
 
-/// The name the store writes for `engine`.
-pub(super) fn engine_name(engine: Engine) -> &'static str {
+/// The name of `engine` on the wire and in the store.
+pub(crate) fn engine_name(engine: Engine) -> &'static str {
     match engine {
         Engine::Sqlite => "sqlite",
         Engine::DuckDb => "duckdb",
@@ -1010,8 +1010,8 @@ pub(super) fn engine_name(engine: Engine) -> &'static str {
     }
 }
 
-/// The engine the store wrote as `name`.
-pub(super) fn engine_from_name(name: &str) -> Option<Engine> {
+/// The engine named `name` on the wire or in the store.
+pub(crate) fn engine_from_name(name: &str) -> Option<Engine> {
     [Engine::Sqlite, Engine::DuckDb, Engine::Postgres]
         .into_iter()
         .find(|engine| engine_name(*engine) == name)

@@ -601,16 +601,6 @@ impl ArtifactWriter {
         Ok(self.stop())
     }
 
-    /// The rows written so far.
-    pub fn row_count(&self) -> u64 {
-        self.rows
-    }
-
-    /// Whether a cap left rows out so far.
-    pub fn truncated(&self) -> bool {
-        self.truncated
-    }
-
     /// Writes the footer, syncs the file, renames it to its final name and
     /// syncs the directory.
     pub fn finish(mut self) -> Result<FinishedArtifact, ArtifactError> {

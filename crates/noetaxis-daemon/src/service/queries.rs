@@ -83,7 +83,7 @@ use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use noetaxis_core::{Engine, QueryOptions, Schema};
+use noetaxis_core::{QueryOptions, Schema};
 use noetaxis_protocol::{
     self as protocol, ArtifactColumn, ArtifactExecution, ArtifactSource, CancelQueryResponse,
     CreateSqlBlockRequest, CreateSqlBlockResponse, ErrorBody, ErrorCode, ExecuteBlockResponse,
@@ -106,7 +106,8 @@ use crate::id::{BlockId, QueryId};
 use crate::secret::Resolver;
 use crate::store::{
     self, BlockConfig, BlockLimits, Committed, ExecutionState as QueryState, KeyedWrite,
-    NewArtifact, QueryError, SqlBlock, Store, StoreError, TableColumn,
+    NewArtifact, QueryError, SqlBlock, Store, StoreError, TableColumn, engine_from_name,
+    engine_name,
 };
 
 /// The retention policy of every artifact: it is kept until a delete
@@ -142,16 +143,6 @@ impl QueryHost {
             quota: workspace_quota,
             live: Arc::new(Mutex::new(HashMap::new())),
         }
-    }
-
-    /// The caps of one artifact.
-    pub fn caps(&self) -> Caps {
-        self.caps
-    }
-
-    /// The quota of the artifacts of one workspace, in bytes.
-    pub fn workspace_quota(&self) -> u64 {
-        self.quota
     }
 
     /// Sets the stop reason of every live execution to shutdown and cancels
@@ -471,11 +462,8 @@ impl Driver {
         let configs = match resolved {
             Ok(configs) => configs,
             Err(refusal) => {
-                let error = QueryError {
-                    code: refusal.code.as_str().to_owned(),
-                    message: refusal.message,
-                };
-                self.settle(&query, QueryState::Failed, Some(error)).await;
+                self.settle(&query, QueryState::Failed, Some(query_error_of(refusal)))
+                    .await;
                 return;
             }
         };
@@ -921,21 +909,6 @@ pub(super) fn protocol_query(record: &store::Query) -> protocol::Query {
     }
 }
 
-/// The name of `engine` on the wire and in the store.
-fn engine_name(engine: Engine) -> &'static str {
-    match engine {
-        Engine::Sqlite => "sqlite",
-        Engine::DuckDb => "duckdb",
-        Engine::Postgres => "postgres",
-    }
-}
-
-fn engine_from_name(name: &str) -> Option<Engine> {
-    [Engine::Sqlite, Engine::DuckDb, Engine::Postgres]
-        .into_iter()
-        .find(|engine| engine_name(*engine) == name)
-}
-
 /// The provenance of an artifact of `query` read from `source`: its ID,
 /// name, kind and engine, never its location or credential.
 fn provenance(query: &store::Query, source: &store::Source) -> Value {
@@ -993,6 +966,8 @@ where
 
 #[cfg(test)]
 mod tests {
+    use noetaxis_core::Engine;
+
     use super::*;
     use crate::id::SessionId;
 
