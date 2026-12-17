@@ -10,6 +10,10 @@
 //! keyed write storing no key, and a key rolled back with its event.
 //! Snapshots taken while a writer commits, events after a cursor, and event
 //! retention with its too-old cursor.
+//! Sources: registered, listed, shown and removed with one event each, a
+//! taken name, an unknown workspace or source refused, a discovery event, a
+//! keyed retry returning the first response, a failed write leaving no row
+//! and no event, and the sources of a snapshot.
 //!
 //! Deleted and corrupted records are made by hand with `rusqlite`, since the
 //! store offers no delete.
@@ -28,8 +32,8 @@ use noetaxis_core::Engine;
 use noetaxis_daemon::id::{ArtifactId, BlockId, SessionId, SourceId, WorkspaceId};
 use noetaxis_daemon::store::{
     Block, BlockConfig, BlockLifecycle, BlockLimits, BlockType, Committed, DATABASE_FILE, Event,
-    EventKind, EventsAfter, KeyedWrite, Session, SessionState, Snapshot, SqlBlock, Store,
-    StoreError, TableBlock, TableColumn, Workspace,
+    EventKind, EventsAfter, KeyedWrite, NewSource, Session, SessionState, Snapshot, Source,
+    SourceDiscovery, SourceKind, SqlBlock, Store, StoreError, TableBlock, TableColumn, Workspace,
 };
 use rusqlite::Connection;
 use serde_json::json;
@@ -1131,14 +1135,16 @@ fn a_keyed_write_failed_before_its_commit_rolls_back_its_key_with_its_event() {
 }
 
 /// What a workspace holds, as far as its events tell: its name, the
-/// sequence number, its sessions with their states and its blocks with
-/// their lifecycle states and versions, in the order they were created.
+/// sequence number, its sessions with their states, its blocks with their
+/// lifecycle states and versions, and its sources, in the order they were
+/// created.
 #[derive(Debug, PartialEq, Eq)]
 struct Projection {
     name: String,
     seq: u64,
     sessions: Vec<(String, SessionState)>,
     blocks: Vec<(String, BlockLifecycle, u64)>,
+    sources: Vec<String>,
 }
 
 fn project_snapshot(snapshot: &Snapshot) -> Projection {
@@ -1155,6 +1161,11 @@ fn project_snapshot(snapshot: &Snapshot) -> Projection {
             .iter()
             .map(|block| (block.id.to_string(), block.lifecycle, block.version))
             .collect(),
+        sources: snapshot
+            .sources
+            .iter()
+            .map(|source| source.id.to_string())
+            .collect(),
     }
 }
 
@@ -1165,6 +1176,7 @@ fn project_events(events: &[Event]) -> Projection {
         seq: 0,
         sessions: Vec::new(),
         blocks: Vec::new(),
+        sources: Vec::new(),
     };
     for event in events {
         assert_eq!(event.seq, projection.seq + 1);
@@ -1200,6 +1212,9 @@ fn project_events(events: &[Event]) -> Projection {
                 }
                 block.2 = event.payload["version"].as_u64().unwrap();
             }
+            EventKind::SourceRegistered => projection.sources.push(event.subject_id.clone()),
+            EventKind::SourceRemoved => projection.sources.retain(|id| *id != event.subject_id),
+            EventKind::SourceDiscovered => {}
         }
     }
     projection
@@ -1215,10 +1230,19 @@ fn a_snapshot_is_the_state_at_its_sequence_number_while_a_writer_commits() {
     let mut snapshots = thread::scope(|scope| {
         scope.spawn(|| {
             let mut open = Vec::new();
+            let mut sources = Vec::new();
             for round in 0..80 {
                 match round % 4 {
                     0 => {
                         store.rename_workspace(&id, &format!("w{round}")).unwrap();
+                        let source = store
+                            .register_source(
+                                &id,
+                                &new_source(&format!("s{round}"), SourceKind::Csv),
+                            )
+                            .unwrap()
+                            .record;
+                        sources.push(source.id);
                     }
                     1 => open.push(store.create_session(&id).unwrap().record.id),
                     2 => {
@@ -1233,6 +1257,9 @@ fn a_snapshot_is_the_state_at_its_sequence_number_while_a_writer_commits() {
                     }
                     _ => {
                         store.close_session(&open.remove(0)).unwrap();
+                        if round % 8 == 7 {
+                            store.remove_source(&sources.remove(0)).unwrap();
+                        }
                     }
                 }
             }
@@ -1255,6 +1282,7 @@ fn a_snapshot_is_the_state_at_its_sequence_number_while_a_writer_commits() {
     assert_eq!(last.workspace, store.workspace(&id).unwrap());
     assert_eq!(last.sessions, store.sessions(&id).unwrap());
     assert_eq!(last.blocks, store.blocks(&id).unwrap());
+    assert_eq!(last.sources, store.sources(&id).unwrap());
     for snapshot in &snapshots {
         let seq = usize::try_from(snapshot.seq()).unwrap();
         assert_eq!(
@@ -1417,4 +1445,526 @@ fn retention_keeps_the_last_events_and_answers_an_older_cursor_as_too_old() {
     assert_eq!(plain.event_retention(), None);
     plain.create_session(&id).unwrap();
     assert_eq!(seqs(&plain.events(&id).unwrap()), [10, 11, 12, 13]);
+}
+
+fn new_source(name: &str, kind: SourceKind) -> NewSource {
+    NewSource {
+        name: name.to_owned(),
+        kind,
+        location: format!("/data/{name}"),
+        credential: None,
+    }
+}
+
+fn discovery(revision: u64) -> SourceDiscovery {
+    SourceDiscovery {
+        revision,
+        tables: 3,
+        relationships: 2,
+    }
+}
+
+/// The response the tests store for a keyed source write.
+fn render_source(committed: &Committed<Source>) -> Result<String, String> {
+    Ok(json!({
+        "id": committed.record.id.as_str(),
+        "name": committed.record.name,
+        "seq": committed.event.as_ref().map(|event| event.seq),
+    })
+    .to_string())
+}
+
+/// The rows of the sources table of the store of `dir`, read past the store.
+fn source_rows(dir: &Path) -> Vec<(String, String, String)> {
+    raw(dir)
+        .prepare("SELECT id, workspace_id, name FROM sources ORDER BY rowid")
+        .unwrap()
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+#[test]
+fn sources_are_registered_listed_shown_and_removed_with_one_event_each() {
+    let dir = scratch("sources");
+    let store = Store::open(&dir).unwrap();
+    let workspace = store.create_workspace("w").unwrap().record;
+    let other = store.create_workspace("other").unwrap().record;
+    assert!(store.sources(&workspace.id).unwrap().is_empty());
+
+    let reference = json!({"env": "WAREHOUSE_PASSWORD"});
+    let warehouse = store
+        .register_source(
+            &workspace.id,
+            &NewSource {
+                name: "warehouse".to_owned(),
+                kind: SourceKind::Postgres,
+                location: "postgresql://reader@db.example/warehouse".to_owned(),
+                credential: Some(reference.clone()),
+            },
+        )
+        .unwrap();
+    let record = warehouse.record.clone();
+    assert!(record.id.as_str().starts_with("src_"), "{}", record.id);
+    assert_eq!(record.workspace_id, workspace.id);
+    assert_eq!(record.name, "warehouse");
+    assert_eq!(record.kind, SourceKind::Postgres);
+    assert_eq!(record.location, "postgresql://reader@db.example/warehouse");
+    assert_eq!(record.credential, Some(reference));
+    assert_eq!(record.created_at, record.updated_at);
+    let event = warehouse.event.unwrap();
+    assert_eq!(event.kind, EventKind::SourceRegistered);
+    assert_eq!(event.subject_id, record.id.as_str());
+    assert_eq!(event.workspace_id, workspace.id);
+    assert_eq!(event.seq, 2);
+    assert_eq!(
+        event.payload,
+        json!({"name": "warehouse", "kind": "postgres"})
+    );
+
+    // Every kind registers; another workspace may use a taken name.
+    let mut registered = vec![record.clone()];
+    for kind in SourceKind::ALL {
+        if kind != SourceKind::Postgres {
+            registered.push(
+                store
+                    .register_source(&workspace.id, &new_source(kind.as_str(), kind))
+                    .unwrap()
+                    .record,
+            );
+        }
+    }
+    let elsewhere = store
+        .register_source(&other.id, &new_source("warehouse", SourceKind::Csv))
+        .unwrap()
+        .record;
+    assert_ne!(elsewhere.id, record.id);
+    assert_eq!(store.sources(&workspace.id).unwrap(), registered);
+    assert_eq!(
+        store.sources(&other.id).unwrap(),
+        std::slice::from_ref(&elsewhere)
+    );
+    assert_eq!(store.source(&record.id).unwrap(), record);
+
+    // Removal deletes the row, keeps the minted ID and records one event.
+    let last_seq = store.workspace(&workspace.id).unwrap().last_seq;
+    let removed = store.remove_source(&record.id).unwrap();
+    assert_eq!(removed.record, record);
+    let event = removed.event.unwrap();
+    assert_eq!(event.kind, EventKind::SourceRemoved);
+    assert_eq!(event.subject_id, record.id.as_str());
+    assert_eq!(event.seq, last_seq + 1);
+    assert_eq!(
+        event.payload,
+        json!({"name": "warehouse", "kind": "postgres"})
+    );
+    assert!(matches!(
+        store.source(&record.id),
+        Err(StoreError::UnknownSource { id }) if id == record.id
+    ));
+    assert_eq!(store.sources(&workspace.id).unwrap(), registered[1..]);
+    assert!(ledger(&dir).contains(record.id.as_str()));
+    assert!(
+        source_rows(&dir)
+            .iter()
+            .all(|(id, _, _)| id != record.id.as_str())
+    );
+
+    // The name is free again, for a source with a new ID.
+    let again = store
+        .register_source(&workspace.id, &new_source("warehouse", SourceKind::Sqlite))
+        .unwrap()
+        .record;
+    assert_ne!(again.id, record.id);
+
+    // Everything is there again after a reopen.
+    drop(store);
+    let store = Store::open(&dir).unwrap();
+    let mut expected = registered[1..].to_vec();
+    expected.push(again);
+    assert_eq!(store.sources(&workspace.id).unwrap(), expected);
+    assert_eq!(store.sources(&other.id).unwrap(), [elsewhere]);
+}
+
+#[test]
+fn a_taken_name_an_empty_name_and_an_unknown_workspace_or_source_are_refused() {
+    let dir = scratch("sources-refused");
+    let store = Store::open(&dir).unwrap();
+    let workspace = store.create_workspace("w").unwrap().record;
+    let kept = store
+        .register_source(&workspace.id, &new_source("orders", SourceKind::Csv))
+        .unwrap()
+        .record;
+    let events = store.events(&workspace.id).unwrap();
+    let rows = source_rows(&dir);
+    let ledger_before = ledger(&dir);
+
+    match store.register_source(&workspace.id, &new_source("orders", SourceKind::Parquet)) {
+        Err(StoreError::SourceNameTaken {
+            workspace: refused,
+            name,
+        }) => {
+            assert_eq!(refused, workspace.id);
+            assert_eq!(name, "orders");
+        }
+        other => panic!("expected SourceNameTaken, got {other:?}"),
+    }
+    assert_eq!(
+        store
+            .register_source(&workspace.id, &new_source("orders", SourceKind::Csv))
+            .unwrap_err()
+            .to_string(),
+        format!(
+            "workspace {} already has a source named `orders`",
+            workspace.id
+        )
+    );
+    for name in ["", "  "] {
+        assert!(matches!(
+            store.register_source(&workspace.id, &new_source(name, SourceKind::Csv)),
+            Err(StoreError::EmptySourceName)
+        ));
+    }
+    let unknown_workspace = WorkspaceId::mint().unwrap();
+    match store.register_source(&unknown_workspace, &new_source("x", SourceKind::Csv)) {
+        Err(StoreError::UnknownWorkspace { id }) => assert_eq!(id, unknown_workspace),
+        other => panic!("expected UnknownWorkspace, got {other:?}"),
+    }
+    assert!(matches!(
+        store.sources(&unknown_workspace),
+        Err(StoreError::UnknownWorkspace { .. })
+    ));
+    let unknown = SourceId::mint().unwrap();
+    let is_unknown = |result: Result<(), StoreError>| match result {
+        Err(StoreError::UnknownSource { id }) => assert_eq!(id, unknown),
+        other => panic!("expected UnknownSource, got {other:?}"),
+    };
+    is_unknown(store.source(&unknown).map(drop));
+    is_unknown(store.remove_source(&unknown).map(drop));
+    is_unknown(
+        store
+            .record_source_discovery(&unknown, discovery(1))
+            .map(drop),
+    );
+    assert_eq!(
+        store.source(&unknown).unwrap_err().to_string(),
+        format!("no source has the ID {unknown}")
+    );
+
+    // No refusal left a row, an event or a minted ID.
+    assert_eq!(source_rows(&dir), rows);
+    assert_eq!(store.events(&workspace.id).unwrap(), events);
+    assert_eq!(ledger(&dir), ledger_before);
+    assert_eq!(
+        store.sources(&workspace.id).unwrap(),
+        std::slice::from_ref(&kept)
+    );
+
+    // A removed source is unknown from then on.
+    store.remove_source(&kept.id).unwrap();
+    assert!(matches!(
+        store.remove_source(&kept.id),
+        Err(StoreError::UnknownSource { .. })
+    ));
+    assert!(matches!(
+        store.record_source_discovery(&kept.id, discovery(1)),
+        Err(StoreError::UnknownSource { .. })
+    ));
+}
+
+#[test]
+fn a_discovery_records_one_event_and_leaves_the_source_as_it_is() {
+    let dir = scratch("sources-discovery");
+    let store = Store::open(&dir).unwrap();
+    let workspace = store.create_workspace("w").unwrap().record;
+    let source = store
+        .register_source(&workspace.id, &new_source("files", SourceKind::Json))
+        .unwrap()
+        .record;
+
+    for (revision, seq) in [(1, 3), (2, 4)] {
+        let discovered = store
+            .record_source_discovery(&source.id, discovery(revision))
+            .unwrap();
+        assert_eq!(discovered.record, source);
+        let event = discovered.event.unwrap();
+        assert_eq!(event.kind, EventKind::SourceDiscovered);
+        assert_eq!(event.subject_id, source.id.as_str());
+        assert_eq!(event.seq, seq);
+        assert_eq!(
+            event.payload,
+            json!({"revision": revision, "tables": 3, "relationships": 2})
+        );
+    }
+    assert_eq!(store.source(&source.id).unwrap(), source);
+    assert_eq!(store.workspace(&workspace.id).unwrap().last_seq, 4);
+}
+
+#[test]
+fn every_source_transition_writes_exactly_one_event_with_the_next_sequence_number() {
+    let dir = scratch("sources-one-event-each");
+    let store = Store::open(&dir).unwrap();
+    let id = store.create_workspace("w").unwrap().record.id;
+    let mut expected = vec![(EventKind::WorkspaceCreated, id.to_string())];
+
+    let first = store
+        .register_source(&id, &new_source("first", SourceKind::Sqlite))
+        .unwrap()
+        .record;
+    expected.push((EventKind::SourceRegistered, first.id.to_string()));
+    let session = store.create_session(&id).unwrap().record;
+    expected.push((EventKind::SessionCreated, session.id.to_string()));
+    let second = store
+        .register_source(&id, &new_source("second", SourceKind::DuckDb))
+        .unwrap()
+        .record;
+    expected.push((EventKind::SourceRegistered, second.id.to_string()));
+    store
+        .record_source_discovery(&first.id, discovery(1))
+        .unwrap();
+    expected.push((EventKind::SourceDiscovered, first.id.to_string()));
+    store.remove_source(&first.id).unwrap();
+    expected.push((EventKind::SourceRemoved, first.id.to_string()));
+
+    let events = store.events(&id).unwrap();
+    let recorded: Vec<(EventKind, String)> = events
+        .iter()
+        .map(|event| (event.kind, event.subject_id.clone()))
+        .collect();
+    assert_eq!(recorded, expected);
+    assert_eq!(seqs(&events), one_to(expected.len()));
+    // Event payloads hold names, kinds, revisions and counts, never the
+    // location or the credential reference.
+    for event in &events {
+        let payload = event.payload.to_string();
+        assert!(!payload.contains("/data/"), "{payload}");
+    }
+}
+
+#[test]
+fn a_keyed_source_write_sent_twice_commits_once_and_returns_the_same_response() {
+    let dir = scratch("sources-keyed");
+    let store = Store::open(&dir).unwrap();
+    let workspace = store.create_workspace("w").unwrap().record;
+    let source = new_source("orders", SourceKind::Csv);
+
+    assert_eq!(
+        store.keyed_response("key-register", "register").unwrap(),
+        None
+    );
+    let register = |store: &Store| {
+        store
+            .register_source_keyed(
+                &workspace.id,
+                &source,
+                "key-register",
+                "register",
+                render_source,
+            )
+            .unwrap()
+    };
+    let (registered, register_response) = applied(register(&store));
+    assert_eq!(registered.event.unwrap().seq, 2);
+    // The retry returns the first response, not the taken-name error.
+    assert_eq!(replayed(register(&store)), register_response);
+    assert_eq!(
+        store.keyed_response("key-register", "register").unwrap(),
+        Some(register_response.clone())
+    );
+    let id = registered.record.id;
+
+    let discover = |store: &Store| {
+        store
+            .record_source_discovery_keyed(
+                &id,
+                discovery(1),
+                "key-discover",
+                "discover",
+                render_source,
+            )
+            .unwrap()
+    };
+    let (discovered, discover_response) = applied(discover(&store));
+    assert_eq!(discovered.event.unwrap().seq, 3);
+    assert_eq!(replayed(discover(&store)), discover_response);
+
+    let remove = |store: &Store| {
+        store
+            .remove_source_keyed(&id, "key-remove", "remove", render_source)
+            .unwrap()
+    };
+    let (removed, remove_response) = applied(remove(&store));
+    assert_eq!(removed.event.unwrap().seq, 4);
+    // The retry returns the first response, not the unknown-source error.
+    assert_eq!(replayed(remove(&store)), remove_response);
+    // So does a discovery retry after the removal.
+    assert_eq!(replayed(discover(&store)), discover_response);
+
+    // One row change, one event and one sequence number per key.
+    assert_eq!(seqs(&store.events(&workspace.id).unwrap()), one_to(4));
+    assert!(store.sources(&workspace.id).unwrap().is_empty());
+    let workspace_text = workspace.id.to_string();
+    assert_eq!(
+        stored_keys(&dir),
+        [
+            ("key-register".to_owned(), workspace_text.clone(), 2),
+            ("key-discover".to_owned(), workspace_text.clone(), 3),
+            ("key-remove".to_owned(), workspace_text, 4),
+        ]
+    );
+
+    // A key used with another request is refused, by the lookup and by the
+    // write, and changes nothing.
+    assert!(matches!(
+        store.keyed_response("key-register", "register other"),
+        Err(StoreError::IdempotencyKeyReused { key }) if key == "key-register"
+    ));
+    assert!(matches!(
+        store.register_source_keyed(
+            &workspace.id,
+            &new_source("other", SourceKind::Csv),
+            "key-register",
+            "register other",
+            render_source,
+        ),
+        Err(StoreError::IdempotencyKeyReused { .. })
+    ));
+    assert_eq!(seqs(&store.events(&workspace.id).unwrap()), one_to(4));
+    assert!(store.sources(&workspace.id).unwrap().is_empty());
+
+    // The keys outlive the store.
+    drop(store);
+    let store = Store::open(&dir).unwrap();
+    assert_eq!(replayed(register(&store)), register_response);
+    assert_eq!(
+        store.keyed_response("key-remove", "remove").unwrap(),
+        Some(remove_response)
+    );
+}
+
+#[test]
+fn a_failed_source_write_leaves_no_row_no_event_and_no_key() {
+    let dir = scratch("sources-atomic");
+    let store = Store::open(&dir).unwrap();
+    let workspace = store.create_workspace("w").unwrap().record;
+    let kept = store
+        .register_source(&workspace.id, &new_source("kept", SourceKind::Parquet))
+        .unwrap()
+        .record;
+    let events = store.events(&workspace.id).unwrap();
+    let rows = source_rows(&dir);
+    let ledger_before = ledger(&dir);
+
+    // The check sees, inside the transaction, the event the write just
+    // inserted, and then fails the write.
+    let counts = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = std::sync::Arc::clone(&counts);
+    store
+        .set_before_commit(Some(Box::new(move |transaction: &Connection| {
+            let count = |table: &str| {
+                transaction
+                    .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                        row.get::<_, i64>(0)
+                    })
+                    .map_err(|error| error.to_string())
+            };
+            seen.lock()
+                .unwrap()
+                .push((count("events")?, count("sources")?));
+            Err("injected failure".to_owned())
+        })))
+        .unwrap();
+
+    let failures = [
+        store
+            .register_source(&workspace.id, &new_source("never", SourceKind::Csv))
+            .unwrap_err(),
+        store
+            .register_source_keyed(
+                &workspace.id,
+                &new_source("never", SourceKind::Csv),
+                "key-register",
+                "register",
+                render_source,
+            )
+            .unwrap_err(),
+        store.remove_source(&kept.id).unwrap_err(),
+        store
+            .remove_source_keyed(&kept.id, "key-remove", "remove", render_source)
+            .unwrap_err(),
+        store
+            .record_source_discovery(&kept.id, discovery(1))
+            .unwrap_err(),
+        store
+            .record_source_discovery_keyed(
+                &kept.id,
+                discovery(1),
+                "key-discover",
+                "discover",
+                render_source,
+            )
+            .unwrap_err(),
+    ];
+    for error in &failures {
+        match error {
+            StoreError::RolledBack { reason, .. } => assert_eq!(reason, "injected failure"),
+            other => panic!("expected RolledBack, got {other:?}"),
+        }
+    }
+    // Each failed write had inserted its event and changed its row.
+    assert_eq!(
+        *counts.lock().unwrap(),
+        [(3, 2), (3, 2), (3, 0), (3, 0), (3, 1), (3, 1)]
+    );
+
+    assert_eq!(source_rows(&dir), rows);
+    assert_eq!(store.events(&workspace.id).unwrap(), events);
+    assert_eq!(store.workspace(&workspace.id).unwrap().last_seq, 2);
+    assert_eq!(ledger(&dir), ledger_before);
+    assert!(stored_keys(&dir).is_empty());
+    assert_eq!(
+        store.keyed_response("key-register", "register").unwrap(),
+        None
+    );
+
+    // Without the check, the next transition takes the next number.
+    store.set_before_commit(None).unwrap();
+    let removed = store.remove_source(&kept.id).unwrap();
+    assert_eq!(removed.event.unwrap().seq, 3);
+}
+
+#[test]
+fn a_snapshot_lists_the_sources_of_its_workspace_as_of_its_sequence_number() {
+    let dir = scratch("sources-snapshot");
+    let store = Store::open(&dir).unwrap();
+    let workspace = store.create_workspace("w").unwrap().record;
+    let other = store.create_workspace("other").unwrap().record;
+    let first = store
+        .register_source(&workspace.id, &new_source("first", SourceKind::Sqlite))
+        .unwrap()
+        .record;
+    let second = store
+        .register_source(&workspace.id, &new_source("second", SourceKind::Csv))
+        .unwrap()
+        .record;
+    store
+        .register_source(&other.id, &new_source("first", SourceKind::Csv))
+        .unwrap();
+    store.remove_source(&first.id).unwrap();
+
+    let snapshot = store.snapshot(&workspace.id).unwrap();
+    assert_eq!(snapshot.seq(), 4);
+    assert_eq!(snapshot.sources, std::slice::from_ref(&second));
+
+    // A source registered after the snapshot arrives as a later event.
+    let third = store
+        .register_source(&workspace.id, &new_source("third", SourceKind::Json))
+        .unwrap();
+    assert_eq!(page(&store, &workspace.id, snapshot.seq(), 100).0, [5]);
+    assert_eq!(third.event.unwrap().seq, 5);
+    assert_eq!(
+        store.snapshot(&workspace.id).unwrap().sources,
+        [second, third.record]
+    );
 }

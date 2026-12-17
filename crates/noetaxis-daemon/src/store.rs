@@ -53,6 +53,10 @@
 //! takes an idempotency key, a fingerprint of the request and a closure that
 //! renders what the write committed to the response text stored under the
 //! key.
+//! So do the source mutations, registering and removing a source and
+//! recording a discovery run on it ([`Store::register_source_keyed`],
+//! [`Store::remove_source_keyed`],
+//! [`Store::record_source_discovery_keyed`]).
 //! The store treats the fingerprint and the response as opaque text and
 //! compares fingerprints for equality only.
 //!
@@ -79,6 +83,11 @@
 //!
 //! The unkeyed methods behave as before and store no key; the admin commands
 //! and the control lines use them.
+//!
+//! An operation that does work outside the store before its keyed write,
+//! such as a discovery run, looks its key up first with
+//! [`Store::keyed_response`], so a retry returns the stored response without
+//! doing that work again.
 //!
 //! # Retention
 //!
@@ -112,10 +121,10 @@
 //! Every read runs in one read transaction of the read-only connection, so it
 //! sees one committed state and never waits for a write.
 //!
-//! [`Store::snapshot`] reads a workspace, its sessions and its blocks in one
-//! read transaction, so they are the state right after the event numbered
-//! by the workspace's `last_seq`, which is the snapshot's sequence number
-//! ([`Snapshot::seq`]).
+//! [`Store::snapshot`] reads a workspace, its sessions, its blocks and its
+//! sources in one read transaction, so they are the state right after the
+//! event numbered by the workspace's `last_seq`, which is the snapshot's
+//! sequence number ([`Snapshot::seq`]).
 //! [`Store::events_after`] reads, in one read transaction, the events after
 //! a cursor in order with the oldest retained and the latest sequence
 //! number, or answers [`EventsAfter::TooOld`] when retention deleted events
@@ -148,11 +157,11 @@ use serde_json::{Value, json};
 pub use migrations::{MIGRATIONS, Migration, SCHEMA_VERSION};
 pub use records::{
     Block, BlockConfig, BlockLifecycle, BlockLimits, BlockType, Committed, Event, EventKind,
-    EventsAfter, KeyedWrite, Session, SessionState, Snapshot, SqlBlock, TableBlock, TableColumn,
-    Workspace,
+    EventsAfter, KeyedWrite, NewSource, Session, SessionState, Snapshot, Source, SourceDiscovery,
+    SourceKind, SqlBlock, TableBlock, TableColumn, Workspace,
 };
 
-use crate::id::{self, BlockId, EventId, IdError, IdKind, SessionId, WorkspaceId};
+use crate::id::{self, BlockId, EventId, IdError, IdKind, SessionId, SourceId, WorkspaceId};
 use crate::state_dir::{self, StateDirError};
 
 /// The name of the database file in the state directory.
@@ -321,6 +330,27 @@ pub enum StoreError {
         stored: BlockType,
         /// The type of the configuration that was given.
         requested: BlockType,
+    },
+
+    /// A source name is empty.
+    #[error("a source name cannot be empty")]
+    EmptySourceName,
+
+    /// No source has the ID.
+    #[error("no source has the ID {id}")]
+    UnknownSource {
+        /// The ID that was asked for.
+        id: SourceId,
+    },
+
+    /// The workspace already has a source with the name; nothing was
+    /// changed.
+    #[error("workspace {workspace} already has a source named `{name}`")]
+    SourceNameTaken {
+        /// The workspace.
+        workspace: WorkspaceId,
+        /// The name that is taken.
+        name: String,
     },
 
     /// A stored value is not one the store writes.
@@ -929,15 +959,140 @@ impl Store {
         })
     }
 
-    /// The workspace `workspace_id` with its sessions and blocks, read in one
-    /// read transaction; its `last_seq` is the sequence number the snapshot
-    /// reflects.
+    /// Registers `source` in the workspace `workspace_id` and records its
+    /// [`EventKind::SourceRegistered`] event.
+    ///
+    /// The name must not be empty and must not be taken by another source of
+    /// the workspace; sources of other workspaces may share it.
+    pub fn register_source(
+        &self,
+        workspace_id: &WorkspaceId,
+        source: &NewSource,
+    ) -> Result<Committed<Source>, StoreError> {
+        self.write(|transaction, path| insert_source(transaction, path, workspace_id, source))
+    }
+
+    /// [`Store::register_source`] as a keyed write under `key` for the
+    /// request `fingerprint`, storing the response `render` makes of what it
+    /// committed; see "Keyed writes" in the module documentation.
+    pub fn register_source_keyed<E: fmt::Display>(
+        &self,
+        workspace_id: &WorkspaceId,
+        source: &NewSource,
+        key: &str,
+        fingerprint: &str,
+        render: impl FnOnce(&Committed<Source>) -> Result<String, E>,
+    ) -> Result<KeyedWrite<Source>, StoreError> {
+        self.write_keyed(
+            key,
+            fingerprint,
+            |transaction, path| insert_source(transaction, path, workspace_id, source),
+            |source| &source.workspace_id,
+            render,
+        )
+    }
+
+    /// Removes the source `id` and records its [`EventKind::SourceRemoved`]
+    /// event; the committed record is the source as it was.
+    ///
+    /// Its row is deleted and its name is free again, while its ID stays in
+    /// the ledger and is never minted again.
+    pub fn remove_source(&self, id: &SourceId) -> Result<Committed<Source>, StoreError> {
+        self.write(|transaction, path| delete_source(transaction, path, id))
+    }
+
+    /// [`Store::remove_source`] as a keyed write under `key` for the request
+    /// `fingerprint`, storing the response `render` makes of what it
+    /// committed; a retry returns that response, while a new key for a
+    /// removed source fails with [`StoreError::UnknownSource`].
+    /// See "Keyed writes" in the module documentation.
+    pub fn remove_source_keyed<E: fmt::Display>(
+        &self,
+        id: &SourceId,
+        key: &str,
+        fingerprint: &str,
+        render: impl FnOnce(&Committed<Source>) -> Result<String, E>,
+    ) -> Result<KeyedWrite<Source>, StoreError> {
+        self.write_keyed(
+            key,
+            fingerprint,
+            |transaction, path| delete_source(transaction, path, id),
+            |source| &source.workspace_id,
+            render,
+        )
+    }
+
+    /// Records the [`EventKind::SourceDiscovered`] event of a discovery run
+    /// on the source `id`, with what it recorded; the source itself is left
+    /// as it is.
+    pub fn record_source_discovery(
+        &self,
+        id: &SourceId,
+        discovery: SourceDiscovery,
+    ) -> Result<Committed<Source>, StoreError> {
+        self.write(|transaction, path| insert_discovery(transaction, path, id, discovery))
+    }
+
+    /// [`Store::record_source_discovery`] as a keyed write under `key` for
+    /// the request `fingerprint`, storing the response `render` makes of what
+    /// it committed; see "Keyed writes" in the module documentation.
+    pub fn record_source_discovery_keyed<E: fmt::Display>(
+        &self,
+        id: &SourceId,
+        discovery: SourceDiscovery,
+        key: &str,
+        fingerprint: &str,
+        render: impl FnOnce(&Committed<Source>) -> Result<String, E>,
+    ) -> Result<KeyedWrite<Source>, StoreError> {
+        self.write_keyed(
+            key,
+            fingerprint,
+            |transaction, path| insert_discovery(transaction, path, id, discovery),
+            |source| &source.workspace_id,
+            render,
+        )
+    }
+
+    /// Every source of the workspace `workspace_id`, in the order they were
+    /// registered.
+    pub fn sources(&self, workspace_id: &WorkspaceId) -> Result<Vec<Source>, StoreError> {
+        self.read(|connection, path| {
+            require_workspace(connection, path, workspace_id)?;
+            list_sources(connection, path, workspace_id)
+        })
+    }
+
+    /// The source `id`.
+    pub fn source(&self, id: &SourceId) -> Result<Source, StoreError> {
+        self.read(|connection, path| require_source(connection, path, id))
+    }
+
+    /// The response a keyed write stored under `key` for the request
+    /// `fingerprint`, or `None` when no write stored the key.
+    ///
+    /// A key stored with another fingerprint fails with
+    /// [`StoreError::IdempotencyKeyReused`], as the keyed write would.
+    /// It reads without writing, so an operation can check its key before
+    /// it does work outside the store; the keyed write it then makes checks
+    /// the key again.
+    pub fn keyed_response(
+        &self,
+        key: &str,
+        fingerprint: &str,
+    ) -> Result<Option<String>, StoreError> {
+        self.read(|connection, path| stored_response(connection, path, key, fingerprint))
+    }
+
+    /// The workspace `workspace_id` with its sessions, blocks and sources,
+    /// read in one read transaction; its `last_seq` is the sequence number
+    /// the snapshot reflects.
     pub fn snapshot(&self, workspace_id: &WorkspaceId) -> Result<Snapshot, StoreError> {
         self.read(|connection, path| {
             Ok(Snapshot {
                 workspace: require_workspace(connection, path, workspace_id)?,
                 sessions: list_sessions(connection, path, workspace_id)?,
                 blocks: list_blocks(connection, path, workspace_id)?,
+                sources: list_sources(connection, path, workspace_id)?,
             })
         })
     }
@@ -1110,20 +1265,7 @@ impl Store {
         render: impl FnOnce(&Committed<T>) -> Result<String, E>,
     ) -> Result<KeyedWrite<T>, StoreError> {
         self.transact(|transaction, path| {
-            let stored: Option<(String, String)> = transaction
-                .query_row(
-                    "SELECT fingerprint, response FROM idempotency_keys WHERE key = ?1",
-                    [key],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )
-                .optional()
-                .map_err(at(path, "read the idempotency key"))?;
-            if let Some((stored_fingerprint, response)) = stored {
-                if stored_fingerprint != fingerprint {
-                    return Err(StoreError::IdempotencyKeyReused {
-                        key: key.to_owned(),
-                    });
-                }
+            if let Some(response) = stored_response(transaction, path, key, fingerprint)? {
                 return Ok((KeyedWrite::Replayed { response }, None));
             }
             let committed = change(transaction, path)?;
@@ -1415,6 +1557,34 @@ fn truncate_large_wal(connection: &Connection, path: &Path) {
     let _restored = connection.busy_timeout(BUSY_TIMEOUT);
 }
 
+/// The response stored under `key` for the request `fingerprint`, `None`
+/// for an unknown key, or [`StoreError::IdempotencyKeyReused`] for a key
+/// stored with another fingerprint.
+fn stored_response(
+    connection: &Connection,
+    path: &Path,
+    key: &str,
+    fingerprint: &str,
+) -> Result<Option<String>, StoreError> {
+    let stored: Option<(String, String)> = connection
+        .query_row(
+            "SELECT fingerprint, response FROM idempotency_keys WHERE key = ?1",
+            [key],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(at(path, "read the idempotency key"))?;
+    match stored {
+        Some((stored_fingerprint, _)) if stored_fingerprint != fingerprint => {
+            Err(StoreError::IdempotencyKeyReused {
+                key: key.to_owned(),
+            })
+        }
+        Some((_, response)) => Ok(Some(response)),
+        None => Ok(None),
+    }
+}
+
 /// Refuses an empty or blank workspace name.
 fn check_name(name: &str) -> Result<(), StoreError> {
     if name.trim().is_empty() {
@@ -1579,6 +1749,127 @@ fn update_session_closed(
     })
 }
 
+/// Inserts `source` into the workspace `workspace_id` and its
+/// [`EventKind::SourceRegistered`] event, refusing an empty name and a name
+/// another source of the workspace has.
+fn insert_source(
+    transaction: &Connection,
+    path: &Path,
+    workspace_id: &WorkspaceId,
+    source: &NewSource,
+) -> Result<Committed<Source>, StoreError> {
+    if source.name.trim().is_empty() {
+        return Err(StoreError::EmptySourceName);
+    }
+    require_workspace(transaction, path, workspace_id)?;
+    let taken: bool = transaction
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM sources WHERE workspace_id = ?1 AND name = ?2)",
+            params![workspace_id.as_str(), source.name],
+            |row| row.get(0),
+        )
+        .map_err(at(path, "read the source names"))?;
+    if taken {
+        return Err(StoreError::SourceNameTaken {
+            workspace: workspace_id.clone(),
+            name: source.name.clone(),
+        });
+    }
+    let now = unix_millis();
+    let id: SourceId = mint(transaction, path, IdKind::Source, now)?;
+    transaction
+        .execute(
+            "INSERT INTO sources (id, workspace_id, name, kind, location, credential, \
+             created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)",
+            params![
+                id.as_str(),
+                workspace_id.as_str(),
+                source.name,
+                source.kind.as_str(),
+                source.location,
+                source.credential.as_ref().map(Value::to_string),
+                now
+            ],
+        )
+        .map_err(at(path, "insert the source"))?;
+    let event = record_event(
+        transaction,
+        path,
+        workspace_id,
+        EventKind::SourceRegistered,
+        id.as_str(),
+        json!({ "name": source.name, "kind": source.kind.as_str() }),
+        now,
+    )?;
+    Ok(Committed {
+        record: Source {
+            id,
+            workspace_id: workspace_id.clone(),
+            name: source.name.clone(),
+            kind: source.kind,
+            location: source.location.clone(),
+            credential: source.credential.clone(),
+            created_at: now,
+            updated_at: now,
+        },
+        event: Some(event),
+    })
+}
+
+/// Deletes the source `id` and inserts its [`EventKind::SourceRemoved`]
+/// event.
+fn delete_source(
+    transaction: &Connection,
+    path: &Path,
+    id: &SourceId,
+) -> Result<Committed<Source>, StoreError> {
+    let source = require_source(transaction, path, id)?;
+    transaction
+        .execute("DELETE FROM sources WHERE id = ?1", [id.as_str()])
+        .map_err(at(path, "delete the source"))?;
+    let event = record_event(
+        transaction,
+        path,
+        &source.workspace_id,
+        EventKind::SourceRemoved,
+        id.as_str(),
+        json!({ "name": source.name, "kind": source.kind.as_str() }),
+        unix_millis(),
+    )?;
+    Ok(Committed {
+        record: source,
+        event: Some(event),
+    })
+}
+
+/// Inserts the [`EventKind::SourceDiscovered`] event of a discovery run on
+/// the source `id`, leaving the source as it is.
+fn insert_discovery(
+    transaction: &Connection,
+    path: &Path,
+    id: &SourceId,
+    discovery: SourceDiscovery,
+) -> Result<Committed<Source>, StoreError> {
+    let source = require_source(transaction, path, id)?;
+    let event = record_event(
+        transaction,
+        path,
+        &source.workspace_id,
+        EventKind::SourceDiscovered,
+        id.as_str(),
+        json!({
+            "revision": discovery.revision,
+            "tables": discovery.tables,
+            "relationships": discovery.relationships,
+        }),
+        unix_millis(),
+    )?;
+    Ok(Committed {
+        record: source,
+        event: Some(event),
+    })
+}
+
 /// Deletes the events of the workspace `workspace_id` other than its last
 /// `keep_last`, and its idempotency keys at or below the same position; see
 /// "Retention" in the module documentation.
@@ -1648,6 +1939,27 @@ fn list_blocks(
         [workspace_id.as_str()],
         block_row,
         block_from,
+    )
+}
+
+/// Every source of the workspace `workspace_id`, in the order they were
+/// registered.
+fn list_sources(
+    connection: &Connection,
+    path: &Path,
+    workspace_id: &WorkspaceId,
+) -> Result<Vec<Source>, StoreError> {
+    query_rows(
+        connection,
+        path,
+        "read the sources",
+        &format!(
+            "SELECT {SOURCE_COLUMNS} FROM sources \
+             WHERE workspace_id = ?1 ORDER BY created_at, rowid"
+        ),
+        [workspace_id.as_str()],
+        source_row,
+        source_from,
     )
 }
 
@@ -1919,6 +2231,79 @@ fn require_block(connection: &Connection, path: &Path, id: &BlockId) -> Result<B
     .into_iter()
     .next()
     .ok_or_else(|| StoreError::UnknownBlock { id: id.clone() })
+}
+
+const SOURCE_COLUMNS: &str =
+    "id, workspace_id, name, kind, location, credential, created_at, updated_at";
+
+struct SourceRow {
+    id: String,
+    workspace_id: String,
+    name: String,
+    kind: String,
+    location: String,
+    credential: Option<String>,
+    created_at: i64,
+    updated_at: i64,
+}
+
+fn source_row(row: &Row<'_>) -> rusqlite::Result<SourceRow> {
+    Ok(SourceRow {
+        id: row.get(0)?,
+        workspace_id: row.get(1)?,
+        name: row.get(2)?,
+        kind: row.get(3)?,
+        location: row.get(4)?,
+        credential: row.get(5)?,
+        created_at: row.get(6)?,
+        updated_at: row.get(7)?,
+    })
+}
+
+fn source_from(path: &Path, row: SourceRow) -> Result<Source, StoreError> {
+    let credential = row
+        .credential
+        .map(|text| {
+            serde_json::from_str(&text).map_err(|error| {
+                corrupt(
+                    path,
+                    format!(
+                        "source {} has a credential reference that is not JSON: {error}",
+                        row.id
+                    ),
+                )
+            })
+        })
+        .transpose()?;
+    Ok(Source {
+        id: stored_id(path, &row.id)?,
+        workspace_id: stored_id(path, &row.workspace_id)?,
+        name: row.name,
+        kind: stored_name(path, "source kind", &row.kind, SourceKind::parse)?,
+        location: row.location,
+        credential,
+        created_at: row.created_at,
+        updated_at: row.updated_at,
+    })
+}
+
+fn require_source(
+    connection: &Connection,
+    path: &Path,
+    id: &SourceId,
+) -> Result<Source, StoreError> {
+    query_rows(
+        connection,
+        path,
+        "read the source",
+        &format!("SELECT {SOURCE_COLUMNS} FROM sources WHERE id = ?1"),
+        [id.as_str()],
+        source_row,
+        source_from,
+    )?
+    .into_iter()
+    .next()
+    .ok_or_else(|| StoreError::UnknownSource { id: id.clone() })
 }
 
 const EVENT_COLUMNS: &str = "id, workspace_id, seq, kind, subject_id, payload, recorded_at";

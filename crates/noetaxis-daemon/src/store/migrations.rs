@@ -23,6 +23,10 @@ pub const MIGRATIONS: &[Migration] = &[
         version: 2,
         sql: MIGRATION_2,
     },
+    Migration {
+        version: 3,
+        sql: MIGRATION_3,
+    },
 ];
 
 /// The schema version this binary writes and the newest it opens.
@@ -203,6 +207,40 @@ CREATE INDEX idempotency_keys_by_position ON idempotency_keys (workspace_id, seq
 CREATE TRIGGER idempotency_keys_are_not_changed BEFORE UPDATE ON idempotency_keys
 BEGIN
     SELECT RAISE(ABORT, 'idempotency keys are never changed');
+END;
+";
+
+/// Version 3: the sources of a workspace.
+///
+/// - `sources` is replaced. The table of step 1 had no workspace and no
+///   release ever wrote a row to it, so it is dropped rather than carried.
+///   A source belongs to one workspace for its whole life, its `name` is
+///   unique within that workspace, its `kind` is one of the six source
+///   kinds, and `location` is where it is read from, without any password.
+///   `credential` is `NULL` or the JSON text of a reference to the secret
+///   the source connects with, never the secret itself.
+///   A removed source's row is deleted; its ID stays in `minted_ids`.
+///
+/// Times are Unix milliseconds.
+const MIGRATION_3: &str = "
+DROP TABLE sources;
+CREATE TABLE sources (
+    id TEXT PRIMARY KEY REFERENCES minted_ids (id),
+    workspace_id TEXT NOT NULL REFERENCES workspaces (id),
+    name TEXT NOT NULL CHECK (length(trim(name)) > 0),
+    kind TEXT NOT NULL
+        CHECK (kind IN ('sqlite', 'duckdb', 'csv', 'parquet', 'json', 'postgres')),
+    location TEXT NOT NULL,
+    credential TEXT CHECK (credential IS NULL OR json_valid(credential)),
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    UNIQUE (workspace_id, name)
+) STRICT;
+CREATE INDEX sources_by_workspace ON sources (workspace_id, created_at);
+CREATE TRIGGER sources_keep_their_workspace BEFORE UPDATE OF workspace_id ON sources
+WHEN NEW.workspace_id IS NOT OLD.workspace_id
+BEGIN
+    SELECT RAISE(ABORT, 'a source belongs to one workspace for its whole life');
 END;
 ";
 

@@ -1,11 +1,12 @@
-//! The records the store keeps, workspaces, sessions, blocks and events, and
-//! how a block's configuration is written as JSON in the `config` column and
-//! read back.
+//! The records the store keeps, workspaces, sessions, blocks, sources and
+//! events, and how a block's configuration is written as JSON in the
+//! `config` column and read back.
 //!
 //! Every text a record is stored as is checked when it is read: an unknown
-//! block type, lifecycle state, session state or event kind, a malformed ID or
-//! a configuration that does not fit the block's type is reported as a
-//! corrupt store, never guessed at.
+//! block type, lifecycle state, session state, source kind or event kind, a
+//! malformed ID, a source credential reference that is not JSON or a
+//! configuration that does not fit the block's type is reported as a corrupt
+//! store, never guessed at.
 
 use std::fmt;
 
@@ -360,6 +361,104 @@ impl Block {
     }
 }
 
+/// The kind of a registered source, fixed when it is registered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SourceKind {
+    /// A SQLite database file.
+    Sqlite,
+    /// A DuckDB database file.
+    DuckDb,
+    /// CSV files.
+    Csv,
+    /// Parquet files.
+    Parquet,
+    /// JSON files.
+    Json,
+    /// A PostgreSQL database.
+    Postgres,
+}
+
+impl SourceKind {
+    /// Every kind, in declaration order.
+    pub const ALL: [Self; 6] = [
+        Self::Sqlite,
+        Self::DuckDb,
+        Self::Csv,
+        Self::Parquet,
+        Self::Json,
+        Self::Postgres,
+    ];
+
+    /// The kind as the store writes it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Sqlite => "sqlite",
+            Self::DuckDb => "duckdb",
+            Self::Csv => "csv",
+            Self::Parquet => "parquet",
+            Self::Json => "json",
+            Self::Postgres => "postgres",
+        }
+    }
+
+    /// The kind the store wrote as `text`.
+    pub fn parse(text: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|kind| kind.as_str() == text)
+    }
+}
+
+impl fmt::Display for SourceKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// A source to register in a workspace.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewSource {
+    /// Its name, unique within the workspace.
+    pub name: String,
+    /// Its kind.
+    pub kind: SourceKind,
+    /// Where it is read from, without any password.
+    pub location: String,
+    /// The reference to the secret it connects with, if it needs one, as a
+    /// JSON value the store keeps as given; never the secret itself.
+    pub credential: Option<Value>,
+}
+
+/// A source registered in a workspace.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Source {
+    /// Its ID, minted when it was registered and never reused.
+    pub id: SourceId,
+    /// The workspace it belongs to for its whole life.
+    pub workspace_id: WorkspaceId,
+    /// Its name, unique within the workspace.
+    pub name: String,
+    /// Its kind, fixed at registration.
+    pub kind: SourceKind,
+    /// Where it is read from, without any password.
+    pub location: String,
+    /// The reference to the secret it connects with, if it needs one.
+    pub credential: Option<Value>,
+    /// When it was registered, in Unix milliseconds.
+    pub created_at: i64,
+    /// When it last changed, in Unix milliseconds.
+    pub updated_at: i64,
+}
+
+/// What a discovery run on a source recorded, as its event tells it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SourceDiscovery {
+    /// The revision of the source's graph the run recorded.
+    pub revision: u64,
+    /// How many tables the run recorded.
+    pub tables: u64,
+    /// How many relationships the run recorded.
+    pub relationships: u64,
+}
+
 /// What a state transition did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum EventKind {
@@ -379,11 +478,19 @@ pub enum EventKind {
     /// A block's lifecycle state changed; its payload has the state `from`
     /// and `to` and the new `version`.
     BlockStateChanged,
+    /// A source was registered; its payload has its `name` and `kind`.
+    SourceRegistered,
+    /// A source was removed; its payload has its `name` and `kind`.
+    SourceRemoved,
+    /// A discovery run on a source was recorded; its payload has the graph
+    /// `revision` it recorded and the counts of `tables` and
+    /// `relationships`.
+    SourceDiscovered,
 }
 
 impl EventKind {
     /// Every kind, in declaration order.
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 10] = [
         Self::WorkspaceCreated,
         Self::WorkspaceRenamed,
         Self::SessionCreated,
@@ -391,6 +498,9 @@ impl EventKind {
         Self::BlockCreated,
         Self::BlockConfigUpdated,
         Self::BlockStateChanged,
+        Self::SourceRegistered,
+        Self::SourceRemoved,
+        Self::SourceDiscovered,
     ];
 
     /// The kind as the store writes it.
@@ -403,6 +513,9 @@ impl EventKind {
             Self::BlockCreated => "block.created",
             Self::BlockConfigUpdated => "block.config_updated",
             Self::BlockStateChanged => "block.state_changed",
+            Self::SourceRegistered => "source.registered",
+            Self::SourceRemoved => "source.removed",
+            Self::SourceDiscovered => "source.discovered",
         }
     }
 
@@ -430,7 +543,8 @@ pub struct Event {
     pub seq: u64,
     /// What the transition did.
     pub kind: EventKind,
-    /// The ID of the workspace, session or block the transition changed.
+    /// The ID of the workspace, session, block or source the transition
+    /// changed.
     pub subject_id: String,
     /// The details of the transition, a small JSON object.
     pub payload: Value,
@@ -481,7 +595,8 @@ impl<T> KeyedWrite<T> {
     }
 }
 
-/// A workspace with its sessions and blocks, read in one read transaction.
+/// A workspace with its sessions, blocks and sources, read in one read
+/// transaction.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Snapshot {
     /// The workspace; its `last_seq` is the sequence number the snapshot
@@ -492,6 +607,9 @@ pub struct Snapshot {
     pub sessions: Vec<Session>,
     /// Every block of the workspace, in the order they were created.
     pub blocks: Vec<Block>,
+    /// Every source registered in the workspace and not removed, in the
+    /// order they were registered.
+    pub sources: Vec<Source>,
 }
 
 impl Snapshot {
@@ -633,6 +751,10 @@ mod tests {
         for block_type in [BlockType::Sql, BlockType::Table] {
             assert_eq!(BlockType::parse(block_type.as_str()), Some(block_type));
         }
+        for kind in SourceKind::ALL {
+            assert_eq!(SourceKind::parse(kind.as_str()), Some(kind));
+        }
+        assert_eq!(SourceKind::parse("mysql"), None);
         for state in [SessionState::Open, SessionState::Closed] {
             assert_eq!(SessionState::parse(state.as_str()), Some(state));
         }
