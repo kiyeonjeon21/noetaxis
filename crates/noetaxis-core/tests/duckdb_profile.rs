@@ -25,7 +25,7 @@ use noetaxis_core::{
     SourceConfig, SourceKind, SourceMetadata, SqlDialect,
 };
 
-/// A CSV file of the frozen oracle inputs.
+/// A CSV file of `fixtures/data`, which must not change.
 fn data(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../fixtures/data")

@@ -25,7 +25,7 @@ use noetaxis_core::arrow::array::{Array, Int64Array, RecordBatch, StringArray};
 use noetaxis_core::duckdb::{DuckDbConnection, DuckDbConnector};
 use noetaxis_core::{Connection, Connector, Error, QueryOptions, SourceConfig, SourceKind};
 
-/// A CSV file of the frozen oracle inputs.
+/// A CSV file of `fixtures/data`, which must not change.
 fn data(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../fixtures/data")

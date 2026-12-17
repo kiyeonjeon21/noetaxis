@@ -3,7 +3,7 @@
 `sample.sql` and `sample.db` are the SQLite fixture; AGENTS.md describes how they are kept in sync.
 
 `orders.parquet` and `products.json` are the Parquet and JSON fixtures of the DuckDB connector (`tests/duckdb.rs`), and `warehouse.duckdb` is its DuckDB database fixture.
-The CSV tests of that connector read `fixtures/data/users.csv`, `payments.csv` and `events.csv` at the repository root in place, because those files are frozen inputs of the TypeScript oracle.
+The CSV tests of that connector read `fixtures/data/users.csv`, `payments.csv` and `events.csv` at the repository root in place, because the output captured from the retired TypeScript implementation was made from them, so they must not change.
 
 Tests never regenerate or write these files.
 They compare each file's bytes before and after they query it.

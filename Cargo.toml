@@ -12,6 +12,8 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.89"
 license = "MIT"
+homepage = "https://noetaxis.dev"
+repository = "https://github.com/kiyeonjeon21/noetaxis"
 publish = false
 
 [workspace.dependencies]

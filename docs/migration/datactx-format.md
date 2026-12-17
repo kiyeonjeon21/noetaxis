@@ -1,5 +1,8 @@
 # The `.datactx/` artifact format
 
+> The implementation that wrote these folders was retired in [ADR 0026](../decisions/0026-retire-the-typescript-oracle.md), and its source is at the tag [`querypad-final`](https://github.com/kiyeonjeon21/noetaxis/tree/querypad-final).
+> The format still matters: `noetaxis graph import-datactx` reads it.
+
 This document specifies every file the QueryPad TypeScript reference implementation reads from or writes to a `.datactx/` directory.
 It is the contract a reimplementation has to keep if existing artifact directories and user curation are to keep working.
 Everything below was written from the source at commit `2df87ca9d6571fb5f14ea5fd952267b255374e15` and cross-checked against artifacts generated on 2026-12-15.

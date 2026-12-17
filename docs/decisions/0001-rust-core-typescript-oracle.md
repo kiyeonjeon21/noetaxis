@@ -1,6 +1,6 @@
 # ADR 0001: Rust core with the TypeScript implementation as oracle
 
-Status: Accepted (2026-12-15)
+Status: Accepted (2026-12-15), superseded by ADR 0026 as far as it keeps the TypeScript oracle in the repository
 
 ## Context
 

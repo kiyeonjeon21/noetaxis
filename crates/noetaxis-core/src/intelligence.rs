@@ -11,6 +11,9 @@
 //! [`Connection`](crate::Connection) trait and Arrow only, so it runs on any
 //! connector and links no database engine; see ADR 0010.
 //!
+//! That implementation, "the oracle" in this module and its submodules, is
+//! retired: its files are at the git tag `querypad-final`; see ADR 0026.
+//!
 //! - [`profile`](mod@profile): [`profile()`], [`profile_tables`] and
 //!   [`profile_table`] read the row count of each table and, per column, its
 //!   kind, null count, null percent, distinct count, minimum, maximum, average

@@ -19,18 +19,18 @@ Three earlier decisions are superseded:
 
 - **"The engine is not rewritten"** (QueryPad step 8, 2026-07).
   The primary production core is now Rust.
-  The TypeScript implementation stays as the reference implementation and migration oracle until the Rust core reaches parity, and is measured against, not extended.
+  The TypeScript implementation served as the reference implementation and migration oracle through Phase 4 and is retired ([ADR 0026](docs/decisions/0026-retire-the-typescript-oracle.md)); its last source is at the tag [`querypad-final`](https://github.com/kiyeonjeon21/noetaxis/tree/querypad-final).
 - **"A native macOS app is the flagship surface"** (QueryPad step 8).
   The surface is now a persistent execution host (`noetaxisd`) that macOS, iOS and iPadOS clients attach to.
   The macOS app is one client of that host, not the owner of the engine.
 - **"Rename gated on trademark and domain clearance"** (QueryPad step 9).
   The GitHub repository and the project documents were renamed on 2026-12-15.
-  The TypeScript implementation keeps its runtime identifiers (`querypad` bin, `QUERYPAD_AI_PROVIDER`, MCP server name, `.datactx/`) until the Rust CLI replaces them.
+  The `querypad` runtime identifiers were retired with the TypeScript implementation; only the `.datactx/` format remains, as an import.
   npm publish and app distribution stay deferred.
 
 ## What carries forward
 
-Everything below is built in the TypeScript implementation and is the baseline the Rust core has to match.
+Everything below was built in the TypeScript implementation; the paths are those at the tag [`querypad-final`](https://github.com/kiyeonjeon21/noetaxis/tree/querypad-final).
 
 | Capability | Where | Status |
 |---|---|---|
@@ -136,7 +136,7 @@ Each deliverable exists and is covered by a test; [`docs/capability-matrix.md`](
 - The CLI.
   Delivered: `noetaxis schema` and `noetaxis query` accept every source above, `noetaxis query --route` prints the routing decision without running the query, and `noetaxis query` takes five limit flags and exits with status 3 for a row limit and 4 for a statement timeout.
 - A parity check against the TypeScript oracle.
-  Delivered as `test/parity/rust-parity.test.ts`, which compares the discovery and query results of the Rust binary on `fixtures/data/{users,payments,events}.csv` with those of the code in `src/`, after the recorded normalizations; the command is in [`AGENTS.md`](AGENTS.md).
+  Delivered as `test/parity/rust-parity.test.ts`, now `crates/noetaxis-cli/tests/querypad_parity.rs` on the oracle's captured output, which compares the discovery and query results of the Rust binary on `fixtures/data/{users,payments,events}.csv` with those of the code in `src/`, after the recorded normalizations; the command is in [`AGENTS.md`](AGENTS.md).
 - CI.
   The `rust` job in `.github/workflows/ci.yml` also lints and tests the `sqlite` and `postgres` features on their own and runs the PostgreSQL tests against a service container, a new `rust-duckdb-only` job lints and tests the `duckdb` feature on its own, and a new `parity` job runs the parity check.
   All of these jobs passed on GitHub on 2026-12-15.
@@ -170,13 +170,13 @@ Its decisions are recorded in [ADR 0010](docs/decisions/0010-intelligence-engine
   `noetaxis graph accept` and `graph reject` record a decision on a relationship, which later runs keep unchanged; a run that contradicts a decided relationship records a conflict and marks it stale, and `noetaxis graph show` prints the statuses, decisions and conflicts.
 - The `.datactx` import.
   Delivered as `noetaxis graph import-datactx`, which reads schema.json, relationships.json, semantic-model.json, verdicts.json and glossary.json of a `.datactx` folder the oracle's `inspect` wrote and records them in one transaction, its verdicts as decisions and its glossary as generated terms, each item with the file it came from ([ADR 0015](docs/decisions/0015-datactx-import-and-portable-graph-export.md)).
-  `test/parity/datactx-import.test.ts` imports the folders the oracle itself writes for the three datasets.
+  `crates/noetaxis-cli/tests/querypad_import.rs` imports the folders the oracle itself wrote for the three datasets.
 - A portable export and import.
   Delivered as `noetaxis graph export`, one versioned JSON document with every revision and the whole decision history ([`docs/graph-export-format.md`](docs/graph-export-format.md)), and `noetaxis graph import`, which reads it into an empty graph file that then exports the same bytes ([ADR 0015](docs/decisions/0015-datactx-import-and-portable-graph-export.md)).
 - An end-to-end acceptance test.
-  Delivered as `test/parity/acceptance.test.ts`, which runs the built binary on `evals/dataset-hard` through profiling, discovery into a graph, one accepted and one rejected relationship kept across a second run, the import of the `.datactx` folder the oracle's `inspect` writes with the same verdicts, which gives the same keys, statuses and decisions, and an export and import that give the same bytes; the command is in [`AGENTS.md`](AGENTS.md).
+  Delivered as `test/parity/acceptance.test.ts`, now `crates/noetaxis-cli/tests/querypad_acceptance.rs`, which runs the built binary on `evals/dataset-hard` through profiling, discovery into a graph, one accepted and one rejected relationship kept across a second run, the import of the `.datactx` folder the oracle's `inspect` wrote with the same verdicts, which gives the same keys, statuses and decisions, and an export and import that give the same bytes; the command is in [`AGENTS.md`](AGENTS.md).
 - CI.
-  The `parity` job in `.github/workflows/ci.yml` also runs the `.datactx` import check and the acceptance test on the binary it builds, and the `rust` job also lints and tests the `graph-store` feature on its own; the workspace `Test` step runs the graph tests that need a connector and the PostgreSQL test that keeps the password out of graph files and exports.
+  The `rust` job in `.github/workflows/ci.yml` runs the parity, `.datactx` import and acceptance tests in its workspace `Test` step, and also lints and tests the `graph-store` feature on its own; the workspace `Test` step runs the graph tests that need a connector and the PostgreSQL test that keeps the password out of graph files and exports.
 
 Not delivered in Phase 3: YAML rendering of the semantic model, `explain`, the OKF export, embeddings, `enrich` and the agent suites.
 `noetaxisd`, the session protocol, MCP in Rust and cross-source discovery belong to later phases.

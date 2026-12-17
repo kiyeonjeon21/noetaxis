@@ -2,71 +2,64 @@
 
 Thanks for your interest in contributing to Noetaxis!
 
-## Development Setup
+## Development setup
+
+You need a stable Rust toolchain, 1.89 or later, and a C++ compiler, which builds the embedded DuckDB.
 
 ```bash
 git clone https://github.com/kiyeonjeon21/noetaxis.git
 cd noetaxis
-npm install
-npm run querypad -- inspect ./fixtures/data
+cargo build
+target/debug/noetaxis discover fixtures/data/*.csv
 ```
+
+The first build compiles DuckDB from source and takes several minutes; later builds reuse it.
 
 Noetaxis is a local-first, agent-native data workspace; see [ROADMAP.md](ROADMAP.md) for the plan.
-Today the repository holds the QueryPad TypeScript implementation, which is the reference implementation for the Rust core to come.
-[AGENTS.md](AGENTS.md) has the engineering rules for working on it.
+[AGENTS.md](AGENTS.md) has the engineering rules, and [docs/architecture/overview.md](docs/architecture/overview.md) describes how the parts fit together.
 
-## Project Structure (TypeScript implementation)
+## Project structure
 
-```
-src/
-  core/            # pure logic, zero npm deps
-    discovery/     # signals, relationships, semantic-model, verdicts, explain, ...
-    agent/         # agentic ask loop + context builders
-    sql/ format/   # shared sql utils, result formatters
-    types/         # TypeScript type definitions (incl. discovery.ts)
-  engine/
-    duckdb/        # native @duckdb/node-api binding: connection, load, profile
-  ai/              # LLM completion, SQL generation, providers (BYOK via env)
-  embed/           # embedding interface + optional Transformers.js backend
-  adapters/
-    cli/           # querypad CLI: index.ts (dispatch), inspect, ask, explain, ...
-test/              # Node test runner specs (unit + spawn-based CLI e2e)
-fixtures/data/     # sample related files for CLI inspection
+```text
+crates/
+  noetaxis-core/      connectors, execution router, intelligence engine, Data Context Graph
+  noetaxis-cli/       the noetaxis command and the minimal daemon client
+  noetaxis-daemon/    noetaxisd, the persistent execution host
+  noetaxis-protocol/  the session protocol's wire types
+docs/                 architecture, decision records, protocol, guides
+evals/                evaluation datasets and cases
+fixtures/data/        small related CSV files
+scripts/              PostgreSQL test server, daemon stress test, performance baseline
 ```
 
-> `src/core` must stay free of npm dependencies and browser/Node APIs; surfaces
-> (`src/adapters`) depend on core/engine, never the reverse.
-
-## Running the CLI
-
-```bash
-npm run querypad -- inspect ./fixtures/data
-# writes ./fixtures/data/.datactx/ (gitignored)
-
-npm run build && npm link   # install a real `querypad` binary from dist/
-```
-
-## How to Contribute
+## How to contribute
 
 1. Fork the repository
 2. Create a feature branch (`git checkout -b feat/my-feature`)
 3. Make your changes
-4. Run the local checks (`npm run check`)
-5. Run `npm run test:cli` (unit + CLI e2e)
-6. Commit your changes
-7. Push to your fork and open a Pull Request
+4. Run the checks below
+5. Commit your changes
+6. Push to your fork and open a pull request
+
+```bash
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+bash scripts/postgres-fixture.sh run cargo test --workspace
+```
+
+The last command starts a PostgreSQL server in Docker; without Docker, run `cargo test --workspace`, which skips the PostgreSQL tests.
+The "Verification" section of [AGENTS.md](AGENTS.md#verification) lists every check CI runs.
 
 ## Guidelines
 
-- Keep PRs focused - one feature or fix per PR
-- Follow existing code style and conventions
-- Test your changes locally before submitting
-- Keep `package.json`, `package-lock.json`, and the latest `CHANGELOG.md` release version in sync
+- Keep pull requests focused: one feature or fix each
+- Follow the existing code style and conventions
+- Do not edit [CHANGELOG.md](CHANGELOG.md) by hand
 
-## Reporting Issues
+## Reporting issues
 
 - Use [GitHub Issues](https://github.com/kiyeonjeon21/noetaxis/issues)
-- Include steps to reproduce, expected behavior, and actual behavior
+- Include steps to reproduce, expected behavior and actual behavior
 
 ## License
 
