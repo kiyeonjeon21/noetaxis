@@ -22,6 +22,10 @@
 //! stream, with the headers a client chooses.
 //!
 //! Every test binary that includes this module uses all of it.
+//! A test that records every protocol message it exchanges, both ways, also
+//! includes `capture.rs` beside this file, which sends its requests through
+//! a [`Client`]; it is a module of its own so that the binaries that do not
+//! capture need not use it.
 
 use std::fs;
 use std::io::{BufRead, BufReader, Read};
