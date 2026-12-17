@@ -9,6 +9,9 @@
 //! [`Daemon::start_with`] does the same with the flags and environment
 //! variables a test adds, such as `--event-retention`; the settings of `run`
 //! are removed from the inherited environment, so only a test sets them.
+//! Every daemon it spawns uses the file secret backend
+//! (`NOETAXIS_SECRET_BACKEND=file`), so no test that uses it touches an OS
+//! keyring; a test can still select another backend with the flag.
 //! No fixed sleep gates an assertion: every wait is for a line, a response or
 //! an exit.
 //! A daemon is killed and waited for when it is dropped.
@@ -84,6 +87,8 @@ impl Daemon {
             .env_remove("NOETAXIS_STATE_DIR")
             .env_remove("NOETAXIS_EVENT_RETENTION")
             .env_remove("NOETAXIS_EVENT_BUFFER")
+            .env_remove("NOETAXIS_LOG_LEVEL")
+            .env("NOETAXIS_SECRET_BACKEND", "file")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());

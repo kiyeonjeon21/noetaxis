@@ -26,6 +26,8 @@ use clap::{CommandFactory, Parser, Subcommand};
 use noetaxis_daemon::control::{self, Command};
 use noetaxis_daemon::id::{SessionId, WorkspaceId};
 use noetaxis_daemon::local_auth::{self, LocalToken};
+use noetaxis_daemon::logging::{self, LOG_LEVEL_VAR, LogLevel, Redactor};
+use noetaxis_daemon::secret::{self, BackendKind, Resolver, SECRET_BACKEND_VAR};
 use noetaxis_daemon::service::{
     DEFAULT_EVENT_RETENTION, EVENT_BUFFER, EVENT_BUFFER_VAR, EVENT_RETENTION_VAR, Service,
 };
@@ -73,6 +75,14 @@ enum Commands {
     /// rename <ID> <NAME>`, `session create <WORKSPACE_ID>`, `session close
     /// <ID>`) and answers each with `ok <ID> seq=<N>` or `error: <MESSAGE>` on
     /// stdout once the store committed it. The end of stdin does not stop it.
+    ///
+    /// It writes its log on stderr, one JSON object per line with the keys
+    /// timestamp (RFC 3339, UTC), level, target, message and fields (the
+    /// record's other fields by name). Every line is redacted first: each
+    /// secret the daemon holds, such as the local token or a source
+    /// password, plain or percent-encoded, and the userinfo of any URL, is
+    /// replaced by [REDACTED]. At the default level, a run that hits no
+    /// warning writes nothing on stderr.
     Run {
         /// The loopback address to listen on; port 0 lets the operating
         /// system choose a free port. A non-loopback address is refused.
@@ -96,6 +106,28 @@ enum Commands {
         /// 1024.
         #[arg(long, value_name = "N")]
         event_buffer: Option<NonZeroUsize>,
+
+        /// The least severe log records written on stderr: error, warn,
+        /// info, debug or trace, the most verbose.
+        ///
+        /// Without this flag, the NOETAXIS_LOG_LEVEL environment variable
+        /// sets it; the default is warn.
+        #[arg(long, value_name = "LEVEL")]
+        log_level: Option<LogLevel>,
+
+        /// Where the daemon stores the source passwords it is given:
+        /// keychain or file.
+        ///
+        /// keychain is the macOS Keychain, available on macOS only. file
+        /// keeps each password in an owner-only (0600) file in the secrets
+        /// directory (0700) of the state directory; it needs no desktop
+        /// keyring but is weaker, as the password is protected by file
+        /// permissions alone. Without this flag, the NOETAXIS_SECRET_BACKEND
+        /// environment variable selects it; the default is keychain on macOS
+        /// and file elsewhere. keychain on another platform fails at
+        /// startup.
+        #[arg(long, value_name = "BACKEND")]
+        secret_backend: Option<BackendKind>,
     },
 
     /// Prints the state directory and exits, without creating it or starting
@@ -197,15 +229,31 @@ fn execute(flag: Option<&Path>, command: Commands) -> Result<(), Failure> {
             listen,
             event_retention,
             event_buffer,
+            log_level,
+            secret_backend,
         } => {
+            const POSITIVE: &str = "a positive integer";
             let settings = Settings {
                 listen,
                 event_retention: setting(
                     event_retention,
                     EVENT_RETENTION_VAR,
                     DEFAULT_EVENT_RETENTION,
+                    POSITIVE,
                 )?,
-                event_buffer: setting(event_buffer, EVENT_BUFFER_VAR, EVENT_BUFFER)?,
+                event_buffer: setting(event_buffer, EVENT_BUFFER_VAR, EVENT_BUFFER, POSITIVE)?,
+                log_level: setting(
+                    log_level,
+                    LOG_LEVEL_VAR,
+                    LogLevel::DEFAULT,
+                    "one of error, warn, info, debug, trace",
+                )?,
+                secret_backend: setting(
+                    secret_backend,
+                    SECRET_BACKEND_VAR,
+                    BackendKind::platform_default(),
+                    "keychain or file",
+                )?,
             };
             run(&state_dir, &settings)
         }
@@ -224,11 +272,18 @@ struct Settings {
     listen: SocketAddr,
     event_retention: NonZeroU64,
     event_buffer: NonZeroUsize,
+    log_level: LogLevel,
+    secret_backend: BackendKind,
 }
 
 /// The value of a setting: the flag's `flag`, else the environment
-/// variable `var`, else `default`.
-fn setting<T: FromStr>(flag: Option<T>, var: &str, default: T) -> Result<T, Failure> {
+/// variable `var`, which must be `expected`, else `default`.
+fn setting<T: FromStr>(
+    flag: Option<T>,
+    var: &str,
+    default: T,
+    expected: &str,
+) -> Result<T, Failure> {
     if let Some(value) = flag {
         return Ok(value);
     }
@@ -237,7 +292,7 @@ fn setting<T: FromStr>(flag: Option<T>, var: &str, default: T) -> Result<T, Fail
         Some(value) => value
             .to_str()
             .and_then(|text| text.parse().ok())
-            .ok_or_else(|| format!("{var} must be a positive integer, not {value:?}").into()),
+            .ok_or_else(|| format!("{var} must be {expected}, not {value:?}").into()),
     }
 }
 
@@ -245,14 +300,24 @@ fn setting<T: FromStr>(flag: Option<T>, var: &str, default: T) -> Result<T, Fail
 /// until the process is terminated.
 fn run(state_dir: &Path, settings: &Settings) -> Result<(), Failure> {
     let listen = settings.listen;
+    let redactor = Redactor::new();
+    logging::install(settings.log_level, redactor.clone())?;
     transport::check_loopback(listen)?;
     state_dir::create(state_dir)?;
     let _lock = StateDirLock::acquire(state_dir)?;
     let store =
         Arc::new(Store::open(state_dir)?.with_event_retention(Some(settings.event_retention)));
+    let backend = secret::open(settings.secret_backend, state_dir)?;
+    tracing::info!(
+        backend = settings.secret_backend.as_str(),
+        "secret backend selected"
+    );
+    // The resolver lives as long as the daemon, so every value it resolves
+    // stays registered with the redactor.
+    let _secrets = Resolver::new(backend, redactor.clone());
     let service =
         Arc::new(Service::new(Arc::clone(&store)).with_event_buffer(settings.event_buffer));
-    let token = Arc::new(LocalToken::mint()?);
+    let token = Arc::new(LocalToken::mint(&redactor)?);
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .thread_name("noetaxisd-worker")
@@ -279,6 +344,11 @@ fn run(state_dir: &Path, settings: &Settings) -> Result<(), Failure> {
         .blocking_recv()
         .map_err(|_| "the listener task ended before it was bound")??;
     local_auth::publish(state_dir, address, &token)?;
+    tracing::info!(
+        listen = %address,
+        state_dir = %state_dir.display(),
+        "listening for local clients"
+    );
     print(&control::readiness_line(address, state_dir))?;
 
     thread::Builder::new()

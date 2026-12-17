@@ -14,6 +14,8 @@
 //! The token has no `Display` and its `Debug` is redacted, so it reaches no
 //! output, log line, event or error by formatting; the only place it is
 //! written is the token file.
+//! It is registered with the log's [`Redactor`] when it is minted, so a log
+//! line that held it by accident would show `[REDACTED]` instead.
 
 use std::fmt;
 use std::fs;
@@ -24,6 +26,7 @@ use std::path::{Path, PathBuf};
 use noetaxis_protocol::local::{ADDRESS_FILE, TOKEN_FILE};
 use subtle::ConstantTimeEq;
 
+use crate::logging::Redactor;
 use crate::state_dir::{self, StateDirError};
 
 /// The number of random bytes of a local token: 256 bits.
@@ -63,8 +66,9 @@ pub enum LocalAuthError {
 pub struct LocalToken(String);
 
 impl LocalToken {
-    /// Draws a new token from the operating system's random generator.
-    pub fn mint() -> Result<Self, LocalAuthError> {
+    /// Draws a new token from the operating system's random generator and
+    /// registers it with `redactor`.
+    pub fn mint(redactor: &Redactor) -> Result<Self, LocalAuthError> {
         const HEX: &[u8; 16] = b"0123456789abcdef";
         let mut bytes = [0_u8; TOKEN_BYTES];
         getrandom::fill(&mut bytes).map_err(LocalAuthError::Random)?;
@@ -73,6 +77,7 @@ impl LocalToken {
             text.push(char::from(HEX[usize::from(byte >> 4)]));
             text.push(char::from(HEX[usize::from(byte & 0x0f)]));
         }
+        redactor.register(&text);
         Ok(Self(text))
     }
 
@@ -134,7 +139,7 @@ mod tests {
 
     #[test]
     fn a_minted_token_is_256_random_bits_in_lowercase_hex() {
-        let token = LocalToken::mint().unwrap();
+        let token = LocalToken::mint(&Redactor::new()).unwrap();
         assert_eq!(token.0.len(), TOKEN_BYTES * 2);
         assert!(
             token
@@ -142,12 +147,12 @@ mod tests {
                 .bytes()
                 .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
         );
-        assert_ne!(token.0, LocalToken::mint().unwrap().0);
+        assert_ne!(token.0, LocalToken::mint(&Redactor::new()).unwrap().0);
     }
 
     #[test]
     fn only_the_same_token_verifies() {
-        let token = LocalToken::mint().unwrap();
+        let token = LocalToken::mint(&Redactor::new()).unwrap();
         let text = token.0.clone();
         assert!(token.verify(&text));
         let mut other = text.clone().into_bytes();
@@ -161,9 +166,19 @@ mod tests {
 
     #[test]
     fn the_debug_form_hides_the_token() {
-        let token = LocalToken::mint().unwrap();
+        let token = LocalToken::mint(&Redactor::new()).unwrap();
         let debug = format!("{token:?}");
         assert_eq!(debug, "LocalToken(<redacted>)");
         assert!(!debug.contains(&token.0));
+    }
+
+    #[test]
+    fn a_minted_token_is_registered_with_the_redactor() {
+        let redactor = Redactor::new();
+        let token = LocalToken::mint(&redactor).unwrap();
+        assert_eq!(
+            redactor.redact(&format!("Bearer {}", token.0)),
+            "Bearer [REDACTED]"
+        );
     }
 }

@@ -697,6 +697,62 @@ Sources:
 6. https://crates.io/api/v1/crates/axum/0.8.9, .../hyper/1.13.1, .../hyper-util/0.1.22, .../http-body-util/0.1.5, .../subtle/2.6.1, .../tokio-tungstenite/0.29.0, .../tungstenite/0.29.0, .../futures-util/0.3.34 and .../getrandom/0.4.4, field `created_at` (checked 2026-12-17)
 7. `~/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/{axum-0.8.9,hyper-1.13.1,hyper-util-0.1.22,http-body-util-0.1.5,subtle-2.6.1,tokio-tungstenite-0.29.0,tungstenite-0.29.0,futures-util-0.3.34}/Cargo.toml`, fields `license`, `rust-version` and `edition` (checked 2026-12-17)
 
+### The source registry milestone: logging and secret storage (2026-12-17)
+
+The fourth Phase 4 milestone gives `noetaxisd run` a structured log with redaction and a secret backend for source credentials; the credentials and secret storage ADR of this milestone (0021) records the decisions.
+It pins three crates once in the root `[workspace.dependencies]`, at the versions `Cargo.lock` resolves:
+
+| Crate | Version | Released | License | MSRV | Source | Checked |
+| --- | --- | --- | --- | --- | --- | --- |
+| `tracing` | 0.1.44 | 2025-12-18 [8] | MIT [9] | 1.65.0 [9] | crates.io | 2026-12-17 |
+| `tracing-subscriber` | 0.3.23 | 2026-03-13 [8] | MIT [9] | 1.65.0 [9] | crates.io | 2026-12-17 |
+| `security-framework` | 3.7.0 | 2026-02-20 [8] | MIT OR Apache-2.0 [9] | 1.85 [9] | crates.io | 2026-12-17 |
+
+They bring in six crates that are not pinned on their own: `tracing-core` 0.1.36 (2025-12-18, MIT, MSRV 1.65.0), `sharded-slab` 0.1.7 (2023-10-04, MIT, MSRV 1.42.0), `thread_local` 1.1.10 (2026-07-10, MIT OR Apache-2.0, MSRV 1.63) and `lazy_static` 1.5.1 (2026-10-01, MIT OR Apache-2.0, no MSRV declared) through `tracing-subscriber`'s `registry` feature, and `security-framework-sys` 2.17.0 (2026-02-20, MIT OR Apache-2.0, MSRV 1.70) and `core-foundation` 0.10.1 (2025-05-26, MIT OR Apache-2.0, MSRV 1.65) through `security-framework` [8] [9].
+`core-foundation-sys` 0.8.7, `bitflags` and `libc` were already in `Cargo.lock`.
+None of the MSRVs is above the workspace's 1.89, so `rust-version` stays 1.89.
+
+Where each crate is used, with the features its manifest entry enables:
+
+- `tracing`: the daemon, with `default-features = false` and only `std`; without `attributes` it brings in no procedural macro, and without `log` or `log-always` it never forwards to the `log` crate (`tracing-0.1.44/Cargo.toml`, the `[features]` table).
+- `tracing-subscriber`: the daemon, with `default-features = false` and only `fmt`, which enables `registry` and `std` (`tracing-subscriber-0.3.23/Cargo.toml`, the `[features]` table).
+  The default features `ansi`, `smallvec` and `tracing-log` are off, and so are `json` and `env-filter`: the daemon writes its JSON with its own event format and the existing `serde_json`, and filters by one level.
+- `security-framework`: the daemon, only under `[target.'cfg(target_os = "macos")'.dependencies]`, with `default-features = false`; the default features `OSX_10_14`, `alpn` and `session-tickets` concern TLS and older macOS releases, which the generic password functions do not need.
+  No Linux build compiles it.
+
+Each capability the daemon relies on, with the evidence on each line.
+Crate source paths are relative to `~/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/`.
+Test names are tests of `noetaxis-daemon`, run with `cargo test -p noetaxis-daemon`.
+
+- `tracing_subscriber::fmt()` (`tracing-subscriber-0.3.23/src/fmt/mod.rs`, line 324) builds a subscriber whose `with_max_level` (line 1000) drops every event below a `LevelFilter`, whose `event_format` (line 1031) takes any `FormatEvent` (`src/fmt/format/mod.rs`, line 198), and whose `with_writer` (line 1057) takes any `MakeWriter` (`src/fmt/writer.rs`, line 98), closures returning an `io::Write` included (line 682).
+  `logging::tests::records_are_redacted_json_lines_at_their_level_and_above` and `logging::tests::the_default_level_writes_no_info_record` drive that subscriber with the daemon's format and writer.
+- The `fmt` layer formats a whole event into one buffer, then asks the `MakeWriter` for a new writer and hands it the buffer in one `write_all` (`tracing-subscriber-0.3.23/src/fmt/fmt_layer.rs`, lines 1017 to 1066).
+  So the daemon's redacting writer sees each record whole and a secret never straddles two writers; `logging.rs` relies on it, and `logging::tests::records_are_redacted_json_lines_at_their_level_and_above` shows a registered value and URL userinfo replaced inside the record.
+- `SubscriberInitExt::try_init` sets the global default subscriber and installs a `log` bridge only when the `tracing-log` feature is on (`tracing-subscriber-0.3.23/src/util.rs`, lines 61 to 73); `SubscriberBuilder::try_init` goes through it (`src/fmt/mod.rs`, line 503).
+  With the feature off, records of crates that log through `log`, such as `tokio-postgres`, are not written.
+- The `SystemTime` timer writes the current time as `YYYY-MM-DDTHH:MM:SS.ffffffZ`, RFC 3339 in UTC with microseconds (`tracing-subscriber-0.3.23/src/fmt/time/mod.rs`, line 136; `src/fmt/time/datetime.rs`, lines 222 to 243), into any `fmt::Write` through `Writer::new` (`src/fmt/format/mod.rs`, line 441).
+  The daemon's format uses it for the `timestamp` key; `the_most_verbose_level_writes_json_records_without_the_token` (`tests/logging.rs`) checks every record of a real daemon.
+- `tracing::subscriber::with_default` sets a subscriber for the current thread only for the duration of a closure (`tracing-0.1.44/src/subscriber.rs`, line 20), so the unit tests above capture records without a global subscriber.
+- `security_framework` compiles only for Apple targets (`security-framework-3.7.0/src/lib.rs`, line 1), and its `passwords` module is not gated further (line 40).
+  `set_generic_password` adds a generic password of the given service and account and, when one exists (`errSecDuplicateItem`), updates its data instead (`src/passwords.rs`, lines 26 to 29 and 160 to 177); `generic_password` with `PasswordOptions::new_generic_password` reads it (`src/passwords.rs`, line 53; `src/passwords_options.rs`, line 63); `delete_generic_password` deletes it (`src/passwords.rs`, line 63).
+  A query or delete that matches nothing fails with `errSecItemNotFound`, -25300 (`src/passwords.rs`, lines 45 and 62; `security-framework-sys-2.17.0/src/base.rs`, line 61), and `Error::code` returns the status (`security-framework-3.7.0/src/base.rs`, line 62).
+  The daemon calls these safe functions only; the `unsafe` code is inside the crate.
+  `an_item_is_stored_read_back_and_deleted` (`tests/secret_keychain.rs`) stores, replaces, reads and deletes a uniquely named item; it is ignored in the default run and runs on macOS with `cargo test -p noetaxis-daemon --test secret_keychain -- --ignored`.
+  It passed on a macOS 26 host on 2026-12-17 without a Keychain prompt; it does not run in CI.
+- An error of the Keychain is shown with its message from `SecCopyErrorMessageString` or its status code (`security-framework-3.7.0/src/base.rs`, lines 39 to 83), neither of which holds the password.
+
+Not added in this milestone, so this subsection records no version, license or MSRV for them:
+
+- `keyring`, which would give one API over the macOS Keychain, the Linux Secret Service and the Windows credential store.
+  A Linux Secret Service integration and Windows credential storage are non-goals of this milestone, and on Linux the file backend replaces a desktop keyring, so `keyring` would add its backends and their dependencies for one platform that `security-framework`'s safe generic password functions already cover.
+- `tracing-log`, the bridge from the `log` crate: nothing the daemon logs goes through `log`, and bridging the records of its dependencies would let a driver's message reach stderr unreviewed.
+- `tracing-subscriber`'s `json` feature, with `tracing-serde`: by default its JSON layout puts the message inside `fields` (`tracing-subscriber-0.3.23/src/fmt/format/json.rs`, lines 265 to 272 and 337), and the daemon's own format of a few lines with the existing `serde_json` gives the documented record instead.
+
+Sources:
+
+8. https://crates.io/api/v1/crates/tracing/0.1.44, .../tracing-subscriber/0.3.23, .../tracing-core/0.1.36, .../sharded-slab/0.1.7, .../thread_local/1.1.10, .../lazy_static/1.5.1, .../security-framework/3.7.0, .../security-framework-sys/2.17.0 and .../core-foundation/0.10.1, fields `created_at`, `license` and `rust_version` (checked 2026-12-17)
+9. `~/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/{tracing-0.1.44,tracing-core-0.1.36,tracing-subscriber-0.3.23,sharded-slab-0.1.7,thread_local-1.1.10,lazy_static-1.5.1,security-framework-3.7.0,security-framework-sys-2.17.0,core-foundation-0.10.1}/Cargo.toml`, fields `license`, `rust-version` and `edition` (checked 2026-12-17)
+
 ## Arrow version compatibility
 
 Latest release of each crate and the arrow-rs major it depends on:

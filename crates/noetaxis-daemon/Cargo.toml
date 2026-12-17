@@ -25,6 +25,12 @@ serde_json.workspace = true
 subtle.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "sync", "macros"] }
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+# The Keychain secret backend exists only on macOS.
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework.workspace = true
 
 # The PostgreSQL tests load the fixture with the shared support module of the
 # core tests, which drives a raw driver client.

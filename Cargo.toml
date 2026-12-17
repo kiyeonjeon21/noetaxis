@@ -31,6 +31,9 @@ hyper-util = { version = "0.1.22", default-features = false }
 log = "0.4.35"
 rusqlite = { version = "0.44", default-features = false, features = ["bundled", "column_decltype", "hooks"] }
 rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+# The macOS Keychain secret backend of noetaxisd: its generic password
+# functions only, so no default feature.
+security-framework = { version = "3.7.0", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 subtle = "2.6.1"
@@ -39,6 +42,11 @@ tokio = { version = "1.54.2", default-features = false, features = ["rt", "net",
 tokio-postgres = { version = "0.7.19", default-features = false, features = ["runtime"] }
 tokio-postgres-rustls = { version = "0.14.0", default-features = false, features = ["aws-lc-rs"] }
 tokio-tungstenite = { version = "0.29.0", default-features = false }
+# The structured log of noetaxisd: events and levels from `tracing`, and the
+# `fmt` subscriber of `tracing-subscriber` with a formatter of its own for one
+# JSON object per line; no `log` bridge, no ANSI, no `json` or `env-filter`.
+tracing = { version = "0.1.44", default-features = false, features = ["std"] }
+tracing-subscriber = { version = "0.3.23", default-features = false, features = ["fmt"] }
 webpki-roots = { version = "1.0.12", default-features = false }
 
 # DuckDB's bundled C++ is compiled with some optimization and without debug

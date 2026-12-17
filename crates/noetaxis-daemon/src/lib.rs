@@ -23,6 +23,12 @@
 //! - [`local_auth`]: the local token and the owner-only files in the state
 //!   directory through which a local client finds and authenticates to the
 //!   daemon.
+//! - [`logging`]: the structured log of the foreground run, JSON lines on
+//!   stderr at a chosen level, and the redactor every line passes through.
+//! - [`secret`]: references to source credentials, the secret backends
+//!   (the macOS Keychain and owner-only files in the state directory) and
+//!   the resolver that reads a referenced secret and registers it with the
+//!   redactor.
 //! - [`transport`]: the loopback listener, the HTTP requests and the
 //!   WebSocket event stream of the protocol, which checks the local token
 //!   and calls the service; the only module that knows the HTTP and
@@ -44,6 +50,8 @@ pub mod control;
 pub mod execution;
 pub mod id;
 pub mod local_auth;
+pub mod logging;
+pub mod secret;
 pub mod service;
 pub mod state_dir;
 pub mod store;
