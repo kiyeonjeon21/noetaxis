@@ -84,6 +84,7 @@ use noetaxis_protocol::{
     RegisterSourceRequest, RegisterSourceResponse, RemoveSourceResponse, ShowSourceResponse,
     SourceCredential, SourceGraph,
 };
+use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 use tokio::task;
@@ -165,11 +166,6 @@ impl SourceHost {
             graphs_dir: state_dir.join(GRAPHS_DIR),
             locks: Mutex::new(HashMap::new()),
         }
-    }
-
-    /// The directory of the graph files.
-    pub fn graphs_dir(&self) -> &Path {
-        &self.graphs_dir
     }
 
     /// The graph file of the source `id`.
@@ -756,17 +752,8 @@ impl Service {
             registration.parameters(workspace.as_str()),
         );
         let key = key.as_str().to_owned();
-
-        let lookup = (key.clone(), fingerprint.clone());
-        if let Some(response) = self
-            .blocking(move |store| {
-                store
-                    .keyed_response(&lookup.0, &lookup.1)
-                    .map_err(store_error)
-            })
-            .await?
-        {
-            return parse_response(&response);
+        if let Some(response) = self.replayed(&key, &fingerprint).await? {
+            return Ok(response);
         }
 
         let checked = (workspace.clone(), registration.name.clone());
@@ -1000,17 +987,8 @@ impl Service {
         );
         let key = key.as_str().to_owned();
         let _guard = self.sources.lock(&id).await;
-
-        let lookup = (key.clone(), fingerprint.clone());
-        if let Some(response) = self
-            .blocking(move |store| {
-                store
-                    .keyed_response(&lookup.0, &lookup.1)
-                    .map_err(store_error)
-            })
-            .await?
-        {
-            return parse_response(&response);
+        if let Some(response) = self.replayed(&key, &fingerprint).await? {
+            return Ok(response);
         }
         let reading = id.clone();
         let source = self
@@ -1107,6 +1085,25 @@ impl Service {
             "source discovered"
         );
         self.answer(&written)
+    }
+
+    /// The response a keyed write stored under `key` for the request
+    /// `fingerprint`, or `None` when no write stored the key; an operation
+    /// looks it up before it does work outside the store.
+    async fn replayed<R: DeserializeOwned>(
+        &self,
+        key: &str,
+        fingerprint: &str,
+    ) -> Result<Option<R>, ErrorBody> {
+        let (key, fingerprint) = (key.to_owned(), fingerprint.to_owned());
+        self.blocking(move |store| {
+            store
+                .keyed_response(&key, &fingerprint)
+                .map_err(store_error)
+        })
+        .await?
+        .map(|response| parse_response(&response))
+        .transpose()
     }
 
     /// Deletes the stored secret `reference` names, logging a failure: the
