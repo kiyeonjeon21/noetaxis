@@ -68,9 +68,6 @@ const CAPTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/query
 /// Who the decisions of an imported verdicts.json are recorded by.
 const VERDICTS_RECORDER: &str = "import:verdicts.json";
 
-/// The committed glossary the curated folder holds as glossary.json.
-const HARD_GLOSSARY: &str = "evals/glossary-hard.json";
-
 /// A dataset: its folder under the root and its captured folder.
 #[derive(Clone, Copy)]
 struct Dataset {
@@ -590,15 +587,16 @@ fn verdicts_and_the_committed_glossary_on_evals_dataset_hard_become_decisions_an
         "the curated relationships are the uncurated ones without {rejected_key}, in order"
     );
 
-    // The committed glossary, unchanged.
-    assert_eq!(
-        fs::read(datactx.join("glossary.json")).unwrap(),
-        fs::read(Path::new(ROOT).join(HARD_GLOSSARY)).unwrap(),
-        "glossary.json is the committed {HARD_GLOSSARY}, byte for byte"
-    );
+    // The captured glossary, a copy of evals/glossary-hard.json as it was at
+    // the capture. It is not compared with that file, which may change later
+    // for evaluations of its own; the capture stays as it was.
     let glossary = read_json(&datactx.join("glossary.json"));
     let entries = list(&glossary["entries"], "glossary entries");
-    assert_eq!(entries.len(), 12, "{HARD_GLOSSARY} has 12 entries");
+    assert_eq!(
+        entries.len(),
+        12,
+        "the captured glossary.json has 12 entries"
+    );
 
     let imported = import_datactx(&copy, &work.join("g.db"));
     let show = &imported.show;
