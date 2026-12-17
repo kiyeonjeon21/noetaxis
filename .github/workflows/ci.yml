@@ -145,12 +145,19 @@ jobs:
       # store_wal.rs), the process tests that spawn the real noetaxisd on state
       # directories under the target tmp dir (tests/noetaxisd.rs and process.rs, among
       # them the SIGKILL and online backup tests that ADR 0017 names in "Results"),
-      # and its PostgreSQL tests, which use the same two fixture variables against
-      # the service container and fail under CI without them. Its features are
-      # unified with the CLI's in both
+      # the session protocol and event stream tests against a real noetaxisd over
+      # loopback sockets on ports the operating system chooses (tests/protocol.rs and
+      # events.rs, which ADRs 0019 and 0020 name in "Evidence"), and its PostgreSQL
+      # tests, which use the same two fixture variables against the service container
+      # and fail under CI without them. Its features are unified with the CLI's in both
       # steps, so it adds no libduckdb-sys build unit and no DuckDB compile. No step
       # is added for it: cargo test -p noetaxis-daemon would only rebuild the core
       # without the graph-store feature and run the same tests again.
+      # The protocol crate, noetaxis-protocol, is a workspace member too, so both steps
+      # also cover it, the parse of every example of docs/protocol/ in its
+      # tests/doc_examples.rs included. The Test step builds noetaxisd beside the
+      # noetaxis binary, so the CLI's tests/daemon_client.rs drives noetaxis daemon
+      # against it; without that sibling binary they fail under CI instead of skipping.
       - name: Lint
         run: cargo clippy --all-targets -- -D warnings
 

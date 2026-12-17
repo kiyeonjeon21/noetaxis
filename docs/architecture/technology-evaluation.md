@@ -553,11 +553,12 @@ The release dates of `tokio` and `clap` are those section 9 records; the release
 Licenses and MSRVs were read from the `license` and `rust-version` fields of each crate's `Cargo.toml` in the local registry.
 None of the MSRVs is above the workspace's 1.89.
 
-Not added in this milestone, and not evaluated, so their versions, licenses and MSRVs are not recorded:
+Not added in this milestone, so this subsection records no version, license or MSRV for them:
 
 - `tokio-util`, for its cancellation token: a `tokio::sync::watch` channel of one sticky flag already gives the execution host its cancellation, with no new crate.
 - `tokio-stream` and `futures`, for a `Stream` of batches: `Execution::next_batch` is an async method over `std::future::poll_fn`, so no stream trait is needed.
-- Network and server crates, such as `axum`, `hyper`, `tokio-tungstenite`, `rustls` listeners, `keyring` and `arrow-ipc`: the milestones that add the protocol, its transport and credential storage evaluate them; nothing in this milestone needs them.
+- Network and server crates: nothing in this milestone needs them.
+  The session protocol milestone below evaluates and adds `axum`, `hyper` and `tokio-tungstenite`; `rustls` listeners, `keyring` and `arrow-ipc` are left to the milestones of remote access, credential storage and result transfer.
 
 ### Verified in this repository (2026-12-17)
 
@@ -623,6 +624,78 @@ Not added in this milestone: `uuid`, whose version 1 would add a package for wha
 Sources:
 
 5. `~/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/getrandom-0.4.4/Cargo.toml`, fields `license` and `rust-version` (checked 2026-12-17)
+
+### The session protocol milestone (2026-12-17)
+
+The third Phase 4 milestone adds session protocol version 1: the `noetaxis-protocol` crate, the authenticated loopback listener of `noetaxisd` with HTTP requests and a WebSocket event stream, and the `noetaxis daemon` client subcommands.
+[ADR 0019](../decisions/0019-local-transport-and-local-authentication.md) records the transport and the local authentication, and [ADR 0020](../decisions/0020-event-stream-snapshot-replay-idempotency-and-retention.md) the event stream, snapshot, replay, idempotency and retention.
+It pins seven crates once in the root `[workspace.dependencies]`, at the versions `Cargo.lock` resolves:
+
+| Crate | Version | Released | License | MSRV | Source | Checked |
+| --- | --- | --- | --- | --- | --- | --- |
+| `axum` | 0.8.9 | 2026-04-14 [6] | MIT [7] | 1.80 [7] | crates.io | 2026-12-17 |
+| `hyper` | 1.13.1 | 2026-12-07 [6] | MIT [7] | 1.63 [7] | crates.io | 2026-12-17 |
+| `hyper-util` | 0.1.22 | 2026-12-09 [6] | MIT [7] | 1.85 [7] | crates.io | 2026-12-17 |
+| `http-body-util` | 0.1.5 | 2026-08-12 [6] | MIT [7] | 1.61 [7] | crates.io | 2026-12-17 |
+| `subtle` | 2.6.1 | 2024-06-24 [6] | BSD-3-Clause [7] | not declared, edition 2018 [7] | crates.io | 2026-12-17 |
+| `tokio-tungstenite` | 0.29.0 | 2026-03-17 [6] | MIT [7] | 1.63 [7] | crates.io | 2026-12-17 |
+| `futures-util` | 0.3.34 | 2026-08-11 [6] | MIT OR Apache-2.0 [7] | 1.71 [7] | crates.io | 2026-12-17 |
+| `getrandom` | 0.4.4 | 2026-12-07 [6] | MIT OR Apache-2.0 [5] | 1.85 [5] | crates.io | 2026-12-17 |
+
+`getrandom` is the pin of the store milestone above, unchanged; its row is repeated because this milestone gives it two more uses, the daemon's local token and the client's generated idempotency keys.
+`tungstenite` 0.29.0 (released 2026-03-17 [6], MIT OR Apache-2.0, MSRV 1.71 [7]) comes in with `tokio-tungstenite` and is not pinned on its own.
+None of the MSRVs is above the workspace's 1.89, so `rust-version` stays 1.89.
+
+Where each crate is used, with the features its manifest entry enables:
+
+- `axum`: the daemon, with `default-features = false` and the features `http1`, `json`, `tokio` and `ws`; its `ws` feature brings in `tokio-tungstenite`.
+- `hyper`: the daemon (`server`, `http1`), and the daemon's tests and the CLI (`client`, `http1`).
+- `hyper-util`: the daemon (`tokio`, `service`), and the daemon's tests and the CLI (`tokio`).
+- `http-body-util`: the daemon's tests and the CLI, to send and read bodies.
+- `subtle`: the daemon, for the token comparison; it was already in `Cargo.lock` through `rustls`.
+- `tokio-tungstenite`: the daemon's tests and the CLI, with the `handshake` feature; the daemon reaches it only through axum's `ws`.
+- `futures-util`: the CLI, with `default-features = false` and the `sink` feature, for `StreamExt` and `SinkExt` on the WebSocket; it was already in `Cargo.lock` through `tokio-postgres`.
+- `noetaxis-protocol` itself depends only on `serde`, `serde_json` and `thiserror` through the existing pins, so no server, runtime or store crate reaches it.
+
+Each capability ADR 0019 and ADR 0020 rely on, with the evidence on each line.
+Crate source paths are relative to `~/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/`.
+Test names are tests of `noetaxis-daemon`, run with `cargo test -p noetaxis-daemon`, unless they name `noetaxis-cli`, whose tests run with `cargo test --workspace`.
+
+- A Tokio `TcpListener` binds an address with port 0 and reports the port the operating system chose through `local_addr` (`tokio-1.54.2/src/net/tcp/listener.rs`, `bind` at line 102 and `local_addr` at line 332).
+  `run` receives that address from the listener task through `oneshot::Receiver::blocking_recv` on its main thread, which drives no runtime (`tokio-1.54.2/src/sync/oneshot.rs`, line 1240), so no `block_on` runs in the daemon.
+  `the_readiness_line_names_a_loopback_address_that_accepts_protocol_connections` (`tests/protocol.rs`) reads the printed address and connects to it, and every daemon test listens on `127.0.0.1:0` on its own port.
+- axum serves on a Tokio `TcpListener` by wrapping each accepted stream in `TokioIo` and the router in `TowerToHyperService` and calling hyper's `serve_connection_with_upgrades` (`axum-0.8.9/src/serve/mod.rs`, lines 367 to 396; the `Listener` for `TcpListener` in `src/serve/listener.rs`, line 26).
+  The daemon's accept loop in `crates/noetaxis-daemon/src/transport.rs` does the same per connection with hyper's HTTP/1.1 `serve_connection` (`hyper-1.13.1/src/server/conn/http1.rs`, line 470) and `with_upgrades` (line 201), `TowerToHyperService` (`hyper-util-0.1.22/src/service/glue.rs`, line 19) and `TokioIo` (`hyper-util-0.1.22/src/rt/tokio.rs`, line 78), over a router that is a Tower service on any request body (`axum-0.8.9/src/routing/mod.rs`, line 569) made per connection with `Router::with_state` (line 408).
+  Every test of `tests/protocol.rs` and `tests/events.rs` sends its requests through it.
+- The `Authorization` header is read before any route or upgrade: `Router::layer` wraps the routes, the fallback router and the catch-all fallback alike (`axum-0.8.9/src/routing/mod.rs`, lines 303 to 315), `middleware::from_fn_with_state` makes the token check such a layer (`axum-0.8.9/src/middleware/from_fn.rs`, line 164), and `method_not_allowed_fallback` (`routing/mod.rs`, line 374) answers a wrong method through the same layer.
+  The WebSocket upgrade is an extractor that reads the handshake headers from the request parts and takes hyper's `OnUpgrade` from their extensions (`axum-0.8.9/src/extract/ws.rs`, lines 449 and 495), so the layer refuses an upgrade before it happens.
+  `requests_and_upgrades_without_a_valid_local_token_are_refused_and_succeed_with_it` (`tests/protocol.rs`) and `event_stream_upgrades_without_a_valid_local_token_are_refused_before_upgrading` (`tests/events.rs`) show every route, the fallback and the upgrade answered 401 without a valid token.
+- The upgrade is answered with status 101 (`axum-0.8.9/src/extract/ws.rs`, line 388) and runs its callback on the upgraded connection (`on_upgrade`, line 347); `max_message_size` and `max_frame_size` (lines 195 and 201) bound what a client can send.
+  A close frame carries a code and a reason (`CloseFrame`, line 741, the standard codes from line 1031), and tungstenite answers a peer's close with a close of its own (`tungstenite-0.29.0/src/protocol/mod.rs`, `do_close` from line 718, the reply at line 735).
+  `a_refused_subscription_gets_a_structured_answer_and_the_matching_close`, `a_cursor_older_than_retention_is_told_to_resnapshot_and_then_follows_from_a_snapshot` and `a_client_that_stops_reading_is_disconnected_as_slow_while_others_keep_up_and_it_catches_up` (`tests/events.rs`) read the protocol's close codes and reasons from the closes they receive, and `service::stream::tests::each_end_closes_the_stream_with_its_reason` maps each end to its reason.
+- A client keeps one HTTP/1.1 connection across requests with hyper's client connection (`hyper-1.13.1/src/client/conn/http1.rs`, `handshake` at line 150, `ready` at line 175, `send_request` at line 230) and reads each body with `BodyExt::collect` (`http-body-util-0.1.5/src/lib.rs`, line 103).
+  The CLI does so on a current-thread Tokio runtime (`tokio-1.54.2/src/runtime/builder.rs`, `new_current_thread` at line 278), and the daemon's test harness `tests/daemon_support/mod.rs` does the same.
+- A WebSocket client handshake runs on any stream with any request (`tokio-tungstenite-0.29.0/src/lib.rs`, `client_async` at line 81), the request being a plain `http::Request` that can carry custom headers such as `Authorization` (`impl IntoClientRequest for Request`, `tungstenite-0.29.0/src/client.rs`, line 262); an answer other than 101 is `Error::Http` with the response (`tungstenite-0.29.0/src/handshake/client.rs`, line 223; `src/error.rs`, line 71), so a client reads the structured refusal from its body.
+  The resulting `WebSocketStream` is a `Stream` and a `Sink` of messages (`tokio-tungstenite-0.29.0/src/lib.rs`, lines 285 and 327), which the CLI drives with `StreamExt::next` (`futures-util-0.3.34/src/stream/stream/mod.rs`, line 273) and `SinkExt::send` (`futures-util-0.3.34/src/sink/mod.rs`, line 220).
+  `requests_and_upgrades_without_a_valid_local_token_are_refused_and_succeed_with_it` (`tests/protocol.rs`) performs the handshake with and without the token, and `noetaxis-cli` `tests/daemon_client.rs` `follow_prints_live_events_and_replays_from_a_cursor_after_a_restart_each_once` and `a_wrong_token_file_gives_one_authentication_error_line` drive the client's handshake against a real daemon.
+- `subtle`'s `ConstantTimeEq for [T]` (`subtle-2.6.1/src/lib.rs`, line 289) compares two slices in time independent of their content and returns early only when their lengths differ; `LocalToken::verify` compares the presented token with it.
+  `local_auth::tests::only_the_same_token_verifies` checks it accepts only the same token, and `requests_and_upgrades_without_a_valid_local_token_are_refused_and_succeed_with_it` refuses a wrong, truncated or extended token.
+- `getrandom::fill` (`getrandom-0.4.4/src/lib.rs`, line 88), whose operating system sources the store milestone above lists, draws the 32 bytes of the local token and the 16 bytes of a generated idempotency key.
+  `local_auth::tests::a_minted_token_is_256_random_bits_in_lowercase_hex` and the `noetaxis-cli` unit test `daemon_client::tests::generated_keys_are_valid_and_distinct` exercise it.
+- Tokio's bounded `mpsc` channel, `watch` channel and `interval` give the event stream its queue, its advanced signal and its periodic check: `Sender::try_send` fails with `TrySendError::Full` instead of waiting (`tokio-1.54.2/src/sync/mpsc/bounded.rs`, line 924), `send` waits for capacity (line 816), `Receiver::recv` is cancel safe (line 199); `watch::Receiver::borrow_and_update` marks a value seen (`tokio-1.54.2/src/sync/watch.rs`, line 676), `changed` completes for any later change (line 836), and `Sender::send_if_modified` changes the value also when no receiver exists (line 1189); `time::interval` (`tokio-1.54.2/src/time/interval.rs`, line 73) with `MissedTickBehavior::Delay` (line 283) paces a check without bursts.
+  `snapshot_then_follow_under_concurrent_writers_receives_every_later_event_once_in_order`, `a_client_that_stops_reading_is_disconnected_as_slow_while_others_keep_up_and_it_catches_up` and `every_streamed_event_is_already_stored_and_commits_from_beside_the_daemon_reach_the_stream` (`tests/events.rs`) and `service::tests::the_advanced_signal_only_rises_and_wakes_its_watchers_when_it_does` exercise them.
+
+Not added in this milestone, so this subsection records no version, license or MSRV for them:
+
+- A Unix domain socket listener needs no crate, and is rejected in ADR 0019 because a socket path under a long state directory does not fit `sun_path`.
+- A gRPC stack, rejected in ADR 0019 for code generation and HTTP/2 around a handful of JSON messages.
+- A file notification crate, for commits of other processes: ADR 0020 reads the store periodically instead.
+- A hash crate, for request fingerprints: ADR 0020 stores the canonical JSON text of the request itself.
+
+Sources:
+
+6. https://crates.io/api/v1/crates/axum/0.8.9, .../hyper/1.13.1, .../hyper-util/0.1.22, .../http-body-util/0.1.5, .../subtle/2.6.1, .../tokio-tungstenite/0.29.0, .../tungstenite/0.29.0, .../futures-util/0.3.34 and .../getrandom/0.4.4, field `created_at` (checked 2026-12-17)
+7. `~/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/{axum-0.8.9,hyper-1.13.1,hyper-util-0.1.22,http-body-util-0.1.5,subtle-2.6.1,tokio-tungstenite-0.29.0,tungstenite-0.29.0,futures-util-0.3.34}/Cargo.toml`, fields `license`, `rust-version` and `edition` (checked 2026-12-17)
 
 ## Arrow version compatibility
 
