@@ -284,11 +284,15 @@ fn a_low_quota_fails_with_quota_exceeded_and_keeps_nothing_until_an_artifact_is_
     let refused = desk.wait_for(&refused.id, ExecutionState::Failed);
     let error = refused.error.clone().unwrap();
     assert_eq!(error.code, ErrorCode::QuotaExceeded);
-    assert!(error.message.contains("quota"), "{}", error.message);
-    assert!(
-        error.message.contains(&quota.to_string()),
-        "{}",
-        error.message
+    // The message form docs/protocol/v1.md shows under "Limits, caps and
+    // quota".
+    assert_eq!(
+        error.message,
+        format!(
+            "the artifact of {measured} bytes would take workspace {} past its artifact \
+             quota of {quota} bytes, of which {measured} bytes are used",
+            desk.workspace_id
+        )
     );
     assert_eq!((refused.artifact_id, refused.table_block_id), (None, None));
     assert_eq!(artifact_files(&state_dir), [artifact_file(&first)]);
