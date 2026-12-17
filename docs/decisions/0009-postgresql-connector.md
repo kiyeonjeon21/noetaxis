@@ -373,3 +373,12 @@ Changing the `sslmode` default to a weaker one would be a security regression an
 - Crate sources, relative to `~/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/` and read on 2026-12-15: every path cited above, including the `tokio-postgres-0.7.19` and `postgres-types-0.2.15` paths behind the type mapping, the session time zone and cancellation; the `postgres` 0.19.15 and `postgres-native-tls` 0.5.2 sources were fetched for this comparison only and are not dependencies.
 - [technology-evaluation.md](../architecture/technology-evaluation.md) section 5: the crate comparison, versions and MSRVs, and the facts verified in this repository.
 - The CI pattern check, the build measurement and the manual check of `numeric` infinities described above.
+
+## Correction (2026-12-17)
+
+"Threads and async callers" and "Limitations" above say that no test calls the connector from inside an async runtime.
+That was true when this record was written, and no longer is.
+The daemon's execution host now opens the PostgreSQL connector, runs its queries, reads its batches and calls its `CancelHandle` on blocking threads of a multi-thread Tokio runtime, through `tokio::task::spawn_blocking`, as "Threads and async callers" advises ([ADR 0016](0016-daemon-crate-boundary-and-process-model.md)).
+The tests `postgres_runs_a_query_to_completion`, `postgres_streams_a_result_in_several_batches`, `postgres_cancels_a_running_query`, `postgres_cancels_a_query_between_batches` and `postgres_failed_executions_never_show_the_password` in `crates/noetaxis-daemon/tests/postgres.rs` do so from inside `#[tokio::test(flavor = "multi_thread")]` against the fixture server, with no nested-runtime panic (`bash scripts/postgres-fixture.sh run cargo test -p noetaxis-daemon`).
+They do not call the connector on a worker thread of the runtime, which would still block that thread, as the section says.
+The decision above is unchanged.

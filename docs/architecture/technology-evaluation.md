@@ -1,7 +1,7 @@
 # Technology evaluation for the Noetaxis Rust core
 
 Status: research input for ADRs.
-All facts below were checked on 2026-12-15.
+All facts below were checked on 2026-12-15, except those of section 12, which were checked on 2026-12-17.
 Each section ends with a numbered source list, and every source entry carries its check date.
 Claims reference those sources as `[n]`.
 Where a fact could not be confirmed from a primary source, the text says "not verified".
@@ -537,6 +537,52 @@ Sources:
 2. https://apps.apple.com/us/app/rex-by-superlogical/id6813649254 (checked 2026-12-15)
 3. https://mitchellh.com/writing/superlogical (checked 2026-12-15)
 4. https://superlogical.com/ (checked 2026-12-15)
+
+## 12. Phase 4 crates
+
+The crates the first Phase 4 milestone uses for the `noetaxis-daemon` crate and its binary `noetaxisd`, at the versions `Cargo.lock` resolves; [ADR 0016](../decisions/0016-daemon-crate-boundary-and-process-model.md) records the decisions they support.
+`tokio` and `clap` were already pinned in the root manifest; the daemon adds the `rt-multi-thread`, `sync` and `macros` features of `tokio` in its own manifest entry, and `macros` brings in `tokio-macros`.
+
+| Crate | Version | Released | License | MSRV | Source | Checked |
+| --- | --- | --- | --- | --- | --- | --- |
+| `tokio` | 1.54.2 | 2026-12-11 [1] | MIT [2] | 1.85 [2] | crates.io | 2026-12-17 |
+| `tokio-macros` | 2.7.2 | not verified | MIT [3] | 1.71 [3] | crates.io | 2026-12-17 |
+| `clap` | 4.6.10 | 2026-11-24 [1] | MIT OR Apache-2.0 [4] | 1.85 [4] | crates.io | 2026-12-17 |
+
+The release dates of `tokio` and `clap` are those section 9 records; the release date of `tokio-macros` 2.7.2 was not read.
+Licenses and MSRVs were read from the `license` and `rust-version` fields of each crate's `Cargo.toml` in the local registry.
+None of the MSRVs is above the workspace's 1.89.
+
+Not added in this milestone, and not evaluated, so their versions, licenses and MSRVs are not recorded:
+
+- `tokio-util`, for its cancellation token: a `tokio::sync::watch` channel of one sticky flag already gives the execution host its cancellation, with no new crate.
+- `tokio-stream` and `futures`, for a `Stream` of batches: `Execution::next_batch` is an async method over `std::future::poll_fn`, so no stream trait is needed.
+- Network and server crates, such as `axum`, `hyper`, `tokio-tungstenite`, `rustls` listeners, `keyring` and `arrow-ipc`: the milestones that add the protocol, its transport and credential storage evaluate them; nothing in this milestone needs them.
+
+### Verified in this repository (2026-12-17)
+
+Each capability of Tokio 1.54.2 that ADR 0016 relies on, with the evidence on each line.
+Crate source paths are relative to `~/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/`.
+Test names are tests of `noetaxis-daemon`, run with `bash scripts/postgres-fixture.sh run cargo test -p noetaxis-daemon`, each inside `#[tokio::test(flavor = "multi_thread")]`.
+
+- `spawn_blocking` runs its closure on a thread of the runtime's blocking pool, not on a worker thread (`tokio-1.54.2/src/task/blocking.rs`, lines 83 to 89), the pool grows up to 512 threads by default (`tokio-1.54.2/src/runtime/builder.rs`, line 324, and its documentation at line 607), and a closure that has started cannot be aborted, while runtime shutdown waits for it (`tokio-1.54.2/src/task/blocking.rs`, lines 106 to 116).
+  The execution host runs every connector call of an execution in one such closure; `sqlite_runs_a_query_to_completion`, `duckdb_runs_a_query_to_completion` and `postgres_runs_a_query_to_completion` pass through it without a nested-runtime panic.
+- `Sender::blocking_send` of a bounded `mpsc` channel blocks through Tokio's internal `future::block_on`, which panics with "Cannot block the current thread from within a runtime" on a thread that drives a runtime (`tokio-1.54.2/src/sync/mpsc/bounded.rs`, lines 1015 to 1017 and 1046 to 1048; `tokio-1.54.2/src/future/block_on.rs`, lines 4 to 11).
+  The execution host sends every batch with it, so `sqlite_streams_a_result_in_several_batches`, `duckdb_streams_a_result_in_several_batches` and `postgres_streams_a_result_in_several_batches`, which assert more than one batch and the total rows, also show the producer runs on a blocking thread.
+- A bounded `mpsc` channel holds at most its capacity, and a send waits while it is full until a message is received; a send fails once the receiver is gone (`tokio-1.54.2/src/sync/mpsc/bounded.rs`, lines 111 to 126, `channel` at line 159).
+  `Receiver::close` (line 478) closes the channel's semaphore (`tokio-1.54.2/src/sync/mpsc/chan.rs`, lines 262 to 273), which wakes every waiter (`tokio-1.54.2/src/sync/batch_semaphore.rs`, lines 249 to 274), so a sender waiting for capacity returns with an error.
+  `sqlite_cancels_a_query_between_batches`, `duckdb_cancels_a_query_between_batches` and `postgres_cancels_a_query_between_batches` cancel a producer that waits on a full hand-off, and it stops without the caller reading.
+- `Semaphore` is fair, giving out permits in the order they were requested (`tokio-1.54.2/src/sync/semaphore.rs`, lines 19 to 24); `acquire_owned` waits for a permit, and dropping its future leaves the queue (lines 849 to 853, the method at line 884); `try_acquire_owned` takes one only when it is free (line 999); and dropping an `OwnedSemaphorePermit` returns its permit (lines 1407 to 1411).
+  `the_daemon_limit_queues_an_execution_until_a_slot_frees`, `the_source_limit_queues_only_executions_on_the_busy_source`, `cancelling_a_queued_execution_never_opens_its_source` and `dropping_an_undrained_execution_frees_its_slot` assert the queued and running states and the slots freed through the execution's state, never through elapsed time.
+- A `watch` channel keeps only the latest value; `Receiver::wait_for` first checks the current value and returns at once when it already matches (`tokio-1.54.2/src/sync/watch.rs`, lines 840 to 855, the method at line 907), and `Sender::send_if_modified` notifies receivers only when its closure reports a change (line 1189).
+  The execution's state and schema, and its sticky cancellation flag, are `watch` channels; every test above reads the state through them, and `cancelling_a_queued_execution_never_opens_its_source` shows the flag ends a queued execution.
+
+Sources:
+
+1. Section 9 of this document: https://crates.io/api/v1/crates/tokio and https://crates.io/api/v1/crates/clap (checked 2026-12-15)
+2. `~/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/tokio-1.54.2/Cargo.toml`, fields `license` and `rust-version` (checked 2026-12-17)
+3. `~/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/tokio-macros-2.7.2/Cargo.toml`, fields `license` and `rust-version` (checked 2026-12-17)
+4. `~/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/clap-4.6.10/Cargo.toml`, fields `license` and `rust-version` (checked 2026-12-17)
 
 ## Arrow version compatibility
 

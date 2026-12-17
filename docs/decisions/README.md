@@ -20,3 +20,4 @@ Upstream facts in these records come from [technology-evaluation.md](../architec
 | [0013](0013-data-context-graph-model-and-storage.md) | Data Context Graph model and storage | Accepted (2026-12-16) |
 | [0014](0014-knowledge-status-and-revision-semantics.md) | Knowledge status and revision semantics | Accepted (2026-12-16) |
 | [0015](0015-datactx-import-and-portable-graph-export.md) | `.datactx` import and portable graph export | Accepted (2026-12-16) |
+| [0016](0016-daemon-crate-boundary-and-process-model.md) | Daemon crate boundary and process model | Accepted (2026-12-17) |

@@ -27,8 +27,9 @@ The TypeScript implementation is the **reference implementation and migration or
 
 ## Rust workspace
 
-The root `Cargo.toml` declares exactly two members and pins every dependency once in `[workspace.dependencies]`.
-There are no placeholder crates; a crate is split out only when a criterion in [ADR 0002](docs/decisions/0002-initial-crate-boundaries.md) holds.
+The root `Cargo.toml` is a virtual manifest that declares three members, `crates/noetaxis-core`, `crates/noetaxis-cli` and `crates/noetaxis-daemon`, and pins every dependency once in `[workspace.dependencies]`.
+The CLI and the daemon each depend on the core, and neither the core nor the CLI depends on the daemon.
+There are no placeholder crates; a crate is split out only when a criterion in [ADR 0002](docs/decisions/0002-initial-crate-boundaries.md) holds, and [ADR 0016](docs/decisions/0016-daemon-crate-boundary-and-process-model.md) records the criterion of the daemon crate and of the Phase 4 crates still to come.
 
 ### `crates/noetaxis-core`
 
@@ -322,10 +323,43 @@ The PostgreSQL tests in `tests/postgres.rs` spawn it against the fixture server 
 They also run `profile` and `discover` on the fixture, as its `postgres` role and as `noetaxis_reader`: every table exact, the declared foreign keys of the fixture with their constraint names beside the inferred `statements.account_id->accounts.id`, the `permission-denied` observation of `ledger.payroll` for the reader, a lowered `--row-budget` that samples `analytics.events`, and the password, plain or percent-encoded, in no output of a successful run, a run with an observation or a failing run.
 `graph_artifacts_of_a_postgres_source_never_hold_the_password` runs `discover --graph`, `graph show` and `graph export` on the fixture as `noetaxis_reader`, with the password in the URL's userinfo, in its `password` parameter and in `PGPASSWORD`, and checks that the password, plain or percent-encoded, and the superuser's password are in none of their stdout and stderr, the raw bytes of the graph file and of its `-wal` and `-shm` files when they exist, and the exported document, after checking that the graph holds what discovery found.
 
+### `crates/noetaxis-daemon`
+
+The daemon crate: a library and the binary `noetaxisd` ([ADR 0016](docs/decisions/0016-daemon-crate-boundary-and-process-model.md)).
+It enables the core's `sqlite`, `duckdb` and `postgres` features unconditionally, not `graph-store`, and has no features of its own.
+Beside the core it depends on `tokio` and `clap` through the workspace pins; its manifest entry adds the `tokio` features `rt-multi-thread`, `sync` and `macros` to the pinned `rt`, `net` and `time`, so the root pin and the core's own builds keep their features.
+It holds the daemon's async runtime and, in later milestones, its network dependencies, which never reach the core or the CLI.
+The minimal client of a later milestone will be subcommands of `noetaxis` on the `noetaxis-protocol` crate, never on this one.
+
+- `execution` (`src/execution.rs`) - the execution host, which runs a routed read-only query for async callers; its module documentation is the specification of the threads, the limits and the queued state, the hand-off, cancellation and the errors.
+  `ExecutionHost::new(Limits, Handle)` makes a host on a Tokio runtime, and `ExecutionHost::submit(QueryRequest)`, a request of `SourceConfig` sources, SQL and `QueryOptions`, returns an `Execution` at once.
+  Every connector call of an execution, routing with `noetaxis_core::route`, `Connector::from_configs` for the routed engine, `connect`, `cancel_handle`, `execute` and reading the batches, runs in one `tokio::task::spawn_blocking` closure that owns the connection and its stream from open to close.
+  A PostgreSQL source is a `SourceConfig` whose location holds no password and whose credential is a `Secret`.
+  Batches reach the caller over a bounded channel of `HANDOFF_BATCHES` (2) batches, sent with `blocking_send`, so a slow caller holds back the engine; the result schema is published before the first batch.
+  The state is a `watch` channel of `ExecutionState`: `Queued`, `Running`, then one of `Completed`, `Failed` with the core's `Error` unchanged, or `Cancelled`; `Execution::state`, `started`, `finished`, `schema` and `next_batch` read it.
+  `Limits::new(per_daemon, per_source)` takes two `NonZeroUsize`, so a zero limit cannot be written, 8 and 4 by default; the per-source key is the `SourceConfig` name.
+  An execution takes a Tokio semaphore permit of each of its sources in sorted name order, then one of the daemon; `submit` takes every permit that is free at once, so an execution is `Queued` only while it waits on a limit, and the permits are released when the blocking closure ends, before the terminal state.
+  `Execution::cancel`, a clonable `ExecutionCancel` and dropping the `Execution` cancel it: a sticky flag ends a queued execution without opening a source and wakes a producer waiting on a full hand-off, and the connector's `CancelHandle` is called on a blocking thread every `CANCEL_INTERVAL` (10 ms) until the execution ends, because one interrupt can arrive before the statement starts and be lost.
+  Only the engine's `Error::Cancelled` after a cancel ends `Cancelled`; any other error, such as `Error::ReadOnly`, `Error::Timeout` or `Error::RowLimit`, ends `Failed`.
+  States live in memory only.
+- `noetaxisd` (`src/main.rs`) - answers `--help` and `--version` (`noetaxisd 0.1.0`) on stdout with exit status 0; a bare run prints the help and starts nothing, and an unknown flag is a usage error on stderr with exit status 2.
+  It has no commands, listener or signal handling yet.
+
+Rules for the daemon:
+
+- No connector call in an `async fn` body and no `block_on` anywhere in `src/`: connector work, the `CancelHandle` included, runs on a blocking thread.
+- The connection and its stream never leave the blocking closure that opened them.
+- No Tokio, session, network or daemon type or concern moves into `noetaxis-core`; the core's manifest does not change for the daemon.
+
+Its tests run every query through `ExecutionHost` and the router, never a connector directly, inside `#[tokio::test(flavor = "multi_thread")]`, and read states from the execution rather than from elapsed time.
+`tests/execution.rs` covers SQLite and DuckDB: a query run to completion with its rows, a result streamed in more than one batch with its total rows, a cancel between batches and one inside the engine with a later query on the same host, the daemon limit and the source limit with their queued state, a cancel while queued that never opens its source, a write refused with `Error::ReadOnly` that releases its slots, routing errors, a dropped execution that frees its slot and a failed connection that never shows the credential; its scratch files live under `CARGO_TARGET_TMPDIR`, and it reads the core's fixtures without writing them.
+`tests/postgres.rs` covers the same run, stream and cancel behaviors and the password on the PostgreSQL fixture, under [the fixture rule](#the-postgresql-fixture), through the core's support module, which it includes by `#[path]` and resolves on a plain thread because that module loads the fixture on a runtime of its own; `tokio-postgres` is a dev-dependency for that module only.
+`tests/noetaxisd.rs` spawns the built binary (`env!("CARGO_BIN_EXE_noetaxisd")`), and a doc test in `src/execution.rs` shows `Limits::new(0, 1)` does not compile.
+
 ### Code rules
 
 - No panic on a production path.
-  Both crates deny `clippy::unwrap_used`, `expect_used`, `panic`, `todo`, `unimplemented` and `unreachable` outside tests; return a structured `Error` instead.
+  All three crates deny `clippy::unwrap_used`, `expect_used`, `panic`, `todo`, `unimplemented` and `unreachable` outside tests, at the root of every library and binary target; return a structured `Error` instead.
 - No warning suppression: no `#[allow]` or `#[expect]`, no `RUSTFLAGS`, and no lint relaxation in a `clippy.toml` or `.cargo/config.toml`.
   Fix the cause of a warning.
 - No `unsafe`.
@@ -383,7 +417,7 @@ The host needs only Docker and bash.
   The fixtures README describes its relations and how to load it by hand.
 - The schema `ledger` holds the cases of the intelligence tests (`tests/postgres_profile.rs`, `tests/postgres_relationships.rs` and the CLI's `profile` and `discover` tests): `ledger.transfers.payer` declares the foreign key `transfers_payer_fkey` to `ledger.accounts.id` under a name that shares no token with its target, `ledger.statements.account_id` references `ledger.accounts.id` by name and value with no constraint, and `ledger.payroll` is the one table on which `noetaxis_reader` has no privilege, granted table by table and without default privileges.
   Its table names occur in no other schema, since relationship keys name tables by their bare name; keep it that way when adding a table.
-- The CLI's PostgreSQL tests (`crates/noetaxis-cli/tests/postgres.rs`) use the same server, variables and rule, so `cargo test --workspace` skips them locally without the URL and fails under `CI` without it.
+- The CLI's PostgreSQL tests (`crates/noetaxis-cli/tests/postgres.rs`) and the daemon's (`crates/noetaxis-daemon/tests/postgres.rs`) use the same server, variables and rule, so `cargo test --workspace` and `cargo test -p noetaxis-daemon` skip them locally without the URL and fail under `CI` without it.
 - The CI `rust` job runs the same image as a service container and runs `bash scripts/postgres-fixture.sh enable-tls <container>` on it after checkout, then the workspace `Test` step and the `--features postgres` test step with both variables set.
 
 ### Verification
@@ -394,6 +428,7 @@ Run these after any change under `crates/` or to the root `Cargo.toml`:
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test --workspace
+cargo test -p noetaxis-daemon
 cargo clippy -p noetaxis-core --no-default-features --all-targets -- -D warnings
 cargo test -p noetaxis-core --no-default-features
 cargo clippy -p noetaxis-core --no-default-features --features sqlite --all-targets -- -D warnings
@@ -406,19 +441,22 @@ cargo clippy -p noetaxis-core --no-default-features --features graph-store --all
 cargo test -p noetaxis-core --no-default-features --features graph-store
 ```
 
-`cargo clippy --all-targets` and `cargo test --workspace` build the core with all four features, `sqlite`, `duckdb`, `postgres` and `graph-store`, because the CLI enables them, so they prove no connector and not the graph store on its own.
-The fourth and fifth commands prove the core, the router, the intelligence engine and the graph model included, without any engine: the fifth runs the intelligence unit tests on a stub `Connection`, the statements of every dialect, the row budget and the observations among them, and the unit tests of `graph::model`, `graph::record`, `graph::traverse`, `graph::datactx` and `graph::portable`, and the build would fail if the intelligence or graph code named a feature-gated module.
+`cargo clippy --all-targets` and `cargo test --workspace` build every member, the daemon included, and the core with all four features, `sqlite`, `duckdb`, `postgres` and `graph-store`, because the CLI enables them, so they prove no connector and not the graph store on its own.
+`cargo test -p noetaxis-daemon` is the daemon's test command, and the one [ADR 0016](docs/decisions/0016-daemon-crate-boundary-and-process-model.md) names: the daemon has no features of its own and enables the core's `sqlite`, `duckdb` and `postgres` features unconditionally, so this one command builds the daemon as it ships, with the core without `graph-store`, which the workspace commands cannot show.
+The daemon holds no `cfg` attribute, so the workspace `cargo clippy --all-targets` lints every line of it, and no daemon-only lint command is needed.
+The fifth and sixth commands prove the core, the router, the intelligence engine and the graph model included, without any engine: the sixth runs the intelligence unit tests on a stub `Connection`, the statements of every dialect, the row budget and the observations among them, and the unit tests of `graph::model`, `graph::record`, `graph::traverse`, `graph::datactx` and `graph::portable`, and the build would fail if the intelligence or graph code named a feature-gated module.
 The `sqlite`, `duckdb` and `postgres` pairs prove each connector with only its own feature, and the intelligence engine natively on it: `tests/sqlite_profile.rs` and `tests/sqlite_relationships.rs` with `sqlite`, `tests/duckdb_profile.rs` and `tests/duckdb_metric.rs` with `duckdb`, and `tests/postgres_profile.rs`, `tests/postgres_relationships.rs` and `tests/postgres_redaction.rs` with `postgres`.
 The last two prove the graph store with only its own feature, no connector and no DuckDB compiled: the unit tests of `graph::store` and `tests/graph_store.rs`, which builds every snapshot by hand and covers the single decision path that writes `approved`, revisions that stay readable, decided relationships kept across runs, conflicts and the stale marker, migration of a version 1 file and of a version 2 file the test builds (`migrates_a_version_2_file_and_keeps_content`, which also checks the rebuilt decisions table and a decision without facts), a newer version refused with the file unchanged, a failed and an abandoned write that leave the last committed state, WAL mode, the `.datactx` refusal, unknown and ambiguous decision keys, stable identifiers and the source binding, glossary terms with status `generated`, and a database that is not a graph file.
 The same two commands run `tests/graph_datactx.rs`, the `.datactx` import on folders it writes by hand in the shape the oracle writes for `evals/dataset-hard`: the status of each kind, verdicts as decisions through the single approval path with an accepted key present and a rejected key absent from relationships.json, `approved` only in the decisions table, the committed `evals/glossary-hard.json` as 12 generated terms, a glossary without `generatedAt`, a second import that appends a revision, an import whose last step fails leaving the graph unchanged, and approval claims outside verdicts.json refused.
 They also run `tests/graph_portable.rs`, the portable form: a graph with an imported folder, two revisions, conflicts, two decisions on one key and items that round-trips to the same bytes and the same graph, an empty graph that round-trips, an import into a graph that holds anything refused unchanged, a document claiming `approved` outside the decision history refused, and a failing write that leaves the graph empty.
 The graph tests that also need a connector run only in `cargo test --workspace`: `tests/graph_discovery.rs` (`duckdb` and `graph-store`) records CSV files that change between runs for the `endpoint-missing` and `overlap-below-floor` conflicts and three readable revisions, checks on `evals/dataset-hard` that the model the graph holds after one accepted and one rejected relationship equals what `apply_verdicts` and `build_semantic_model` give, and asserts the traversal of a table and of a glossary term field by field; `tests/graph_sqlite.rs` (`sqlite` and `graph-store`) records the SQLite fixture, read-only with its bytes unchanged, and checks every status.
 The CLI's `tests/graph_import.rs`, described under [`crates/noetaxis-cli`](#cratesnoetaxis-cli), also runs only in `cargo test --workspace`, as every CLI test does.
-`cargo test --workspace` and the `--features postgres` test command test PostgreSQL only with the fixture server's variables set (see [The PostgreSQL fixture](#the-postgresql-fixture)); run them as `bash scripts/postgres-fixture.sh run cargo test --workspace` and `bash scripts/postgres-fixture.sh run cargo test -p noetaxis-core --no-default-features --features postgres`.
+`cargo test --workspace`, the daemon test command and the `--features postgres` test command test PostgreSQL only with the fixture server's variables set (see [The PostgreSQL fixture](#the-postgresql-fixture)); run them as `bash scripts/postgres-fixture.sh run cargo test --workspace`, `bash scripts/postgres-fixture.sh run cargo test -p noetaxis-daemon` and `bash scripts/postgres-fixture.sh run cargo test -p noetaxis-core --no-default-features --features postgres`.
 The first of these runs the credential test of the graph artifacts, `graph_artifacts_of_a_postgres_source_never_hold_the_password` in `crates/noetaxis-cli/tests/postgres.rs`, described under [`crates/noetaxis-cli`](#cratesnoetaxis-cli); like every PostgreSQL test, it fails instead of skipping when `CI` is set without `NOETAXIS_TEST_POSTGRES_URL`.
 
 `.github/workflows/ci.yml` has four jobs, each with its own timeout.
-The `rust` job runs the commands above except the two duckdb-only ones, after one more step that enables TLS on its PostgreSQL service container; its workspace `Test` step, `cargo test --workspace` with both fixture variables set, runs the credential test, the Rust engine evaluation of `crates/noetaxis-cli/tests/eval.rs` and every other CLI test.
+The `rust` job runs the commands above except the two duckdb-only ones and `cargo test -p noetaxis-daemon`, after one more step that enables TLS on its PostgreSQL service container; its workspace `Test` step, `cargo test --workspace` with both fixture variables set, runs the credential test, the Rust engine evaluation of `crates/noetaxis-cli/tests/eval.rs` and every other CLI test.
+Its workspace `Lint` and `Test` steps also lint the daemon and run every daemon test, the PostgreSQL ones against the service container, with the daemon's features unified with the CLI's; the daemon adds no job and no step, and no DuckDB compile, since it enables the same `duckdb` features as the CLI ([ADR 0016](docs/decisions/0016-daemon-crate-boundary-and-process-model.md), "CI").
 The `rust-duckdb-only` job runs the two duckdb-only commands, in parallel with the `rust` job.
 The `parity` job runs `npm ci` and `cargo build -p noetaxis-cli` once, then the parity check, the `.datactx` import check and the end-to-end acceptance test below, each with `node` on that binary.
 The `verify` job runs the Node checks of the oracle: `npm run check:version`, `npm run lint`, `npm run typecheck`, `npm run build`, `npm run test:cli`, `npm run eval:engine` and `npm run eval:engine:hard`.

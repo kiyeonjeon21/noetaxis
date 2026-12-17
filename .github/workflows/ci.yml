@@ -77,6 +77,10 @@ jobs:
     # tests about seven times faster locally without lengthening the compile. On the
     # run of pull request #33 (commit f56b433) the Test step took 2 min 58 s, the Lint
     # step 11 min 43 s and the job 16 min 34 s.
+    # The workspace steps also build noetaxis-daemon, which enables the same duckdb
+    # features of the core as the CLI, so they still compile DuckDB once; the runner
+    # time the daemon adds is not measured yet and is recorded after its first run
+    # (docs/decisions/0016-daemon-crate-boundary-and-process-model.md, "CI").
     timeout-minutes: 30
 
     env:
@@ -134,6 +138,14 @@ jobs:
       # command, among them the Rust engine evaluation on evals/dataset (18/18) and
       # evals/dataset-hard (25/25) in crates/noetaxis-cli/tests/eval.rs, and the
       # compiled metrics run on DuckDB in crates/noetaxis-core/tests/duckdb_metric.rs.
+      # The daemon crate, noetaxis-daemon, is a workspace member, so the Lint step
+      # also lints it and the Test step also builds and runs its tests: the execution
+      # host on SQLite and DuckDB, the noetaxisd binary, and its PostgreSQL tests,
+      # which use the same two fixture variables against the service container and
+      # fail under CI without them. Its features are unified with the CLI's in both
+      # steps, so it adds no libduckdb-sys build unit and no DuckDB compile. No step
+      # is added for it: cargo test -p noetaxis-daemon would only rebuild the core
+      # without the graph-store feature and run the same tests again.
       - name: Lint
         run: cargo clippy --all-targets -- -D warnings
 
