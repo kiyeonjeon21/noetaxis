@@ -352,20 +352,16 @@ impl Store {
         let path = state_dir.join(DATABASE_FILE);
         drop(state_dir::create_private_file(&path)?);
 
-        let mut writer = Connection::open_with_flags(
+        let mut writer = open_connection(
             &path,
-            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )
-        .map_err(|source| sqlite_error(&path, "open the database", source))?;
-        writer
-            .busy_timeout(BUSY_TIMEOUT)
-            .map_err(|source| sqlite_error(&path, "set the busy timeout", source))?;
+            OpenFlags::SQLITE_OPEN_READ_WRITE,
+            "open the database",
+        )?;
         // Nothing is written before the version is known to be supported, not
         // even the checkpoint SQLite runs when the last connection to a WAL
         // database closes.
         set_checkpoint_on_close(&writer, &path, false)?;
-        let found = recorded_version(&writer)
-            .map_err(|source| sqlite_error(&path, "read the schema version", source))?;
+        let found = recorded_version(&writer).map_err(at(&path, "read the schema version"))?;
         if found > i64::from(SCHEMA_VERSION) {
             return Err(newer_version(&path, found));
         }
@@ -374,7 +370,7 @@ impl Store {
                 .query_row("SELECT EXISTS (SELECT 1 FROM sqlite_schema)", [], |row| {
                     row.get(0)
                 })
-                .map_err(|source| sqlite_error(&path, "read the schema", source))?;
+                .map_err(at(&path, "read the schema"))?;
             if has_schema {
                 return Err(StoreError::NotAStore { path });
             }
@@ -390,14 +386,11 @@ impl Store {
             }
         }
 
-        let reader = Connection::open_with_flags(
+        let reader = open_connection(
             &path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )
-        .map_err(|source| sqlite_error(&path, "open the read connection", source))?;
-        reader
-            .busy_timeout(BUSY_TIMEOUT)
-            .map_err(|source| sqlite_error(&path, "set the busy timeout", source))?;
+            OpenFlags::SQLITE_OPEN_READ_ONLY,
+            "open the read connection",
+        )?;
 
         Ok(Self {
             state_dir: state_dir.to_path_buf(),
@@ -421,8 +414,7 @@ impl Store {
     /// The schema version the database records.
     pub fn schema_version(&self) -> Result<i64, StoreError> {
         let reader = self.reader()?;
-        recorded_version(&reader)
-            .map_err(|source| sqlite_error(&self.path, "read the schema version", source))
+        recorded_version(&reader).map_err(at(&self.path, "read the schema version"))
     }
 
     /// The migration steps the database records, by version.
@@ -440,7 +432,7 @@ impl Store {
                 })?
                 .collect()
         };
-        read().map_err(|source| sqlite_error(&self.path, "read the applied migrations", source))
+        read().map_err(at(&self.path, "read the applied migrations"))
     }
 
     /// The names of the tables of the database, sorted, without SQLite's own.
@@ -453,7 +445,7 @@ impl Store {
             )?;
             statement.query_map([], |row| row.get(0))?.collect()
         };
-        read().map_err(|source| sqlite_error(&self.path, "read the table names", source))
+        read().map_err(at(&self.path, "read the table names"))
     }
 
     /// The journal mode of the database, `wal`.
@@ -1029,17 +1021,13 @@ impl Store {
             path: destination.to_path_buf(),
             source: io::Error::new(io::ErrorKind::InvalidInput, "the path is not UTF-8"),
         })?;
-        let connection = Connection::open_with_flags(
+        open_connection(
             &self.path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )
-        .map_err(at(&self.path, "open the backup connection"))?;
-        connection
-            .busy_timeout(BUSY_TIMEOUT)
-            .map_err(at(&self.path, "set the busy timeout"))?;
-        connection
-            .execute("VACUUM INTO ?1", [target])
-            .map_err(at(&self.path, "copy the database into the backup"))?;
+            OpenFlags::SQLITE_OPEN_READ_ONLY,
+            "open the backup connection",
+        )?
+        .execute("VACUUM INTO ?1", [target])
+        .map_err(at(&self.path, "copy the database into the backup"))?;
         Ok(())
     }
 
@@ -1065,6 +1053,17 @@ impl Store {
     }
 }
 
+/// Opens the database `path` with `flags`, for use by one thread at a time,
+/// and sets the busy timeout to [`BUSY_TIMEOUT`].
+fn open_connection(path: &Path, flags: OpenFlags, action: &str) -> Result<Connection, StoreError> {
+    let connection = Connection::open_with_flags(path, flags | OpenFlags::SQLITE_OPEN_NO_MUTEX)
+        .map_err(at(path, action))?;
+    connection
+        .busy_timeout(BUSY_TIMEOUT)
+        .map_err(at(path, "set the busy timeout"))?;
+    Ok(connection)
+}
+
 /// Lets SQLite checkpoint the WAL when `connection` closes as the last one,
 /// or not.
 fn set_checkpoint_on_close(
@@ -1075,14 +1074,14 @@ fn set_checkpoint_on_close(
     connection
         .set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, !enabled)
         .map(drop)
-        .map_err(|source| sqlite_error(path, "set the checkpoint on close", source))
+        .map_err(at(path, "set the checkpoint on close"))
 }
 
 /// Sets every connection setting of the writer, after the version check.
 fn configure(connection: &Connection, path: &Path) -> Result<(), StoreError> {
     let mode: String = connection
         .pragma_update_and_check(None, "journal_mode", "wal", |row| row.get(0))
-        .map_err(|source| sqlite_error(path, "set WAL mode", source))?;
+        .map_err(at(path, "set WAL mode"))?;
     if !mode.eq_ignore_ascii_case("wal") {
         return Err(StoreError::JournalMode {
             path: path.to_path_buf(),
@@ -1091,16 +1090,16 @@ fn configure(connection: &Connection, path: &Path) -> Result<(), StoreError> {
     }
     connection
         .pragma_update(None, "synchronous", "FULL")
-        .map_err(|source| sqlite_error(path, "set synchronous to FULL", source))?;
+        .map_err(at(path, "set synchronous to FULL"))?;
     connection
         .pragma_update(None, "foreign_keys", true)
-        .map_err(|source| sqlite_error(path, "enable foreign keys", source))?;
+        .map_err(at(path, "enable foreign keys"))?;
     connection
         .pragma_update(None, "wal_autocheckpoint", WAL_AUTOCHECKPOINT_PAGES)
-        .map_err(|source| sqlite_error(path, "set the WAL autocheckpoint", source))?;
+        .map_err(at(path, "set the WAL autocheckpoint"))?;
     connection
         .pragma_update(None, "journal_size_limit", JOURNAL_SIZE_LIMIT_BYTES)
-        .map_err(|source| sqlite_error(path, "set the journal size limit", source))?;
+        .map_err(at(path, "set the journal size limit"))?;
     Ok(())
 }
 
@@ -1116,8 +1115,8 @@ fn migrate(connection: &mut Connection, path: &Path, found: i64) -> Result<(), S
         let transaction = connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|source| sqlite_error(path, action("begin"), source))?;
-        let current = recorded_version(&transaction)
-            .map_err(|source| sqlite_error(path, "read the schema version", source))?;
+        let current =
+            recorded_version(&transaction).map_err(at(path, "read the schema version"))?;
         if current > i64::from(SCHEMA_VERSION) {
             return Err(newer_version(path, current));
         }
