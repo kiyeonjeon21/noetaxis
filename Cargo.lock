@@ -1062,6 +1062,7 @@ dependencies = [
  "clap",
  "noetaxis-core",
  "tokio",
+ "tokio-postgres",
 ]
 
 [[package]]
