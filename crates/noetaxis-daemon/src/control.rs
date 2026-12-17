@@ -236,6 +236,16 @@ pub fn readiness_line(address: SocketAddr, state_dir: &Path) -> String {
     )
 }
 
+/// The line `noetaxisd run` prints right before its readiness line when it
+/// has a remote listener, bound to `address`, whose address file is
+/// written and whose certificate has the fingerprint `fingerprint`:
+/// `noetaxisd remote listen=<HOST:PORT> fingerprint=<SHA256>`.
+///
+/// The fingerprint is not a secret: it is what an enrolling device pins.
+pub fn remote_line(address: SocketAddr, fingerprint: &str) -> String {
+    format!("noetaxisd remote listen={address} fingerprint={fingerprint}")
+}
+
 /// `error: <message>`, on one line.
 pub fn error_line(error: &dyn Display) -> String {
     format!("error: {}", escape(&error.to_string()))
@@ -430,6 +440,10 @@ mod tests {
         assert_eq!(
             readiness_line("127.0.0.1:4100".parse().unwrap(), Path::new("/x/y z")),
             "noetaxisd ready listen=127.0.0.1:4100 state-dir=/x/y z"
+        );
+        assert_eq!(
+            remote_line("[::1]:7443".parse().unwrap(), "ab01"),
+            "noetaxisd remote listen=[::1]:7443 fingerprint=ab01"
         );
     }
 

@@ -8,6 +8,11 @@
 //! `missing_idempotency_key`, and a path or a method the protocol does not
 //! define is `not_found`, so every refusal is a structured error.
 //!
+//! The local listener also serves the device list and revoke, and the
+//! remote listener the enrollment ([`local_router`], [`remote_router`]); the
+//! enrollment and the revoke take no idempotency key, as
+//! [`noetaxis_protocol::remote`] explains.
+//!
 //! A mutating request holds an admission of the service ([`Service::admit`])
 //! from before it reads its request until it is answered, so a shutdown
 //! waits for it; once the daemon is shutting down, it is refused with
@@ -37,14 +42,16 @@ use noetaxis_protocol::local::{
     PAGE_OFFSET_PARAM, QUERY_PATH, REMOVE_SOURCE_PATH, RENAME_WORKSPACE_PATH, SESSIONS_PATH,
     SNAPSHOT_PATH, SOURCE_PATH, SOURCES_PATH, WORKSPACE_PATH, WORKSPACES_PATH,
 };
+use noetaxis_protocol::remote::{DEVICES_PATH, ENROLL_PATH, REVOKE_DEVICE_PATH};
 use noetaxis_protocol::{
     AttachResponse, CancelQueryResponse, CloseSessionResponse, CreateSessionRequest,
     CreateSessionResponse, CreateSqlBlockRequest, CreateSqlBlockResponse, CreateWorkspaceRequest,
     CreateWorkspaceResponse, DeleteArtifactResponse, DetachResponse, DiscoverSourceRequest,
-    DiscoverSourceResponse, ErrorBody, ErrorCode, ExecuteBlockResponse, IdempotencyKey,
-    ListSessionsResponse, ListSourcesResponse, ListWorkspacesResponse, NegotiateRequest,
-    NegotiateResponse, RegisterSourceRequest, RegisterSourceResponse, RemoveSourceResponse,
-    RenameWorkspaceRequest, RenameWorkspaceResponse, ShowArtifactResponse, ShowQueryResponse,
+    DiscoverSourceResponse, EnrollRequest, EnrollResponse, ErrorBody, ErrorCode,
+    ExecuteBlockResponse, IdempotencyKey, ListDevicesResponse, ListSessionsResponse,
+    ListSourcesResponse, ListWorkspacesResponse, NegotiateRequest, NegotiateResponse,
+    RegisterSourceRequest, RegisterSourceResponse, RemoveSourceResponse, RenameWorkspaceRequest,
+    RenameWorkspaceResponse, RevokeDeviceResponse, ShowArtifactResponse, ShowQueryResponse,
     ShowSourceResponse, ShowWorkspaceResponse, Snapshot,
 };
 use serde::de::DeserializeOwned;
@@ -80,9 +87,33 @@ impl IntoResponse for Refusal {
 /// The answer of a route.
 type Reply<T> = Result<Json<T>, Refusal>;
 
-/// The routes of protocol version 1, the event stream of `ws` included,
-/// without the local token check.
-pub(super) fn router() -> Router<Connection> {
+/// The routes of the local listener: those of protocol version 1 and the
+/// device list and revoke, without the local token check.
+pub(super) fn local_router() -> Router<Connection> {
+    with_fallbacks(
+        routes()
+            .route(DEVICES_PATH, get(list_devices))
+            .route(REVOKE_DEVICE_PATH, post(revoke_device)),
+    )
+}
+
+/// The routes of the remote listener: those of protocol version 1 and the
+/// enrollment, without the device credential check.
+pub(super) fn remote_router() -> Router<Connection> {
+    with_fallbacks(routes().route(ENROLL_PATH, post(enroll)))
+}
+
+/// `router` answering `not_found` for a path or a method it does not
+/// define; the method fallback reaches only the routes added before it.
+fn with_fallbacks(router: Router<Connection>) -> Router<Connection> {
+    router
+        .fallback(not_found)
+        .method_not_allowed_fallback(not_found)
+}
+
+/// The routes both listeners serve: those of protocol version 1, the event
+/// stream of `ws` included.
+fn routes() -> Router<Connection> {
     Router::new()
         .route(NEGOTIATE_PATH, post(negotiate))
         .route(WORKSPACES_PATH, get(list_workspaces).post(create_workspace))
@@ -105,8 +136,6 @@ pub(super) fn router() -> Router<Connection> {
         .route(ARTIFACT_PATH, get(show_artifact))
         .route(ARTIFACT_PAGE_PATH, get(artifact_page))
         .route(DELETE_ARTIFACT_PATH, post(delete_artifact))
-        .fallback(not_found)
-        .method_not_allowed_fallback(not_found)
 }
 
 async fn not_found() -> Refusal {
@@ -378,6 +407,28 @@ async fn delete_artifact(
     let id = path_id(id)?;
     let key = idempotency_key(&headers)?;
     Ok(Json(connection.service.delete_artifact(&id, &key).await?))
+}
+
+async fn enroll(
+    State(connection): State<Connection>,
+    body: Result<Bytes, BytesRejection>,
+) -> Reply<EnrollResponse> {
+    let _admitted = connection.service.admit()?;
+    let request: EnrollRequest = parse_body(body)?;
+    Ok(Json(connection.service.enroll_device(request).await?))
+}
+
+async fn list_devices(State(connection): State<Connection>) -> Reply<ListDevicesResponse> {
+    Ok(Json(connection.service.list_devices().await?))
+}
+
+async fn revoke_device(
+    State(connection): State<Connection>,
+    id: Result<Path<String>, PathRejection>,
+) -> Reply<RevokeDeviceResponse> {
+    let _admitted = connection.service.admit()?;
+    let id = path_id(id)?;
+    Ok(Json(connection.service.revoke_device(&id).await?))
 }
 
 /// The `offset` and `limit` of a page request's query string, each a whole

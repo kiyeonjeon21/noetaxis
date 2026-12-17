@@ -17,9 +17,15 @@
 //! It is registered with the log's [`Redactor`] when it is minted, so a log
 //! line that held it by accident would show `[REDACTED]` instead.
 //!
-//! The token and the address hold for one run only, so a run that stops
-//! gracefully [`withdraw`]s both files; a run that is killed leaves them, and
-//! the next run replaces them.
+//! A run with a remote listener also publishes that listener's address, for
+//! `noetaxisd device token` to put in the enrollment payloads it prints,
+//! in the owner-only file [`REMOTE_ADDRESS_FILE`]
+//! ([`publish_remote_address`]); a run without one removes a file of that
+//! name an earlier run left, so no payload names a listener that is gone.
+//!
+//! The token and the addresses hold for one run only, so a run that stops
+//! gracefully [`withdraw`]s every file it published; a run that is killed
+//! leaves them, and the next run replaces or removes them.
 
 use std::fmt;
 use std::fs;
@@ -28,6 +34,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 use noetaxis_protocol::local::{ADDRESS_FILE, TOKEN_FILE};
+use noetaxis_protocol::remote::REMOTE_ADDRESS_FILE;
 use subtle::ConstantTimeEq;
 
 use crate::logging::Redactor;
@@ -113,24 +120,42 @@ pub fn publish(
     write_private(&state_dir.join(ADDRESS_FILE), &address.to_string())
 }
 
-/// Removes the files [`publish`] wrote in `state_dir`, once the daemon no
-/// longer listens; a file that is already gone is not an error.
+/// Writes `address`, the remote listener's address, to
+/// [`REMOTE_ADDRESS_FILE`] in `state_dir`, owner-only and on one line, or,
+/// for a run without a remote listener, removes that file if an earlier run
+/// left it.
+pub fn publish_remote_address(
+    state_dir: &Path,
+    address: Option<SocketAddr>,
+) -> Result<(), LocalAuthError> {
+    let path = state_dir.join(REMOTE_ADDRESS_FILE);
+    match address {
+        Some(address) => write_private(&path, &address.to_string()),
+        None => remove(path),
+    }
+}
+
+/// Removes the files [`publish`] and [`publish_remote_address`] wrote in
+/// `state_dir`, once the daemon no longer listens; a file that is already
+/// gone is not an error.
 pub fn withdraw(state_dir: &Path) -> Result<(), LocalAuthError> {
-    for name in [ADDRESS_FILE, TOKEN_FILE] {
-        let path = state_dir.join(name);
-        match fs::remove_file(&path) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(source) => {
-                return Err(LocalAuthError::Io {
-                    action: "remove",
-                    path,
-                    source,
-                });
-            }
-        }
+    for name in [ADDRESS_FILE, TOKEN_FILE, REMOTE_ADDRESS_FILE] {
+        remove(state_dir.join(name))?;
     }
     Ok(())
+}
+
+/// Removes the file `path`, if it exists.
+fn remove(path: PathBuf) -> Result<(), LocalAuthError> {
+    match fs::remove_file(&path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(source) => Err(LocalAuthError::Io {
+            action: "remove",
+            path,
+            source,
+        }),
+    }
 }
 
 /// Writes `line` and a line ending to the owner-only file `path`.

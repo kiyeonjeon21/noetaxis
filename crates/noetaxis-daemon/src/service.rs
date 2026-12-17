@@ -7,8 +7,10 @@
 //! subscriptions of the event stream, in [`sources`], registering,
 //! listing, showing, removing and discovering the sources of a workspace,
 //! in [`queries`], creating SQL blocks, executing them and showing and
-//! cancelling their queries, and, in [`artifacts`], showing, paging and
-//! deleting the artifacts that completed queries keep.
+//! cancelling their queries, in [`artifacts`], showing, paging and
+//! deleting the artifacts that completed queries keep, and, in [`devices`],
+//! enrolling, listing, revoking and authenticating the devices of the
+//! remote listener.
 //! It takes and returns the types of `noetaxis-protocol` and refuses with
 //! its structured [`ErrorBody`]; the transport only carries them.
 //!
@@ -82,6 +84,7 @@
 //!    wrote its close.
 
 pub mod artifacts;
+pub mod devices;
 pub mod queries;
 pub mod sources;
 pub mod stream;
@@ -126,6 +129,7 @@ pub struct Service {
     sources: SourceHost,
     queries: QueryHost,
     lifecycle: Lifecycle,
+    revocations: devices::Revocations,
 }
 
 /// How long [`Service::shut_down`] waits for the admitted work, the drivers
@@ -332,6 +336,7 @@ impl Service {
             sources,
             queries,
             lifecycle: Lifecycle::default(),
+            revocations: devices::Revocations::default(),
         }
     }
 
@@ -797,6 +802,11 @@ fn store_error(error: StoreError) -> ErrorBody {
         StoreError::UnknownQuery { .. } => ErrorCode::UnknownQuery,
         StoreError::UnknownArtifact { .. } => ErrorCode::UnknownArtifact,
         StoreError::QuotaExceeded { .. } => ErrorCode::QuotaExceeded,
+        StoreError::EmptyDeviceName => ErrorCode::InvalidRequest,
+        StoreError::EnrollmentTokenInvalid => ErrorCode::EnrollmentTokenInvalid,
+        StoreError::EnrollmentTokenUsed { .. } => ErrorCode::EnrollmentTokenUsed,
+        StoreError::EnrollmentTokenExpired { .. } => ErrorCode::EnrollmentTokenExpired,
+        StoreError::UnknownDevice { .. } => ErrorCode::UnknownDevice,
         _ => ErrorCode::Internal,
     };
     ErrorBody::new(code, error.to_string())
@@ -1021,6 +1031,30 @@ mod tests {
                     to: store::ExecutionState::Running,
                 },
                 ErrorCode::Internal,
+            ),
+            (StoreError::EmptyDeviceName, ErrorCode::InvalidRequest),
+            (
+                StoreError::EnrollmentTokenInvalid,
+                ErrorCode::EnrollmentTokenInvalid,
+            ),
+            (
+                StoreError::EnrollmentTokenUsed {
+                    id: crate::id::EnrollmentTokenId::mint().unwrap(),
+                },
+                ErrorCode::EnrollmentTokenUsed,
+            ),
+            (
+                StoreError::EnrollmentTokenExpired {
+                    id: crate::id::EnrollmentTokenId::mint().unwrap(),
+                    expires_at: 5,
+                },
+                ErrorCode::EnrollmentTokenExpired,
+            ),
+            (
+                StoreError::UnknownDevice {
+                    id: crate::id::DeviceId::mint().unwrap(),
+                },
+                ErrorCode::UnknownDevice,
             ),
         ] {
             assert_eq!(store_error(error).code, code);

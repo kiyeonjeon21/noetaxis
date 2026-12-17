@@ -1,9 +1,10 @@
 //! The event stream on a WebSocket: `GET /v1/workspaces/{workspace_id}/events`
 //! with an upgrade.
 //!
-//! The local token check of `auth` runs before this route, so an upgrade
-//! without the token is answered 401 with `unauthenticated` and never
-//! upgraded.
+//! The local token check of `auth`, or on the remote listener the device
+//! credential check of `device`, runs before this route, so an upgrade
+//! without a valid credential is answered 401 with `unauthenticated`, or
+//! `device_revoked` for a revoked device, and never upgraded.
 //! A request to the route that is not a WebSocket upgrade is
 //! `invalid_request`.
 //!
@@ -27,15 +28,24 @@
 //! Messages from the client after the subscription are ignored, except a
 //! close, which ends the stream.
 //!
+//! On the remote listener, the stream also waits on the revocation of the
+//! device it was opened with (see "The revocation watch" in
+//! [`crate::service::devices`]): once the device is revoked, by this daemon
+//! or by `noetaxisd device revoke` beside it, the stream is closed at once
+//! with the reason `device_revoked`, before any event still queued.
+//! A stream of the local listener, or of another device, is not affected.
+//!
 //! When the daemon shuts down, the subscription sends every event committed
 //! before it and then ends with [`StreamEnd::GoingAway`], which closes the
 //! stream with the code 1001 and the reason `going_away`.
 //! Each stream holds a [`Streaming`] ticket of the service until its close
 //! is written and answered, so the shutdown waits for it.
 
+use std::future::pending;
 use std::sync::Arc;
 use std::time::Duration;
 
+use axum::Extension;
 use axum::extract::rejection::PathRejection;
 use axum::extract::ws::rejection::WebSocketUpgradeRejection;
 use axum::extract::ws::{CloseFrame, Message, Utf8Bytes, WebSocket, WebSocketUpgrade};
@@ -48,7 +58,9 @@ use noetaxis_protocol::{
 use tokio::time;
 
 use super::Connection;
+use super::device::AuthenticatedDevice;
 use super::http::{Refusal, path_id};
+use crate::id::DeviceId;
 use crate::service::{Next, Service, StreamEnd, Streaming, SubscribeAnswer};
 
 /// How long a new stream waits for its `subscribe` message.
@@ -63,9 +75,11 @@ pub const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 /// bytes.
 const MAX_CLIENT_MESSAGE: usize = 64 * 1024;
 
-/// The upgrade of the event stream of the workspace in the path.
+/// The upgrade of the event stream of the workspace in the path, for the
+/// device the request authenticated as on the remote listener, if any.
 pub(super) async fn events(
     State(connection): State<Connection>,
+    device: Option<Extension<AuthenticatedDevice>>,
     id: Result<Path<String>, PathRejection>,
     upgrade: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
 ) -> Response {
@@ -86,12 +100,13 @@ pub(super) async fn events(
             .into_response();
         }
     };
+    let device = device.map(|Extension(AuthenticatedDevice(device))| device);
     let service = Arc::clone(&connection.service);
     let streaming = service.open_stream();
     upgrade
         .max_message_size(MAX_CLIENT_MESSAGE)
         .max_frame_size(MAX_CLIENT_MESSAGE)
-        .on_upgrade(move |socket| follow(socket, service, id, streaming))
+        .on_upgrade(move |socket| follow(socket, service, id, device, streaming))
 }
 
 /// Serves one stream to its end and closes it, holding `streaming` until
@@ -100,9 +115,17 @@ async fn follow(
     mut socket: WebSocket,
     service: Arc<Service>,
     workspace_id: String,
+    device: Option<DeviceId>,
     streaming: Streaming,
 ) {
-    match stream(&mut socket, &service, &workspace_id).await {
+    let revoked = revocation(&service, device.as_ref());
+    tokio::pin!(revoked);
+    let reason = tokio::select! {
+        biased;
+        () = &mut revoked => Some(DisconnectReason::DeviceRevoked),
+        reason = stream(&mut socket, &service, &workspace_id) => reason,
+    };
+    match reason {
         Some(reason) => close(&mut socket, reason).await,
         None => drain(&mut socket).await,
     }
@@ -177,6 +200,15 @@ async fn stream(
             end = subscription.ended() => return explain(socket, end).await,
             sent = socket.send(frame) => sent.ok()?,
         }
+    }
+}
+
+/// Resolves once `device`, the device the stream was opened with, is
+/// revoked; never for a stream of the local listener.
+async fn revocation(service: &Service, device: Option<&DeviceId>) {
+    match device {
+        Some(device) => service.revoked(device).await,
+        None => pending().await,
     }
 }
 

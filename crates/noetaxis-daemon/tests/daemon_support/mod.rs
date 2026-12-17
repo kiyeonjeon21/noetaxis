@@ -35,6 +35,9 @@
 //! file, which sends a signal to the daemon's process and waits for its exit
 //! status; it reaches the daemon's process through the crate-visible fields
 //! of [`Daemon`].
+//! A test of the remote listener includes `remote.rs` beside this file,
+//! which starts the daemon with `--remote-listen` and reads the remote line
+//! the daemon prints before its readiness line from [`Daemon`]'s preamble.
 
 use std::fs;
 use std::io::{BufRead, BufReader, Read};
@@ -69,6 +72,9 @@ pub struct Daemon {
     pub(crate) child: Child,
     pub(crate) stdout: Receiver<String>,
     pub(crate) stderr: Receiver<String>,
+    /// The lines before the readiness line: the remote line of a daemon
+    /// with a remote listener, else none.
+    pub(crate) preamble: Vec<String>,
     pub(crate) readiness: String,
     address: SocketAddr,
     token: String,
@@ -76,7 +82,7 @@ pub struct Daemon {
 
 /// What a stopped daemon wrote.
 pub struct Stopped {
-    /// Its whole stdout, the readiness line included.
+    /// Its whole stdout, the remote and readiness lines included.
     pub stdout: String,
     /// Its whole stderr.
     pub stderr: String,
@@ -128,13 +134,22 @@ impl Daemon {
             let _ = text_sender.send(text);
         });
 
-        let readiness = match stdout_lines.recv_timeout(DEADLINE) {
-            Ok(line) => line,
-            Err(RecvTimeoutError::Timeout) => panic!("no readiness line within {DEADLINE:?}"),
-            Err(RecvTimeoutError::Disconnected) => panic!(
-                "noetaxisd closed its stdout before its readiness line; stderr: {}",
-                stderr_text.recv_timeout(DEADLINE).unwrap_or_default()
-            ),
+        let mut preamble = Vec::new();
+        let readiness = loop {
+            let line = match stdout_lines.recv_timeout(DEADLINE) {
+                Ok(line) => line,
+                Err(RecvTimeoutError::Timeout) => panic!("no readiness line within {DEADLINE:?}"),
+                Err(RecvTimeoutError::Disconnected) => panic!(
+                    "noetaxisd closed its stdout before its readiness line; stderr: {}",
+                    stderr_text.recv_timeout(DEADLINE).unwrap_or_default()
+                ),
+            };
+            // Only the remote line may come before the readiness line.
+            if line.starts_with("noetaxisd remote ") {
+                preamble.push(line);
+            } else {
+                break line;
+            }
         };
         let (address, named_state_dir) = parse_readiness(&readiness);
         assert_eq!(named_state_dir, state_dir, "{readiness}");
@@ -151,6 +166,7 @@ impl Daemon {
             child,
             stdout: stdout_lines,
             stderr: stderr_text,
+            preamble,
             readiness,
             address,
             token,
@@ -181,7 +197,13 @@ impl Daemon {
     pub fn stop(mut self) -> Stopped {
         self.child.kill().unwrap();
         self.child.wait().unwrap();
-        let mut stdout = format!("{}\n", self.readiness);
+        let mut stdout: String = self
+            .preamble
+            .iter()
+            .map(|line| format!("{line}\n"))
+            .collect();
+        stdout.push_str(&self.readiness);
+        stdout.push('\n');
         loop {
             match self.stdout.recv_timeout(DEADLINE) {
                 Ok(line) => {

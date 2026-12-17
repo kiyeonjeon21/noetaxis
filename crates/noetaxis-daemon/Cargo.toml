@@ -36,6 +36,8 @@ sha2.workspace = true
 subtle.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "sync", "macros", "signal"] }
+# The TLS acceptor of the remote listener, over the same rustls.
+tokio-rustls.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 

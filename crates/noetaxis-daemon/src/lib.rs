@@ -34,8 +34,10 @@
 //!   credentials behind the secret backend and one graph file each in the
 //!   state directory, and the SQL blocks, queries and artifacts of a
 //!   workspace, each query run by a driver of its own on the execution host
-//!   to one terminal state and a completed result kept as an artifact file;
-//!   it knows no transport.
+//!   to one terminal state and a completed result kept as an artifact file,
+//!   and the enrolled devices of the remote listener with the revocation
+//!   watch that closes a revoked device's event streams; it knows no
+//!   transport.
 //! - [`local_auth`]: the local token and the owner-only files in the state
 //!   directory through which a local client finds and authenticates to the
 //!   daemon.
@@ -48,10 +50,11 @@
 //! - [`tls_identity`]: the self-signed certificate and private key of the
 //!   remote listener, created once in the state directory and read back on
 //!   every later start, and the certificate's fingerprint.
-//! - [`transport`]: the loopback listener, the HTTP requests and the
-//!   WebSocket event stream of the protocol, which checks the local token
-//!   and calls the service; the only module that knows the HTTP and
-//!   WebSocket crates.
+//! - [`transport`]: the loopback listener, which checks the local token,
+//!   the TLS remote listener, which checks the credential of an enrolled
+//!   device on every request, and the HTTP requests and the WebSocket event
+//!   stream of the protocol on both, which call the service; the only module
+//!   that knows the HTTP and WebSocket crates.
 
 #![cfg_attr(
     not(test),

@@ -41,7 +41,7 @@ use noetaxis_daemon::service::{
 use noetaxis_daemon::state_dir::{self, Environment, Platform, StateDirLock};
 use noetaxis_daemon::store::Store;
 use noetaxis_daemon::tls_identity::TlsIdentity;
-use noetaxis_daemon::transport::{self, Listener};
+use noetaxis_daemon::transport::{self, Listener, RemoteListener};
 use noetaxis_protocol::remote::{EnrollmentPayload, REMOTE_ADDRESS_FILE};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::oneshot;
@@ -102,6 +102,11 @@ enum Commands {
     /// <ID>`) and answers each with `ok <ID> seq=<N>` or `error: <MESSAGE>` on
     /// stdout once the store committed it. The end of stdin does not stop it.
     ///
+    /// With --remote-listen it also listens for enrolled devices on another
+    /// machine, over TLS only, and prints `noetaxisd remote
+    /// listen=<HOST:PORT> fingerprint=<SHA256>` right before the readiness
+    /// line.
+    ///
     /// It writes its log on stderr, one JSON object per line with the keys
     /// timestamp (RFC 3339, UTC), level, target, message and fields (the
     /// record's other fields by name). Every line is redacted first: each
@@ -114,6 +119,27 @@ enum Commands {
         /// system choose a free port. A non-loopback address is refused.
         #[arg(long, value_name = "ADDR", default_value = "127.0.0.1:0")]
         listen: SocketAddr,
+
+        /// The address of the remote listener, for enrolled devices on
+        /// other machines, such as 0.0.0.0:7443; port 0 lets the operating
+        /// system choose a free port. Without it there is no remote
+        /// listener.
+        ///
+        /// Every connection on it speaks TLS with the daemon's self-signed
+        /// certificate, which the first use creates in the state directory
+        /// with its key (tls-key.pem, 0600) and every later start reads
+        /// back, so its fingerprint stays the same. Every request but the
+        /// negotiation and the enrollment must carry an enrolled device's
+        /// credential as `Authorization: Device <DEVICE_ID>.<SECRET>`,
+        /// whatever the client's address; the local token is not accepted
+        /// there. Neither TLS nor the device check can be turned off. The
+        /// daemon writes the bound address to the owner-only file
+        /// remote-address in the state directory, removed when it stops,
+        /// and prints `noetaxisd remote listen=<HOST:PORT>
+        /// fingerprint=<SHA256>` right before the readiness line. Issue
+        /// enrollment tokens with `noetaxisd device token`.
+        #[arg(long, value_name = "ADDR")]
+        remote_listen: Option<SocketAddr>,
 
         /// How many of the latest events of each workspace the store keeps;
         /// each write deletes the older events of its workspace.
@@ -374,6 +400,7 @@ fn execute(flag: Option<&Path>, command: Commands) -> Result<(), Failure> {
     match command {
         Commands::Run {
             listen,
+            remote_listen,
             event_retention,
             event_buffer,
             log_level,
@@ -386,6 +413,7 @@ fn execute(flag: Option<&Path>, command: Commands) -> Result<(), Failure> {
             let positive = |value: u64| NonZeroU64::new(value).unwrap_or(NonZeroU64::MIN);
             let settings = Settings {
                 listen,
+                remote_listen,
                 event_retention: setting(
                     event_retention,
                     EVENT_RETENTION_VAR,
@@ -453,6 +481,7 @@ fn execute(flag: Option<&Path>, command: Commands) -> Result<(), Failure> {
 /// The settings of `noetaxisd run`.
 struct Settings {
     listen: SocketAddr,
+    remote_listen: Option<SocketAddr>,
     event_retention: NonZeroU64,
     event_buffer: NonZeroUsize,
     log_level: LogLevel,
@@ -524,6 +553,16 @@ fn run(state_dir: &Path, settings: &Settings) -> Result<(), Failure> {
     let artifacts = ArtifactDir::open(state_dir)?;
     sweep_artifacts(&store, &artifacts)?;
     let token = Arc::new(LocalToken::mint(&redactor)?);
+    // The remote listener is served only with the TLS configuration of the
+    // daemon's identity, read or created here before anything listens.
+    let remote = match settings.remote_listen {
+        Some(address) => {
+            let identity = TlsIdentity::load_or_create(state_dir)?;
+            let config = transport::server_config(&identity)?;
+            Some((address, identity.fingerprint().to_owned(), config))
+        }
+        None => None,
+    };
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .thread_name("noetaxisd-worker")
@@ -597,12 +636,45 @@ fn run(state_dir: &Path, settings: &Settings) -> Result<(), Failure> {
     let address = address
         .blocking_recv()
         .map_err(|_| "the listener task ended before it was bound")??;
+    let remote = match remote {
+        Some((listen, fingerprint, config)) => {
+            let (bound, remote_address) = oneshot::channel();
+            let server_service = Arc::clone(&service);
+            runtime.spawn(async move {
+                match RemoteListener::bind(listen).await {
+                    Ok(listener) => {
+                        if bound.send(Ok(listener.address())).is_ok() {
+                            transport::serve_remote(listener, server_service, config).await;
+                        }
+                    }
+                    Err(error) => {
+                        // When the receiver is gone, run has already failed.
+                        let _ = bound.send(Err(error));
+                    }
+                }
+            });
+            let remote_address = remote_address
+                .blocking_recv()
+                .map_err(|_| "the remote listener task ended before it was bound")??;
+            Some((remote_address, fingerprint))
+        }
+        None => None,
+    };
     local_auth::publish(state_dir, address, &token)?;
+    local_auth::publish_remote_address(state_dir, remote.as_ref().map(|(address, _)| *address))?;
     tracing::info!(
         listen = %address,
         state_dir = %state_dir.display(),
         "listening for local clients"
     );
+    if let Some((remote_address, fingerprint)) = &remote {
+        tracing::info!(
+            remote_listen = %remote_address,
+            fingerprint = %fingerprint,
+            "listening for remote devices over TLS"
+        );
+        print(&control::remote_line(*remote_address, fingerprint))?;
+    }
     print(&control::readiness_line(address, state_dir))?;
 
     thread::Builder::new()
