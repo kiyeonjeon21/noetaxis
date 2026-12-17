@@ -73,9 +73,9 @@ impl Revocations {
     /// that was not in it yet.
     fn raise(&self, revoked: impl IntoIterator<Item = DeviceId>) {
         self.0.send_if_modified(|known| {
-            revoked
-                .into_iter()
-                .fold(false, |added, id| known.insert(id) || added)
+            let before = known.len();
+            known.extend(revoked);
+            known.len() > before
         });
     }
 }
@@ -246,5 +246,17 @@ mod tests {
         assert!(watcher.has_changed().unwrap());
         let known = watcher.borrow_and_update();
         assert!(known.contains(&first) && known.contains(&second));
+    }
+
+    #[test]
+    fn devices_revoked_together_are_all_in_the_revocation_set() {
+        let revocations = Revocations::default();
+        let revoked = [
+            DeviceId::mint().unwrap(),
+            DeviceId::mint().unwrap(),
+            DeviceId::mint().unwrap(),
+        ];
+        revocations.raise(revoked.clone());
+        assert_eq!(*revocations.0.borrow(), HashSet::from(revoked));
     }
 }

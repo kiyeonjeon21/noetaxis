@@ -306,7 +306,8 @@ impl PinnedCertificate {
             return Err(invalid());
         }
         let mut bytes = [0_u8; DIGEST_LEN];
-        for (byte, pair) in bytes.iter_mut().zip(fingerprint.as_bytes().chunks_exact(2)) {
+        let (pairs, _) = fingerprint.as_bytes().as_chunks::<2>();
+        for (byte, pair) in bytes.iter_mut().zip(pairs) {
             let pair = std::str::from_utf8(pair).map_err(|_| invalid())?;
             *byte = u8::from_str_radix(pair, 16).map_err(|_| invalid())?;
         }

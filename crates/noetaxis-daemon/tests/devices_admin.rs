@@ -490,7 +490,8 @@ fn the_identity_debug_form_shows_the_fingerprint_and_never_the_key() {
         .lines()
         .filter(|line| !line.starts_with("-----"))
         .collect();
-    for chunk in body.as_bytes().chunks_exact(12) {
+    let (chunks, _) = body.as_bytes().as_chunks::<12>();
+    for chunk in chunks {
         let chunk = std::str::from_utf8(chunk).unwrap();
         assert!(!shown.contains(chunk), "{shown}");
     }
