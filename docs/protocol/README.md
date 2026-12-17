@@ -1,0 +1,39 @@
+# The noetaxis session protocol
+
+The session protocol is how a client talks to the noetaxis daemon, `noetaxisd`: it negotiates a version, lists, creates, renames and closes workspaces and sessions, attaches to a session, takes a snapshot of a workspace and follows the workspace's events.
+The wire types live in the `noetaxis-protocol` crate (`crates/noetaxis-protocol`), which the daemon and every client share and which holds no daemon internals.
+The minimal client is the `noetaxis daemon` group of subcommands of the `noetaxis` binary.
+
+## Versions
+
+| Version | Document | Status | Code constant |
+| --- | --- | --- | --- |
+| 1 | [v1.md](v1.md) | Current | `noetaxis_protocol::PROTOCOL_VERSION` |
+
+A version is one whole number.
+The daemon speaks the versions of `noetaxis_protocol::SUPPORTED_VERSIONS`, and a client offers the versions it speaks; the highest version both speak is used ([v1.md](v1.md), "Version negotiation").
+
+Inside a version, a change is compatible only if a reader of that version keeps working:
+
+- a new field in a message, which a reader ignores;
+- a new event type or stream message type, which a reader skips;
+- a new error code, which a reader keeps as an unknown code and reports;
+- a new path.
+
+Anything else is a new version: removing or renaming a field, changing the meaning or the type of a field, changing a path, an ordering or a delivery guarantee, or making an optional field required.
+A new version gets its own document here, and the daemon keeps speaking the older version for as long as its row in the table above says it is supported.
+
+## The documents and their examples
+
+Each version's document states every message, event type, error code and rule of that version, with JSON examples.
+Every JSON example is preceded by a marker comment that names the protocol type it is, such as `<!-- example: NegotiateRequest -->`.
+The test `crates/noetaxis-protocol/tests/doc_examples.rs` reads every document in this directory, parses every example as the type its marker names and checks that it serializes back to the same JSON value, so a document cannot drift from the code.
+A marker that ends in `, unknown fields` only has to parse; it marks the examples that show what a reader ignores or skips.
+This index is the only document the test allows to hold no example.
+
+## Decisions
+
+- [ADR 0016](../decisions/0016-daemon-crate-boundary-and-process-model.md): the `noetaxis-protocol` crate and the minimal client as `noetaxis` subcommands.
+- [ADR 0018](../decisions/0018-identity-format-and-event-sequence.md): the ID format and the per-workspace event sequence.
+- [ADR 0019](../decisions/0019-local-transport-and-local-authentication.md): the local transport and local client authentication.
+- [ADR 0020](../decisions/0020-event-stream-snapshot-replay-idempotency-and-retention.md): the event stream, snapshot, replay, idempotency and retention.

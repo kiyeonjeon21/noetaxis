@@ -1,0 +1,454 @@
+//! Events and the event stream of a workspace.
+//!
+//! Every committed state transition of a workspace, or of a session or block
+//! in it, is one [`Event`] with the next number of the workspace's sequence.
+//! A client follows a workspace by opening its event stream, a WebSocket,
+//! and sending [`ClientMessage::Subscribe`] with the versions it speaks and
+//! the sequence number it has seen; the daemon answers
+//! [`ServerMessage::Subscribed`], replays every later event it retains in
+//! order and then sends new events as they commit.
+//! A cursor outside the retained events is answered with
+//! [`ServerMessage::ResnapshotRequired`], and a client that does not keep up
+//! is disconnected with [`DisconnectReason::SlowConsumer`].
+//!
+//! Compatibility: a message of a type this crate does not know parses as
+//! [`ServerMessage::Unknown`] or [`ClientMessage::Unknown`], and an event of a
+//! type it does not know parses with [`EventType::Unknown`]; a client skips
+//! both and keeps reading.
+
+use std::fmt;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::error::{ErrorBody, ErrorCode};
+use crate::version::ProtocolVersion;
+
+/// What a state transition did.
+///
+/// A type this crate does not know, sent by a newer daemon, deserializes to
+/// [`EventType::Unknown`] with its text kept.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(from = "String", into = "String")]
+pub enum EventType {
+    /// A workspace was created; the payload has its `name`.
+    WorkspaceCreated,
+    /// A workspace was renamed; the payload has the name `from` and `to`.
+    WorkspaceRenamed,
+    /// A session was created; the payload is empty.
+    SessionCreated,
+    /// A session was closed; the payload is empty.
+    SessionClosed,
+    /// A block was created; the payload has its `session_id`, `block_type`,
+    /// `lifecycle` and `version`.
+    BlockCreated,
+    /// A block's configuration changed; the payload has the new `version`.
+    BlockConfigUpdated,
+    /// A block's lifecycle state changed; the payload has the state `from`
+    /// and `to` and the new `version`.
+    BlockStateChanged,
+    /// A type this crate does not know; a client skips the event.
+    Unknown(String),
+}
+
+impl EventType {
+    /// Every type this crate knows, in declaration order.
+    pub const KNOWN: [Self; 7] = [
+        Self::WorkspaceCreated,
+        Self::WorkspaceRenamed,
+        Self::SessionCreated,
+        Self::SessionClosed,
+        Self::BlockCreated,
+        Self::BlockConfigUpdated,
+        Self::BlockStateChanged,
+    ];
+
+    /// The type as it is written on the wire, the same text the daemon's
+    /// store records.
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::WorkspaceCreated => "workspace.created",
+            Self::WorkspaceRenamed => "workspace.renamed",
+            Self::SessionCreated => "session.created",
+            Self::SessionClosed => "session.closed",
+            Self::BlockCreated => "block.created",
+            Self::BlockConfigUpdated => "block.config_updated",
+            Self::BlockStateChanged => "block.state_changed",
+            Self::Unknown(text) => text,
+        }
+    }
+
+    /// The type written on the wire as `text`, or [`EventType::Unknown`].
+    pub fn parse(text: &str) -> Self {
+        Self::KNOWN
+            .into_iter()
+            .find(|event_type| event_type.as_str() == text)
+            .unwrap_or_else(|| Self::Unknown(text.to_owned()))
+    }
+
+    /// Whether this crate knows the type; a client skips an event whose type
+    /// it does not know.
+    pub fn is_known(&self) -> bool {
+        !matches!(self, Self::Unknown(_))
+    }
+}
+
+impl From<String> for EventType {
+    fn from(text: String) -> Self {
+        Self::parse(&text)
+    }
+}
+
+impl From<EventType> for String {
+    fn from(event_type: EventType) -> Self {
+        match event_type {
+            EventType::Unknown(text) => text,
+            known => known.as_str().to_owned(),
+        }
+    }
+}
+
+impl fmt::Display for EventType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// The record of one committed state transition.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Event {
+    /// Its number in the workspace's sequence: 1 for the workspace's
+    /// creation, one more for each next event, with no gap.
+    pub seq: u64,
+    /// Its `evt_` ID.
+    pub id: String,
+    /// What the transition did.
+    #[serde(rename = "type")]
+    pub event_type: EventType,
+    /// The ID of the workspace, session or block the transition changed.
+    pub subject_id: String,
+    /// The details of the transition, a JSON object whose keys the type
+    /// defines.
+    pub payload: Value,
+    /// When it was recorded, in Unix milliseconds.
+    pub recorded_at: i64,
+}
+
+/// The body of a subscription: the first message a client sends on the
+/// event stream.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Subscribe {
+    /// The versions the client speaks, negotiated as over HTTP.
+    pub versions: Vec<ProtocolVersion>,
+    /// The cursor: the sequence number of the last event the client has, 0
+    /// for none. The daemon sends the events after it.
+    pub after: u64,
+}
+
+/// A message a client sends on the event stream.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ClientMessage {
+    /// Starts the stream from a cursor.
+    Subscribe(Subscribe),
+    /// A message type this crate does not know.
+    #[serde(other)]
+    Unknown,
+}
+
+/// The daemon's acknowledgement of a subscription.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Subscribed {
+    /// The negotiated version.
+    pub version: ProtocolVersion,
+    /// The cursor the stream starts after, as subscribed.
+    pub after: u64,
+    /// The workspace's latest sequence number when the subscription was
+    /// accepted: the events up to it are replayed, the later ones are live.
+    pub latest_seq: u64,
+}
+
+/// One event on the stream.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EventFrame {
+    /// The event.
+    pub event: Event,
+}
+
+/// The answer to a cursor outside the retained events: the client has to
+/// take a new snapshot and follow from its sequence number.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResnapshotRequired {
+    /// The lowest sequence number the daemon still holds an event for; a
+    /// cursor of at least one less than it can be followed.
+    pub first_available_seq: u64,
+    /// The workspace's latest sequence number.
+    pub latest_seq: u64,
+}
+
+impl ResnapshotRequired {
+    /// The same answer as a structured error, for a client that reports it.
+    pub fn to_error_body(&self) -> ErrorBody {
+        ErrorBody::new(
+            ErrorCode::ResnapshotRequired,
+            format!(
+                "the cursor is outside the retained events {}..={}; take a new snapshot",
+                self.first_available_seq, self.latest_seq
+            ),
+        )
+        .with_retained_range(self.first_available_seq, self.latest_seq)
+    }
+}
+
+/// A message the daemon sends on the event stream.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ServerMessage {
+    /// The subscription was accepted.
+    Subscribed(Subscribed),
+    /// The next event.
+    Event(EventFrame),
+    /// The cursor is outside the retained events; the stream closes next.
+    ResnapshotRequired(ResnapshotRequired),
+    /// The subscription was refused; the stream closes next.
+    Error(ErrorBody),
+    /// A message type this crate does not know; a client skips it.
+    #[serde(other)]
+    Unknown,
+}
+
+/// Why the daemon closed an event stream, sent as the WebSocket close code
+/// and, as [`DisconnectReason::as_str`], the close reason.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DisconnectReason {
+    /// The client did not read its events fast enough and its buffer filled.
+    SlowConsumer,
+    /// The cursor is outside the retained events.
+    ResnapshotRequired,
+    /// The client offered no supported protocol version.
+    UnsupportedVersion,
+    /// The workspace does not exist.
+    UnknownWorkspace,
+    /// The client sent a message the daemon does not expect.
+    InvalidRequest,
+    /// The daemon is stopping.
+    GoingAway,
+    /// The daemon failed.
+    Internal,
+}
+
+impl DisconnectReason {
+    /// Every reason, in declaration order.
+    pub const ALL: [Self; 7] = [
+        Self::SlowConsumer,
+        Self::ResnapshotRequired,
+        Self::UnsupportedVersion,
+        Self::UnknownWorkspace,
+        Self::InvalidRequest,
+        Self::GoingAway,
+        Self::Internal,
+    ];
+
+    /// The WebSocket close code: the standard `1001` and `1011` where they
+    /// fit, otherwise a code of the private range 4000 to 4999.
+    pub fn close_code(self) -> u16 {
+        match self {
+            Self::SlowConsumer => 4000,
+            Self::ResnapshotRequired => 4001,
+            Self::UnsupportedVersion => 4002,
+            Self::UnknownWorkspace => 4003,
+            Self::InvalidRequest => 4004,
+            Self::GoingAway => 1001,
+            Self::Internal => 1011,
+        }
+    }
+
+    /// The reason the close code stands for, if it is one of this crate's.
+    pub fn from_close_code(code: u16) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|reason| reason.close_code() == code)
+    }
+
+    /// The close reason text.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::SlowConsumer => "slow_consumer",
+            Self::ResnapshotRequired => "resnapshot_required",
+            Self::UnsupportedVersion => "unsupported_version",
+            Self::UnknownWorkspace => "unknown_workspace",
+            Self::InvalidRequest => "invalid_request",
+            Self::GoingAway => "going_away",
+            Self::Internal => "internal",
+        }
+    }
+}
+
+impl fmt::Display for DisconnectReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn event(event_type: &str) -> Value {
+        json!({
+            "seq": 3,
+            "id": "evt_01jfz8m7r1n5c2h3k4p5q6r7s8",
+            "type": event_type,
+            "subject_id": "ses_01jfz8m7r1n5c2h3k4p5q6r7s9",
+            "payload": {},
+            "recorded_at": 1_766_000_000_000_i64,
+        })
+    }
+
+    #[test]
+    fn known_event_types_round_trip_with_the_store_names() {
+        let names = [
+            "workspace.created",
+            "workspace.renamed",
+            "session.created",
+            "session.closed",
+            "block.created",
+            "block.config_updated",
+            "block.state_changed",
+        ];
+        for (event_type, name) in EventType::KNOWN.into_iter().zip(names) {
+            assert_eq!(event_type.as_str(), name);
+            assert!(event_type.is_known());
+            let parsed: Event = serde_json::from_value(event(name)).unwrap();
+            assert_eq!(parsed.event_type, event_type);
+            assert_eq!(serde_json::to_value(&parsed).unwrap(), event(name));
+        }
+    }
+
+    #[test]
+    fn an_unknown_event_type_deserializes_to_the_skip_variant_and_round_trips() {
+        let parsed: Event = serde_json::from_value(event("block.archived")).unwrap();
+        assert_eq!(
+            parsed.event_type,
+            EventType::Unknown("block.archived".to_owned())
+        );
+        assert!(!parsed.event_type.is_known());
+        assert_eq!(
+            serde_json::to_value(&parsed).unwrap(),
+            event("block.archived")
+        );
+    }
+
+    #[test]
+    fn a_stream_with_unknown_messages_and_event_types_keeps_the_known_events() {
+        let frames = [
+            json!({"type": "subscribed", "version": 1, "after": 2, "latest_seq": 5}),
+            json!({"type": "event", "event": event("session.created")}),
+            json!({"type": "heartbeat", "at": 17}),
+            json!({"type": "event", "event": event("block.archived")}),
+            json!({"type": "event", "event": event("session.closed"), "trace": "x"}),
+        ];
+        let mut kept = Vec::new();
+        for frame in frames {
+            match serde_json::from_value::<ServerMessage>(frame).unwrap() {
+                ServerMessage::Event(EventFrame { event }) if event.event_type.is_known() => {
+                    kept.push(event.event_type);
+                }
+                ServerMessage::Subscribed(subscribed) => assert_eq!(subscribed.latest_seq, 5),
+                ServerMessage::Event(_) | ServerMessage::Unknown => {}
+                other => panic!("unexpected message {other:?}"),
+            }
+        }
+        assert_eq!(kept, [EventType::SessionCreated, EventType::SessionClosed]);
+    }
+
+    #[test]
+    fn stream_messages_ignore_unknown_fields() {
+        let event: Event = serde_json::from_value(json!({
+            "seq": 1, "id": "evt_x", "type": "workspace.created", "subject_id": "ws_x",
+            "payload": {"name": "a"}, "recorded_at": 5, "workspace_id": "ws_x", "actor": "y",
+        }))
+        .unwrap();
+        assert_eq!(event.seq, 1);
+        let subscribe: ClientMessage = serde_json::from_value(
+            json!({"type": "subscribe", "versions": [1], "after": 4, "filter": "all"}),
+        )
+        .unwrap();
+        assert_eq!(
+            subscribe,
+            ClientMessage::Subscribe(Subscribe {
+                versions: vec![1],
+                after: 4
+            })
+        );
+        let unknown: ClientMessage =
+            serde_json::from_value(json!({"type": "pause", "until": 3})).unwrap();
+        assert_eq!(unknown, ClientMessage::Unknown);
+        let resnapshot: ServerMessage = serde_json::from_value(json!({
+            "type": "resnapshot_required", "first_available_seq": 40, "latest_seq": 90,
+            "retention": 50,
+        }))
+        .unwrap();
+        assert_eq!(
+            resnapshot,
+            ServerMessage::ResnapshotRequired(ResnapshotRequired {
+                first_available_seq: 40,
+                latest_seq: 90
+            })
+        );
+        let error: ServerMessage = serde_json::from_value(json!({
+            "type": "error", "code": "unsupported_version", "message": "m",
+            "supported_versions": [1], "extra": true,
+        }))
+        .unwrap();
+        assert_eq!(
+            error,
+            ServerMessage::Error(
+                ErrorBody::new(ErrorCode::UnsupportedVersion, "m").with_supported_versions(vec![1])
+            )
+        );
+    }
+
+    #[test]
+    fn stream_messages_carry_their_type_tag() {
+        let message = ServerMessage::Subscribed(Subscribed {
+            version: 1,
+            after: 0,
+            latest_seq: 2,
+        });
+        assert_eq!(
+            serde_json::to_value(message).unwrap(),
+            json!({"type": "subscribed", "version": 1, "after": 0, "latest_seq": 2})
+        );
+        let answer = ResnapshotRequired {
+            first_available_seq: 7,
+            latest_seq: 9,
+        };
+        assert_eq!(answer.to_error_body().code, ErrorCode::ResnapshotRequired);
+        assert_eq!(
+            serde_json::to_value(ServerMessage::ResnapshotRequired(answer)).unwrap(),
+            json!({"type": "resnapshot_required", "first_available_seq": 7, "latest_seq": 9})
+        );
+    }
+
+    #[test]
+    fn disconnect_reasons_have_distinct_close_codes_that_map_back() {
+        let mut codes = std::collections::HashSet::new();
+        for reason in DisconnectReason::ALL {
+            assert!(codes.insert(reason.close_code()));
+            assert_eq!(
+                DisconnectReason::from_close_code(reason.close_code()),
+                Some(reason)
+            );
+            assert_eq!(
+                serde_json::to_value(reason).unwrap(),
+                json!(reason.as_str())
+            );
+        }
+        assert_eq!(DisconnectReason::SlowConsumer.close_code(), 4000);
+        assert_eq!(DisconnectReason::from_close_code(1000), None);
+    }
+}
