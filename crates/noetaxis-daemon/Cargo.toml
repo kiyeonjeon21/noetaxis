@@ -1,0 +1,19 @@
+[package]
+name = "noetaxis-daemon"
+description = "The noetaxis daemon, noetaxisd, and its query execution host"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+
+[[bin]]
+name = "noetaxisd"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+noetaxis-core = { path = "../noetaxis-core", features = ["sqlite", "duckdb", "postgres"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "sync", "macros"] }

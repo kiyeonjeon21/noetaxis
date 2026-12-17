@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/noetaxis-core", "crates/noetaxis-cli"]
+members = ["crates/noetaxis-core", "crates/noetaxis-cli", "crates/noetaxis-daemon"]
 
 [workspace.package]
 version = "0.1.0"
