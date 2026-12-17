@@ -22,7 +22,11 @@
 //! Lines on stdout are those of the daemon's administrative commands where
 //! they print the same records: `ok <ID> seq=<N>`, `workspace <ID>
 //! seq=<LAST_SEQ> name=<NAME>`, `session <ID> <open|closed>` and `event <SEQ>
-//! <TYPE> <SUBJECT_ID>`.
+//! <TYPE> <SUBJECT_ID>`; a registered source is `source <ID> <KIND>
+//! name=<NAME> location=<LOCATION>`, with the password-free location the
+//! daemon keeps.
+//! No line ever holds a password: a PostgreSQL URL is sent as given, and the
+//! daemon answers with its location without one.
 //! Every failure is one `error:` line on stderr, starting with the protocol
 //! error code when the daemon refused the request, and exit status 1.
 //!
@@ -58,6 +62,11 @@ use noetaxis_protocol::{
     RenameWorkspaceRequest, RenameWorkspaceResponse, SUPPORTED_VERSIONS, ServerMessage, Session,
     SessionState, ShowWorkspaceResponse, Snapshot, Subscribe, Workspace,
 };
+use noetaxis_protocol::{
+    CredentialRef, DiscoverSourceRequest, DiscoverSourceResponse, GraphRelationship,
+    ListSourcesResponse, RegisterSourceRequest, RegisterSourceResponse, RemoveSourceResponse,
+    ShowSourceResponse, Source, SourceCredential, SourceGraph,
+};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tokio::net::TcpStream;
@@ -65,7 +74,7 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 
-use crate::Failure;
+use crate::{Failure, source};
 
 /// The environment variable that selects the state directory when
 /// `--state-dir` is absent, the same as the daemon's.
@@ -82,6 +91,9 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 /// The number of random bytes of a generated idempotency key, printed as
 /// twice as many hexadecimal digits.
 const GENERATED_KEY_BYTES: usize = 16;
+
+/// The source kinds of protocol version 1.
+const SOURCE_KINDS: [&str; 6] = ["sqlite", "duckdb", "csv", "parquet", "json", "postgres"];
 
 /// The client's options and its command.
 #[derive(Debug, Args)]
@@ -127,6 +139,16 @@ enum DaemonCommand {
     #[command(subcommand)]
     Session(SessionCommand),
 
+    /// Registers, lists, shows, removes and discovers the data sources of a
+    /// workspace.
+    ///
+    /// A source is a SQLite or DuckDB database file, a CSV, Parquet or JSON
+    /// file or directory, or a PostgreSQL URL. The daemon opens it read-only
+    /// to check it, keeps its location without any password, and records
+    /// what discovery finds in the source's graph.
+    #[command(subcommand)]
+    Source(SourceCommand),
+
     /// Attaches to an open session, prints the snapshot of its workspace with
     /// the sequence number it reflects, and detaches.
     ///
@@ -142,10 +164,11 @@ enum DaemonCommand {
     /// reflects.
     ///
     /// The first line is `snapshot <WORKSPACE_ID> seq=<N>`, then the
-    /// workspace line, `session <ID> <open|closed>` for each session and
-    /// `block <ID> <TYPE> <LIFECYCLE> version=<V>` for each block, as they
-    /// stand at event N. Following the workspace with `--after N` continues
-    /// from it with no gap.
+    /// workspace line, `session <ID> <open|closed>` for each session, `block
+    /// <ID> <TYPE> <LIFECYCLE> version=<V>` for each block and `source <ID>
+    /// <KIND> name=<NAME> location=<LOCATION>` for each source, as they stand
+    /// at event N. Following the workspace with `--after N` continues from it
+    /// with no gap.
     Snapshot {
         /// The workspace ID.
         workspace_id: String,
@@ -224,6 +247,88 @@ enum SessionCommand {
     Close {
         /// The session ID.
         id: String,
+        #[command(flatten)]
+        key: KeyArg,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum SourceCommand {
+    /// Registers a source in a workspace and prints `ok <ID> seq=<N>`, then
+    /// its source line with the location the daemon keeps.
+    ///
+    /// Without --kind, the kind is detected: a postgres:// or postgresql://
+    /// URL is postgres; a file starting with the SQLite header is sqlite and
+    /// one with DuckDB's magic bytes is duckdb, whatever its extension;
+    /// otherwise the extension .csv, .parquet or .json names the kind, and an
+    /// empty file is sqlite. A missing file keeps the kind of its extension,
+    /// and a directory needs --kind.
+    ///
+    /// A local path is made absolute against the current directory before it
+    /// is sent. A PostgreSQL URL is sent as given: the daemon moves a password
+    /// in it to its secret backend and keeps the URL without it.
+    /// --password-env and --password-file instead name where the daemon reads
+    /// the password each time it connects.
+    Register {
+        /// The workspace ID.
+        workspace_id: String,
+        /// Its name, unique among the workspace's sources.
+        name: String,
+        /// Where it is: a file or directory path, or a PostgreSQL URL.
+        location: String,
+        /// Its kind, instead of the detected one; a directory of data files
+        /// needs it.
+        #[arg(long, value_name = "KIND", value_parser = SOURCE_KINDS)]
+        kind: Option<String>,
+        /// The environment variable of the daemon that holds the PostgreSQL
+        /// password, read each time the daemon connects; the client never
+        /// reads it.
+        #[arg(long, value_name = "VAR", conflicts_with = "password_file")]
+        password_env: Option<String>,
+        /// The file that holds the PostgreSQL password, readable only by its
+        /// owner, read by the daemon each time it connects; a relative path
+        /// is made absolute against the current directory.
+        #[arg(long, value_name = "PATH")]
+        password_file: Option<PathBuf>,
+        #[command(flatten)]
+        key: KeyArg,
+    },
+    /// Prints `source <ID> <KIND> name=<NAME> location=<LOCATION>` for every
+    /// source of a workspace, in the order they were registered.
+    List {
+        /// The workspace ID.
+        workspace_id: String,
+    },
+    /// Prints a source and the tables and relationships of its latest
+    /// recorded discovery.
+    ///
+    /// The first line is the source line, then `credential <env|file|stored>
+    /// <NAME|PATH|BACKEND>` when it has a password reference. Once it has
+    /// been discovered, `graph revision=<R> tables=<T> relationships=<K>`
+    /// follows, then `table <SCHEMA>.<NAME>` for each table and `relationship
+    /// <FROM>-><TO> <KIND> <STATUS> [confidence=<C>]` for each relationship,
+    /// such as `relationship payments.user_id->users.id inferred inferred
+    /// confidence=92`.
+    Show {
+        /// The source ID.
+        source_id: String,
+    },
+    /// Removes a source, with its graph and any password the daemon stored
+    /// for it, and prints `ok <ID> seq=<N>`.
+    Remove {
+        /// The source ID.
+        source_id: String,
+        #[command(flatten)]
+        key: KeyArg,
+    },
+    /// Discovers a source's tables and relationships and records them as the
+    /// next revision of its graph.
+    ///
+    /// It prints `ok <ID> seq=<N> revision=<R> tables=<T> relationships=<K>`;
+    /// `show` prints what was recorded.
+    Discover {
+        /// The source ID.
+        source_id: String,
         #[command(flatten)]
         key: KeyArg,
     },
@@ -380,6 +485,7 @@ async fn execute(
                 .await?;
             writeln!(out, "{}", ok_line(&closed.session.id, Some(closed.seq)))?;
         }
+        DaemonCommand::Source(command) => source_command(&mut client, command, out).await?,
         DaemonCommand::Attach { session_id } => {
             let attached: AttachResponse = client
                 .send(
@@ -413,6 +519,143 @@ async fn execute(
         } => follow(endpoint, &workspace_id, after, out).await?,
     }
     Ok(())
+}
+
+/// Runs the `source` command `command` on `client`.
+async fn source_command(
+    client: &mut Client,
+    command: SourceCommand,
+    out: &mut impl Write,
+) -> Result<(), Failure> {
+    match command {
+        SourceCommand::Register {
+            workspace_id,
+            name,
+            location,
+            kind,
+            password_env,
+            password_file,
+            key,
+        } => {
+            let request = registration(name, &location, kind, password_env, password_file)?;
+            let key = key.resolve(out)?;
+            let registered: RegisterSourceResponse = client
+                .post(&local::sources_path(&workspace_id), &key, Some(&request))
+                .await?;
+            writeln!(
+                out,
+                "{}",
+                ok_line(&registered.source.id, Some(registered.seq))
+            )?;
+            writeln!(out, "{}", source_line(&registered.source))?;
+        }
+        SourceCommand::List { workspace_id } => {
+            let list: ListSourcesResponse = client.get(&local::sources_path(&workspace_id)).await?;
+            for source in &list.sources {
+                writeln!(out, "{}", source_line(source))?;
+            }
+        }
+        SourceCommand::Show { source_id } => {
+            let shown: ShowSourceResponse = client.get(&local::source_path(&source_id)).await?;
+            writeln!(out, "{}", source_line(&shown.source))?;
+            if let Some(credential) = &shown.source.credential {
+                writeln!(out, "{}", credential_line(credential))?;
+            }
+            if let Some(graph) = &shown.graph {
+                write_graph(out, graph)?;
+            }
+        }
+        SourceCommand::Remove { source_id, key } => {
+            let key = key.resolve(out)?;
+            let removed: RemoveSourceResponse = client
+                .post::<(), _>(&local::remove_source_path(&source_id), &key, None)
+                .await?;
+            writeln!(out, "{}", ok_line(&removed.source.id, Some(removed.seq)))?;
+        }
+        SourceCommand::Discover { source_id, key } => {
+            let key = key.resolve(out)?;
+            let discovered: DiscoverSourceResponse = client
+                .post(
+                    &local::discover_source_path(&source_id),
+                    &key,
+                    Some(&DiscoverSourceRequest {}),
+                )
+                .await?;
+            writeln!(
+                out,
+                "{} revision={} tables={} relationships={}",
+                ok_line(&discovered.source_id, Some(discovered.seq)),
+                discovered.revision,
+                discovered.tables,
+                discovered.relationships
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// The body of registering the source `name` at `location`, of the kind
+/// given or detected, with the password reference of the flags given.
+fn registration(
+    name: String,
+    location: &str,
+    kind: Option<String>,
+    password_env: Option<String>,
+    password_file: Option<PathBuf>,
+) -> Result<RegisterSourceRequest, ClientError> {
+    // A URL is sent as given, whatever the kind, so that no error of the
+    // client or the daemon echoes a password a path would carry.
+    let url = source::is_postgres_url(location) || kind.as_deref() == Some("postgres");
+    let location = if url {
+        location.to_owned()
+    } else {
+        absolute(Path::new(location))?
+    };
+    let kind = match kind {
+        Some(kind) => kind,
+        None => source::protocol_kind(&location)
+            .map_err(|error| {
+                let cause = match error {
+                    noetaxis_core::Error::Connection {
+                        target, message, ..
+                    } => format!("{target}: {message}"),
+                    other => other.to_string(),
+                };
+                ClientError::Local(format!(
+                    "cannot detect the kind of source {name}: {cause}; give it with --kind"
+                ))
+            })?
+            .to_owned(),
+    };
+    let credential = match (password_env, password_file) {
+        (Some(name), _) => Some(SourceCredential::Env { name }),
+        (None, Some(path)) => Some(SourceCredential::File {
+            path: absolute(&path)?,
+        }),
+        (None, None) => None,
+    };
+    Ok(RegisterSourceRequest {
+        name,
+        kind,
+        location,
+        credential,
+    })
+}
+
+/// `path` made absolute against the current directory, as text.
+fn absolute(path: &Path) -> Result<String, ClientError> {
+    let absolute = std::path::absolute(path).map_err(|error| {
+        ClientError::Local(format!(
+            "cannot make the path {} absolute: {error}",
+            path.display()
+        ))
+    })?;
+    absolute.into_os_string().into_string().map_err(|absolute| {
+        ClientError::Local(format!(
+            "the path {} is not valid UTF-8",
+            Path::new(&absolute).display()
+        ))
+    })
 }
 
 impl KeyArg {
@@ -940,6 +1183,33 @@ fn write_snapshot(out: &mut impl Write, snapshot: &Snapshot) -> io::Result<()> {
             block.version
         )?;
     }
+    for source in &snapshot.sources {
+        writeln!(out, "{}", source_line(source))?;
+    }
+    Ok(())
+}
+
+/// `graph revision=<R> tables=<T> relationships=<K>`, then a `table` line for
+/// each table and a `relationship` line for each relationship.
+fn write_graph(out: &mut impl Write, graph: &SourceGraph) -> io::Result<()> {
+    writeln!(
+        out,
+        "graph revision={} tables={} relationships={}",
+        graph.revision,
+        graph.tables.len(),
+        graph.relationships.len()
+    )?;
+    for table in &graph.tables {
+        writeln!(
+            out,
+            "table {}.{}",
+            escape(&table.schema),
+            escape(&table.name)
+        )?;
+    }
+    for relationship in &graph.relationships {
+        writeln!(out, "{}", relationship_line(relationship))?;
+    }
     Ok(())
 }
 
@@ -969,6 +1239,43 @@ fn session_line(session: &Session) -> String {
         SessionState::Closed => "closed",
     };
     format!("session {} {state}", session.id)
+}
+
+/// `source <ID> <KIND> name=<NAME> location=<LOCATION>`.
+fn source_line(source: &Source) -> String {
+    format!(
+        "source {} {} name={} location={}",
+        source.id,
+        escape(&source.kind),
+        escape(&source.name),
+        escape(&source.location)
+    )
+}
+
+/// `credential <env|file|stored> <NAME|PATH|BACKEND>`, or `credential
+/// unknown` for a reference type this client does not know.
+fn credential_line(credential: &CredentialRef) -> String {
+    match credential {
+        CredentialRef::Env { name } => format!("credential env {}", escape(name)),
+        CredentialRef::File { path } => format!("credential file {}", escape(path)),
+        CredentialRef::Stored { backend } => format!("credential stored {}", escape(backend)),
+        CredentialRef::Unknown => "credential unknown".to_owned(),
+    }
+}
+
+/// `relationship <FROM>-><TO> <KIND> <STATUS>`, then ` confidence=<C>` when
+/// it has one.
+fn relationship_line(relationship: &GraphRelationship) -> String {
+    let mut line = format!(
+        "relationship {} {} {}",
+        escape(&relationship.key),
+        escape(&relationship.kind),
+        escape(&relationship.status)
+    );
+    if let Some(confidence) = relationship.confidence {
+        line.push_str(&format!(" confidence={confidence}"));
+    }
+    line
 }
 
 /// `event <SEQ> <TYPE> <SUBJECT_ID>`.
@@ -1222,6 +1529,133 @@ mod tests {
             ..macos
         };
         assert!(resolve(None, &homeless).is_err());
+    }
+
+    #[test]
+    fn a_registration_makes_paths_absolute_and_sends_a_url_as_given() {
+        let cwd = std::env::current_dir().unwrap();
+        let file = registration("a".to_owned(), "data/missing.csv", None, None, None).unwrap();
+        assert_eq!(file.kind, "csv");
+        assert_eq!(
+            Path::new(&file.location),
+            cwd.join("data/missing.csv").as_path()
+        );
+        assert_eq!(file.credential, None);
+
+        let url = "postgres://reader:s3cret@db/ledger";
+        let inline = registration("b".to_owned(), url, None, None, None).unwrap();
+        assert_eq!(
+            (inline.kind.as_str(), inline.location.as_str()),
+            ("postgres", url)
+        );
+        // A URL stays as given even under a kind that reads a path.
+        let mislabeled =
+            registration("b".to_owned(), url, Some("csv".to_owned()), None, None).unwrap();
+        assert_eq!(mislabeled.location, url);
+
+        let env = registration(
+            "c".to_owned(),
+            "postgres://reader@db/ledger",
+            None,
+            Some("LEDGER_PGPASS".to_owned()),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            env.credential,
+            Some(SourceCredential::Env {
+                name: "LEDGER_PGPASS".to_owned()
+            })
+        );
+        let file = registration(
+            "d".to_owned(),
+            "postgres://reader@db/ledger",
+            Some("postgres".to_owned()),
+            None,
+            Some(PathBuf::from("secrets/pgpass")),
+        )
+        .unwrap();
+        assert_eq!(
+            file.credential,
+            Some(SourceCredential::File {
+                path: cwd.join("secrets/pgpass").to_str().unwrap().to_owned()
+            })
+        );
+
+        let error = registration("e".to_owned(), "data/missing.db", None, None, None)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.starts_with("cannot detect the kind of source e: "),
+            "{error}"
+        );
+        assert!(error.ends_with("; give it with --kind"), "{error}");
+    }
+
+    #[test]
+    fn source_lines_escape_their_text_and_name_no_secret() {
+        let source = Source {
+            id: "src_a".to_owned(),
+            workspace_id: "ws_a".to_owned(),
+            name: "two\nlines".to_owned(),
+            kind: "postgres".to_owned(),
+            location: "postgresql://reader@db/ledger".to_owned(),
+            credential: Some(CredentialRef::Stored {
+                backend: "file".to_owned(),
+            }),
+            created_at: 1,
+            updated_at: 1,
+        };
+        assert_eq!(
+            source_line(&source),
+            "source src_a postgres name=two\\nlines location=postgresql://reader@db/ledger"
+        );
+        assert_eq!(
+            credential_line(source.credential.as_ref().unwrap()),
+            "credential stored file"
+        );
+        assert_eq!(
+            credential_line(&CredentialRef::Env {
+                name: "PGPASS".to_owned()
+            }),
+            "credential env PGPASS"
+        );
+        assert_eq!(
+            credential_line(&CredentialRef::Unknown),
+            "credential unknown"
+        );
+
+        let relationship: GraphRelationship = serde_json::from_value(json!({
+            "key": "payments.user_id->users.id",
+            "from": {"schema": "main", "table": "payments", "column": "user_id"},
+            "to": {"schema": "main", "table": "users", "column": "id"},
+            "kind": "inferred",
+            "status": "inferred",
+            "confidence": 92,
+        }))
+        .unwrap();
+        let graph = SourceGraph {
+            revision: 2,
+            tables: Vec::new(),
+            relationships: vec![relationship.clone()],
+        };
+        let mut out = Vec::new();
+        write_graph(&mut out, &graph).unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "graph revision=2 tables=0 relationships=1\n\
+             relationship payments.user_id->users.id inferred inferred confidence=92\n"
+        );
+        let declared = GraphRelationship {
+            kind: "declared".to_owned(),
+            status: "declared".to_owned(),
+            confidence: None,
+            ..relationship
+        };
+        assert_eq!(
+            relationship_line(&declared),
+            "relationship payments.user_id->users.id declared declared"
+        );
     }
 
     #[test]

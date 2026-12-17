@@ -34,6 +34,13 @@
 //!
 //! Detection only reads; it never creates or changes a file.
 //! The name and the location of a local source are the path exactly as given.
+//!
+//! [`protocol_kind`] applies the same rules to name the kind of a source
+//! registered with `noetaxis daemon source register`, in the words of the
+//! session protocol: `postgres`, `sqlite`, `duckdb`, or the extension `csv`,
+//! `parquet` or `json` of a data file.
+//! A missing path with one of those extensions is a data file of that kind,
+//! for the daemon to refuse, and a directory has no kind it can detect.
 
 use std::fs::File;
 use std::io::{self, Read};
@@ -60,34 +67,90 @@ const DATA_EXTENSIONS: [&str; 3] = ["csv", "parquet", "json"];
 /// The configuration of the source `arg` names, following the rules of the
 /// [module documentation](self).
 pub fn detect(arg: &str) -> Result<SourceConfig> {
-    for scheme in POSTGRES_SCHEMES {
-        if let (Some(prefix), Some(rest)) = (arg.get(..scheme.len()), arg.get(scheme.len()..))
-            && prefix.eq_ignore_ascii_case(scheme)
-        {
-            let url = format!("{prefix}{}", host_and_path(rest));
-            return SourceConfig::new(url.clone(), SourceKind::Postgres, url);
-        }
+    if let Some((prefix, rest)) = postgres_url(arg) {
+        let url = format!("{prefix}{}", host_and_path(rest));
+        return SourceConfig::new(url.clone(), SourceKind::Postgres, url);
     }
 
     let header = header(arg)?;
-    let kind = if header.starts_with(SQLITE_HEADER) {
-        SourceKind::Sqlite
-    } else if header.get(DUCKDB_MAGIC_OFFSET..DUCKDB_MAGIC_OFFSET + DUCKDB_MAGIC.len())
-        == Some(DUCKDB_MAGIC.as_slice())
-    {
-        SourceKind::DuckDb
-    } else if has_data_extension(arg) {
+    let kind = if let Some(kind) = database_kind(&header) {
+        kind
+    } else if data_extension(arg).is_some() {
         SourceKind::File
     } else if header.is_empty() {
         SourceKind::Sqlite
     } else {
-        return Err(connection_error(
-            arg,
-            "not a SQLite or DuckDB database, and not a .csv, .parquet or .json file".to_string(),
-            None,
-        ));
+        return Err(unknown_kind(arg));
     };
     SourceConfig::new(arg, kind, arg)
+}
+
+/// The protocol kind of the source `arg` names, following the rules of the
+/// [module documentation](self).
+pub fn protocol_kind(arg: &str) -> Result<&'static str> {
+    if postgres_url(arg).is_some() {
+        return Ok("postgres");
+    }
+    if Path::new(arg).is_dir() {
+        return Err(connection_error(arg, "a directory".to_string(), None));
+    }
+    let header = match header(arg) {
+        Ok(header) => header,
+        Err(error) => {
+            return match data_extension(arg) {
+                Some(extension) if !Path::new(arg).exists() => Ok(extension),
+                _ => Err(error),
+            };
+        }
+    };
+    Ok(match database_kind(&header) {
+        Some(SourceKind::DuckDb) => "duckdb",
+        Some(_) => "sqlite",
+        None => match data_extension(arg) {
+            Some(extension) => extension,
+            None if header.is_empty() => "sqlite",
+            None => return Err(unknown_kind(arg)),
+        },
+    })
+}
+
+/// Whether `arg` starts with a PostgreSQL URL scheme, following rule 1 of the
+/// [module documentation](self).
+pub fn is_postgres_url(arg: &str) -> bool {
+    postgres_url(arg).is_some()
+}
+
+/// The scheme of the PostgreSQL URL `arg`, as written, and the rest of it,
+/// or `None` when `arg` is not one.
+fn postgres_url(arg: &str) -> Option<(&str, &str)> {
+    POSTGRES_SCHEMES.iter().find_map(|scheme| {
+        let (prefix, rest) = (arg.get(..scheme.len())?, arg.get(scheme.len()..)?);
+        prefix
+            .eq_ignore_ascii_case(scheme)
+            .then_some((prefix, rest))
+    })
+}
+
+/// The database kind the leading bytes `header` show, if any.
+fn database_kind(header: &[u8]) -> Option<SourceKind> {
+    if header.starts_with(SQLITE_HEADER) {
+        Some(SourceKind::Sqlite)
+    } else if header.get(DUCKDB_MAGIC_OFFSET..DUCKDB_MAGIC_OFFSET + DUCKDB_MAGIC.len())
+        == Some(DUCKDB_MAGIC.as_slice())
+    {
+        Some(SourceKind::DuckDb)
+    } else {
+        None
+    }
+}
+
+/// The error of a file that is none of the kinds detection knows.
+fn unknown_kind(arg: &str) -> Error {
+    connection_error(
+        arg,
+        "not a SQLite or DuckDB database, and not a .csv, .parquet or .json file".to_string(),
+        None,
+    )
 }
 
 /// The host and path of the part of a URL after its scheme: the text after its
@@ -101,14 +164,12 @@ fn host_and_path(rest: &str) -> &str {
     after.split_once(['?', '#']).map_or(after, |(head, _)| head)
 }
 
-/// Whether the extension of `path` is one of [`DATA_EXTENSIONS`].
-fn has_data_extension(path: &str) -> bool {
-    Path::new(path).extension().is_some_and(|extension| {
-        let extension = extension.to_string_lossy();
-        DATA_EXTENSIONS
-            .iter()
-            .any(|known| extension.eq_ignore_ascii_case(known))
-    })
+/// The one of [`DATA_EXTENSIONS`] that is the extension of `path`, if any.
+fn data_extension(path: &str) -> Option<&'static str> {
+    let extension = Path::new(path).extension()?.to_string_lossy();
+    DATA_EXTENSIONS
+        .into_iter()
+        .find(|known| extension.eq_ignore_ascii_case(known))
 }
 
 /// Up to the first [`HEADER_LENGTH`] bytes of the regular file at `path`.
@@ -266,6 +327,48 @@ mod tests {
             connection_message(dir.to_str().unwrap()),
             "not a regular file"
         );
+    }
+
+    #[test]
+    fn protocol_kinds_follow_the_same_rules_and_name_the_data_extension() {
+        for (arg, expected) in [
+            (fixture("sample.db"), "sqlite"),
+            (fixture("warehouse.duckdb"), "duckdb"),
+            (format!("{DATA}/users.csv"), "csv"),
+            (fixture("orders.parquet"), "parquet"),
+            (fixture("products.json"), "json"),
+            ("postgres://u:s3cret@127.0.0.1:1/db".to_string(), "postgres"),
+            ("PostgreSQL://host/db".to_string(), "postgres"),
+        ] {
+            assert_eq!(protocol_kind(&arg).unwrap(), expected, "{arg}");
+        }
+
+        let dir = scratch("protocol-kinds");
+        let renamed = dir.join("renamed.csv");
+        fs::copy(fixture("sample.db"), &renamed).unwrap();
+        let upper = dir.join("UPPER.PARQUET");
+        fs::write(&upper, "").unwrap();
+        let empty = dir.join("empty.db");
+        fs::write(&empty, "").unwrap();
+        for (path, expected) in [
+            (&renamed, "sqlite"),
+            (&upper, "parquet"),
+            (&empty, "sqlite"),
+        ] {
+            assert_eq!(protocol_kind(path.to_str().unwrap()).unwrap(), expected);
+        }
+
+        // A missing data file keeps the kind of its extension; the daemon
+        // decides whether it can be opened.
+        let missing = dir.join("missing.json");
+        assert_eq!(protocol_kind(missing.to_str().unwrap()).unwrap(), "json");
+        assert!(!missing.exists());
+        let missing_db = dir.join("missing.db");
+        assert!(protocol_kind(missing_db.to_str().unwrap()).is_err());
+        let error = protocol_kind(dir.to_str().unwrap()).unwrap_err();
+        assert!(error.to_string().contains("a directory"), "{error}");
+        let manifest = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml");
+        assert!(protocol_kind(manifest).is_err());
     }
 
     #[test]
