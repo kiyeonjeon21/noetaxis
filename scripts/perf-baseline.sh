@@ -155,7 +155,10 @@ cleanup() {
   rmdir "$OUT_DIR" 2>/dev/null || true
 }
 trap cleanup EXIT
+# Without a trap of its own, the SIGPIPE of a closed stdout, as in `| head -1`, ends the
+# script and leaves the scratch directory behind.
 trap 'exit 130' INT
+trap 'exit 141' PIPE
 trap 'exit 143' TERM
 
 # Starts the clock: one Perl process that answers each line written to file
