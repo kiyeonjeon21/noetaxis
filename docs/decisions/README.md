@@ -25,3 +25,5 @@ Upstream facts in these records come from [technology-evaluation.md](../architec
 | [0018](0018-identity-format-and-event-sequence.md) | Identity format and event sequence | Accepted (2026-12-17) |
 | [0019](0019-local-transport-and-local-authentication.md) | Local transport and local authentication | Accepted (2026-12-17) |
 | [0020](0020-event-stream-snapshot-replay-idempotency-and-retention.md) | Event stream, snapshot, replay, idempotency and retention | Accepted (2026-12-17) |
+| [0021](0021-credentials-and-secret-storage.md) | Credentials and secret storage | Accepted (2026-12-17) |
+| [0022](0022-workspace-graph-location.md) | Workspace graph location | Accepted (2026-12-17), amends 0013 |
