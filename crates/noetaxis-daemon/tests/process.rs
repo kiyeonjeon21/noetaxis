@@ -12,6 +12,8 @@
 //! Every state directory lives in its own directory under
 //! `CARGO_TARGET_TMPDIR`.
 
+mod scratch_support;
+
 use std::fs::{self, File, TryLockError};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::PermissionsExt;
@@ -28,6 +30,8 @@ use noetaxis_daemon::state_dir::LOCK_FILE;
 use noetaxis_daemon::store::{DATABASE_FILE, SCHEMA_VERSION};
 use rusqlite::{Connection, OpenFlags};
 
+use scratch_support::Scratch;
+
 /// How long the harness waits for a line or an exit before it fails the
 /// test.
 const DEADLINE: Duration = Duration::from_secs(120);
@@ -37,16 +41,11 @@ const DEADLINE: Duration = Duration::from_secs(120);
 /// took effect.
 const PERMISSIVE: &str = "umask 000; : > \"$NOETAXIS_TEST_PROBE\"; exec \"$0\" \"$@\"";
 
-/// A fresh directory for one test, under the target tmp dir; nothing exists
-/// inside it.
-fn scratch(test: &str) -> PathBuf {
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
-        .join("noetaxis-daemon-process")
-        .join(test);
-    if dir.exists() {
-        fs::remove_dir_all(&dir).unwrap();
-    }
-    fs::create_dir_all(&dir).unwrap();
+/// A fresh directory for one test, under the target tmp dir, that no other
+/// test or run uses; nothing exists inside it.
+fn scratch(test: &str) -> Scratch {
+    let dir = scratch_support::scratch("noetaxis-daemon-process", test);
+    fs::create_dir(&dir).unwrap();
     dir
 }
 

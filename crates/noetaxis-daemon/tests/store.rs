@@ -11,9 +11,10 @@
 //! Every path a test creates lives in its own directory under
 //! `CARGO_TARGET_TMPDIR`.
 
+mod scratch_support;
+
 use std::collections::{HashMap, HashSet};
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::thread;
 
 use noetaxis_core::Engine;
@@ -25,17 +26,12 @@ use noetaxis_daemon::store::{
 use rusqlite::Connection;
 use serde_json::json;
 
-/// A fresh state directory for one test, under the target tmp dir; it does
-/// not exist yet.
-fn scratch(test: &str) -> PathBuf {
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
-        .join("noetaxis-daemon-store")
-        .join(test);
-    if dir.exists() {
-        fs::remove_dir_all(&dir).unwrap();
-    }
-    fs::create_dir_all(dir.parent().unwrap()).unwrap();
-    dir
+use scratch_support::Scratch;
+
+/// A fresh state directory for one test, under the target tmp dir, that no
+/// other test or run uses; it does not exist yet.
+fn scratch(test: &str) -> Scratch {
+    scratch_support::scratch("noetaxis-daemon-store", test)
 }
 
 /// A plain read-write connection to the store database of `dir`.

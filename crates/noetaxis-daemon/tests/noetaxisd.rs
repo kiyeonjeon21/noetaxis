@@ -9,20 +9,18 @@
 //! the test run cannot choose its state directory; every path lives under
 //! `CARGO_TARGET_TMPDIR`.
 
+mod scratch_support;
+
 use std::fs;
-use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-/// A fresh directory for one test, under the target tmp dir; nothing exists
-/// inside it.
-fn scratch(test: &str) -> PathBuf {
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
-        .join("noetaxis-daemon-noetaxisd")
-        .join(test);
-    if dir.exists() {
-        fs::remove_dir_all(&dir).unwrap();
-    }
-    fs::create_dir_all(&dir).unwrap();
+use scratch_support::Scratch;
+
+/// A fresh directory for one test, under the target tmp dir, that no other
+/// test or run uses; nothing exists inside it.
+fn scratch(test: &str) -> Scratch {
+    let dir = scratch_support::scratch("noetaxis-daemon-noetaxisd", test);
+    fs::create_dir(&dir).unwrap();
     dir
 }
 

@@ -11,18 +11,29 @@
 //!   write failed before its commit, a write abandoned by a panicking thread
 //!   and a transaction abandoned by a closed connection all leave exactly the
 //!   last committed state;
+//! - `a_write_transaction_cut_off_by_sigkill_leaves_the_last_committed_state`:
+//!   a write transaction whose uncommitted frames are in the WAL when its
+//!   process is killed with SIGKILL leaves exactly the last committed state;
 //! - `a_backup_taken_under_concurrent_writes_restores_in_a_fresh_state_directory`:
 //!   a backup taken while another thread commits opens as a store in a fresh
 //!   state directory with the committed workspaces, sessions and events.
 //!
 //! Readers and abandoned transactions use their own `rusqlite` connections.
+//! The transaction cut off by SIGKILL runs in a second process, this test
+//! binary started again with [`CUT_OFF_WRITER`] set.
 //! Every path a test creates lives in its own directory under
 //! `CARGO_TARGET_TMPDIR`.
 
+mod scratch_support;
+
 use std::collections::HashSet;
+use std::env;
 use std::fs;
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+use std::os::unix::process::ExitStatusExt;
+use std::path::Path;
+use std::process::{self, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::thread;
@@ -35,17 +46,12 @@ use noetaxis_daemon::store::{
 };
 use rusqlite::{Connection, DropBehavior, OpenFlags, TransactionBehavior};
 
-/// A fresh directory for one test, under the target tmp dir; it does not
-/// exist yet.
-fn scratch(test: &str) -> PathBuf {
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
-        .join("noetaxis-daemon-store-wal")
-        .join(test);
-    if dir.exists() {
-        fs::remove_dir_all(&dir).unwrap();
-    }
-    fs::create_dir_all(dir.parent().unwrap()).unwrap();
-    dir
+use scratch_support::Scratch;
+
+/// A fresh state directory for one test, under the target tmp dir, that no
+/// other test or run uses; it does not exist yet.
+fn scratch(test: &str) -> Scratch {
+    scratch_support::scratch("noetaxis-daemon-store-wal", test)
 }
 
 fn wal_size(dir: &Path) -> u64 {
@@ -275,6 +281,120 @@ fn abandoned_and_failed_transactions_leave_the_last_committed_state() {
     let last_seq = store.workspace(&workspace.id).unwrap().last_seq;
     let closed = store.close_session(&session.id).unwrap();
     assert_eq!(closed.event.unwrap().seq, last_seq + 1);
+}
+
+/// The test that starts this test binary again as the process whose write
+/// transaction is cut off.
+const CUT_OFF_TEST: &str = "a_write_transaction_cut_off_by_sigkill_leaves_the_last_committed_state";
+
+/// The variable naming the store database that this test binary, started
+/// again by [`CUT_OFF_TEST`], holds a write transaction open on.
+const CUT_OFF_WRITER: &str = "NOETAXIS_TEST_CUT_OFF_WRITER";
+
+/// The line the cut-off writer prints once its transaction has written.
+const WRITING: &str = "noetaxis-test: write transaction open";
+
+/// The rows of ballast the cut-off writer inserts, 4 KiB each.
+const BALLAST_ROWS: u32 = 2_048;
+
+/// The SIGKILL signal number, the same on Linux and macOS.
+const SIGKILL: i32 = 9;
+
+/// The cut-off writer: begins an immediate transaction on `database`,
+/// changes every workspace and open session, creates a table and fills it
+/// with 8 MiB through a one-page cache, so that the transaction's pages spill
+/// into the WAL as frames without a commit record, then prints [`WRITING`]
+/// and waits to be killed.
+/// It never commits; should its stdin end first, it exits without
+/// committing or closing anything.
+fn hold_a_write_transaction_open(database: &Path) -> ! {
+    let mut connection = Connection::open(database).unwrap();
+    connection.pragma_update(None, "cache_size", 1).unwrap();
+    let transaction = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .unwrap();
+    transaction
+        .execute_batch(&format!(
+            "UPDATE workspaces SET name = 'cut off', last_seq = last_seq + 1;
+             UPDATE sessions SET state = 'closed', closed_at = 1 WHERE state = 'open';
+             CREATE TABLE ballast (bytes BLOB);
+             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {BALLAST_ROWS})
+             INSERT INTO ballast SELECT randomblob(4096) FROM n;"
+        ))
+        .unwrap();
+    let mut stdout = io::stdout().lock();
+    writeln!(stdout, "{WRITING}").unwrap();
+    stdout.flush().unwrap();
+    // Returns only when the parent is gone without killing this process.
+    io::stdin().read_to_end(&mut Vec::new()).unwrap();
+    process::exit(1)
+}
+
+#[test]
+fn a_write_transaction_cut_off_by_sigkill_leaves_the_last_committed_state() {
+    if let Some(database) = env::var_os(CUT_OFF_WRITER) {
+        hold_a_write_transaction_open(Path::new(&database));
+    }
+
+    let dir = scratch("cut-off");
+    let store = Store::open(&dir).unwrap();
+    let workspace = store.create_workspace("w").unwrap().record;
+    let session = store.create_session(&workspace.id).unwrap().record;
+    store.rename_workspace(&workspace.id, "renamed").unwrap();
+    let committed = state(&store);
+    // The writer is the only process with the database open, so the next
+    // open recovers from the files alone, as after a crash.
+    drop(store);
+
+    let mut writer = Command::new(env::current_exe().unwrap())
+        .args([CUT_OFF_TEST, "--exact", "--nocapture", "--test-threads=1"])
+        .env(CUT_OFF_WRITER, dir.join(DATABASE_FILE))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .unwrap();
+    // The test harness may print its own text on the line before the
+    // writer's.
+    let writing = BufReader::new(writer.stdout.take().unwrap())
+        .lines()
+        .map(Result::unwrap)
+        .any(|line| line.ends_with(WRITING));
+    assert!(writing, "the writer ended before its transaction wrote");
+    // The transaction's frames are in the WAL, uncommitted.
+    let frames = wal_size(&dir);
+    assert!(
+        frames > u64::from(BALLAST_ROWS) * 4096,
+        "the open transaction left a WAL of only {frames} bytes"
+    );
+
+    writer.kill().unwrap();
+    let status = writer.wait().unwrap();
+    assert_eq!(status.signal(), Some(SIGKILL), "{status}");
+    // Nothing was cleaned up: the WAL still holds the frames.
+    assert_eq!(wal_size(&dir), frames);
+
+    let store = Store::open(&dir).unwrap();
+    assert_eq!(state(&store), committed);
+    let ballast: i64 = read_only(&dir)
+        .query_row(
+            "SELECT count(*) FROM sqlite_schema WHERE name = 'ballast'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(ballast, 0, "the uncommitted table exists");
+
+    // The store goes on from there: the next event takes the next number.
+    let last_seq = store.workspace(&workspace.id).unwrap().last_seq;
+    let closed = store.close_session(&session.id).unwrap();
+    assert_eq!(closed.event.unwrap().seq, last_seq + 1);
+    drop(store);
+    let store = Store::open(&dir).unwrap();
+    assert_eq!(
+        store.workspace(&workspace.id).unwrap().last_seq,
+        last_seq + 1
+    );
 }
 
 #[test]

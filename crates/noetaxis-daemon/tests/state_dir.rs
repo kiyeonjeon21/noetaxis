@@ -6,25 +6,24 @@
 //! Every path a test creates lives in its own directory under
 //! `CARGO_TARGET_TMPDIR`.
 
+mod scratch_support;
+
 use std::ffi::OsString;
 use std::fs::{self, Permissions};
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use noetaxis_daemon::state_dir::{
     self, Environment, LOCK_FILE, Platform, STATE_DIR_VAR, StateDirError, StateDirLock,
 };
 
-/// A fresh directory for one test, under the target tmp dir; nothing exists
-/// inside it.
-fn scratch(test: &str) -> PathBuf {
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
-        .join("noetaxis-daemon-state-dir")
-        .join(test);
-    if dir.exists() {
-        fs::remove_dir_all(&dir).unwrap();
-    }
-    fs::create_dir_all(&dir).unwrap();
+use scratch_support::Scratch;
+
+/// A fresh directory for one test, under the target tmp dir, that no other
+/// test or run uses; nothing exists inside it.
+fn scratch(test: &str) -> Scratch {
+    let dir = scratch_support::scratch("noetaxis-daemon-state-dir", test);
+    fs::create_dir(&dir).unwrap();
     dir
 }
 
@@ -128,7 +127,7 @@ fn the_default_of_the_current_platform_lives_under_home() {
     let home = scratch("current-platform-home");
     let env = Environment {
         state_dir: None,
-        home: Some(home.clone().into_os_string()),
+        home: Some(home.as_os_str().to_owned()),
         xdg_state_home: None,
     };
     let resolved = state_dir::resolve(None, &env, Platform::current()).unwrap();
@@ -182,12 +181,12 @@ fn private_files_are_created_0600_and_keep_their_content() {
 fn the_lock_is_exclusive_and_names_the_state_directory() {
     let dir = scratch("lock-exclusive");
     let lock = StateDirLock::acquire(&dir).unwrap();
-    assert_eq!(lock.state_dir(), dir);
+    assert_eq!(lock.state_dir(), &*dir);
     assert_eq!(mode(&dir.join(LOCK_FILE)), 0o600);
 
     let error = StateDirLock::acquire(&dir).unwrap_err();
     match &error {
-        StateDirError::Locked { state_dir } => assert_eq!(state_dir, &dir),
+        StateDirError::Locked { state_dir } => assert_eq!(state_dir, &*dir),
         other => panic!("expected Locked, got {other:?}"),
     }
     let message = error.to_string();
