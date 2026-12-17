@@ -65,6 +65,8 @@ Mitigation in Phase 4:
 - A revocation is permanent: a revoked device stays revoked from its first revoke, and connecting again needs a new enrollment, which needs the owner.
 - The credential file is created with mode 0600, the client refuses one that other users may read or write, and no output of the client shows the secret.
 - A stolen device cannot entrench itself: it cannot enroll another device, issue a token or undo its revocation.
+- A stolen device cannot take the daemon's own secrets with it: a source registration from the remote listener with an `env` or `file` credential is refused before the daemon reads anything or connects anywhere ("Credential theft").
+  So it cannot have the daemon send it the TLS key, with which it could impersonate the daemon to every other device and which a revocation would not take back, or the local token.
 
 Tests:
 
@@ -72,11 +74,13 @@ Tests:
 - `crates/noetaxis-daemon/tests/store_devices.rs`: `a_revoke_keeps_its_first_time_and_a_revoked_device_is_told_apart_only_with_its_secret`.
 - `crates/noetaxis-daemon/tests/devices_admin.rs`: `device_revoke_prints_ok_keeps_the_first_time_and_refuses_an_unknown_device`.
 - `crates/noetaxis-cli/tests/daemon_remote.rs`: `a_revoked_device_has_its_follow_ended_and_its_next_command_refused` and `an_enrolled_device_lists_attaches_snapshots_and_follows_as_a_local_client_does`, which also checks the file's mode 0600 and the refusal of a file at 0644.
+- `crates/noetaxis-daemon/tests/remote.rs`: `a_device_registering_a_source_with_an_env_or_file_credential_is_refused_without_connecting`.
 - Unit test: `service::devices::tests::the_revocation_set_wakes_its_watchers_only_when_it_grows` in `crates/noetaxis-daemon/src`.
 
 Not mitigated in Phase 4:
 
 - Until the owner notices the theft and revokes the device, the thief is the device: device credentials do not expire, and nothing detects their use from an unusual place.
+  Until then it can also read the daemon's store by registering it as a source, as "Credential theft" describes.
 - The secret is protected on the device by the file's mode alone, not by an operating system keychain or a hardware-bound key, so a copy of the file works from any machine.
 - A request that passed the device check before the revocation committed completes.
 
@@ -92,13 +96,18 @@ Mitigation in Phase 4:
   A server with another certificate fails the handshake before the client sends a request, a token or a credential, so a party in the middle learns none of them, and an enrollment against the wrong server does not use up its token.
 - The TLS key is an owner-only file (0600) of the state directory, never in a backup or an export, and no error or debug output shows it.
 - The local token is never accepted on the remote listener, so it never needs to leave the daemon's machine, and it is in no output, response, backup or export.
+- An enrolled device cannot make the daemon read a secret of the daemon's machine for it.
+  An `env` or `file` credential makes the daemon read one of its own environment variables or files and send the value as the PostgreSQL password, in clear when the server asks for it so; from a device, that would let it name a server it controls and receive the TLS key, the local token or any variable of the daemon's environment.
+  So a source registration from the remote listener with such a credential is refused with `invalid_request` before the idempotency key is looked up, before anything is read and before any connection is attempted.
+  Whether a request comes from a device is decided by the listener that accepted its connection, not by anything in the request.
+  A device gives a source password itself, with a `password` credential or in the URL; a local client may still name the daemon's environment and files.
 
 Tests:
 
 - `crates/noetaxis-daemon/tests/remote_secrets.rs`: `the_raw_device_secret_and_token_occur_nowhere_the_daemon_writes_or_answers`, which searches the store, its WAL, every other file of the state directory, the log at `trace`, the events on both listeners, a backup, an export and the refusals.
 - `crates/noetaxis-daemon/tests/store_devices.rs`: `the_database_and_its_wal_hold_no_raw_token_or_secret` and `the_devices_table_keeps_32_byte_digests_and_revocations`; `crates/noetaxis-daemon/tests/store_migrations.rs`: `the_devices_table_keeps_a_secret_hash_and_never_the_secret`.
 - `crates/noetaxis-cli/tests/daemon_remote.rs`: `a_server_with_another_certificate_sees_no_completed_handshake_and_no_request`, `a_credential_file_with_another_fingerprint_fails_before_any_request` and `enrollment_refuses_an_existing_file_a_used_or_expired_payload_and_another_certificate`.
-- `crates/noetaxis-daemon/tests/remote.rs`: `the_fingerprint_and_a_device_credential_survive_a_restart_with_the_key_owner_only`; `crates/noetaxis-daemon/tests/devices_admin.rs`: `the_identity_debug_form_shows_the_fingerprint_and_never_the_key` and `an_invalid_key_file_is_refused_without_quoting_it`.
+- `crates/noetaxis-daemon/tests/remote.rs`: `the_fingerprint_and_a_device_credential_survive_a_restart_with_the_key_owner_only` and `a_device_registering_a_source_with_an_env_or_file_credential_is_refused_without_connecting`, whose test server receives no connection for an `env` credential naming a variable of the daemon or a `file` credential naming its TLS key or its local token; `crates/noetaxis-daemon/tests/devices_admin.rs`: `the_identity_debug_form_shows_the_fingerprint_and_never_the_key` and `an_invalid_key_file_is_refused_without_quoting_it`.
 - `crates/noetaxis-daemon/tests/protocol.rs`: `the_local_token_appears_in_no_output_and_no_response_body`; `crates/noetaxis-daemon/tests/logging.rs`: `the_most_verbose_level_writes_json_records_without_the_token`.
 - Unit tests: `daemon_remote::tests::the_verifier_accepts_exactly_the_certificate_with_the_pinned_fingerprint` and `daemon_remote::tests::an_invalid_credential_file_is_refused_without_quoting_the_secret` in `crates/noetaxis-cli/src`; `device_auth::tests::a_token_names_its_id_and_hides_its_text` and `device_auth::tests::a_device_secret_hides_its_text` in `crates/noetaxis-daemon/src`; `message::tests::debug_never_shows_an_enrollment_token_or_a_device_secret` and `remote::tests::enrollment_payload_debug_never_shows_the_token` in `crates/noetaxis-protocol/src`.
 
@@ -108,6 +117,12 @@ Not mitigated in Phase 4:
   The owner sees such a device in `noetaxisd device list` and can revoke it, and the real device's enrollment is then refused with `enrollment_token_used`.
 - The digests in a store copy, a backup or an export allow an offline check of a guessed secret; with 256-bit random secrets this is infeasible, which is why the digest has no salt and no slow hash (ADR 0025).
 - The TLS key and the credential files are protected by file modes alone; the operating system user who owns them is trusted.
+- An enrolled device can still read files of the state directory by registering them as sources, within what a source kind opens.
+  The store, `store.sqlite3`, opens as a `sqlite` source, and so does each graph file under `graphs/`.
+  Through the store a device reads every workspace, session and event, every query's statement and error, the artifacts' metadata, the responses kept for idempotency keys, each source's location without its password and its credential reference (a variable name, a file path or a stored item's ID, never the password), and each device's ID, name and times with the SHA-256 digests of the device secrets and enrollment tokens.
+  The digests do not authenticate, since the daemon hashes what a client presents, and a 256-bit random value cannot feasibly be found from its digest (see the item on digests above).
+  The TLS key (`tls-key.pem`), the certificate, the local token (`local-token`), the address files and the file backend's secret items under `secrets/` do not open as any source: none is a SQLite or DuckDB database, and none has the `.csv`, `.parquet` or `.json` extension a file source needs, and DuckDB's containment refuses a statement that reads another file.
+  Neither does an artifact file, which the device reads through the protocol anyway.
 
 ## Replay
 
@@ -151,7 +166,7 @@ Tests:
 Not mitigated in Phase 4:
 
 - A PostgreSQL source runs as the role its registration names, and what that role may do beyond writing, such as calling a function with effects outside the database, is limited by the role's privileges and the server's read-only transaction, not by the daemon.
-- An enrolled device can register as a source any file or directory the daemon's user can read, and any PostgreSQL server the daemon's machine can reach, and query it; there is no allowlist of locations.
+- An enrolled device can register as a source any database file, or file or directory of a source kind's extension, that the daemon's user can read, the daemon's own store included ("Credential theft"), and any PostgreSQL server the daemon's machine can reach, and query it; there is no allowlist of locations.
 
 ## Artifact leakage
 
