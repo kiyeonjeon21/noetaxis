@@ -8,9 +8,11 @@ Phase 3, merged into `main` in pull request #32, adds an engine-agnostic intelli
 Profiling and relationship discovery run natively on SQLite, DuckDB and PostgreSQL, in the SQL dialect each connection reports, within a row budget, and report unreadable tables and columns as observations and declared foreign keys apart from inferred relationships.
 The core also holds the Data Context Graph, which records discovery run after run in a graph file, keeps an explicit status for every item and the user's decisions on relationships, imports a `.datactx` folder the oracle wrote, and exports and imports a whole graph as one portable, versioned JSON document.
 An end-to-end acceptance test, `test/parity/acceptance.test.ts`, runs the built `noetaxis` binary on `evals/dataset-hard` through profiling, discovery into a graph, an accepted and a rejected relationship kept across a second run, the import of the `.datactx` folder the oracle's `inspect` writes with the same verdicts and a byte-equal export and import round trip.
-The first Phase 4 milestones add the daemon crate `noetaxis-daemon` with its binary `noetaxisd`, its query execution host and its workspace store, and session protocol version 1: the `noetaxis-protocol` crate, an authenticated loopback listener in `noetaxisd` with an event stream, and the `noetaxis daemon` client subcommands.
+Phase 4, delivered on the run branch `areteloop/20261217-022059-73c9` and not merged into `main`, adds the daemon crate `noetaxis-daemon` with its binary `noetaxisd`, and session protocol version 1 with its crate `noetaxis-protocol`.
+`noetaxisd` is the persistent execution host: it keeps workspaces, sessions, sources, SQL blocks, queries, result artifacts and a sequenced event log in a workspace store, runs and cancels queries, recovers after a restart, stops gracefully, backs up, exports and restores its state directory, and serves the protocol on an authenticated loopback listener and, for enrolled devices, on a remote TLS listener.
+The `noetaxis daemon` subcommands of the CLI are its minimal client.
 Where this document describes those, it uses the present tense.
-Every other Rust component, crate, binary and interface in it is planned, and is described in the future tense.
+Every other Rust component, crate, binary and interface in it, the native clients and the MCP server among them, is planned, and is described in the future tense.
 The full-featured implementation is still the TypeScript one under `src/`, named QueryPad.
 It is the reference implementation and migration oracle for the Rust core, as [AGENTS.md](../../AGENTS.md) states.
 Its observable behavior, its artifact formats (including `.datactx/`), its eval inputs and its `querypad` runtime identifiers are frozen, so parity can be measured against it.
@@ -18,7 +20,7 @@ What it does today is recorded in [docs/migration/audit.md](../migration/audit.m
 
 The phases table in [ROADMAP.md](../../ROADMAP.md) lists Phase 0 as delivered and Phase 1 as delivered and merged into `main` in pull request #30, with its Rust CI job passing on GitHub.
 It lists Phase 2 as delivered and merged into `main` in pull request #31 (merge commit e76aafb), with its CI jobs passing on GitHub.
-It lists Phase 3 as delivered and merged into `main` in pull request #32 (merge commit a112f58), with its CI jobs passing on GitHub, and Phases 4 to 9 as planned.
+It lists Phase 3 as delivered and merged into `main` in pull request #32 (merge commit a112f58), with its CI jobs passing on GitHub, Phase 4 as delivered on the run branch, not merged into `main` and with no CI run on GitHub yet, and Phases 5 to 9 as planned.
 This document does not change any of those statuses.
 
 The architecture follows [docs/master-prompt.md](../master-prompt.md) sections 4 (architectural principles), 5 (high-level system architecture) and 23 (repository architecture).
@@ -147,23 +149,45 @@ ADBC is deferred, and the connector interface will be shaped so an ADBC-backed c
 
 ### Daemon (noetaxisd)
 
-Responsibility: `noetaxisd` will be the persistent execution host.
-It will own workspace and session lifecycle, active executions, database connections, event persistence, artifact storage, device authentication and client communication (master-prompt.md section 13).
-It will keep work running when a client disconnects, and will state which state is durable, which operations can resume and which must restart ([ADR 0006](../decisions/0006-workspace-session-block-identity.md)).
-Workspace and session metadata will be persisted in SQLite in WAL mode ([ADR 0005](../decisions/0005-sqlite-wal-persistence.md)).
+Responsibility: `noetaxisd` is the persistent execution host.
+It owns workspace and session lifecycle, active executions, database connections, event persistence, artifact storage, device authentication and client communication (master-prompt.md section 13).
+It keeps work running when a client disconnects, and states which state is durable, which operations can resume and which must restart ([ADR 0006](../decisions/0006-workspace-session-block-identity.md), [ADR 0024](../decisions/0024-execution-states-recovery-and-shutdown.md)).
+Workspace and session metadata are persisted in SQLite in WAL mode ([ADR 0005](../decisions/0005-sqlite-wal-persistence.md), [ADR 0017](../decisions/0017-workspace-store-and-state-directory.md)).
 
 Must not own: data intelligence, connector code or routing logic, which it consumes from the layers below.
 It must not require a GUI on the execution host, and it must not become a prerequisite for embedding libnoetaxis.
 
-Phase: Phase 4.
-Its first milestones exist as `crates/noetaxis-daemon` ([ADR 0016](../decisions/0016-daemon-crate-boundary-and-process-model.md), [ADR 0017](../decisions/0017-workspace-store-and-state-directory.md), [ADR 0018](../decisions/0018-identity-format-and-event-sequence.md)): an execution host that runs routed read-only queries on blocking threads, an owner-only state directory locked by one daemon, and a workspace store in SQLite WAL mode that records exactly one sequenced event per state transition.
-The session protocol's workspace operations live in its module `service`, which knows no transport, and its module `transport` is the only code that knows the HTTP and WebSocket crates and calls into the service ([ADR 0019](../decisions/0019-local-transport-and-local-authentication.md)).
+Phase: Phase 4, delivered on the run branch.
+It exists as `crates/noetaxis-daemon`, a library and the binary `noetaxisd` ([ADR 0016](../decisions/0016-daemon-crate-boundary-and-process-model.md)), and [docs/guides/operator.md](../guides/operator.md) shows how to run it.
+
+- Lifecycle.
+  `noetaxisd run` runs in the foreground on one state directory, which it creates owner-only and locks so that one daemon runs on it ([ADR 0017](../decisions/0017-workspace-store-and-state-directory.md)).
+  Its workspace store is one SQLite database in WAL mode with versioned migrations, which records workspaces, sessions, blocks, sources, queries, artifacts and devices, and exactly one sequenced event in the transaction of each state change, under opaque prefixed IDs ([ADR 0018](../decisions/0018-identity-format-and-event-sequence.md)).
+  It registers the sources of a workspace, keeps their passwords in a secret backend and never in the store ([ADR 0021](../decisions/0021-credentials-and-secret-storage.md)), and records each discovery in one graph file per source ([ADR 0022](../decisions/0022-workspace-graph-location.md)).
+- Executions.
+  Its execution host runs each routed read-only query on a blocking thread through the existing router and connectors, within a per-daemon and a per-source limit, and cancels it through the connector's cancel handle.
+  A query of an SQL block moves through the states `queued`, `running`, then one of `completed`, `failed`, `cancelled` or `interrupted`, only as the transition table of [ADR 0024](../decisions/0024-execution-states-recovery-and-shutdown.md) allows, with one event per transition.
+- Artifacts.
+  A completed query keeps its rows as an Arrow IPC file in the state directory, within per-artifact row and byte caps and a workspace quota, and its record holds the metadata and provenance without any credential ([ADR 0023](../decisions/0023-artifact-storage-and-portable-export.md)).
+  A file is written, synced and renamed before its record commits, and deleted only after its deletion commits.
+- Recovery.
+  At startup, before it serves anything, it records every query left `queued` or `running` as `interrupted` and never runs it again, and removes every artifact file no record names; everything committed before a stop or a `kill -9` stays, with the same IDs and sequence numbers ([ADR 0024](../decisions/0024-execution-states-recovery-and-shutdown.md)).
+  That a committed change survives a host power loss is not verified ([ADR 0017](../decisions/0017-workspace-store-and-state-directory.md)).
+- Shutdown.
+  On SIGTERM or SIGINT it refuses new work with `shutting_down`, records every live query `interrupted`, closes each event stream with `going_away` after its committed events, removes its address and token files and exits with status 0.
+- Backup, export and restore.
+  `noetaxisd backup` writes a consistent copy of the store while a daemon runs, `noetaxisd export` writes the store copy and every artifact file it records to a directory, with no secret, token or graph file, and `noetaxisd restore` fills a new state directory from an export, which a daemon then serves with the same IDs and sequence numbers ([ADR 0023](../decisions/0023-artifact-storage-and-portable-export.md)).
+- Devices.
+  `noetaxisd device token` issues a single-use enrollment token, `device list` lists the enrolled devices and `device revoke` revokes one; the store keeps only the SHA-256 digests of tokens and device secrets, and a revoked device's event streams close and its next request is refused ([ADR 0025](../decisions/0025-remote-transport-and-device-authentication.md)).
+
+The session protocol's operations live in its module `service`, which knows no transport, and its module `transport` is the only code that knows the HTTP and WebSocket crates and calls into the service ([ADR 0019](../decisions/0019-local-transport-and-local-authentication.md)).
+[docs/performance/phase-4-baseline.md](../performance/phase-4-baseline.md) records its startup time, idle memory, binary size and added query latency on one machine as a baseline.
 
 ### Protocol
 
 Responsibility: the Noetaxis session protocol is the versioned contract between clients and the daemon.
-It will carry workspace and session discovery, attach and detach, snapshots plus event replay with sequence numbers, query execution and cancellation, and artifact retrieval (master-prompt.md section 14).
-Tabular data will travel separately from control messages.
+It carries workspace and session discovery, attach and detach, snapshots plus event replay with sequence numbers, query execution and cancellation, and artifact retrieval (master-prompt.md section 14).
+Tabular data travels separately from control messages.
 
 Must not own: workspace business logic, which stays in the daemon, and any secret or large result set inside an event payload.
 It must not depend on the daemon's internals, so a client library can be built from the protocol alone.
@@ -184,7 +208,11 @@ The daemon keeps the last `--event-retention` events of each workspace and answe
 The tests run a real `noetaxisd` over real sockets, each on its own state directory and port: `crates/noetaxis-daemon/tests/protocol.rs` covers negotiation, authentication, the workspace and session operations against the store, attach and detach, idempotency on one connection, across connections and across a restart, and snapshots, among them `negotiation_refuses_an_offer_of_only_unsupported_versions_with_the_supported_ones`, `requests_and_upgrades_without_a_valid_local_token_are_refused_and_succeed_with_it` and `a_key_retried_after_the_daemon_restarts_answers_the_first_response_and_changes_once`.
 `crates/noetaxis-daemon/tests/events.rs` covers the event stream, among them `snapshot_then_follow_under_concurrent_writers_receives_every_later_event_once_in_order`, `a_cursor_older_than_retention_is_told_to_resnapshot_and_then_follows_from_a_snapshot`, `a_client_that_stops_reading_is_disconnected_as_slow_while_others_keep_up_and_it_catches_up` and `every_streamed_event_is_already_stored_and_commits_from_beside_the_daemon_reach_the_stream`.
 The minimal client is the `noetaxis daemon` group of subcommands (see [Surfaces](#surfaces)), and `crates/noetaxis-cli/tests/daemon_client.rs` drives the built `noetaxis` against a real `noetaxisd`, among them `follow_prints_live_events_and_replays_from_a_cursor_after_a_restart_each_once`, with the unit test `daemon_client::tests::the_cursor_drops_every_event_whose_sequence_number_is_not_greater` for duplicate suppression by sequence number.
-Query execution and cancellation, artifacts, the separate transfer of tabular data and remote access with TLS and device enrollment are still to come.
+A client registers, lists, shows, discovers and removes the sources of a workspace, creates SQL blocks in a session, executes a block as a query, shows the query's state and cancels it, and the query's `query.*` events reach the stream like every other event ([ADR 0024](../decisions/0024-execution-states-recovery-and-shutdown.md)).
+Tabular data never travels in an event or a JSON body: a completed query's result is an artifact whose metadata a client reads as JSON and whose rows it reads by pages from `/v1/artifacts/{artifact_id}/page`, each page an Arrow IPC stream of content type `application/vnd.apache.arrow.stream` whose first message is the schema ([ADR 0023](../decisions/0023-artifact-storage-and-portable-export.md)).
+With `--remote-listen`, `noetaxisd run` also serves the same protocol on a remote listener on any address, over TLS only, with a self-signed certificate whose SHA-256 fingerprint the client pins ([ADR 0025](../decisions/0025-remote-transport-and-device-authentication.md)).
+A device enrolls there once with the single-use token of the payload `noetaxisd device token` prints, gets a device ID and secret, and sends them as `Authorization: Device <ID>.<SECRET>` on every later request and upgrade; the local token is never accepted there, and a revoked device's event streams close with `device_revoked` (4005).
+`crates/noetaxis-daemon/tests/queries.rs`, `tests/artifacts.rs`, `tests/remote.rs` and `tests/remote_revocation.rs` cover these against a real `noetaxisd`, and `crates/noetaxis-protocol/tests/doc_completeness.rs` checks that [docs/protocol/v1.md](../protocol/v1.md) names every error code, event type, close code, stream message type and path the crate defines.
 
 ### Clients
 
@@ -195,6 +223,8 @@ Must not own: execution state, database connections, credentials for data source
 A client will reach the engine only through the protocol and the daemon.
 
 Phase: Phase 6 for the native macOS client, Phase 7 for the iOS and iPadOS clients.
+No native client exists yet.
+Until one does, the `noetaxis daemon` subcommands of the CLI (see [Surfaces](#surfaces)) are the client that attaches to a session, and a second invocation, local or as an enrolled device, reattaches to it; they hold no execution state and reach the engine only through the protocol and the daemon, as a native client will.
 Because clients reach the engine through the daemon, running libnoetaxis on iOS is not a client requirement.
 Whether its planned dependencies build for iOS is not verified: the evaluation marks iOS as not verified for arrow-rs and for `bundled` rusqlite ([technology-evaluation.md](technology-evaluation.md), sections 1 and 4).
 
@@ -211,7 +241,10 @@ In Phase 3 it prints what the intelligence engine derives, with `profile`, `disc
 `crates/noetaxis-cli/tests/graph_import.rs` runs the three commands on hand-written folders and documents, among them `an_import_gives_each_kind_its_status_and_records_the_verdicts_with_provenance`, `a_truncated_glossary_after_valid_files_leaves_the_graph_unchanged` and `an_imported_graph_with_two_revisions_and_its_decision_history_round_trips`, and `test/parity/datactx-import.test.ts` imports the folders the oracle's own `inspect` writes for temporary copies of `fixtures/data`, `evals/dataset` and `evals/dataset-hard` and checks the result against them.
 `profile` and `discover` work on every source the router accepts, take the row budget from `--row-budget`, and print the exactness of every statistic, the observations of the run, and the kind, provenance and observation time of every relationship.
 It reaches the connectors only through the `Connector` and `Connection` traits.
-In Phase 4 it gains the `noetaxis daemon` group of subcommands, the minimal client of a running `noetaxisd`: it lists, shows, creates and renames workspaces, lists, creates and closes sessions, attaches, prints a snapshot with its sequence number and follows a workspace's events from a cursor, talking to the daemon over the session protocol only, through the `noetaxis-protocol` crate and a client transport, never through the daemon crate ([ADR 0016](../decisions/0016-daemon-crate-boundary-and-process-model.md), [ADR 0019](../decisions/0019-local-transport-and-local-authentication.md)).
+In Phase 4 it gains the `noetaxis daemon` group of subcommands, the minimal client of a running `noetaxisd`, talking to the daemon over the session protocol only, through the `noetaxis-protocol` crate and a client transport, never through the daemon crate ([ADR 0016](../decisions/0016-daemon-crate-boundary-and-process-model.md), [ADR 0019](../decisions/0019-local-transport-and-local-authentication.md)).
+Its groups are `workspace` (`list`, `show`, `create`, `rename`), `session` (`list`, `create`, `close`), `source` (`register`, `list`, `show`, `remove`, `discover`), `block` (`create-sql`), `query` (`run`, `show`, `cancel`) and `artifact` (`show`, `page`, `delete`), and its other commands are `attach`, which attaches to a session, prints the workspace snapshot and detaches, `snapshot`, which prints a snapshot with its sequence number, `follow`, which follows a workspace's events from a cursor given with `--after`, and `enroll`, which enrolls the machine as a device of a daemon on another machine.
+It finds a local daemon through the state directory given with `--state-dir`, and with `--device` it talks to the remote listener of a daemon on another machine as an enrolled device, over TLS pinned to the certificate fingerprint of its credential file ([ADR 0025](../decisions/0025-remote-transport-and-device-authentication.md)).
+`crates/noetaxis-cli/tests/daemon_client.rs`, `tests/daemon_source.rs`, `tests/daemon_query.rs`, `tests/daemon_remote.rs` and `tests/daemon_slice.rs` drive the built `noetaxis` against a real `noetaxisd`.
 The MCP server is a Phase 5 surface.
 The initial vertical slice routes an agent's MCP queries through the daemon (master-prompt.md section 28); the exact shape of the Rust MCP server is decided in Phase 5.
 
@@ -228,6 +261,11 @@ Allowed edges, from a dependent to what it may depend on:
 | Protocol | The public types of libnoetaxis it serializes (identifiers, Arrow schemas), nothing else |
 | Clients | The protocol only |
 | Surfaces (CLI, MCP server) | libnoetaxis, the execution router and connectors when embedded; the protocol when talking to the daemon |
+
+In the Phase 4 workspace these edges are crate dependencies.
+`noetaxis-daemon` depends on `noetaxis-core`, which holds libnoetaxis, the router and the connectors, and on `noetaxis-protocol`.
+`noetaxis-protocol` depends on no other crate of the workspace, only on `serde`, `serde_json` and `thiserror`, so it uses none of the libnoetaxis types the table allows it.
+The CLI's `daemon` client depends on `noetaxis-protocol` and a client transport, never on `noetaxis-daemon`, and neither the core nor the protocol crate depends on the daemon.
 
 Forbidden edges:
 
@@ -253,8 +291,9 @@ The Cargo workspace contains four crates, beside the TypeScript implementation: 
 - `crates/noetaxis-cli`, the `noetaxis` binary.
   It enables the core's `sqlite`, `duckdb`, `postgres` and `graph-store` features and has none of its own, and its commands are `schema`, `query`, `profile`, `discover`, `model`, `resolve`, `metric`, `eval engine`, `graph` with `show`, `accept`, `reject`, `import-datactx`, `export` and `import`, and `daemon`, the client of `noetaxisd`, which depends on `noetaxis-protocol` and never on `noetaxis-daemon`.
 - `crates/noetaxis-daemon`, the library and the `noetaxisd` binary ([ADR 0016](../decisions/0016-daemon-crate-boundary-and-process-model.md)).
-  It enables the core's `sqlite`, `duckdb` and `postgres` features and holds the async runtime, the workspace store and the network crates, which never reach the core.
-- `crates/noetaxis-protocol`, the wire types of the session protocol, which depend on no other crate of the workspace.
+  It enables the core's `sqlite`, `duckdb`, `postgres` and `graph-store` features, the same four as the CLI, `graph-store` for the graph file of each registered source ([ADR 0022](../decisions/0022-workspace-graph-location.md)), and has none of its own.
+  It holds the async runtime, the workspace store, the HTTP, WebSocket and TLS crates of its two listeners and the secret backends, which never reach the core.
+- `crates/noetaxis-protocol`, the wire types of the session protocol, which depend on no other crate of the workspace and on no runtime, transport, server or store crate.
 
 There are no placeholder crates.
 The long-term crate layout in master-prompt.md section 23 is a target, not a list to create up front; a crate is split out only when isolation, compilation, reuse, ownership or dependency management justifies it.

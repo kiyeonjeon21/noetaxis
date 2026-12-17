@@ -12,11 +12,13 @@ Noetaxis answers those questions first, keeps the answers as persistent, verifia
 
 Noetaxis is the successor of QueryPad (renamed 2026-12-15).
 The full-featured product today is the **QueryPad TypeScript implementation**: the `querypad` CLI and MCP server documented below.
-The persistent execution host (`noetaxisd`) and the macOS, iOS and iPadOS clients are planned; see [ROADMAP.md](ROADMAP.md) for the phases and [docs/master-prompt.md](docs/master-prompt.md) for the full vision.
+The macOS, iOS and iPadOS clients are planned; see [ROADMAP.md](ROADMAP.md) for the phases and [docs/master-prompt.md](docs/master-prompt.md) for the full vision.
 
 The Rust core grows beside it.
 Its foundation (Phase 1), connectivity and execution (Phase 2, pull request #31) and data intelligence migration (Phase 3, pull request #32) are merged into `main`, each after its CI jobs passed; see [ROADMAP.md](ROADMAP.md).
-It builds a `noetaxis` binary with fourteen commands, counting each subcommand of `eval` and of `graph` as one command, one per line below:
+Its persistent daemon and session protocol (Phase 4) are delivered on the run branch `areteloop/20261217-022059-73c9`; they are not merged into `main`, and no CI job has run on them on GitHub yet.
+It builds two binaries, `noetaxis` and the daemon `noetaxisd`.
+`noetaxis` has thirty-seven commands, counting each subcommand of `eval`, `graph` and `daemon` as one command: the fourteen below, one per line, and the twenty-three of its `daemon` group, the client of `noetaxisd` described further down.
 
 ```bash
 cargo build
@@ -65,7 +67,26 @@ What Noetaxis learns about a source is kept only in a graph file you name with `
 An end-to-end acceptance test, `test/parity/acceptance.test.ts`, runs these steps on `evals/dataset-hard` with the built binary and the TypeScript oracle.
 [docs/capability-matrix.md](docs/capability-matrix.md) names the test behind each Rust capability, and the "Verification" section of [AGENTS.md](AGENTS.md#verification) lists the commands that run them.
 
-The Rust core has no embeddings, agent, daemon or MCP server yet, and does not render the semantic model as YAML, `explain` it or export it to OKF.
+Phase 4 adds `noetaxisd`, the persistent execution host, and session protocol version 1, specified with an example of every message in [docs/protocol/](docs/protocol/README.md).
+The daemon keeps workspaces, sessions, registered sources, SQL blocks, queries, their result artifacts and a sequenced event log in one state directory, runs and cancels queries on the same router and connectors as the CLI, and keeps running work when a client disconnects.
+After a restart, even after `kill -9`, it records every query it had not finished as `interrupted`, never runs it again, and serves everything committed before with the same IDs and sequence numbers.
+A local client reaches it on a loopback listener with a token the daemon writes into its owner-only state directory, and with `--remote-listen` a device on another machine reaches it over TLS, after enrolling once with a single-use token and pinning the daemon's certificate fingerprint.
+Query results travel apart from the events, as Arrow IPC pages of an artifact.
+Start the daemon, then talk to it from another terminal:
+
+```bash
+cargo build
+target/debug/noetaxisd --state-dir <STATE_DIR> run                          # prints `noetaxisd ready listen=<HOST:PORT> state-dir=<STATE_DIR>` and serves until SIGTERM or SIGINT
+target/debug/noetaxis daemon --state-dir <STATE_DIR> workspace create demo  # one client command: prints the `idempotency-key <KEY>` it sent, then `ok <WORKSPACE_ID> seq=1`
+```
+
+The `daemon` group of `noetaxis` works on workspaces, sessions, sources, SQL blocks, queries and artifacts, attaches to a session, prints a snapshot, follows the event stream and enrolls a device, and `noetaxisd` itself also issues enrollment tokens, lists and revokes devices, and backs up, exports and restores its state directory.
+[docs/guides/operator.md](docs/guides/operator.md) walks through starting the daemon, working with a workspace, enrolling a device, backing up, exporting and restoring, and stopping it.
+[docs/security/threat-model.md](docs/security/threat-model.md) states what the daemon defends against and what Phase 4 leaves open.
+The test `the_vertical_slice_runs_on_two_clients_against_postgres_and_a_local_dataset` in `crates/noetaxis-cli/tests/daemon_slice.rs` runs steps 1 to 8 and 11 to 18 of the vertical slice in section 28 of [docs/master-prompt.md](docs/master-prompt.md) with two clients, one local and one enrolled device, on one workspace with a PostgreSQL source and a local dataset; steps 9 and 10, an agent over MCP, wait for Phase 5.
+[docs/performance/phase-4-baseline.md](docs/performance/phase-4-baseline.md) records the daemon's startup time, idle memory, binary size and added query latency on one machine as a baseline, measured with `scripts/perf-baseline.sh`.
+
+The Rust workspace has no embeddings, agent, MCP server or native client yet, and does not render the semantic model as YAML, `explain` it or export it to OKF.
 For everything else, the `querypad` TypeScript CLI remains the full-featured implementation.
 
 The TypeScript implementation is the reference implementation and migration oracle for the Rust core.
