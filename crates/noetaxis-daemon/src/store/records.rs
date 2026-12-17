@@ -447,6 +447,83 @@ pub struct Committed<T> {
     pub event: Option<Event>,
 }
 
+/// What a keyed write returned.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeyedWrite<T> {
+    /// This call made the write and stored `response` under its key, in the
+    /// same transaction.
+    Applied {
+        /// What the write committed.
+        committed: Committed<T>,
+        /// The response rendered from `committed` and stored under the key.
+        response: String,
+    },
+    /// An earlier call with the same key and the same request fingerprint
+    /// made the write; this call changed nothing.
+    Replayed {
+        /// The response the earlier call stored.
+        response: String,
+    },
+}
+
+impl<T> KeyedWrite<T> {
+    /// The response of the key: the one this call stored, or the one an
+    /// earlier call stored.
+    pub fn response(&self) -> &str {
+        match self {
+            Self::Applied { response, .. } | Self::Replayed { response } => response,
+        }
+    }
+}
+
+/// A workspace with its sessions and blocks, read in one read transaction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Snapshot {
+    /// The workspace; its `last_seq` is the sequence number the snapshot
+    /// reflects.
+    pub workspace: Workspace,
+    /// Every session of the workspace, open and closed, in the order they
+    /// were created.
+    pub sessions: Vec<Session>,
+    /// Every block of the workspace, in the order they were created.
+    pub blocks: Vec<Block>,
+}
+
+impl Snapshot {
+    /// The sequence number the snapshot reflects: every event up to it, and
+    /// none after it.
+    pub fn seq(&self) -> u64 {
+        self.workspace.last_seq
+    }
+}
+
+/// The events of a workspace after a cursor, as one read transaction saw
+/// them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EventsAfter {
+    /// Every retained event after the cursor, in order, up to the limit.
+    Events {
+        /// The events with a sequence number above the cursor, in order,
+        /// without a gap; at most the limit that was asked for.
+        events: Vec<Event>,
+        /// The sequence number of the oldest event the store still holds;
+        /// one above `latest` when it holds none.
+        first_retained: u64,
+        /// The sequence number of the workspace's latest event.
+        latest: u64,
+    },
+    /// The cursor is older than the retained range: events right after it
+    /// were pruned, so the events from it cannot be read without a gap.
+    TooOld {
+        /// The cursor that was asked for.
+        after: u64,
+        /// The sequence number of the oldest event the store still holds.
+        first_retained: u64,
+        /// The sequence number of the workspace's latest event.
+        latest: u64,
+    },
+}
+
 fn engine_name(engine: Engine) -> &'static str {
     match engine {
         Engine::Sqlite => "sqlite",

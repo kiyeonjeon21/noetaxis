@@ -44,6 +44,58 @@
 //! rows are never deleted, so no ID is minted twice, not even the ID of a
 //! record that was deleted.
 //!
+//! # Keyed writes
+//!
+//! The session mutations, creating and renaming a workspace and creating and
+//! closing a session, each have a keyed variant
+//! ([`Store::create_workspace_keyed`], [`Store::rename_workspace_keyed`],
+//! [`Store::create_session_keyed`], [`Store::close_session_keyed`]) that
+//! takes an idempotency key, a fingerprint of the request and a closure that
+//! renders what the write committed to the response text stored under the
+//! key.
+//! The store treats the fingerprint and the response as opaque text and
+//! compares fingerprints for equality only.
+//!
+//! A keyed write runs in one `BEGIN IMMEDIATE` transaction that first looks
+//! the key up in `idempotency_keys`:
+//!
+//! - a key stored with the same fingerprint returns the stored response as
+//!   [`KeyedWrite::Replayed`] and changes nothing;
+//! - a key stored with another fingerprint fails with
+//!   [`StoreError::IdempotencyKeyReused`] and changes nothing;
+//! - an unknown key makes the write, renders its response and inserts the
+//!   key row in the same transaction as the change and its event, so the
+//!   three commit together or not at all ([`KeyedWrite::Applied`]).
+//!
+//! The key row records the workspace the write belongs to and its sequence
+//! position: the sequence number of the event the write recorded.
+//! A keyed write that changes nothing, a rename to the name the workspace
+//! has, still commits its key row, at the workspace's latest sequence number
+//! and with the response rendered from the unchanged record, and records no
+//! event, so a retry returns that response and a later rename with the same
+//! key and request does not rename it again.
+//! A write that fails, before or at its commit, stores no key, so a retry
+//! with the same key tries the write again.
+//!
+//! The unkeyed methods behave as before and store no key; the admin commands
+//! and the control lines use them.
+//!
+//! # Retention
+//!
+//! A store opened with [`Store::open`] keeps every event.
+//! [`Store::with_event_retention`] sets a count: each write that commits
+//! then deletes, in its own transaction, the events of the workspace it
+//! wrote whose sequence number is the workspace's latest minus that count
+//! or lower, so the workspace keeps its last that many events.
+//! The idempotency keys of that workspace at or below the same position
+//! are deleted with them, so a key lives as long as the event it recorded;
+//! a retry with an expired key makes the write again.
+//! The `minted_ids` rows of deleted events stay, so their IDs are never
+//! minted again.
+//! A workspace keeps its events until the next write to it, and a store
+//! without a count, such as the one an admin command opens beside a running
+//! daemon, never deletes any.
+//!
 //! # Checkpoints
 //!
 //! Besides SQLite's passive autocheckpoint, a write that leaves the WAL file
@@ -60,6 +112,15 @@
 //! Every read runs in one read transaction of the read-only connection, so it
 //! sees one committed state and never waits for a write.
 //!
+//! [`Store::snapshot`] reads a workspace, its sessions and its blocks in one
+//! read transaction, so they are the state right after the event numbered
+//! by the workspace's `last_seq`, which is the snapshot's sequence number
+//! ([`Snapshot::seq`]).
+//! [`Store::events_after`] reads, in one read transaction, the events after
+//! a cursor in order with the oldest retained and the latest sequence
+//! number, or answers [`EventsAfter::TooOld`] when retention deleted events
+//! right after the cursor; it never returns a range with a gap.
+//!
 //! # Backup
 //!
 //! [`Store::backup`] writes a consistent copy of the database with
@@ -72,6 +133,7 @@ mod records;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io;
+use std::num::NonZeroU64;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
@@ -86,7 +148,8 @@ use serde_json::{Value, json};
 pub use migrations::{MIGRATIONS, Migration, SCHEMA_VERSION};
 pub use records::{
     Block, BlockConfig, BlockLifecycle, BlockLimits, BlockType, Committed, Event, EventKind,
-    Session, SessionState, SqlBlock, TableBlock, TableColumn, Workspace,
+    EventsAfter, KeyedWrite, Session, SessionState, Snapshot, SqlBlock, TableBlock, TableColumn,
+    Workspace,
 };
 
 use crate::id::{self, BlockId, EventId, IdError, IdKind, SessionId, WorkspaceId};
@@ -278,6 +341,27 @@ pub enum StoreError {
         reason: String,
     },
 
+    /// An idempotency key was stored with another request fingerprint;
+    /// nothing was changed.
+    #[error("the idempotency key `{key}` was used before for another request")]
+    IdempotencyKeyReused {
+        /// The key.
+        key: String,
+    },
+
+    /// The response of a keyed write could not be rendered; the write was
+    /// rolled back.
+    #[error(
+        "store {}: the write was rolled back because its response could not be rendered: {reason}",
+        path.display()
+    )]
+    ResponseNotRendered {
+        /// The database file.
+        path: PathBuf,
+        /// Why the response could not be rendered.
+        reason: String,
+    },
+
     /// The backup destination exists and is not empty; it was left as it was.
     #[error("the backup destination {} exists and is not empty", path.display())]
     BackupExists {
@@ -298,9 +382,9 @@ pub enum StoreError {
     },
 }
 
-/// A check a write runs inside its transaction after its event is inserted
-/// and before it commits; an `Err` rolls the write back with
-/// [`StoreError::RolledBack`].
+/// A check a write runs inside its transaction after its change, its event
+/// and, for a keyed write, its idempotency key are written and before it
+/// commits; an `Err` rolls the write back with [`StoreError::RolledBack`].
 ///
 /// It exists so tests can fail a write at its last moment and look at the
 /// transaction's own view; the daemon never sets one.
@@ -337,6 +421,7 @@ pub struct Store {
     writer: Mutex<Connection>,
     reader: Mutex<Connection>,
     before_commit: BeforeCommitSlot,
+    event_retention: Option<NonZeroU64>,
 }
 
 impl Store {
@@ -398,7 +483,23 @@ impl Store {
             writer: Mutex::new(writer),
             reader: Mutex::new(reader),
             before_commit: BeforeCommitSlot::default(),
+            event_retention: None,
         })
+    }
+
+    /// The store, keeping the last `keep_last` events of each workspace it
+    /// writes, or every event with `None`; see "Retention" in the module
+    /// documentation.
+    #[must_use]
+    pub fn with_event_retention(mut self, keep_last: Option<NonZeroU64>) -> Self {
+        self.event_retention = keep_last;
+        self
+    }
+
+    /// How many events of a workspace a write keeps, or `None` when it keeps
+    /// every event.
+    pub fn event_retention(&self) -> Option<NonZeroU64> {
+        self.event_retention
     }
 
     /// The state directory the store lives in.
@@ -486,36 +587,29 @@ impl Store {
     /// name.
     pub fn create_workspace(&self, name: &str) -> Result<Committed<Workspace>, StoreError> {
         check_name(name)?;
-        self.write(|transaction, path| {
-            let now = unix_millis();
-            let id: WorkspaceId = mint(transaction, path, IdKind::Workspace, now)?;
-            transaction
-                .execute(
-                    "INSERT INTO workspaces (id, name, created_at, updated_at, last_seq) \
-                     VALUES (?1, ?2, ?3, ?3, 0)",
-                    params![id.as_str(), name, now],
-                )
-                .map_err(at(path, "insert the workspace"))?;
-            let event = record_event(
-                transaction,
-                path,
-                &id,
-                EventKind::WorkspaceCreated,
-                id.as_str(),
-                json!({ "name": name }),
-                now,
-            )?;
-            Ok(Committed {
-                record: Workspace {
-                    id,
-                    name: name.to_owned(),
-                    created_at: now,
-                    updated_at: now,
-                    last_seq: event.seq,
-                },
-                event: Some(event),
-            })
-        })
+        self.write(|transaction, path| insert_workspace(transaction, path, name))
+    }
+
+    /// [`Store::create_workspace`] as a keyed write under `key` for the
+    /// request `fingerprint`, storing the response `render` makes of what it
+    /// committed; see "Keyed writes" in the module documentation.
+    pub fn create_workspace_keyed<E: fmt::Display>(
+        &self,
+        name: &str,
+        key: &str,
+        fingerprint: &str,
+        render: impl FnOnce(&Committed<Workspace>) -> Result<String, E>,
+    ) -> Result<KeyedWrite<Workspace>, StoreError> {
+        self.write_keyed(
+            key,
+            fingerprint,
+            |transaction, path| {
+                check_name(name)?;
+                insert_workspace(transaction, path, name)
+            },
+            |workspace| &workspace.id,
+            render,
+        )
     }
 
     /// Renames the workspace `id` to `name`, keeping its ID, and records its
@@ -527,38 +621,32 @@ impl Store {
         name: &str,
     ) -> Result<Committed<Workspace>, StoreError> {
         check_name(name)?;
-        self.write(|transaction, path| {
-            let mut workspace = require_workspace(transaction, path, id)?;
-            if workspace.name == name {
-                return Ok(Committed {
-                    record: workspace,
-                    event: None,
-                });
-            }
-            let now = unix_millis();
-            transaction
-                .execute(
-                    "UPDATE workspaces SET name = ?2, updated_at = ?3 WHERE id = ?1",
-                    params![id.as_str(), name, now],
-                )
-                .map_err(at(path, "rename the workspace"))?;
-            let event = record_event(
-                transaction,
-                path,
-                id,
-                EventKind::WorkspaceRenamed,
-                id.as_str(),
-                json!({ "from": workspace.name, "to": name }),
-                now,
-            )?;
-            workspace.name = name.to_owned();
-            workspace.updated_at = now;
-            workspace.last_seq = event.seq;
-            Ok(Committed {
-                record: workspace,
-                event: Some(event),
-            })
-        })
+        self.write(|transaction, path| update_workspace_name(transaction, path, id, name))
+    }
+
+    /// [`Store::rename_workspace`] as a keyed write under `key` for the
+    /// request `fingerprint`, storing the response `render` makes of what it
+    /// committed; a rename to the name the workspace has stores its key and
+    /// records no event.
+    /// See "Keyed writes" in the module documentation.
+    pub fn rename_workspace_keyed<E: fmt::Display>(
+        &self,
+        id: &WorkspaceId,
+        name: &str,
+        key: &str,
+        fingerprint: &str,
+        render: impl FnOnce(&Committed<Workspace>) -> Result<String, E>,
+    ) -> Result<KeyedWrite<Workspace>, StoreError> {
+        self.write_keyed(
+            key,
+            fingerprint,
+            |transaction, path| {
+                check_name(name)?;
+                update_workspace_name(transaction, path, id, name)
+            },
+            |workspace| &workspace.id,
+            render,
+        )
     }
 
     /// Every workspace, in the order they were created.
@@ -587,42 +675,26 @@ impl Store {
         &self,
         workspace_id: &WorkspaceId,
     ) -> Result<Committed<Session>, StoreError> {
-        self.write(|transaction, path| {
-            require_workspace(transaction, path, workspace_id)?;
-            let now = unix_millis();
-            let id: SessionId = mint(transaction, path, IdKind::Session, now)?;
-            transaction
-                .execute(
-                    "INSERT INTO sessions (id, workspace_id, state, created_at, closed_at) \
-                     VALUES (?1, ?2, ?3, ?4, NULL)",
-                    params![
-                        id.as_str(),
-                        workspace_id.as_str(),
-                        SessionState::Open.as_str(),
-                        now
-                    ],
-                )
-                .map_err(at(path, "insert the session"))?;
-            let event = record_event(
-                transaction,
-                path,
-                workspace_id,
-                EventKind::SessionCreated,
-                id.as_str(),
-                json!({}),
-                now,
-            )?;
-            Ok(Committed {
-                record: Session {
-                    id,
-                    workspace_id: workspace_id.clone(),
-                    state: SessionState::Open,
-                    created_at: now,
-                    closed_at: None,
-                },
-                event: Some(event),
-            })
-        })
+        self.write(|transaction, path| insert_session(transaction, path, workspace_id))
+    }
+
+    /// [`Store::create_session`] as a keyed write under `key` for the request
+    /// `fingerprint`, storing the response `render` makes of what it
+    /// committed; see "Keyed writes" in the module documentation.
+    pub fn create_session_keyed<E: fmt::Display>(
+        &self,
+        workspace_id: &WorkspaceId,
+        key: &str,
+        fingerprint: &str,
+        render: impl FnOnce(&Committed<Session>) -> Result<String, E>,
+    ) -> Result<KeyedWrite<Session>, StoreError> {
+        self.write_keyed(
+            key,
+            fingerprint,
+            |transaction, path| insert_session(transaction, path, workspace_id),
+            |session| &session.workspace_id,
+            render,
+        )
     }
 
     /// Closes the open session `id` and records its
@@ -631,34 +703,28 @@ impl Store {
     /// The session stays recorded as closed, with when it closed; it is
     /// never deleted.
     pub fn close_session(&self, id: &SessionId) -> Result<Committed<Session>, StoreError> {
-        self.write(|transaction, path| {
-            let mut session = require_session(transaction, path, id)?;
-            if session.state == SessionState::Closed {
-                return Err(StoreError::SessionClosed { id: id.clone() });
-            }
-            let now = unix_millis();
-            transaction
-                .execute(
-                    "UPDATE sessions SET state = ?2, closed_at = ?3 WHERE id = ?1",
-                    params![id.as_str(), SessionState::Closed.as_str(), now],
-                )
-                .map_err(at(path, "close the session"))?;
-            let event = record_event(
-                transaction,
-                path,
-                &session.workspace_id,
-                EventKind::SessionClosed,
-                id.as_str(),
-                json!({}),
-                now,
-            )?;
-            session.state = SessionState::Closed;
-            session.closed_at = Some(now);
-            Ok(Committed {
-                record: session,
-                event: Some(event),
-            })
-        })
+        self.write(|transaction, path| update_session_closed(transaction, path, id))
+    }
+
+    /// [`Store::close_session`] as a keyed write under `key` for the request
+    /// `fingerprint`, storing the response `render` makes of what it
+    /// committed; a retry returns that response, while a new key for a
+    /// closed session fails with [`StoreError::SessionClosed`].
+    /// See "Keyed writes" in the module documentation.
+    pub fn close_session_keyed<E: fmt::Display>(
+        &self,
+        id: &SessionId,
+        key: &str,
+        fingerprint: &str,
+        render: impl FnOnce(&Committed<Session>) -> Result<String, E>,
+    ) -> Result<KeyedWrite<Session>, StoreError> {
+        self.write_keyed(
+            key,
+            fingerprint,
+            |transaction, path| update_session_closed(transaction, path, id),
+            |session| &session.workspace_id,
+            render,
+        )
     }
 
     /// Every session of the workspace `workspace_id`, open and closed, in the
@@ -666,18 +732,7 @@ impl Store {
     pub fn sessions(&self, workspace_id: &WorkspaceId) -> Result<Vec<Session>, StoreError> {
         self.read(|connection, path| {
             require_workspace(connection, path, workspace_id)?;
-            query_rows(
-                connection,
-                path,
-                "read the sessions",
-                &format!(
-                    "SELECT {SESSION_COLUMNS} FROM sessions \
-                     WHERE workspace_id = ?1 ORDER BY created_at, rowid"
-                ),
-                [workspace_id.as_str()],
-                session_row,
-                session_from,
-            )
+            list_sessions(connection, path, workspace_id)
         })
     }
 
@@ -870,18 +925,78 @@ impl Store {
     pub fn blocks(&self, workspace_id: &WorkspaceId) -> Result<Vec<Block>, StoreError> {
         self.read(|connection, path| {
             require_workspace(connection, path, workspace_id)?;
-            query_rows(
+            list_blocks(connection, path, workspace_id)
+        })
+    }
+
+    /// The workspace `workspace_id` with its sessions and blocks, read in one
+    /// read transaction; its `last_seq` is the sequence number the snapshot
+    /// reflects.
+    pub fn snapshot(&self, workspace_id: &WorkspaceId) -> Result<Snapshot, StoreError> {
+        self.read(|connection, path| {
+            Ok(Snapshot {
+                workspace: require_workspace(connection, path, workspace_id)?,
+                sessions: list_sessions(connection, path, workspace_id)?,
+                blocks: list_blocks(connection, path, workspace_id)?,
+            })
+        })
+    }
+
+    /// The events of the workspace `workspace_id` with a sequence number
+    /// above `after`, in order, at most `limit` of them, with the oldest
+    /// retained and the latest sequence number, read in one read
+    /// transaction.
+    ///
+    /// When retention deleted an event right after `after`, the answer is
+    /// [`EventsAfter::TooOld`] instead, never a range with a gap.
+    /// A cursor at or above the latest sequence number yields no event.
+    pub fn events_after(
+        &self,
+        workspace_id: &WorkspaceId,
+        after: u64,
+        limit: usize,
+    ) -> Result<EventsAfter, StoreError> {
+        self.read(|connection, path| {
+            let latest = require_workspace(connection, path, workspace_id)?.last_seq;
+            let oldest: Option<i64> = connection
+                .query_row(
+                    "SELECT min(seq) FROM events WHERE workspace_id = ?1",
+                    [workspace_id.as_str()],
+                    |row| row.get(0),
+                )
+                .map_err(at(path, "read the oldest retained event"))?;
+            let first_retained = match oldest {
+                Some(seq) => stored_count(path, "an event sequence number", seq)?,
+                None => latest.saturating_add(1),
+            };
+            if after.saturating_add(1) < first_retained {
+                return Ok(EventsAfter::TooOld {
+                    after,
+                    first_retained,
+                    latest,
+                });
+            }
+            let events = query_rows(
                 connection,
                 path,
-                "read the blocks",
+                "read the events",
                 &format!(
-                    "SELECT {BLOCK_COLUMNS} FROM blocks \
-                     WHERE workspace_id = ?1 ORDER BY created_at, rowid"
+                    "SELECT {EVENT_COLUMNS} FROM events \
+                     WHERE workspace_id = ?1 AND seq > ?2 ORDER BY seq LIMIT ?3"
                 ),
-                [workspace_id.as_str()],
-                block_row,
-                block_from,
-            )
+                params![
+                    workspace_id.as_str(),
+                    i64::try_from(after).unwrap_or(i64::MAX),
+                    i64::try_from(limit).unwrap_or(i64::MAX)
+                ],
+                event_row,
+                event_from,
+            )?;
+            Ok(EventsAfter::Events {
+                events,
+                first_retained,
+                latest,
+            })
         })
     }
 
@@ -972,6 +1087,86 @@ impl Store {
         &self,
         change: impl FnOnce(&Transaction<'_>, &Path) -> Result<Committed<T>, StoreError>,
     ) -> Result<Committed<T>, StoreError> {
+        self.transact(|transaction, path| {
+            let committed = change(transaction, path)?;
+            let written = committed
+                .event
+                .as_ref()
+                .map(|event| event.workspace_id.clone());
+            Ok((committed, written))
+        })
+    }
+
+    /// Runs `change` as a keyed write under `key` for the request
+    /// `fingerprint`, storing the response `render` makes of what it
+    /// committed at the sequence position of the workspace `workspace_of`
+    /// names; see "Keyed writes" in the module documentation.
+    fn write_keyed<T, E: fmt::Display>(
+        &self,
+        key: &str,
+        fingerprint: &str,
+        change: impl FnOnce(&Transaction<'_>, &Path) -> Result<Committed<T>, StoreError>,
+        workspace_of: impl FnOnce(&T) -> &WorkspaceId,
+        render: impl FnOnce(&Committed<T>) -> Result<String, E>,
+    ) -> Result<KeyedWrite<T>, StoreError> {
+        self.transact(|transaction, path| {
+            let stored: Option<(String, String)> = transaction
+                .query_row(
+                    "SELECT fingerprint, response FROM idempotency_keys WHERE key = ?1",
+                    [key],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()
+                .map_err(at(path, "read the idempotency key"))?;
+            if let Some((stored_fingerprint, response)) = stored {
+                if stored_fingerprint != fingerprint {
+                    return Err(StoreError::IdempotencyKeyReused {
+                        key: key.to_owned(),
+                    });
+                }
+                return Ok((KeyedWrite::Replayed { response }, None));
+            }
+            let committed = change(transaction, path)?;
+            let response =
+                render(&committed).map_err(|reason| StoreError::ResponseNotRendered {
+                    path: path.to_path_buf(),
+                    reason: reason.to_string(),
+                })?;
+            let workspace_id = workspace_of(&committed.record).clone();
+            transaction
+                .execute(
+                    "INSERT INTO idempotency_keys \
+                     (key, fingerprint, response, workspace_id, seq, created_at) \
+                     VALUES (?1, ?2, ?3, ?4, (SELECT last_seq FROM workspaces WHERE id = ?4), ?5)",
+                    params![
+                        key,
+                        fingerprint,
+                        response,
+                        workspace_id.as_str(),
+                        unix_millis()
+                    ],
+                )
+                .map_err(at(path, "record the idempotency key"))?;
+            Ok((
+                KeyedWrite::Applied {
+                    committed,
+                    response,
+                },
+                Some(workspace_id),
+            ))
+        })
+    }
+
+    /// Runs `body` in one immediate transaction of the writer connection.
+    ///
+    /// When `body` names the workspace it wrote, the transaction applies the
+    /// event retention to that workspace, runs the [`BeforeCommit`] check
+    /// and commits; when it names none, nothing changed and the transaction
+    /// rolls back.
+    fn transact<R>(
+        &self,
+        body: impl FnOnce(&Transaction<'_>, &Path) -> Result<(R, Option<WorkspaceId>), StoreError>,
+    ) -> Result<R, StoreError> {
         let mut writer = self.writer()?;
         // A checkpoint attempt after the previous write may have left the
         // busy timeout unset.
@@ -981,10 +1176,13 @@ impl Store {
         let transaction = writer
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(at(&self.path, "begin a write"))?;
-        let committed = change(&transaction, &self.path)?;
-        if committed.event.is_none() {
+        let (result, written) = body(&transaction, &self.path)?;
+        let Some(workspace_id) = written else {
             // Nothing changed: the transaction rolls back when dropped.
-            return Ok(committed);
+            return Ok(result);
+        };
+        if let Some(keep_last) = self.event_retention {
+            prune_events(&transaction, &self.path, &workspace_id, keep_last)?;
         }
         {
             let mut check = self.before_commit.0.lock().map_err(|_| self.poisoned())?;
@@ -999,7 +1197,7 @@ impl Store {
             .commit()
             .map_err(at(&self.path, "commit a write"))?;
         truncate_large_wal(&writer, &self.path);
-        Ok(committed)
+        Ok(result)
     }
 
     /// Runs `read` in one read transaction of the read-only connection.
@@ -1223,6 +1421,234 @@ fn check_name(name: &str) -> Result<(), StoreError> {
         return Err(StoreError::EmptyName);
     }
     Ok(())
+}
+
+/// Inserts a workspace named `name` and its [`EventKind::WorkspaceCreated`]
+/// event.
+fn insert_workspace(
+    transaction: &Connection,
+    path: &Path,
+    name: &str,
+) -> Result<Committed<Workspace>, StoreError> {
+    let now = unix_millis();
+    let id: WorkspaceId = mint(transaction, path, IdKind::Workspace, now)?;
+    transaction
+        .execute(
+            "INSERT INTO workspaces (id, name, created_at, updated_at, last_seq) \
+             VALUES (?1, ?2, ?3, ?3, 0)",
+            params![id.as_str(), name, now],
+        )
+        .map_err(at(path, "insert the workspace"))?;
+    let event = record_event(
+        transaction,
+        path,
+        &id,
+        EventKind::WorkspaceCreated,
+        id.as_str(),
+        json!({ "name": name }),
+        now,
+    )?;
+    Ok(Committed {
+        record: Workspace {
+            id,
+            name: name.to_owned(),
+            created_at: now,
+            updated_at: now,
+            last_seq: event.seq,
+        },
+        event: Some(event),
+    })
+}
+
+/// Renames the workspace `id` to `name` and inserts its
+/// [`EventKind::WorkspaceRenamed`] event, or changes nothing when it has
+/// that name.
+fn update_workspace_name(
+    transaction: &Connection,
+    path: &Path,
+    id: &WorkspaceId,
+    name: &str,
+) -> Result<Committed<Workspace>, StoreError> {
+    let mut workspace = require_workspace(transaction, path, id)?;
+    if workspace.name == name {
+        return Ok(Committed {
+            record: workspace,
+            event: None,
+        });
+    }
+    let now = unix_millis();
+    transaction
+        .execute(
+            "UPDATE workspaces SET name = ?2, updated_at = ?3 WHERE id = ?1",
+            params![id.as_str(), name, now],
+        )
+        .map_err(at(path, "rename the workspace"))?;
+    let event = record_event(
+        transaction,
+        path,
+        id,
+        EventKind::WorkspaceRenamed,
+        id.as_str(),
+        json!({ "from": workspace.name, "to": name }),
+        now,
+    )?;
+    workspace.name = name.to_owned();
+    workspace.updated_at = now;
+    workspace.last_seq = event.seq;
+    Ok(Committed {
+        record: workspace,
+        event: Some(event),
+    })
+}
+
+/// Inserts an open session of the workspace `workspace_id` and its
+/// [`EventKind::SessionCreated`] event.
+fn insert_session(
+    transaction: &Connection,
+    path: &Path,
+    workspace_id: &WorkspaceId,
+) -> Result<Committed<Session>, StoreError> {
+    require_workspace(transaction, path, workspace_id)?;
+    let now = unix_millis();
+    let id: SessionId = mint(transaction, path, IdKind::Session, now)?;
+    transaction
+        .execute(
+            "INSERT INTO sessions (id, workspace_id, state, created_at, closed_at) \
+             VALUES (?1, ?2, ?3, ?4, NULL)",
+            params![
+                id.as_str(),
+                workspace_id.as_str(),
+                SessionState::Open.as_str(),
+                now
+            ],
+        )
+        .map_err(at(path, "insert the session"))?;
+    let event = record_event(
+        transaction,
+        path,
+        workspace_id,
+        EventKind::SessionCreated,
+        id.as_str(),
+        json!({}),
+        now,
+    )?;
+    Ok(Committed {
+        record: Session {
+            id,
+            workspace_id: workspace_id.clone(),
+            state: SessionState::Open,
+            created_at: now,
+            closed_at: None,
+        },
+        event: Some(event),
+    })
+}
+
+/// Closes the open session `id` and inserts its [`EventKind::SessionClosed`]
+/// event.
+fn update_session_closed(
+    transaction: &Connection,
+    path: &Path,
+    id: &SessionId,
+) -> Result<Committed<Session>, StoreError> {
+    let mut session = require_session(transaction, path, id)?;
+    if session.state == SessionState::Closed {
+        return Err(StoreError::SessionClosed { id: id.clone() });
+    }
+    let now = unix_millis();
+    transaction
+        .execute(
+            "UPDATE sessions SET state = ?2, closed_at = ?3 WHERE id = ?1",
+            params![id.as_str(), SessionState::Closed.as_str(), now],
+        )
+        .map_err(at(path, "close the session"))?;
+    let event = record_event(
+        transaction,
+        path,
+        &session.workspace_id,
+        EventKind::SessionClosed,
+        id.as_str(),
+        json!({}),
+        now,
+    )?;
+    session.state = SessionState::Closed;
+    session.closed_at = Some(now);
+    Ok(Committed {
+        record: session,
+        event: Some(event),
+    })
+}
+
+/// Deletes the events of the workspace `workspace_id` other than its last
+/// `keep_last`, and its idempotency keys at or below the same position; see
+/// "Retention" in the module documentation.
+fn prune_events(
+    transaction: &Connection,
+    path: &Path,
+    workspace_id: &WorkspaceId,
+    keep_last: NonZeroU64,
+) -> Result<(), StoreError> {
+    let keep_last = i64::try_from(keep_last.get()).unwrap_or(i64::MAX);
+    for (table, action) in [
+        ("events", "delete the events past retention"),
+        (
+            "idempotency_keys",
+            "delete the idempotency keys past retention",
+        ),
+    ] {
+        transaction
+            .execute(
+                &format!(
+                    "DELETE FROM {table} WHERE workspace_id = ?1 \
+                     AND seq <= (SELECT last_seq FROM workspaces WHERE id = ?1) - ?2"
+                ),
+                params![workspace_id.as_str(), keep_last],
+            )
+            .map_err(at(path, action))?;
+    }
+    Ok(())
+}
+
+/// Every session of the workspace `workspace_id`, in the order they were
+/// created.
+fn list_sessions(
+    connection: &Connection,
+    path: &Path,
+    workspace_id: &WorkspaceId,
+) -> Result<Vec<Session>, StoreError> {
+    query_rows(
+        connection,
+        path,
+        "read the sessions",
+        &format!(
+            "SELECT {SESSION_COLUMNS} FROM sessions \
+             WHERE workspace_id = ?1 ORDER BY created_at, rowid"
+        ),
+        [workspace_id.as_str()],
+        session_row,
+        session_from,
+    )
+}
+
+/// Every block of the workspace `workspace_id`, in the order they were
+/// created.
+fn list_blocks(
+    connection: &Connection,
+    path: &Path,
+    workspace_id: &WorkspaceId,
+) -> Result<Vec<Block>, StoreError> {
+    query_rows(
+        connection,
+        path,
+        "read the blocks",
+        &format!(
+            "SELECT {BLOCK_COLUMNS} FROM blocks \
+             WHERE workspace_id = ?1 ORDER BY created_at, rowid"
+        ),
+        [workspace_id.as_str()],
+        block_row,
+        block_from,
+    )
 }
 
 /// Mints an ID of `kind` and records it in the ledger, drawing again while

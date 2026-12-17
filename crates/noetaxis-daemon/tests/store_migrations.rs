@@ -1,6 +1,7 @@
 //! Opening the workspace store: every migration step applied and recorded
 //! on a fresh database, none on a reopen, the missing steps of an older
-//! database, the table set, the connection settings, the file modes, and the
+//! database, a version 1 store with data migrated to version 2 with its data
+//! intact, the table set, the connection settings, the file modes, and the
 //! refusal of a newer or foreign database with its bytes unchanged.
 //!
 //! Older, newer and foreign databases are built by hand with `rusqlite`.
@@ -13,9 +14,11 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
+use noetaxis_daemon::id::{EventId, SessionId, WorkspaceId};
 use noetaxis_daemon::store::{
-    BUSY_TIMEOUT, DATABASE_FILE, JOURNAL_SIZE_LIMIT_BYTES, MIGRATIONS, SCHEMA_VERSION,
-    SYNCHRONOUS_FULL, Store, StoreError, WAL_AUTOCHECKPOINT_PAGES,
+    BUSY_TIMEOUT, Committed, DATABASE_FILE, EventKind, JOURNAL_SIZE_LIMIT_BYTES, KeyedWrite,
+    MIGRATIONS, SCHEMA_VERSION, SYNCHRONOUS_FULL, Session, SessionState, Store, StoreError,
+    WAL_AUTOCHECKPOINT_PAGES,
 };
 use rusqlite::Connection;
 use rusqlite::config::DbConfig;
@@ -152,6 +155,126 @@ fn an_older_database_is_migrated_forward() {
 }
 
 #[test]
+fn the_store_is_at_version_2_with_idempotency_keys_added_by_step_2() {
+    assert_eq!(SCHEMA_VERSION, 2);
+    assert_eq!(all_versions(), [1, 2]);
+    assert!(!MIGRATIONS[0].sql.contains("idempotency_keys"));
+    assert!(MIGRATIONS[1].sql.contains("CREATE TABLE idempotency_keys"));
+}
+
+#[test]
+fn a_version_1_store_with_data_is_migrated_to_version_2_with_its_data_intact() {
+    let dir = scratch("version-1-data");
+    let path = older_database(&dir, 1);
+    let workspace = WorkspaceId::mint().unwrap();
+    let session = SessionId::mint().unwrap();
+    let events = [EventId::mint().unwrap(), EventId::mint().unwrap()];
+    let connection = Connection::open(&path).unwrap();
+    for (id, kind) in [
+        (workspace.as_str(), "ws"),
+        (session.as_str(), "ses"),
+        (events[0].as_str(), "evt"),
+        (events[1].as_str(), "evt"),
+    ] {
+        connection
+            .execute(
+                "INSERT INTO minted_ids (id, kind, minted_at) VALUES (?1, ?2, 10)",
+                [id, kind],
+            )
+            .unwrap();
+    }
+    connection
+        .execute(
+            "INSERT INTO workspaces (id, name, created_at, updated_at, last_seq) \
+             VALUES (?1, 'kept', 10, 10, 2)",
+            [workspace.as_str()],
+        )
+        .unwrap();
+    connection
+        .execute(
+            "INSERT INTO sessions (id, workspace_id, state, created_at, closed_at) \
+             VALUES (?1, ?2, 'open', 11, NULL)",
+            [session.as_str(), workspace.as_str()],
+        )
+        .unwrap();
+    for (seq, (event, kind, subject, payload)) in [
+        (
+            events[0].as_str(),
+            "workspace.created",
+            workspace.as_str(),
+            r#"{"name":"kept"}"#,
+        ),
+        (
+            events[1].as_str(),
+            "session.created",
+            session.as_str(),
+            "{}",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        connection
+            .execute(
+                "INSERT INTO events (id, workspace_id, seq, kind, subject_id, payload, recorded_at) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 12)",
+                rusqlite::params![
+                    event,
+                    workspace.as_str(),
+                    i64::try_from(seq + 1).unwrap(),
+                    kind,
+                    subject,
+                    payload
+                ],
+            )
+            .unwrap();
+    }
+    drop(connection);
+
+    let store = Store::open(&dir).unwrap();
+    assert_eq!(versions(&store), [1, 2]);
+    assert_eq!(store.schema_version().unwrap(), 2);
+    assert!(
+        store
+            .table_names()
+            .unwrap()
+            .contains(&"idempotency_keys".to_owned())
+    );
+    let kept = store.workspace(&workspace).unwrap();
+    assert_eq!((kept.name.as_str(), kept.last_seq), ("kept", 2));
+    let sessions = store.sessions(&workspace).unwrap();
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0].id, session);
+    assert_eq!(sessions[0].state, SessionState::Open);
+    let recorded = store.events(&workspace).unwrap();
+    let recorded: Vec<(&EventId, u64, EventKind)> = recorded
+        .iter()
+        .map(|event| (&event.id, event.seq, event.kind))
+        .collect();
+    assert_eq!(
+        recorded,
+        [
+            (&events[0], 1, EventKind::WorkspaceCreated),
+            (&events[1], 2, EventKind::SessionCreated),
+        ]
+    );
+
+    // The migrated store takes keyed writes, at the next sequence number.
+    let render = |committed: &Committed<Session>| Ok::<_, String>(committed.record.id.to_string());
+    match store
+        .create_session_keyed(&workspace, "key", "open", render)
+        .unwrap()
+    {
+        KeyedWrite::Applied { committed, .. } => assert_eq!(committed.event.unwrap().seq, 3),
+        other => panic!("expected Applied, got {other:?}"),
+    }
+    assert!(matches!(
+        store.create_session_keyed(&workspace, "key", "open", render),
+        Ok(KeyedWrite::Replayed { .. })
+    ));
+}
+
+#[test]
 fn every_entity_table_exists_after_migration() {
     let dir = scratch("tables");
     let store = Store::open(&dir).unwrap();
@@ -163,6 +286,7 @@ fn every_entity_table_exists_after_migration() {
             "devices",
             "enrollment_tokens",
             "events",
+            "idempotency_keys",
             "minted_ids",
             "queries",
             "schema_migrations",

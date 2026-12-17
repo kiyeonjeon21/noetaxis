@@ -14,10 +14,16 @@ pub struct Migration {
 
 /// The steps, in order, numbered from 1 without a gap; the last one's
 /// version is [`SCHEMA_VERSION`].
-pub const MIGRATIONS: &[Migration] = &[Migration {
-    version: 1,
-    sql: MIGRATION_1,
-}];
+pub const MIGRATIONS: &[Migration] = &[
+    Migration {
+        version: 1,
+        sql: MIGRATION_1,
+    },
+    Migration {
+        version: 2,
+        sql: MIGRATION_2,
+    },
+];
 
 /// The schema version this binary writes and the newest it opens.
 pub const SCHEMA_VERSION: u32 = MIGRATIONS[MIGRATIONS.len() - 1].version;
@@ -171,6 +177,33 @@ CREATE TABLE enrollment_tokens (
     used_at INTEGER,
     device_id TEXT REFERENCES devices (id)
 ) STRICT;
+";
+
+/// Version 2: the idempotency keys of keyed writes.
+///
+/// - `idempotency_keys`: one row per key a keyed write committed, with the
+///   fingerprint of the request it came with, the response it returned as
+///   opaque JSON text, and the workspace and sequence position it belongs
+///   to: the sequence number of the event it recorded, or the workspace's
+///   latest sequence number when it changed nothing.
+///   A row is never changed; it is deleted together with the events of its
+///   workspace up to its position when event retention prunes them.
+///
+/// Times are Unix milliseconds.
+const MIGRATION_2: &str = "
+CREATE TABLE idempotency_keys (
+    key TEXT PRIMARY KEY,
+    fingerprint TEXT NOT NULL,
+    response TEXT NOT NULL,
+    workspace_id TEXT NOT NULL REFERENCES workspaces (id),
+    seq INTEGER NOT NULL CHECK (seq >= 1),
+    created_at INTEGER NOT NULL
+) STRICT;
+CREATE INDEX idempotency_keys_by_position ON idempotency_keys (workspace_id, seq);
+CREATE TRIGGER idempotency_keys_are_not_changed BEFORE UPDATE ON idempotency_keys
+BEGIN
+    SELECT RAISE(ABORT, 'idempotency keys are never changed');
+END;
 ";
 
 #[cfg(test)]
