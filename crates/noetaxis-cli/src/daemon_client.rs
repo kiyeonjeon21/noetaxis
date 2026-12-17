@@ -1,18 +1,30 @@
 //! `noetaxis daemon`: the minimal client of a running `noetaxisd`, over
-//! session protocol version 1 and its local transport.
+//! session protocol version 1, on its local transport or, as an enrolled
+//! device, on its remote transport.
 //!
 //! It depends on the `noetaxis-protocol` crate and on a client transport, a
 //! current-thread tokio runtime with one hyper HTTP/1.1 connection and a
-//! tokio-tungstenite WebSocket for the event stream, and never on the daemon
+//! tokio-tungstenite WebSocket for the event stream, over TCP or over a
+//! rustls TLS connection ([`crate::daemon_remote`]), and never on the daemon
 //! crate.
 //!
-//! The daemon is found as `docs/protocol/v1.md` ("Local transport") says: the
-//! address and the local token come from the files `listen-address` and
-//! `local-token` of the state directory, chosen by `--state-dir`, else
-//! `NOETAXIS_STATE_DIR`, else the platform default, and `--address` and
-//! `--token-file` override either file.
+//! The local daemon is found as `docs/protocol/v1.md` ("Local transport")
+//! says: the address and the local token come from the files
+//! `listen-address` and `local-token` of the state directory, chosen by
+//! `--state-dir`, else `NOETAXIS_STATE_DIR`, else the platform default, and
+//! `--address` and `--token-file` override either file.
 //! The token is read only from a file, is sent only in the `Authorization`
 //! header and is never printed.
+//!
+//! A remote daemon is reached as the enrolled device of a credential file,
+//! chosen by `--device`, else by `NOETAXIS_DEVICE` when neither
+//! `--state-dir` nor `--token-file` is given: every command then speaks TLS
+//! and WSS to the address of the file, or `--address`, trusts only the
+//! certificate with the file's pinned fingerprint, and sends
+//! `Authorization: Device <DEVICE_ID>.<SECRET>`.
+//! `enroll` writes that file from the one-line payload of `noetaxisd device
+//! token`, after enrolling over TLS with the payload's fingerprint pinned,
+//! and prints `ok <DEVICE_ID>`; the secret is never printed.
 //!
 //! Every invocation negotiates the version first and uses one connection for
 //! its requests.
@@ -48,6 +60,7 @@ use std::fs;
 use std::io::{self, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use arrow_ipc::reader::StreamReader;
@@ -80,13 +93,17 @@ use noetaxis_protocol::{
     ListSourcesResponse, RegisterSourceRequest, RegisterSourceResponse, RemoveSourceResponse,
     ShowSourceResponse, Source, SourceCredential, SourceGraph,
 };
+use noetaxis_protocol::{EnrollRequest, EnrollResponse, EnrollmentPayload, remote::ENROLL_PATH};
+use rustls::ClientConfig;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 
+use crate::daemon_remote::{
+    DEVICE_VAR, DaemonStream, DeviceFile, PendingDeviceFile, parse_address, tls_config,
+};
 use crate::{Failure, query, source};
 
 /// The environment variable that selects the state directory when
@@ -118,7 +135,7 @@ pub struct DaemonArgs {
     target: Target,
 
     #[command(subcommand)]
-    command: DaemonCommand,
+    command: ClientCommand,
 }
 
 /// Where the daemon is and how to authenticate to it.
@@ -134,15 +151,58 @@ struct Target {
     #[arg(long, global = true, value_name = "DIR")]
     state_dir: Option<PathBuf>,
 
-    /// The daemon's address, instead of the one in the listen-address file.
-    #[arg(long, global = true, value_name = "HOST:PORT")]
-    address: Option<SocketAddr>,
+    /// The daemon's address, instead of the one in the listen-address file;
+    /// with --device, instead of the one in the credential file, and for
+    /// enroll, instead of the one in the enrollment payload.
+    #[arg(long, global = true, value_name = "HOST:PORT", value_parser = parse_address)]
+    address: Option<String>,
 
     /// The file that holds the local token, instead of the local-token file of
     /// the state directory. The token itself is never taken as a flag value
     /// and never printed.
-    #[arg(long, global = true, value_name = "FILE")]
+    #[arg(long, global = true, value_name = "FILE", conflicts_with = "device")]
     token_file: Option<PathBuf>,
+
+    /// The credential file of this machine as an enrolled device of a
+    /// noetaxisd on another machine, which every command then talks to over
+    /// TLS on its remote listener; enroll writes it.
+    ///
+    /// The file holds the device ID, its secret, the remote listener's
+    /// address and the fingerprint of the daemon's certificate. The client
+    /// trusts only a certificate with that fingerprint and sends the device
+    /// credential, never the local token. The file must not be readable or
+    /// writable by other users (chmod 600); the secret is never printed.
+    /// Without this flag, the NOETAXIS_DEVICE environment variable selects
+    /// it, unless --state-dir or --token-file is given.
+    #[arg(long, global = true, value_name = "FILE", conflicts_with = "state_dir")]
+    device: Option<PathBuf>,
+}
+
+#[derive(Debug, Subcommand)]
+enum ClientCommand {
+    #[command(flatten)]
+    Daemon(DaemonCommand),
+
+    /// Enrolls this machine as a device of a noetaxisd on another machine and
+    /// writes its credential file, the new file given by --device.
+    ///
+    /// PAYLOAD is the line `noetaxisd device token` printed on the daemon's
+    /// machine, `noetaxis-enroll/1/<TOKEN>/<FINGERPRINT>[/<HOST:PORT>]`. The
+    /// client connects over TLS to the payload's address, or --address,
+    /// accepts the daemon only if its certificate has the payload's
+    /// fingerprint, and sends the token, which enrolls one device before it
+    /// expires. It then writes the device ID, the secret, the address and
+    /// the fingerprint to the credential file, created with mode 0600 (an
+    /// existing file is refused), and prints `ok <DEVICE_ID>`. The secret is
+    /// never printed. Every other command reaches the daemon as this device
+    /// with --device <FILE> or NOETAXIS_DEVICE.
+    Enroll {
+        /// The enrollment payload, one line without spaces.
+        payload: String,
+        /// The device's display name, which `noetaxisd device list` shows.
+        #[arg(long, value_name = "NAME", default_value = "noetaxis")]
+        name: String,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -535,6 +595,15 @@ impl fmt::Display for ClientError {
                 }
                 Ok(())
             }
+            Self::Closed {
+                reason: Some(DisconnectReason::DeviceRevoked),
+                last_seq,
+            } => write!(
+                f,
+                "{}: the daemon revoked this device and closed the event stream after event \
+                 {last_seq}",
+                DisconnectReason::DeviceRevoked
+            ),
             Self::Closed { reason, last_seq } => {
                 if let Some(reason) = reason {
                     write!(f, "{reason}: ")?;
@@ -558,14 +627,112 @@ impl From<ClientError> for Failure {
 
 /// Runs the client command of `args`.
 pub fn run(args: DaemonArgs) -> Result<(), Failure> {
-    let endpoint = Endpoint::find(&args.target, &StateDirEnvironment::from_process())?;
-    let runtime = tokio::runtime::Builder::new_current_thread()
+    let device = device_file(&args.target, std::env::var_os(DEVICE_VAR));
+    let mut out = io::stdout().lock();
+    match args.command {
+        ClientCommand::Enroll { payload, name } => {
+            let runtime = client_runtime()?;
+            runtime.block_on(enroll(
+                &args.target,
+                device.as_deref(),
+                &payload,
+                name,
+                &mut out,
+            ))?;
+        }
+        ClientCommand::Daemon(command) => {
+            let endpoint = Endpoint::find(
+                &args.target,
+                device.as_deref(),
+                &StateDirEnvironment::from_process(),
+            )?;
+            let runtime = client_runtime()?;
+            runtime.block_on(execute(&endpoint, command, &mut out))?;
+        }
+    }
+    out.flush()?;
+    Ok(())
+}
+
+/// The current-thread runtime a command runs on.
+fn client_runtime() -> Result<tokio::runtime::Runtime, ClientError> {
+    tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
-        .map_err(|error| ClientError::Local(format!("cannot start the client runtime: {error}")))?;
-    let mut out = io::stdout().lock();
-    runtime.block_on(execute(&endpoint, args.command, &mut out))?;
-    out.flush()?;
+        .map_err(|error| ClientError::Local(format!("cannot start the client runtime: {error}")))
+}
+
+/// The device credential file the command uses: `--device`, else
+/// `variable`, the value of [`DEVICE_VAR`], when it is not empty and neither
+/// `--state-dir` nor `--token-file` selects the local daemon.
+fn device_file(target: &Target, variable: Option<OsString>) -> Option<PathBuf> {
+    if let Some(path) = &target.device {
+        return Some(path.clone());
+    }
+    if target.state_dir.is_some() || target.token_file.is_some() {
+        return None;
+    }
+    variable
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+}
+
+/// Enrolls this machine with the enrollment payload `payload` under the
+/// display name `name`, writes the credential file `device` and prints `ok
+/// <DEVICE_ID>`.
+///
+/// The file is created before the token is sent, so a path that cannot be
+/// written never uses up a token, and it is removed again when the
+/// enrollment fails.
+async fn enroll(
+    target: &Target,
+    device: Option<&Path>,
+    payload: &str,
+    name: String,
+    out: &mut impl Write,
+) -> Result<(), Failure> {
+    let payload =
+        EnrollmentPayload::parse(payload).map_err(|error| ClientError::Local(error.to_string()))?;
+    let path = device.ok_or_else(|| {
+        ClientError::Local(format!(
+            "enroll needs the credential file to write: give it with --device <FILE> or \
+             {DEVICE_VAR}"
+        ))
+    })?;
+    let address = match (&target.address, payload.address()) {
+        (Some(address), _) => address.clone(),
+        (None, Some(address)) => address.to_owned(),
+        (None, None) => {
+            return Err(ClientError::Local(
+                "the enrollment payload names no address; give the daemon's remote listener \
+                 with --address HOST:PORT"
+                    .to_owned(),
+            )
+            .into());
+        }
+    };
+    let pending = PendingDeviceFile::create(path)?;
+    let endpoint = Endpoint {
+        address: address.clone(),
+        authorization: None,
+        tls: Some(tls_config(payload.fingerprint())?),
+    };
+    let mut client = Client::connect(&endpoint).await?;
+    client.negotiate().await?;
+    let request = EnrollRequest {
+        token: payload.token().to_owned(),
+        name,
+    };
+    let enrolled: EnrollResponse = client
+        .send(Method::POST, ENROLL_PATH, None, Some(to_json(&request)?))
+        .await?;
+    pending.persist(&DeviceFile {
+        device_id: enrolled.device_id.clone(),
+        secret: enrolled.device_secret,
+        address,
+        fingerprint: payload.fingerprint().to_owned(),
+    })?;
+    writeln!(out, "ok {}", enrolled.device_id)?;
     Ok(())
 }
 
@@ -1020,26 +1187,62 @@ fn resolve_state_dir(
     Ok(base.join(STATE_DIR_NAME))
 }
 
-/// The daemon's address and the `Authorization` value of its local token.
+/// Where the daemon is, how to talk to it and how to authenticate.
+///
+/// The local daemon is reached over TCP with its local token; a remote one
+/// over TLS, pinned to its certificate's fingerprint, with a device
+/// credential.
 struct Endpoint {
-    address: SocketAddr,
-    authorization: HeaderValue,
+    /// The daemon's `host:port`.
+    address: String,
+    /// The `Authorization` value of every request; `None` only while
+    /// enrolling, whose token travels in the body.
+    authorization: Option<HeaderValue>,
+    /// The TLS configuration of a remote daemon; `None` for the local one.
+    tls: Option<Arc<ClientConfig>>,
 }
 
 impl Endpoint {
+    /// The remote daemon of the credential file `device` when there is one,
+    /// else the local daemon.
+    fn find(
+        target: &Target,
+        device: Option<&Path>,
+        environment: &StateDirEnvironment,
+    ) -> Result<Self, ClientError> {
+        match device {
+            Some(path) => Self::remote(target, path),
+            None => Self::local(target, environment),
+        }
+    }
+
+    /// The remote daemon of the credential file at `path`, at `--address`
+    /// when it is given.
+    fn remote(target: &Target, path: &Path) -> Result<Self, ClientError> {
+        let device = DeviceFile::read(path)?;
+        Ok(Self {
+            address: target
+                .address
+                .clone()
+                .unwrap_or_else(|| device.address.clone()),
+            authorization: Some(device.authorization()?),
+            tls: Some(tls_config(&device.fingerprint)?),
+        })
+    }
+
     /// Reads the address and the token from the flags and the files of the
     /// state directory; the state directory is resolved only when a flag
     /// does not override a file.
-    fn find(target: &Target, environment: &StateDirEnvironment) -> Result<Self, ClientError> {
+    fn local(target: &Target, environment: &StateDirEnvironment) -> Result<Self, ClientError> {
         let state_dir = if target.address.is_some() && target.token_file.is_some() {
             None
         } else {
             Some(resolve_state_dir(target.state_dir.as_deref(), environment)?)
         };
         let in_state_dir = |name: &str| state_dir.as_ref().map(|dir| dir.join(name));
-        let address = match (target.address, in_state_dir(ADDRESS_FILE)) {
-            (Some(address), _) => address,
-            (None, Some(path)) => read_address(&path)?,
+        let address = match (&target.address, in_state_dir(ADDRESS_FILE)) {
+            (Some(address), _) => address.clone(),
+            (None, Some(path)) => read_address(&path)?.to_string(),
             (None, None) => {
                 return Err(ClientError::Local("no daemon address".to_owned()));
             }
@@ -1053,8 +1256,15 @@ impl Endpoint {
         };
         Ok(Self {
             address,
-            authorization: read_authorization(&token_file)?,
+            authorization: Some(read_authorization(&token_file)?),
+            tls: None,
         })
+    }
+
+    /// Opens a connection to the daemon, with its TLS handshake for a remote
+    /// one.
+    async fn open(&self) -> Result<DaemonStream, ClientError> {
+        DaemonStream::open(&self.address, self.tls.as_ref()).await
     }
 }
 
@@ -1103,20 +1313,14 @@ fn read_authorization(path: &Path) -> Result<HeaderValue, ClientError> {
 struct Client {
     sender: SendRequest<Full<Bytes>>,
     host: String,
-    authorization: HeaderValue,
+    authorization: Option<HeaderValue>,
 }
 
 impl Client {
     async fn connect(endpoint: &Endpoint) -> Result<Self, ClientError> {
-        let address = endpoint.address;
+        let address = &endpoint.address;
         let connected = tokio::time::timeout(REQUEST_TIMEOUT, async {
-            let stream = TcpStream::connect(address).await.map_err(|error| {
-                ClientError::Local(format!(
-                    "cannot connect to the daemon at {address}: {error}"
-                ))
-            })?;
-            // Requests are small and each waits for its answer.
-            let _ = stream.set_nodelay(true);
+            let stream = endpoint.open().await?;
             http1::handshake(TokioIo::new(stream))
                 .await
                 .map_err(|error| {
@@ -1137,7 +1341,7 @@ impl Client {
         });
         Ok(Self {
             sender,
-            host: address.to_string(),
+            host: address.clone(),
             authorization: endpoint.authorization.clone(),
         })
     }
@@ -1224,8 +1428,10 @@ impl Client {
         let mut request = Request::builder()
             .method(method)
             .uri(path)
-            .header(HOST, &self.host)
-            .header(AUTHORIZATION, self.authorization.clone());
+            .header(HOST, &self.host);
+        if let Some(authorization) = &self.authorization {
+            request = request.header(AUTHORIZATION, authorization.clone());
+        }
         if let Some(key) = key {
             request = request.header(IDEMPOTENCY_KEY_HEADER, key.as_str());
         }
@@ -1283,22 +1489,23 @@ async fn follow(
     after: u64,
     out: &mut impl Write,
 ) -> Result<(), Failure> {
-    let address = endpoint.address;
-    let mut request = format!("ws://{address}{}", local::events_path(workspace_id))
-        .into_client_request()
-        .map_err(|error| {
-            ClientError::Local(format!("cannot build the event stream request: {error}"))
-        })?;
-    request
-        .headers_mut()
-        .insert(AUTHORIZATION, endpoint.authorization.clone());
+    let scheme = if endpoint.tls.is_some() { "wss" } else { "ws" };
+    let mut request = format!(
+        "{scheme}://{}{}",
+        endpoint.address,
+        local::events_path(workspace_id)
+    )
+    .into_client_request()
+    .map_err(|error| {
+        ClientError::Local(format!("cannot build the event stream request: {error}"))
+    })?;
+    if let Some(authorization) = &endpoint.authorization {
+        request
+            .headers_mut()
+            .insert(AUTHORIZATION, authorization.clone());
+    }
     let opened = tokio::time::timeout(REQUEST_TIMEOUT, async {
-        let stream = TcpStream::connect(address).await.map_err(|error| {
-            ClientError::Local(format!(
-                "cannot connect to the daemon at {address}: {error}"
-            ))
-        })?;
-        let _ = stream.set_nodelay(true);
+        let stream = endpoint.open().await?;
         tokio_tungstenite::client_async(request, stream)
             .await
             .map_err(|error| match error {
@@ -1878,6 +2085,109 @@ mod tests {
             "slow_consumer: the daemon closed the event stream after event 7; follow again \
              with --after 7"
         );
+        let revoked = super::closed(
+            Some(&CloseFrame {
+                code: DisconnectReason::DeviceRevoked.close_code().into(),
+                reason: "device_revoked".into(),
+            }),
+            9,
+        );
+        assert_eq!(
+            revoked.to_string(),
+            "device_revoked: the daemon revoked this device and closed the event stream after \
+             event 9"
+        );
+    }
+
+    fn target(state_dir: Option<&str>, token_file: Option<&str>, device: Option<&str>) -> Target {
+        Target {
+            state_dir: state_dir.map(PathBuf::from),
+            address: None,
+            token_file: token_file.map(PathBuf::from),
+            device: device.map(PathBuf::from),
+        }
+    }
+
+    #[test]
+    fn the_device_file_comes_from_the_flag_else_from_the_variable_unless_local_is_chosen() {
+        let variable = || Some(OsString::from("/from/var.json"));
+        assert_eq!(
+            device_file(&target(None, None, Some("/flag.json")), variable()),
+            Some(PathBuf::from("/flag.json"))
+        );
+        assert_eq!(
+            device_file(&target(None, None, None), variable()),
+            Some(PathBuf::from("/from/var.json"))
+        );
+        assert_eq!(
+            device_file(&target(None, None, None), Some(OsString::new())),
+            None
+        );
+        assert_eq!(device_file(&target(None, None, None), None), None);
+        assert_eq!(
+            device_file(&target(Some("/state"), None, None), variable()),
+            None
+        );
+        assert_eq!(
+            device_file(&target(None, Some("/token"), None), variable()),
+            None
+        );
+    }
+
+    #[test]
+    fn the_device_option_conflicts_with_the_local_ones_and_addresses_are_checked() {
+        use clap::{CommandFactory, FromArgMatches, Parser};
+
+        #[derive(Debug, Parser)]
+        struct Cli {
+            #[command(flatten)]
+            args: DaemonArgs,
+        }
+        let parse = |args: &[&str]| {
+            Cli::command()
+                .try_get_matches_from(std::iter::once("noetaxis").chain(args.iter().copied()))
+                .and_then(|matches| Cli::from_arg_matches(&matches))
+        };
+        let parsed = parse(&[
+            "--device",
+            "d.json",
+            "--address",
+            "studio.local:7443",
+            "workspace",
+            "list",
+        ])
+        .unwrap();
+        assert_eq!(parsed.args.target.device, Some(PathBuf::from("d.json")));
+        assert_eq!(
+            parsed.args.target.address.as_deref(),
+            Some("studio.local:7443")
+        );
+        let parsed = parse(&["enroll", "noetaxis-enroll/1/t/f", "--device", "d.json"]).unwrap();
+        assert!(matches!(
+            parsed.args.command,
+            ClientCommand::Enroll { ref name, .. } if name == "noetaxis"
+        ));
+        for refused in [
+            &[
+                "--device",
+                "d.json",
+                "--state-dir",
+                "s",
+                "workspace",
+                "list",
+            ][..],
+            &[
+                "--device",
+                "d.json",
+                "--token-file",
+                "t",
+                "workspace",
+                "list",
+            ],
+            &["--address", "studio.local", "workspace", "list"],
+        ] {
+            assert!(parse(refused).is_err(), "{refused:?}");
+        }
     }
 
     #[test]

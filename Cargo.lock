@@ -1384,10 +1384,15 @@ dependencies = [
  "hyper-util",
  "noetaxis-core",
  "noetaxis-protocol",
+ "rcgen",
+ "rustls",
  "serde",
  "serde_json",
+ "sha2",
+ "subtle",
  "tokio",
  "tokio-postgres",
+ "tokio-rustls",
  "tokio-tungstenite",
 ]
 

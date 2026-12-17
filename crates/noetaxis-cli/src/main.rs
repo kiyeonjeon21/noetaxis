@@ -14,6 +14,7 @@
 
 mod curation;
 mod daemon_client;
+mod daemon_remote;
 mod eval;
 mod graph;
 mod graph_import;
@@ -484,10 +485,14 @@ enum Command {
     /// register, list, show, remove and discover sources, create SQL blocks,
     /// run, show and cancel queries, show, page through and delete
     /// artifacts, attach to a session, print a workspace snapshot and follow
-    /// its events.
+    /// its events, and enroll this machine as a device of a daemon on
+    /// another machine.
     ///
     /// The daemon's address and local token are read from its state
-    /// directory, the same one `noetaxisd` uses.
+    /// directory, the same one `noetaxisd` uses. With --device, every command
+    /// talks to the remote listener of the daemon in that credential file, as
+    /// an enrolled device over TLS, trusting only the certificate whose
+    /// fingerprint the file pins.
     /// Every failure is one error line on stderr, starting with the protocol
     /// error code when the daemon refused the request, and exit status 1.
     Daemon(daemon_client::DaemonArgs),

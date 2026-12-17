@@ -299,10 +299,11 @@ fn the_help_lists_the_daemon_group_and_its_commands() {
         "attach",
         "snapshot",
         "follow",
+        "enroll",
     ] {
         assert!(help.contains(command), "{command}: {help}");
     }
-    for flag in ["--state-dir", "--address", "--token-file"] {
+    for flag in ["--state-dir", "--address", "--token-file", "--device"] {
         assert!(help.contains(flag), "{flag}: {help}");
     }
     let output = Command::new(env!("CARGO_BIN_EXE_noetaxis"))
