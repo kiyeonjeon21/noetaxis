@@ -1,10 +1,10 @@
 //! Opening the workspace store: every migration step applied and recorded
 //! on a fresh database, none on a reopen, the missing steps of an older
-//! database, a version 1, a version 2 and a version 3 store with data
-//! migrated to the current version with their data intact, the table set,
-//! the shape of the sources, queries and artifacts tables, the connection
-//! settings, the file modes, and the refusal of a newer or foreign database
-//! with its bytes unchanged.
+//! database, a version 1, a version 2, a version 3 and a version 4 store
+//! with data migrated to the current version with their data intact, the
+//! table set, the shape of the sources, queries, artifacts and devices
+//! tables, the connection settings, the file modes, and the refusal of a
+//! newer or foreign database with its bytes unchanged.
 //!
 //! Older, newer and foreign databases are built by hand with `rusqlite`.
 //! Every path a test creates lives in its own directory under
@@ -16,7 +16,9 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
-use noetaxis_daemon::id::{BlockId, EventId, QueryId, SessionId, SourceId, WorkspaceId};
+use noetaxis_daemon::id::{
+    ArtifactId, BlockId, EventId, QueryId, SessionId, SourceId, WorkspaceId,
+};
 use noetaxis_daemon::store::{
     BUSY_TIMEOUT, BlockConfig, BlockLifecycle, Committed, DATABASE_FILE, EventKind, ExecutionState,
     JOURNAL_SIZE_LIMIT_BYTES, KeyedWrite, MIGRATIONS, NewSource, Query, SCHEMA_VERSION,
@@ -158,9 +160,9 @@ fn an_older_database_is_migrated_forward() {
 }
 
 #[test]
-fn the_store_is_at_version_4_with_keys_from_step_2_sources_from_step_3_and_queries_from_step_4() {
-    assert_eq!(SCHEMA_VERSION, 4);
-    assert_eq!(all_versions(), [1, 2, 3, 4]);
+fn the_store_is_at_version_5_with_keys_sources_queries_and_device_secret_hashes_by_step() {
+    assert_eq!(SCHEMA_VERSION, 5);
+    assert_eq!(all_versions(), [1, 2, 3, 4, 5]);
     assert!(!MIGRATIONS[0].sql.contains("idempotency_keys"));
     assert!(MIGRATIONS[1].sql.contains("CREATE TABLE idempotency_keys"));
     assert!(!MIGRATIONS[1].sql.contains("sources"));
@@ -168,6 +170,12 @@ fn the_store_is_at_version_4_with_keys_from_step_2_sources_from_step_3_and_queri
     assert!(!MIGRATIONS[2].sql.contains("queries"));
     assert!(MIGRATIONS[3].sql.contains("CREATE TABLE queries"));
     assert!(MIGRATIONS[3].sql.contains("CREATE TABLE artifacts"));
+    assert!(!MIGRATIONS[3].sql.contains("devices"));
+    assert!(
+        MIGRATIONS[4]
+            .sql
+            .contains("ALTER TABLE devices ADD COLUMN secret_hash")
+    );
 }
 
 #[test]
@@ -524,7 +532,8 @@ fn a_version_3_store_with_data_is_migrated_to_version_4_with_its_data_intact() {
 
     let store = Store::open(&dir).unwrap();
     assert_eq!(versions(&store), all_versions());
-    assert_eq!(store.schema_version().unwrap(), 4);
+    assert!(versions(&store).contains(&4));
+    assert_eq!(store.schema_version().unwrap(), i64::from(SCHEMA_VERSION));
     assert_eq!(
         store.applied_migrations().unwrap()[..3]
             .iter()
@@ -588,6 +597,354 @@ fn a_version_3_store_with_data_is_migrated_to_version_4_with_its_data_intact() {
     assert_eq!(
         store.block(&block).unwrap().lifecycle,
         BlockLifecycle::Queued
+    );
+}
+
+#[test]
+fn a_version_4_store_with_data_is_migrated_to_version_5_with_its_data_intact() {
+    let dir = scratch("version-4-data");
+    let path = older_database(&dir, 4);
+    let workspace = WorkspaceId::mint().unwrap();
+    let session = SessionId::mint().unwrap();
+    let source = SourceId::mint().unwrap();
+    let sql_block = BlockId::mint().unwrap();
+    let table_block = BlockId::mint().unwrap();
+    let completed = QueryId::mint().unwrap();
+    let failed = QueryId::mint().unwrap();
+    let artifact = ArtifactId::mint().unwrap();
+    let events: Vec<EventId> = (0..8).map(|_| EventId::mint().unwrap()).collect();
+    let connection = Connection::open(&path).unwrap();
+    let mut minted = vec![
+        (workspace.to_string(), "ws"),
+        (session.to_string(), "ses"),
+        (source.to_string(), "src"),
+        (sql_block.to_string(), "blk"),
+        (table_block.to_string(), "blk"),
+        (completed.to_string(), "qry"),
+        (failed.to_string(), "qry"),
+        (artifact.to_string(), "art"),
+    ];
+    minted.extend(events.iter().map(|event| (event.to_string(), "evt")));
+    for (id, kind) in &minted {
+        connection
+            .execute(
+                "INSERT INTO minted_ids (id, kind, minted_at) VALUES (?1, ?2, 10)",
+                [id.as_str(), kind],
+            )
+            .unwrap();
+    }
+    connection
+        .execute(
+            "INSERT INTO workspaces (id, name, created_at, updated_at, last_seq) \
+             VALUES (?1, 'kept', 10, 10, 8)",
+            [workspace.as_str()],
+        )
+        .unwrap();
+    connection
+        .execute(
+            "INSERT INTO sessions (id, workspace_id, state, created_at, closed_at) \
+             VALUES (?1, ?2, 'open', 11, NULL)",
+            [session.as_str(), workspace.as_str()],
+        )
+        .unwrap();
+    connection
+        .execute(
+            "INSERT INTO sources (id, workspace_id, name, kind, location, credential, \
+             created_at, updated_at) VALUES (?1, ?2, 'warehouse', 'sqlite', '/data/w.sqlite3', \
+             NULL, 12, 12)",
+            [source.as_str(), workspace.as_str()],
+        )
+        .unwrap();
+    let sql_config = format!(
+        r#"{{"statement":"SELECT 1","source_id":"{source}","route":"sqlite","max_rows":null,"max_batch_rows":null,"statement_timeout_ms":null}}"#
+    );
+    let table_config = format!(
+        r#"{{"artifact_id":"{artifact}","schema":[{{"name":"one","data_type":"Int64"}}],"row_count":1,"artifact_available":true}}"#
+    );
+    for (block, block_type, lifecycle, version, config, source_id, artifact_id) in [
+        (
+            sql_block.as_str(),
+            "sql",
+            "failed",
+            5,
+            sql_config.as_str(),
+            Some(source.as_str()),
+            None,
+        ),
+        (
+            table_block.as_str(),
+            "table",
+            "completed",
+            1,
+            table_config.as_str(),
+            None,
+            Some(artifact.as_str()),
+        ),
+    ] {
+        connection
+            .execute(
+                "INSERT INTO blocks (id, workspace_id, session_id, block_type, lifecycle, \
+                 version, config, source_id, artifact_id, created_at, updated_at) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 13, 20)",
+                rusqlite::params![
+                    block,
+                    workspace.as_str(),
+                    session.as_str(),
+                    block_type,
+                    lifecycle,
+                    version,
+                    config,
+                    source_id,
+                    artifact_id
+                ],
+            )
+            .unwrap();
+    }
+    for (query, state, error, artifact_id, table_block_id, created_at, started_at) in [
+        (
+            completed.as_str(),
+            "completed",
+            None,
+            Some(artifact.as_str()),
+            Some(table_block.as_str()),
+            14,
+            Some(15),
+        ),
+        (
+            failed.as_str(),
+            "failed",
+            Some(r#"{"code":"read_only","message":"the statement writes"}"#),
+            None,
+            None,
+            17,
+            None,
+        ),
+    ] {
+        connection
+            .execute(
+                "INSERT INTO queries (id, workspace_id, session_id, block_id, source_id, \
+                 statement, route, max_rows, statement_timeout_ms, execution_state, error, \
+                 artifact_id, table_block_id, created_at, started_at, finished_at, updated_at) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, 'SELECT 1', 'sqlite', 100, NULL, ?6, ?7, ?8, ?9, \
+                 ?10, ?11, ?10 + 2, ?10 + 2)",
+                rusqlite::params![
+                    query,
+                    workspace.as_str(),
+                    session.as_str(),
+                    sql_block.as_str(),
+                    source.as_str(),
+                    state,
+                    error,
+                    artifact_id,
+                    table_block_id,
+                    created_at,
+                    started_at
+                ],
+            )
+            .unwrap();
+    }
+    connection
+        .execute(
+            "INSERT INTO artifacts (id, workspace_id, query_id, block_id, content_type, \
+             relative_path, schema, row_count, byte_size, batch_rows, truncated, retention, \
+             provenance, execution, created_at) \
+             VALUES (?1, ?2, ?3, ?4, 'application/vnd.apache.arrow.file', ?5, \
+             '{\"fields\":[]}', 1, 512, '[1]', 0, 'keep_until_deleted', \
+             '{\"source_id\":\"kept\"}', '{\"route\":\"sqlite\"}', 16)",
+            rusqlite::params![
+                artifact.as_str(),
+                workspace.as_str(),
+                completed.as_str(),
+                table_block.as_str(),
+                format!("artifacts/{completed}.arrow")
+            ],
+        )
+        .unwrap();
+    let recorded_events = [
+        ("session.created", session.as_str()),
+        ("source.registered", source.as_str()),
+        ("block.created", sql_block.as_str()),
+        ("query.queued", completed.as_str()),
+        ("query.completed", completed.as_str()),
+        ("artifact.created", artifact.as_str()),
+        ("block.created", table_block.as_str()),
+        ("query.failed", failed.as_str()),
+    ];
+    for (seq, (event, (kind, subject))) in events.iter().zip(recorded_events).enumerate() {
+        connection
+            .execute(
+                "INSERT INTO events (id, workspace_id, seq, kind, subject_id, payload, recorded_at) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, '{}', 18)",
+                rusqlite::params![
+                    event.as_str(),
+                    workspace.as_str(),
+                    i64::try_from(seq + 1).unwrap(),
+                    kind,
+                    subject
+                ],
+            )
+            .unwrap();
+    }
+    connection
+        .execute(
+            "INSERT INTO idempotency_keys (key, fingerprint, response, workspace_id, seq, created_at) \
+             VALUES ('key-run', 'run', '{}', ?1, 4, 18)",
+            [workspace.as_str()],
+        )
+        .unwrap();
+    // The step 1 devices and enrollment_tokens tables are in the database,
+    // empty: no release before version 5 wrote to them.
+    for table in ["devices", "enrollment_tokens"] {
+        let rows: i64 = connection
+            .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(rows, 0, "{table}");
+    }
+    drop(connection);
+
+    let store = Store::open(&dir).unwrap();
+    assert_eq!(versions(&store), all_versions());
+    assert_eq!(store.schema_version().unwrap(), 5);
+    let applied = store.applied_migrations().unwrap();
+    assert_eq!(
+        applied[..4]
+            .iter()
+            .map(|step| step.applied_at)
+            .collect::<Vec<_>>(),
+        [1, 2, 3, 4],
+        "the recorded steps are kept"
+    );
+    assert_eq!(applied[4].version, 5);
+    assert!(applied[4].applied_at > 5, "{:?}", applied[4]);
+
+    let kept = store.workspace(&workspace).unwrap();
+    assert_eq!((kept.name.as_str(), kept.last_seq), ("kept", 8));
+    assert_eq!(store.sessions(&workspace).unwrap()[0].id, session);
+    assert_eq!(store.source(&source).unwrap().name, "warehouse");
+    let blocks = store.blocks(&workspace).unwrap();
+    assert_eq!(
+        blocks
+            .iter()
+            .map(|block| (&block.id, block.lifecycle, block.version))
+            .collect::<Vec<_>>(),
+        [
+            (&sql_block, BlockLifecycle::Failed, 5),
+            (&table_block, BlockLifecycle::Completed, 1),
+        ]
+    );
+    assert!(
+        matches!(&blocks[1].config, BlockConfig::Table(table) if table.artifact_id == artifact)
+    );
+
+    let query = store.query(&completed).unwrap();
+    assert_eq!(query.state, ExecutionState::Completed);
+    assert_eq!(query.artifact_id.as_ref(), Some(&artifact));
+    assert_eq!(query.table_block_id.as_ref(), Some(&table_block));
+    assert_eq!(
+        (query.created_at, query.started_at, query.finished_at),
+        (14, Some(15), Some(16))
+    );
+    assert_eq!(query.max_rows, Some(100));
+    let refused = store.query(&failed).unwrap();
+    assert_eq!(refused.state, ExecutionState::Failed);
+    assert_eq!(refused.started_at, None);
+    assert_eq!(
+        refused.error.map(|error| error.code),
+        Some("read_only".to_owned())
+    );
+
+    let kept_artifact = store.artifact(&artifact).unwrap();
+    assert_eq!(kept_artifact.query_id, completed);
+    assert_eq!(kept_artifact.block_id, table_block);
+    assert_eq!(
+        kept_artifact.relative_path,
+        format!("artifacts/{completed}.arrow")
+    );
+    assert_eq!(
+        (
+            kept_artifact.row_count,
+            kept_artifact.byte_size,
+            kept_artifact.batch_rows.as_slice()
+        ),
+        (1, 512, &[1_u64][..])
+    );
+    assert_eq!(store.workspace_artifact_bytes(&workspace).unwrap(), 512);
+
+    let recorded: Vec<(EventId, u64, &str)> = store
+        .events(&workspace)
+        .unwrap()
+        .into_iter()
+        .map(|event| (event.id, event.seq, event.kind.as_str()))
+        .collect();
+    let expected: Vec<(EventId, u64, &str)> = events
+        .iter()
+        .zip(recorded_events)
+        .enumerate()
+        .map(|(index, (id, (kind, _)))| (id.clone(), u64::try_from(index + 1).unwrap(), kind))
+        .collect();
+    assert_eq!(recorded, expected);
+    assert_eq!(
+        store.keyed_response("key-run", "run").unwrap(),
+        Some("{}".to_owned())
+    );
+    let snapshot = store.snapshot(&workspace).unwrap();
+    assert_eq!(snapshot.seq(), 8);
+    assert_eq!(snapshot.queries.len(), 2);
+    assert_eq!(snapshot.artifacts.len(), 1);
+
+    // The migrated store enrolls a device with a digest of its secret, and
+    // still queues a query at the next sequence number.
+    assert!(store.devices().unwrap().is_empty());
+    let issued = store
+        .issue_enrollment_token(std::time::Duration::from_secs(60))
+        .unwrap();
+    let enrolled = store
+        .enroll_device(issued.token.as_str(), "laptop")
+        .unwrap();
+    assert_eq!(
+        store.devices().unwrap(),
+        std::slice::from_ref(&enrolled.device)
+    );
+    let render = |committed: &Committed<Query>| Ok::<_, String>(committed.record.id.to_string());
+    match store
+        .start_query_keyed(&sql_block, None, "key-again", "again", render)
+        .unwrap()
+    {
+        KeyedWrite::Applied { committed, .. } => {
+            let event = committed.event.unwrap();
+            assert_eq!((event.seq, event.kind), (9, EventKind::QueryQueued));
+        }
+        other => panic!("expected Applied, got {other:?}"),
+    }
+}
+
+#[test]
+fn the_devices_table_keeps_a_secret_hash_and_never_the_secret() {
+    let dir = scratch("devices-shape");
+    drop(Store::open(&dir).unwrap());
+    let connection = Connection::open(dir.join(DATABASE_FILE)).unwrap();
+    assert_eq!(
+        columns(&connection, "devices"),
+        expected_columns(&[
+            ("id", "TEXT", true),
+            ("name", "TEXT", true),
+            ("enrolled_at", "INTEGER", true),
+            ("revoked_at", "INTEGER", false),
+            ("secret_hash", "BLOB", false),
+        ])
+    );
+    assert_eq!(
+        columns(&connection, "enrollment_tokens"),
+        expected_columns(&[
+            ("id", "TEXT", true),
+            ("token_hash", "BLOB", true),
+            ("created_at", "INTEGER", true),
+            ("expires_at", "INTEGER", true),
+            ("used_at", "INTEGER", false),
+            ("device_id", "TEXT", false),
+        ])
     );
 }
 

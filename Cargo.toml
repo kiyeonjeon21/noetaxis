@@ -41,6 +41,11 @@ rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs
 security-framework = { version = "3.7.0", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
+# SHA-256 of the enrollment tokens and device secrets noetaxisd keeps only as
+# a hash; already in the tree through the PostgreSQL driver at this version,
+# so it adds no crate to Cargo.lock, and without the default `alloc` and `oid`
+# features, which the hashing does not use.
+sha2 = { version = "0.11.3", default-features = false }
 subtle = "2.6.1"
 thiserror = "2"
 tokio = { version = "1.54.2", default-features = false, features = ["rt", "net", "time"] }

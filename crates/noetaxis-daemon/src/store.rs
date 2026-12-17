@@ -44,6 +44,8 @@
 //! nothing and records no event ([`Committed::event`] is `None`).
 //! A write that fails at any point before its commit, its events included,
 //! rolls back as a whole.
+//! The device writes are the exception: devices belong to no workspace, so
+//! they record no event (see "Devices" below).
 //!
 //! A minted ID is drawn again when the ledger already holds it, and ledger
 //! rows are never deleted, so no ID is minted twice, not even the ID of a
@@ -106,6 +108,17 @@
 //! artifact quota.
 //! See the `queries` submodule for the table and the writes.
 //!
+//! # Devices
+//!
+//! The enrolled devices and their enrollment tokens belong to the daemon,
+//! not to a workspace.
+//! Issuing a token, enrolling a device and revoking one are each one
+//! `BEGIN IMMEDIATE` transaction that advances no sequence and records no
+//! event; a refused one changes nothing.
+//! The store keeps only the SHA-256 digest of a token and of a device's
+//! secret, and compares a presented one in constant time.
+//! See the `devices` submodule for the writes, the refusals and the reads.
+//!
 //! # Retention
 //!
 //! A store opened with [`Store::open`] keeps every event.
@@ -155,6 +168,7 @@
 //! [`Store::recorded_artifacts`] reads the artifacts such a copy records
 //! without writing to it, for the portable export (`crate::export`).
 
+mod devices;
 mod migrations;
 mod queries;
 mod records;
@@ -174,6 +188,7 @@ use rusqlite::{
 };
 use serde_json::{Value, json};
 
+pub use devices::{Device, DeviceVerdict, EnrolledDevice, IssuedEnrollmentToken};
 pub use migrations::{MIGRATIONS, Migration, SCHEMA_VERSION};
 pub use records::{
     Artifact, Block, BlockConfig, BlockLifecycle, BlockLimits, BlockType, Committed, Event,
@@ -184,7 +199,8 @@ pub use records::{
 pub(crate) use records::{engine_from_name, engine_name};
 
 use crate::id::{
-    self, ArtifactId, BlockId, EventId, IdError, IdKind, QueryId, SessionId, SourceId, WorkspaceId,
+    self, ArtifactId, BlockId, DeviceId, EnrollmentTokenId, EventId, IdError, IdKind, QueryId,
+    SessionId, SourceId, WorkspaceId,
 };
 use crate::state_dir::{self, StateDirError};
 
@@ -432,6 +448,45 @@ pub enum StoreError {
         /// The name that is taken.
         name: String,
     },
+
+    /// A device name is empty.
+    #[error("a device name cannot be empty")]
+    EmptyDeviceName,
+
+    /// The enrollment token was not issued by this daemon: it names no
+    /// enrollment token, or its digest does not match the stored one;
+    /// nothing was changed.
+    /// The error never quotes the presented token.
+    #[error("the enrollment token is not one this daemon issued")]
+    EnrollmentTokenInvalid,
+
+    /// The enrollment token enrolled a device before; nothing was changed.
+    #[error("enrollment token {id} was already used to enroll a device")]
+    EnrollmentTokenUsed {
+        /// The token's ID.
+        id: EnrollmentTokenId,
+    },
+
+    /// The enrollment token is past its expiry; nothing was changed.
+    #[error("enrollment token {id} expired at {expires_at} (Unix milliseconds)")]
+    EnrollmentTokenExpired {
+        /// The token's ID.
+        id: EnrollmentTokenId,
+        /// When it expired, in Unix milliseconds.
+        expires_at: i64,
+    },
+
+    /// No device has the ID.
+    #[error("no device has the ID {id}")]
+    UnknownDevice {
+        /// The ID that was asked for.
+        id: DeviceId,
+    },
+
+    /// The operating system's random generator failed to draw a token or
+    /// a device secret; nothing was changed.
+    #[error("cannot draw a secret from the operating system: {0}")]
+    Random(getrandom::Error),
 
     /// A stored value is not one the store writes.
     #[error("store {} is corrupt: {what}", path.display())]
@@ -1378,20 +1433,51 @@ impl Store {
         if let Some(keep_last) = self.event_retention {
             prune_events(&transaction, &self.path, &workspace_id, keep_last)?;
         }
-        {
-            let mut check = self.before_commit.0.lock().map_err(|_| self.poisoned())?;
-            if let Some(check) = check.as_mut() {
-                check(&transaction).map_err(|reason| StoreError::RolledBack {
-                    path: self.path.clone(),
-                    reason,
-                })?;
-            }
-        }
+        self.check_before_commit(&transaction)?;
         transaction
             .commit()
             .map_err(at(&self.path, "commit a write"))?;
         truncate_large_wal(&writer, &self.path);
         Ok(result)
+    }
+
+    /// Runs `change` in one immediate transaction of the writer connection
+    /// and commits it when it succeeds, for a write that belongs to no
+    /// workspace and records no event; see "Devices" in the module
+    /// documentation.
+    ///
+    /// The [`BeforeCommit`] check runs before the commit, as for every
+    /// write.
+    fn write_unsequenced<R>(
+        &self,
+        change: impl FnOnce(&Transaction<'_>, &Path) -> Result<R, StoreError>,
+    ) -> Result<R, StoreError> {
+        let mut writer = self.writer()?;
+        writer
+            .busy_timeout(BUSY_TIMEOUT)
+            .map_err(at(&self.path, "set the busy timeout"))?;
+        let transaction = writer
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(at(&self.path, "begin a write"))?;
+        let result = change(&transaction, &self.path)?;
+        self.check_before_commit(&transaction)?;
+        transaction
+            .commit()
+            .map_err(at(&self.path, "commit a write"))?;
+        truncate_large_wal(&writer, &self.path);
+        Ok(result)
+    }
+
+    /// Runs the [`BeforeCommit`] check, if one is set, on `transaction`.
+    fn check_before_commit(&self, transaction: &Transaction<'_>) -> Result<(), StoreError> {
+        let mut check = self.before_commit.0.lock().map_err(|_| self.poisoned())?;
+        if let Some(check) = check.as_mut() {
+            check(transaction).map_err(|reason| StoreError::RolledBack {
+                path: self.path.clone(),
+                reason,
+            })?;
+        }
+        Ok(())
     }
 
     /// Runs `read` in one read transaction of the read-only connection.

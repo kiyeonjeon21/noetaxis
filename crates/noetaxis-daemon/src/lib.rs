@@ -15,10 +15,14 @@
 //!   its artifact files without any secret, taken beside a running daemon,
 //!   and its restore into a new state directory.
 //! - [`id`]: the prefixed, opaque IDs the daemon mints for what it stores.
+//! - [`device_auth`]: the enrollment tokens and device secrets of remote
+//!   devices, drawn from the operating system's generator, and the SHA-256
+//!   hashes the store keeps of them, compared in constant time.
 //! - [`store`]: the workspace store, one SQLite database in WAL mode in the
 //!   state directory, with its versioned migrations, that keeps workspaces,
-//!   sessions, blocks and their per-workspace sequenced events, and writes
-//!   online backups.
+//!   sessions, blocks and their per-workspace sequenced events, and the
+//!   enrolled devices and their enrollment tokens, and writes online
+//!   backups.
 //! - [`control`]: the workspace and session commands of `noetaxisd`, read as
 //!   lines by its foreground run, and the lines it prints for them.
 //! - [`service`]: the operations of the session protocol over the store,
@@ -59,6 +63,7 @@
 
 pub mod artifact;
 pub mod control;
+pub mod device_auth;
 pub mod execution;
 pub mod export;
 pub mod id;

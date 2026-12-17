@@ -272,6 +272,17 @@ entity_id!(
     ArtifactId,
     IdKind::Artifact
 );
+entity_id!(
+    /// The ID of an enrolled device, `dev_...`.
+    DeviceId,
+    IdKind::Device
+);
+entity_id!(
+    /// The ID of an enrollment token, `enr_...`, which the token's text
+    /// starts with.
+    EnrollmentTokenId,
+    IdKind::Enrollment
+);
 
 #[cfg(test)]
 mod tests {
@@ -301,6 +312,13 @@ mod tests {
         assert!(SourceId::mint().unwrap().as_str().starts_with("src_"));
         assert!(QueryId::mint().unwrap().as_str().starts_with("qry_"));
         assert!(ArtifactId::mint().unwrap().as_str().starts_with("art_"));
+        assert!(DeviceId::mint().unwrap().as_str().starts_with("dev_"));
+        assert!(
+            EnrollmentTokenId::mint()
+                .unwrap()
+                .as_str()
+                .starts_with("enr_")
+        );
     }
 
     #[test]

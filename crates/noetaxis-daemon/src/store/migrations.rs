@@ -31,6 +31,10 @@ pub const MIGRATIONS: &[Migration] = &[
         version: 4,
         sql: MIGRATION_4,
     },
+    Migration {
+        version: 5,
+        sql: MIGRATION_5,
+    },
 ];
 
 /// The schema version this binary writes and the newest it opens.
@@ -330,6 +334,35 @@ CREATE INDEX artifacts_by_workspace ON artifacts (workspace_id, created_at);
 CREATE TRIGGER artifacts_are_not_changed BEFORE UPDATE ON artifacts
 BEGIN
     SELECT RAISE(ABORT, 'artifacts are never changed; a deleted artifact is removed');
+END;
+";
+
+/// Version 5: the secret hash of an enrolled device.
+///
+/// - `devices` gains `secret_hash`, the SHA-256 digest of the device's
+///   secret, never the secret.
+///   No release before this step wrote a device, so the table is empty in
+///   every version 4 store, but SQLite adds no `NOT NULL` column without a
+///   default.
+///   The column is therefore nullable, and a stored value is a 32-byte BLOB;
+///   a row without one can never authenticate, since verification compares
+///   a presented secret's digest only with a stored digest of 32 bytes and
+///   refuses every other row as it refuses a wrong secret.
+///   The store writes every device with its digest.
+/// - A device's digest is never changed, and a revoked device stays revoked
+///   at the time of its first revoke.
+const MIGRATION_5: &str = "
+ALTER TABLE devices ADD COLUMN secret_hash BLOB
+    CHECK (secret_hash IS NULL OR (typeof(secret_hash) = 'blob' AND length(secret_hash) = 32));
+CREATE TRIGGER devices_keep_their_secret_hash BEFORE UPDATE OF secret_hash ON devices
+WHEN NEW.secret_hash IS NOT OLD.secret_hash
+BEGIN
+    SELECT RAISE(ABORT, 'a device keeps the secret hash it enrolled with');
+END;
+CREATE TRIGGER devices_stay_revoked BEFORE UPDATE OF revoked_at ON devices
+WHEN OLD.revoked_at IS NOT NULL AND NEW.revoked_at IS NOT OLD.revoked_at
+BEGIN
+    SELECT RAISE(ABORT, 'a revoked device stays revoked from its first revoke');
 END;
 ";
 
