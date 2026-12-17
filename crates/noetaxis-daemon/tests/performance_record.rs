@@ -1,0 +1,89 @@
+//! Checks the Phase 4 performance baseline record,
+//! `docs/performance/phase-4-baseline.md`, against the script that takes it,
+//! `scripts/perf-baseline.sh`, so neither can drop a measurement the other
+//! still names.
+//!
+//! The test asserts no measured value: the record is a baseline, not a target.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+/// The record, relative to the repository root.
+const RECORD: &str = "docs/performance/phase-4-baseline.md";
+
+/// The script, relative to the repository root.
+const SCRIPT: &str = "scripts/perf-baseline.sh";
+
+/// The label of every value the script prints, each the start of one of its
+/// output lines: the four measurements (the fourth as the protocol latency,
+/// the CLI latency and their difference) and the clock overhead every timed
+/// interval holds.
+const LABELS: [&str; 7] = [
+    "startup time to ready",
+    "idle resident memory",
+    "release binary size of noetaxisd",
+    "query latency through the protocol",
+    "query latency through the CLI",
+    "protocol minus CLI latency",
+    "clock overhead",
+];
+
+/// The length of a full commit hash in hexadecimal digits.
+const COMMIT_HASH_LENGTH: usize = 40;
+
+/// The root of the repository.
+fn repository() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+fn read(relative: &str) -> String {
+    let path = repository().join(relative);
+    fs::read_to_string(&path)
+        .unwrap_or_else(|error| panic!("cannot read {}: {error}", path.display()))
+}
+
+/// Whether `text` holds a run of exactly [`COMMIT_HASH_LENGTH`] lowercase
+/// hexadecimal digits.
+fn holds_commit_hash(text: &str) -> bool {
+    text.split(|c: char| !(c.is_ascii_digit() || ('a'..='f').contains(&c)))
+        .any(|run| run.len() == COMMIT_HASH_LENGTH)
+}
+
+#[test]
+fn the_performance_baseline_record_names_its_commit_its_script_and_every_measurement_the_script_prints()
+ {
+    let record = read(RECORD);
+    let script = read(SCRIPT);
+    let mut problems = Vec::new();
+    if !holds_commit_hash(&record) {
+        problems.push(format!(
+            "{RECORD} holds no {COMMIT_HASH_LENGTH}-digit commit hash"
+        ));
+    }
+    if !record.contains(SCRIPT) {
+        problems.push(format!("{RECORD} does not name {SCRIPT}"));
+    }
+    for label in LABELS {
+        if !script.contains(&format!("'{label}: ")) {
+            problems.push(format!("{SCRIPT} prints no line labeled `{label}`"));
+        }
+        if !record.contains(label) {
+            problems.push(format!("{RECORD} does not name `{label}`"));
+        }
+    }
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+#[test]
+fn a_commit_hash_is_found_only_at_its_full_length() {
+    assert!(holds_commit_hash(
+        "Commit `3944ff5dc10260a6d0afa00c9a446bb401d8cc5a`."
+    ));
+    assert!(!holds_commit_hash("Commit `3944ff5`."));
+    assert!(!holds_commit_hash(
+        "A 41-digit run 3944ff5dc10260a6d0afa00c9a446bb401d8cc5a0 is no hash."
+    ));
+    assert!(!holds_commit_hash(
+        "Uppercase 3944FF5DC10260A6D0AFA00C9A446BB401D8CC5A is not git's spelling."
+    ));
+}
