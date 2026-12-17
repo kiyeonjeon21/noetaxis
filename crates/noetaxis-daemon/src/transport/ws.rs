@@ -9,8 +9,8 @@
 //! `invalid_request`.
 //!
 //! Once upgraded, each connection runs in its own task with its own
-//! [`Subscription`] and queue, so a slow or stuck client holds back nothing
-//! but itself:
+//! [`Subscription`](crate::service::Subscription) and queue, so a slow or
+//! stuck client holds back nothing but itself:
 //!
 //! 1. The first message must be a `subscribe` within [`SUBSCRIBE_TIMEOUT`];
 //!    its versions are negotiated as over HTTP.

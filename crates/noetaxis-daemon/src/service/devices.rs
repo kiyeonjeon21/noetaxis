@@ -6,9 +6,10 @@
 //! # Enrolling
 //!
 //! [`Service::enroll_device`] hands the presented token and the device's
-//! name to [`Store::enroll_device`], whose one immediate transaction checks
-//! the token, draws the device's secret, records the device with the
-//! secret's digest and marks the token used.
+//! name to [`Store::enroll_device`](crate::store::Store::enroll_device),
+//! whose one immediate transaction checks the token, draws the device's
+//! secret, records the device with the secret's digest and marks the token
+//! used.
 //! The answer holds the secret, the one time it is shown; the store keeps
 //! only its digest.
 //! It is not a keyed write: a stored response would hold the secret, so a
