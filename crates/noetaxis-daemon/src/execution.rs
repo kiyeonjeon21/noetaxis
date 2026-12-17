@@ -39,8 +39,9 @@
 //! the source and asks the connector to check the statement
 //! ([`Connection::check_statement`]), which refuses a write or several
 //! statements before anything runs.
-//! Only once the check accepted it does the execution mark itself executing
-//! and hand the statement to the connector's `execute`.
+//! Only once the check accepted it, and the execution was not cancelled
+//! meanwhile, does the execution mark itself executing and hand the statement
+//! to the connector's `execute`.
 //! [`Execution::executing`] waits for that mark or for a terminal state, and
 //! [`Execution::executed`] tells which one came, so a caller can tell a
 //! query refused before its statement reached the engine (by routing, by a
@@ -64,6 +65,10 @@
 //!
 //! - a queued execution ends [`ExecutionState::Cancelled`] without ever opening
 //!   a source;
+//! - a running execution cancelled before its statement was handed to the
+//!   engine, while the source opens or the connector checks the statement,
+//!   ends [`ExecutionState::Cancelled`] without being marked executing and
+//!   without calling `execute`;
 //! - a producer waiting on a full hand-off is woken and stops, without the
 //!   caller reading;
 //! - a statement running in the engine is interrupted with the connector's
@@ -742,6 +747,11 @@ fn produce(
         Ok(Engine::Postgres) => postgres(sources).and_then(|c| run.on(c)),
         Err(error) => Err(error),
     };
+    terminal(shared, finished)
+}
+
+/// The terminal state of an execution whose run ended with `finished`.
+fn terminal(shared: &Shared, finished: Result<Finish>) -> ExecutionState {
     match finished {
         Ok(Finish::Completed) => ExecutionState::Completed,
         Ok(Finish::Cancelled) => ExecutionState::Cancelled,
@@ -761,6 +771,11 @@ struct Run<'a> {
 impl Run<'_> {
     /// Opens `connector`, checks the statement, marks the execution
     /// executing, runs the query and hands over its batches.
+    ///
+    /// It checks for cancellation before opening, after opening and after
+    /// the statement check, so an execution cancelled at any point before
+    /// `execute` ends [`Finish::Cancelled`] without being marked executing and
+    /// without its statement reaching the engine.
     fn on<C: Connector>(&self, connector: C) -> Result<Finish> {
         if self.shared.is_cancelled() {
             return Ok(Finish::Cancelled);
@@ -771,6 +786,9 @@ impl Run<'_> {
             return Ok(Finish::Cancelled);
         }
         connection.check_statement(self.sql)?;
+        if self.shared.is_cancelled() {
+            return Ok(Finish::Cancelled);
+        }
         self.shared
             .progress
             .send_modify(|progress| progress.executing = true);
@@ -829,4 +847,133 @@ fn stopped() -> Error {
 /// behind these locks is valid after any partial update.
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use noetaxis_core::{Capabilities, RecordBatchStream, SourceId, SourceMetadata};
+
+    use super::*;
+
+    /// A connector whose statement check cancels the execution it runs for,
+    /// and which records whether `execute` was called.
+    struct CancellingConnector {
+        cancel: ExecutionCancel,
+        executed: Arc<AtomicBool>,
+    }
+
+    struct CancellingConnection {
+        cancel: ExecutionCancel,
+        executed: Arc<AtomicBool>,
+    }
+
+    impl Connector for CancellingConnector {
+        type Connection = CancellingConnection;
+        const NAME: &'static str = "cancelling";
+
+        fn from_config(_config: SourceConfig) -> Result<Self> {
+            Err(Error::config(
+                "sources",
+                "the cancelling connector is built by the test, not from a configuration",
+            ))
+        }
+
+        fn capabilities(&self) -> Capabilities {
+            Capabilities::none()
+        }
+
+        fn connect(&self) -> Result<CancellingConnection> {
+            Ok(CancellingConnection {
+                cancel: self.cancel.clone(),
+                executed: Arc::clone(&self.executed),
+            })
+        }
+    }
+
+    impl Connection for CancellingConnection {
+        fn capabilities(&self) -> Capabilities {
+            Capabilities::none()
+        }
+
+        fn discover(&self) -> Result<SourceMetadata> {
+            Ok(SourceMetadata {
+                source: SourceId::new(CancellingConnector::NAME),
+                schemas: Vec::new(),
+            })
+        }
+
+        fn check_statement(&self, _sql: &str) -> Result<()> {
+            self.cancel.cancel();
+            Ok(())
+        }
+
+        fn execute(
+            &mut self,
+            _sql: &str,
+            _options: &QueryOptions,
+        ) -> Result<Box<dyn RecordBatchStream + '_>> {
+            self.executed.store(true, Ordering::SeqCst);
+            Err(Error::Query {
+                message: "the cancelling connector runs no statement".into(),
+                source: None,
+            })
+        }
+
+        fn cancel_handle(&self) -> Result<CancelHandle> {
+            Ok(CancelHandle::new(|| {}))
+        }
+    }
+
+    /// A running execution and the sending end of its hand-off, built as
+    /// [`ExecutionHost::submit`] builds them, without a host to run it.
+    fn running() -> (Execution, mpsc::Sender<RecordBatch>) {
+        let (progress, watcher) = watch::channel(Progress {
+            state: ExecutionState::Running,
+            executing: false,
+            schema: None,
+        });
+        let (batches, handoff) = mpsc::channel(HANDOFF_BATCHES);
+        let shared = Arc::new(Shared {
+            progress,
+            cancel: watch::Sender::new(false),
+            handoff: Mutex::new(handoff),
+            interrupt: Mutex::new(None),
+        });
+        let execution = Execution {
+            shared,
+            progress: watcher,
+            ended: false,
+        };
+        (execution, batches)
+    }
+
+    #[test]
+    fn a_cancel_during_the_statement_check_ends_cancelled_without_executing() {
+        let (execution, batches) = running();
+        let executed = Arc::new(AtomicBool::new(false));
+        let connector = CancellingConnector {
+            cancel: execution.cancel_handle(),
+            executed: Arc::clone(&executed),
+        };
+        let options = QueryOptions::default();
+        let run = Run {
+            shared: &execution.shared,
+            sql: "SELECT 1",
+            options: &options,
+            batches: &batches,
+        };
+
+        let state = terminal(&execution.shared, run.on(connector));
+        execution.shared.settle(state);
+
+        assert!(
+            matches!(execution.state(), ExecutionState::Cancelled),
+            "{:?}",
+            execution.state()
+        );
+        assert!(!execution.executed());
+        assert!(!executed.load(Ordering::SeqCst));
+    }
 }
