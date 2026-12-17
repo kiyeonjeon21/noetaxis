@@ -2,11 +2,13 @@
 //! protocol.
 //!
 //! IDs are the daemon's opaque strings (`ws_...`, `ses_...`, `blk_...`,
-//! `src_...`, `qry_...`, `art_...`), sent and compared as given; a client
-//! never builds or interprets one.
+//! `src_...`, `qry_...`, `art_...`, `dev_...`), sent and compared as given; a
+//! client never builds or interprets one.
 //! Times are Unix milliseconds.
 //! Every mutating request carries an [`IdempotencyKey`] in the
-//! [`IDEMPOTENCY_KEY_HEADER`](crate::local::IDEMPOTENCY_KEY_HEADER) header.
+//! [`IDEMPOTENCY_KEY_HEADER`](crate::local::IDEMPOTENCY_KEY_HEADER) header,
+//! except enrolling and revoking a device, whose paths in
+//! [`remote`](crate::remote) say why.
 
 use std::fmt;
 
@@ -757,6 +759,83 @@ pub struct DetachResponse {
     pub session: Session,
 }
 
+/// The body of enrolling a device, sent to
+/// [`ENROLL_PATH`](crate::remote::ENROLL_PATH) on the remote listener.
+///
+/// Its [`Debug`](fmt::Debug) never shows the token.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnrollRequest {
+    /// The enrollment token of the
+    /// [`EnrollmentPayload`](crate::remote::EnrollmentPayload), single-use
+    /// and valid until its expiry.
+    pub token: String,
+    /// The device's display name, not empty; several devices may share one.
+    pub name: String,
+}
+
+impl fmt::Debug for EnrollRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EnrollRequest")
+            .field("token", &Redacted)
+            .field("name", &self.name)
+            .finish()
+    }
+}
+
+/// The answer to enrolling a device: its identity and its secret.
+///
+/// The daemon keeps only a hash of the secret and never shows it again; the
+/// device presents both as `Authorization: Device <device_id>.<secret>`
+/// ([`device_authorization`](crate::remote::device_authorization)).
+/// Its [`Debug`](fmt::Debug) never shows the secret.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnrollResponse {
+    /// The new device's `dev_` ID.
+    pub device_id: String,
+    /// The new device's secret.
+    pub device_secret: String,
+}
+
+impl fmt::Debug for EnrollResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EnrollResponse")
+            .field("device_id", &self.device_id)
+            .field("device_secret", &Redacted)
+            .finish()
+    }
+}
+
+/// An enrolled device.
+///
+/// It never holds the device's secret or its hash.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Device {
+    /// Its `dev_` ID.
+    pub id: String,
+    /// Its display name, as given at enrollment.
+    pub name: String,
+    /// When it enrolled.
+    pub enrolled_at: i64,
+    /// When it was revoked; null while it may still connect.
+    #[serde(default)]
+    pub revoked_at: Option<i64>,
+}
+
+/// The answer to listing the enrolled devices.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListDevicesResponse {
+    /// Every enrolled device, revoked or not, in the order they enrolled.
+    pub devices: Vec<Device>,
+}
+
+/// The answer to revoking a device.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RevokeDeviceResponse {
+    /// The device after the revoke; a device revoked earlier keeps the
+    /// `revoked_at` of its first revoke.
+    pub device: Device,
+}
+
 /// A client-chosen key that makes a mutating request safe to retry.
 ///
 /// It is 1 to [`IdempotencyKey::MAX_LEN`] printable ASCII characters
@@ -1115,6 +1194,61 @@ mod tests {
             "artifact_id": "art_01jfz8m7r1n5c2h3k4p5q6r7sd",
             "seq": 12,
         }));
+    }
+
+    fn device(revoked_at: Option<i64>) -> Value {
+        json!({
+            "id": "dev_01jfz8m7r1n5c2h3k4p5q6r7sf",
+            "name": "laptop",
+            "enrolled_at": 5,
+            "revoked_at": revoked_at,
+        })
+    }
+
+    #[test]
+    fn device_bodies_round_trip_and_ignore_unknown_fields() {
+        parses_ignoring_unknown_fields::<EnrollRequest>(json!({
+            "token": "enr_01jfz8m7r1n5c2h3k4p5q6r7sg.4f1c9e7a",
+            "name": "laptop",
+        }));
+        parses_ignoring_unknown_fields::<EnrollResponse>(json!({
+            "device_id": "dev_01jfz8m7r1n5c2h3k4p5q6r7sf",
+            "device_secret": "8c2d5e0b",
+        }));
+        parses_ignoring_unknown_fields::<Device>(device(None));
+        parses_ignoring_unknown_fields::<Device>(device(Some(9)));
+        parses_ignoring_unknown_fields::<ListDevicesResponse>(
+            json!({"devices": [device(None), device(Some(9))]}),
+        );
+        parses_ignoring_unknown_fields::<ListDevicesResponse>(json!({"devices": []}));
+        parses_ignoring_unknown_fields::<RevokeDeviceResponse>(json!({"device": device(Some(9))}));
+        let mut unrevoked = device(None);
+        unrevoked.as_object_mut().unwrap().remove("revoked_at");
+        assert_eq!(
+            serde_json::from_value::<Device>(unrevoked)
+                .unwrap()
+                .revoked_at,
+            None
+        );
+    }
+
+    #[test]
+    fn debug_never_shows_an_enrollment_token_or_a_device_secret() {
+        let request = EnrollRequest {
+            token: "enr_x.t0k3n-s3cr3t".to_owned(),
+            name: "laptop".to_owned(),
+        };
+        let response = EnrollResponse {
+            device_id: "dev_01jfz8m7r1n5c2h3k4p5q6r7sf".to_owned(),
+            device_secret: "d3v1c3-s3cr3t".to_owned(),
+        };
+        let shown = format!("{request:?} {request:#?} {response:?} {response:#?}");
+        assert!(!shown.contains("s3cr3t"), "{shown}");
+        assert!(
+            shown.contains("laptop") && shown.contains("dev_01jfz8m7r1n5c2h3k4p5q6r7sf"),
+            "{shown}"
+        );
+        assert!(shown.contains("[REDACTED]"), "{shown}");
     }
 
     #[test]

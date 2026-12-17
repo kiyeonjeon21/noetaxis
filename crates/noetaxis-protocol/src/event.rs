@@ -11,6 +11,8 @@
 //! A cursor outside the retained events is answered with
 //! [`ServerMessage::ResnapshotRequired`], and a client that does not keep up
 //! is disconnected with [`DisconnectReason::SlowConsumer`].
+//! On the remote listener, the stream of a device that is revoked while it
+//! is open is closed with [`DisconnectReason::DeviceRevoked`].
 //!
 //! Compatibility: a message of a type this crate does not know parses as
 //! [`ServerMessage::Unknown`] or [`ClientMessage::Unknown`], and an event of a
@@ -295,11 +297,15 @@ pub enum DisconnectReason {
     GoingAway,
     /// The daemon failed.
     Internal,
+    /// The device the stream was opened with was revoked; the stream is
+    /// closed without a restart of the daemon, and every later request with
+    /// the device's credential is refused with `device_revoked`.
+    DeviceRevoked,
 }
 
 impl DisconnectReason {
     /// Every reason, in declaration order.
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::SlowConsumer,
         Self::ResnapshotRequired,
         Self::UnsupportedVersion,
@@ -307,10 +313,12 @@ impl DisconnectReason {
         Self::InvalidRequest,
         Self::GoingAway,
         Self::Internal,
+        Self::DeviceRevoked,
     ];
 
     /// The WebSocket close code: the standard `1001` and `1011` where they
-    /// fit, otherwise a code of the private range 4000 to 4999.
+    /// fit, otherwise a code of the private range 4000 to 4999, from `4000`
+    /// for `slow_consumer` to `4005` for `device_revoked`.
     pub fn close_code(self) -> u16 {
         match self {
             Self::SlowConsumer => 4000,
@@ -320,6 +328,7 @@ impl DisconnectReason {
             Self::InvalidRequest => 4004,
             Self::GoingAway => 1001,
             Self::Internal => 1011,
+            Self::DeviceRevoked => 4005,
         }
     }
 
@@ -340,6 +349,7 @@ impl DisconnectReason {
             Self::InvalidRequest => "invalid_request",
             Self::GoingAway => "going_away",
             Self::Internal => "internal",
+            Self::DeviceRevoked => "device_revoked",
         }
     }
 }
@@ -521,5 +531,25 @@ mod tests {
         }
         assert_eq!(DisconnectReason::SlowConsumer.close_code(), 4000);
         assert_eq!(DisconnectReason::from_close_code(1000), None);
+    }
+
+    #[test]
+    fn a_revoked_device_is_closed_with_its_own_private_close_code() {
+        let reason = DisconnectReason::DeviceRevoked;
+        assert!(DisconnectReason::ALL.contains(&reason));
+        assert_eq!(reason.close_code(), 4005);
+        assert!((4000..5000).contains(&reason.close_code()));
+        assert_eq!(reason.as_str(), "device_revoked");
+        assert_eq!(reason.to_string(), "device_revoked");
+        assert_eq!(DisconnectReason::from_close_code(4005), Some(reason));
+        assert_eq!(
+            serde_json::to_value(reason).unwrap(),
+            json!("device_revoked")
+        );
+        assert_eq!(
+            serde_json::from_value::<DisconnectReason>(json!("device_revoked")).unwrap(),
+            reason
+        );
+        assert_eq!(reason.as_str(), ErrorCode::DeviceRevoked.as_str());
     }
 }

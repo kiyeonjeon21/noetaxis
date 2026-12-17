@@ -20,7 +20,9 @@ use crate::version::ProtocolVersion;
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(from = "String", into = "String")]
 pub enum ErrorCode {
-    /// The request carried no local credential, or a wrong one.
+    /// The request carried no valid credential: on the local listener no
+    /// local token or a wrong one; on the remote listener no device
+    /// credential, a credential of an unknown device or a wrong secret.
     Unauthenticated,
     /// The client offered no protocol version the daemon speaks; the error
     /// carries `supported_versions`.
@@ -79,6 +81,21 @@ pub enum ErrorCode {
     QuotaExceeded,
     /// The daemon is stopping and accepts no new work.
     ShuttingDown,
+    /// The enrollment token is not one the daemon issued: malformed, unknown
+    /// or with a wrong secret. No device is created.
+    EnrollmentTokenInvalid,
+    /// The enrollment token was already used to enroll a device; a token
+    /// enrolls one device only. No device is created.
+    EnrollmentTokenUsed,
+    /// The enrollment token is past its expiry. No device is created.
+    EnrollmentTokenExpired,
+    /// The device credential names a device that was revoked; it is refused
+    /// on every later request, and its open event streams are closed.
+    DeviceRevoked,
+    /// No device has the requested ID, in the path of a device operation.
+    /// A device credential with an unknown ID is refused as
+    /// `unauthenticated` instead, so it does not tell which IDs exist.
+    UnknownDevice,
     /// The daemon failed.
     /// A mutating request may or may not have taken effect; a retry with the
     /// same idempotency key settles which.
@@ -89,7 +106,7 @@ pub enum ErrorCode {
 
 impl ErrorCode {
     /// Every code this crate knows, in declaration order.
-    pub const KNOWN: [Self; 26] = [
+    pub const KNOWN: [Self; 31] = [
         Self::Unauthenticated,
         Self::UnsupportedVersion,
         Self::InvalidRequest,
@@ -115,6 +132,11 @@ impl ErrorCode {
         Self::QueryFailed,
         Self::QuotaExceeded,
         Self::ShuttingDown,
+        Self::EnrollmentTokenInvalid,
+        Self::EnrollmentTokenUsed,
+        Self::EnrollmentTokenExpired,
+        Self::DeviceRevoked,
+        Self::UnknownDevice,
         Self::Internal,
     ];
 
@@ -146,6 +168,11 @@ impl ErrorCode {
             Self::QueryFailed => "query_failed",
             Self::QuotaExceeded => "quota_exceeded",
             Self::ShuttingDown => "shutting_down",
+            Self::EnrollmentTokenInvalid => "enrollment_token_invalid",
+            Self::EnrollmentTokenUsed => "enrollment_token_used",
+            Self::EnrollmentTokenExpired => "enrollment_token_expired",
+            Self::DeviceRevoked => "device_revoked",
+            Self::UnknownDevice => "unknown_device",
             Self::Internal => "internal",
             Self::Unknown(code) => code,
         }
@@ -160,9 +187,16 @@ impl ErrorCode {
     }
 
     /// The HTTP status the daemon answers this code with.
+    ///
+    /// `unauthenticated`, the three enrollment token codes and
+    /// `device_revoked` are 401; `unknown_device` is 404.
     pub fn http_status(&self) -> u16 {
         match self {
-            Self::Unauthenticated => 401,
+            Self::Unauthenticated
+            | Self::EnrollmentTokenInvalid
+            | Self::EnrollmentTokenUsed
+            | Self::EnrollmentTokenExpired
+            | Self::DeviceRevoked => 401,
             Self::UnsupportedVersion
             | Self::InvalidRequest
             | Self::MissingIdempotencyKey
@@ -173,6 +207,7 @@ impl ErrorCode {
             | Self::UnknownBlock
             | Self::UnknownQuery
             | Self::UnknownArtifact
+            | Self::UnknownDevice
             | Self::NotFound => 404,
             Self::IdempotencyKeyReused | Self::SessionClosed | Self::SourceNameTaken => 409,
             Self::ResnapshotRequired => 410,
@@ -337,6 +372,11 @@ mod tests {
         assert_eq!(ErrorCode::QueryFailed.http_status(), 422);
         assert_eq!(ErrorCode::QuotaExceeded.http_status(), 507);
         assert_eq!(ErrorCode::ShuttingDown.http_status(), 503);
+        assert_eq!(ErrorCode::EnrollmentTokenInvalid.http_status(), 401);
+        assert_eq!(ErrorCode::EnrollmentTokenUsed.http_status(), 401);
+        assert_eq!(ErrorCode::EnrollmentTokenExpired.http_status(), 401);
+        assert_eq!(ErrorCode::DeviceRevoked.http_status(), 401);
+        assert_eq!(ErrorCode::UnknownDevice.http_status(), 404);
     }
 
     #[test]
@@ -373,6 +413,33 @@ mod tests {
             (ErrorCode::ShuttingDown, "shutting_down"),
         ] {
             assert!(ErrorCode::KNOWN.contains(&code));
+            assert_eq!(code.as_str(), name);
+            assert_eq!(ErrorCode::parse(name), code);
+            assert_eq!(
+                serde_json::from_str::<ErrorCode>(&format!("\"{name}\"")).unwrap(),
+                code
+            );
+        }
+    }
+
+    #[test]
+    fn device_codes_have_their_wire_names_and_differ_from_internal() {
+        for (code, name) in [
+            (
+                ErrorCode::EnrollmentTokenInvalid,
+                "enrollment_token_invalid",
+            ),
+            (ErrorCode::EnrollmentTokenUsed, "enrollment_token_used"),
+            (
+                ErrorCode::EnrollmentTokenExpired,
+                "enrollment_token_expired",
+            ),
+            (ErrorCode::DeviceRevoked, "device_revoked"),
+            (ErrorCode::UnknownDevice, "unknown_device"),
+        ] {
+            assert!(ErrorCode::KNOWN.contains(&code));
+            assert_ne!(code, ErrorCode::Internal);
+            assert_ne!(code.http_status(), ErrorCode::Internal.http_status());
             assert_eq!(code.as_str(), name);
             assert_eq!(ErrorCode::parse(name), code);
             assert_eq!(
