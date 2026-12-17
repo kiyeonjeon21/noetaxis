@@ -152,6 +152,8 @@
 //! [`Store::backup`] writes a consistent copy of the database with
 //! `VACUUM INTO` from its own read-only connection, so it neither blocks nor
 //! waits for writes.
+//! [`Store::recorded_artifacts`] reads the artifacts such a copy records
+//! without writing to it, for the portable export (`crate::export`).
 
 mod migrations;
 mod queries;
@@ -1243,6 +1245,35 @@ impl Store {
         File::open(destination)
             .and_then(|file| file.sync_all())
             .map_err(|source| backup_error("sync", source))
+    }
+
+    /// Every artifact the store database file `database` records, such as
+    /// the copy [`Store::backup`] wrote, in the order they were recorded.
+    ///
+    /// It reads the file from a read-only connection of its own and changes
+    /// nothing in it or next to it; it does not migrate it.
+    /// A file that is not a store is refused with [`StoreError::NotAStore`],
+    /// and one of a newer schema version with [`StoreError::NewerVersion`].
+    pub fn recorded_artifacts(database: &Path) -> Result<Vec<Artifact>, StoreError> {
+        let mut connection = open_connection(
+            database,
+            OpenFlags::SQLITE_OPEN_READ_ONLY,
+            "open the database read-only",
+        )?;
+        let transaction = connection
+            .transaction()
+            .map_err(at(database, "begin a read"))?;
+        let found =
+            recorded_version(&transaction).map_err(at(database, "read the schema version"))?;
+        if found == 0 {
+            return Err(StoreError::NotAStore {
+                path: database.to_path_buf(),
+            });
+        }
+        if found > i64::from(SCHEMA_VERSION) {
+            return Err(newer_version(database, found));
+        }
+        queries::list_artifacts(&transaction, database, None)
     }
 
     /// Sets, or clears with `None`, the [`BeforeCommit`] check every write

@@ -11,6 +11,9 @@
 //!   synchronous core connectors on blocking threads.
 //! - [`state_dir`]: where the daemon keeps its state, created owner-only, and
 //!   the lock one daemon holds on it.
+//! - [`export`]: the portable export of a state directory, the store and
+//!   its artifact files without any secret, taken beside a running daemon,
+//!   and its restore into a new state directory.
 //! - [`id`]: the prefixed, opaque IDs the daemon mints for what it stores.
 //! - [`store`]: the workspace store, one SQLite database in WAL mode in the
 //!   state directory, with its versioned migrations, that keeps workspaces,
@@ -57,6 +60,7 @@
 pub mod artifact;
 pub mod control;
 pub mod execution;
+pub mod export;
 pub mod id;
 pub mod local_auth;
 pub mod logging;

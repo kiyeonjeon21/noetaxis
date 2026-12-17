@@ -29,6 +29,7 @@ use noetaxis_daemon::artifact::{
 };
 use noetaxis_daemon::control::{self, Command};
 use noetaxis_daemon::execution::{ExecutionHost, Limits};
+use noetaxis_daemon::export;
 use noetaxis_daemon::id::{SessionId, WorkspaceId};
 use noetaxis_daemon::local_auth::{self, LocalToken};
 use noetaxis_daemon::logging::{self, LOG_LEVEL_VAR, LogLevel, Redactor};
@@ -50,8 +51,9 @@ const RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 /// The noetaxis daemon.
 ///
 /// `noetaxisd run` runs the daemon in the foreground on its state directory.
-/// The workspace, session and backup commands work on the store of the state
-/// directory, also while a daemon runs on it. Run without a command,
+/// The workspace, session, backup and export commands work on the store of
+/// the state directory, also while a daemon runs on it; restore fills a new
+/// state directory from an export. Run without a command,
 /// noetaxisd prints this help and starts nothing.
 #[derive(Debug, Parser)]
 #[command(name = "noetaxisd", version)]
@@ -200,6 +202,43 @@ enum Commands {
         /// The backup file; it must not exist or be empty.
         dest: PathBuf,
     },
+
+    /// Writes a portable export of the state directory to the directory
+    /// DEST, also while a daemon runs and commits, and prints `ok <DEST>`.
+    ///
+    /// DEST is created owner-only (0700). The export holds a consistent copy
+    /// of the store, DEST/store.sqlite3, and the file of every artifact that
+    /// copy records, in DEST/artifacts/, each file owner-only (0600) and
+    /// synced. It holds nothing else: no source password or other secret,
+    /// no local token, no listen address, no lock and no graph file. When
+    /// the running daemon deletes an artifact while the files are copied,
+    /// the export is discarded and taken again from a new copy of the store,
+    /// up to 5 times in all; then it fails. A failed export leaves no
+    /// partial export behind. Restore it with `noetaxisd --state-dir <DIR>
+    /// restore <DEST>`.
+    Export {
+        /// The export directory; it must not exist or be an empty directory.
+        dest: PathBuf,
+    },
+
+    /// Restores an export into the state directory, which must not exist or
+    /// be empty, and prints `ok <STATE_DIR>`.
+    ///
+    /// Choose the new state directory with --state-dir. It checks that the
+    /// export's store opens and that every artifact it records has a
+    /// readable file of the recorded size, then copies the store and those
+    /// files with owner-only modes (0700 directories, 0600 files). A failed
+    /// restore leaves the state directory as it found it. Then start a
+    /// daemon on it with `noetaxisd --state-dir <DIR> run`: it serves the
+    /// workspaces, sessions, events, queries and artifacts of the export
+    /// with the same IDs and sequence numbers, and records every query the
+    /// export holds queued or running as interrupted. The export holds no
+    /// source password, so a source whose password the exporting daemon
+    /// stored is restored without it.
+    Restore {
+        /// The export directory `noetaxisd export` wrote.
+        export: PathBuf,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -339,6 +378,14 @@ fn execute(flag: Option<&Path>, command: Commands) -> Result<(), Failure> {
         Commands::Backup { dest } => {
             Store::open(&state_dir)?.backup(&dest)?;
             print(&format!("ok {}", dest.display()))
+        }
+        Commands::Export { dest } => {
+            export::export(&Store::open(&state_dir)?, &dest)?;
+            print(&format!("ok {}", dest.display()))
+        }
+        Commands::Restore { export } => {
+            export::restore(&export, &state_dir)?;
+            print(&format!("ok {}", state_dir.display()))
         }
     }
 }

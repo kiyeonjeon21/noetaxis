@@ -1,9 +1,9 @@
 //! `noetaxisd` run as a real process: `--help` and `--version` print on stdout
-//! and succeed, the help lists the commands and documents the state directory
-//! flag, variable and defaults, a bare run prints the help and starts
-//! nothing, an unknown flag is a usage error on stderr, and `state-dir`
-//! prints the state directory chosen by the flag, the variable or the
-//! platform default without creating it.
+//! and succeed, the help lists the commands, export and restore included,
+//! and documents the state directory flag, variable and defaults, a bare
+//! run prints the help and starts nothing, an unknown flag is a usage error
+//! on stderr, and `state-dir` prints the state directory chosen by the flag,
+//! the variable or the platform default without creating it.
 //!
 //! Every child gets its environment set explicitly, so the environment of
 //! the test run cannot choose its state directory; every path lives under
@@ -59,7 +59,15 @@ fn success(args: &[&str]) -> String {
 /// Checks that `help` is the long help of `noetaxisd`.
 fn assert_long_help(help: &str) {
     assert!(help.contains("Usage: noetaxisd"), "{help}");
-    for command in ["run", "state-dir", "workspace", "session", "backup"] {
+    for command in [
+        "run",
+        "state-dir",
+        "workspace",
+        "session",
+        "backup",
+        "export",
+        "restore",
+    ] {
         assert!(
             help.lines()
                 .any(|line| line.trim_start().starts_with(&format!("{command} "))),

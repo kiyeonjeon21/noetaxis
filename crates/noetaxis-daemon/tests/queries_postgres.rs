@@ -1,9 +1,10 @@
 //! Queries on a PostgreSQL source over protocol version 1 against a real
 //! `noetaxisd run` and the fixture server: a native query that completes
 //! with its artifact and metadata, a cancelled `pg_sleep` after which a
-//! later query completes, and the marker test that looks for the reader's
+//! later query completes, the marker test that looks for the reader's
 //! password in every query record, artifact, event, error and log line the
-//! daemon answers or writes.
+//! daemon answers or writes, and the export test that looks for it, and for
+//! the local token and the secret items, in every file of a portable export.
 //!
 //! `postgres_support` describes the server and when these tests skip or
 //! fail: without `NOETAXIS_TEST_POSTGRES_URL` they skip with a notice, and
@@ -31,10 +32,11 @@ mod scratch_support;
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use noetaxis_core::postgres::PostgresConnector;
 use noetaxis_core::{Connection, Connector, QueryOptions, RecordBatch};
-use noetaxis_protocol::local;
+use noetaxis_protocol::local::{self, ADDRESS_FILE, TOKEN_FILE};
 use noetaxis_protocol::{
     ArtifactSource, CancelQueryResponse, DeleteArtifactResponse, ErrorCode, ExecutionState,
     Snapshot,
@@ -372,4 +374,79 @@ fn the_marker_password_is_in_no_query_record_artifact_event_error_or_log() {
         found_in_backend,
         "the scan does not find the stored password"
     );
+}
+
+#[test]
+fn an_export_holds_no_marker_password_no_local_token_and_no_secret_item() {
+    let Some(server) = server() else { return };
+    let dir = scratch("export");
+    let state_dir = dir.join("state");
+    let daemon = Daemon::start_with(&state_dir, |command| {
+        command.env(PASSWORD_VAR, READER_PASSWORD);
+    });
+    let mut desk = Desk::open(&daemon, "export");
+    let referenced = by_reference(&mut desk, server);
+    let stored = inline(&mut desk, server);
+    for source_id in [&referenced, &stored] {
+        let query = desk.run(source_id, CUSTOMERS, &json!({}));
+        assert_eq!(query.state, ExecutionState::Completed, "{query:?}");
+    }
+
+    let dest = dir.join("export");
+    let output = Command::new(env!("CARGO_BIN_EXE_noetaxisd"))
+        .arg("--state-dir")
+        .arg(&state_dir)
+        .arg("export")
+        .arg(&dest)
+        .env_remove("NOETAXIS_STATE_DIR")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(0), "{stderr}");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        format!("ok {}\n", dest.display())
+    );
+
+    // The store and the two artifact files, and nothing else.
+    let names = |dir: &Path| -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    };
+    assert_eq!(names(&dest), ["artifacts", "store.sqlite3"]);
+    let artifacts = names(&dest.join("artifacts"));
+    assert_eq!(artifacts.len(), 2, "{artifacts:?}");
+    assert!(artifacts.iter().all(|name| name.ends_with(".arrow")));
+
+    // The secret backend holds the stored password, which shows the scan
+    // finds it; no file of the export holds it, the token or an item.
+    let items = names(&state_dir.join("secrets"));
+    assert!(!items.is_empty());
+    assert!(
+        files_under(&state_dir.join("secrets"))
+            .iter()
+            .any(|file| marker_in(&fs::read(file).unwrap()).is_some()),
+        "the scan does not find the stored password"
+    );
+    let token = daemon.token().to_owned();
+    for file in files_under(&dest) {
+        let surface = file.display().to_string();
+        let bytes = fs::read(&file).unwrap();
+        assert_no_marker(&surface, &bytes);
+        assert!(
+            !bytes
+                .windows(token.len())
+                .any(|window| window == token.as_bytes()),
+            "the local token is in {surface}"
+        );
+        let name = file.file_name().unwrap().to_str().unwrap().to_owned();
+        assert!(
+            name != TOKEN_FILE && name != ADDRESS_FILE && !items.contains(&name),
+            "{surface} is not part of an export"
+        );
+    }
 }
