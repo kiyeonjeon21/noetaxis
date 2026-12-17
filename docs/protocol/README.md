@@ -31,6 +31,9 @@ Every JSON example is preceded by a marker comment that names the protocol type 
 The test `crates/noetaxis-protocol/tests/doc_examples.rs` reads every document in this directory, parses every example as the type its marker names and checks that it serializes back to the same JSON value, so a document cannot drift from the code.
 A marker that ends in `, unknown fields` only has to parse; it marks the examples that show what a reader ignores or skips.
 This index is the only document the test allows to hold no example.
+The test `crates/noetaxis-protocol/tests/doc_completeness.rs` checks that [v1.md](v1.md) names, by its wire spelling, every error code with its HTTP status, every event type, every close reason with its close code, every stream message type and every path of version 1.
+It takes each list from the crate itself: `ErrorCode::KNOWN`, `EventType::KNOWN`, `DisconnectReason::ALL`, one value of every `ClientMessage` and `ServerMessage` variant, and every `*_PATH` constant of `src/local.rs` and `src/remote.rs`.
+So a new code, event type, close reason, message type or path fails the test until the document names it, as a backticked span or a JSON string.
 No example holds a password: the protocol carries one only in a client's registration request, which the documents describe in prose.
 The enrollment token and the device secret in the examples of "Devices" are made-up values of the right shape, not credentials of any daemon.
 
