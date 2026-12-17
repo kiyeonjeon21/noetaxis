@@ -16,6 +16,11 @@ publish = false
 
 [workspace.dependencies]
 arrow-array = { version = "60", default-features = false }
+# The Arrow IPC file and stream formats of the daemon's result artifacts and
+# of the pages it serves, which the `noetaxis daemon` client decodes; on the
+# same Arrow major as arrow-array, and without the lz4 or zstd compression
+# features, so artifacts and pages are uncompressed.
+arrow-ipc = { version = "60", default-features = false }
 arrow-schema = { version = "60", default-features = false }
 axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "tokio", "ws"] }
 clap = { version = "4.6", features = ["derive"] }

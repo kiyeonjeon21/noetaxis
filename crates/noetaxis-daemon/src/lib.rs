@@ -4,6 +4,9 @@
 //! `noetaxis-core`, which stays free of any daemon, network or async-runtime
 //! concern:
 //!
+//! - [`artifact`]: the Arrow IPC files of result artifacts in the state
+//!   directory, written within row and byte caps by temporary name, sync and
+//!   rename, read back by pages, and swept of files no record points at.
 //! - [`execution`]: runs routed read-only queries for async callers, with the
 //!   synchronous core connectors on blocking threads.
 //! - [`state_dir`]: where the daemon keeps its state, created owner-only, and
@@ -48,6 +51,7 @@
     )
 )]
 
+pub mod artifact;
 pub mod control;
 pub mod execution;
 pub mod id;

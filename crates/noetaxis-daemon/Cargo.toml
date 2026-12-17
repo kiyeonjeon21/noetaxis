@@ -12,6 +12,8 @@ name = "noetaxisd"
 path = "src/main.rs"
 
 [dependencies]
+# The Arrow IPC files of result artifacts and the IPC stream of their pages.
+arrow-ipc.workspace = true
 axum.workspace = true
 clap.workspace = true
 getrandom.workspace = true
@@ -27,7 +29,7 @@ serde.workspace = true
 serde_json.workspace = true
 subtle.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread", "sync", "macros"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "sync", "macros", "signal"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
 

@@ -15,6 +15,8 @@ path = "src/main.rs"
 # transport only: a current-thread tokio runtime, one hyper HTTP/1.1 connection
 # and a tokio-tungstenite WebSocket. It never depends on noetaxis-daemon.
 [dependencies]
+# Decodes the Arrow IPC stream of each artifact page the daemon serves.
+arrow-ipc.workspace = true
 clap.workspace = true
 futures-util.workspace = true
 getrandom.workspace = true
