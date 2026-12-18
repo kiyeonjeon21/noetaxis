@@ -39,7 +39,8 @@
 //! queueing an agent query, which makes two (its SQL block is created and
 //! its query queued) and records their two events the same way.
 //! Requesting and settling an approval are writes of this kind too, each
-//! with its one event (see "Approvals" below).
+//! with its one event (see "Approvals" below), and so are creating, resizing,
+//! ending and interrupting a terminal (see "Terminals" below).
 //! The sequence number is read and written inside the immediate transaction,
 //! which holds SQLite's write lock, so it rises by one per event of a
 //! workspace across threads and across processes, and each workspace has its
@@ -76,8 +77,9 @@
 //! with its SQL block, cancelling a query and deleting an artifact
 //! ([`Store::create_block_keyed`], [`Store::start_query_keyed`],
 //! [`Store::queue_agent_query_keyed`], [`Store::cancel_query_keyed`],
-//! [`Store::delete_artifact_keyed`]), and requesting an approval
-//! ([`Store::request_approval_keyed`]).
+//! [`Store::delete_artifact_keyed`]), requesting an approval
+//! ([`Store::request_approval_keyed`]) and creating a terminal
+//! ([`Store::create_terminal_keyed`]).
 //! The store treats the fingerprint and the response as opaque text and
 //! compares fingerprints for equality only.
 //!
@@ -146,6 +148,18 @@
 //! workspace's approval policy, an administrative write like the query
 //! policy.
 //!
+//! # Terminals
+//!
+//! A terminal block is the record of a process on a pseudo-terminal that the
+//! daemon runs, kept in a table of its own with the `blk_` ID of its block.
+//! It is created `running` with its block's `block.created` event, resized
+//! with one `terminal.resized` event each, and leaves `running` exactly once,
+//! to `exited` with one `terminal.exited` event or to `interrupted` with one
+//! `terminal.interrupted` event; a terminal that left `running` is never
+//! changed again.
+//! The store never holds a terminal's output.
+//! See the `terminals` submodule for the states, the writes and the reads.
+//!
 //! # Query policies
 //!
 //! A workspace has at most one query policy, the bounds of its agent
@@ -190,8 +204,9 @@
 //! Every read runs in one read transaction of the read-only connection, so it
 //! sees one committed state and never waits for a write.
 //!
-//! [`Store::snapshot`] reads a workspace, its sessions, blocks, sources,
-//! queries and artifacts in one read transaction, so they are the state right after the
+//! [`Store::snapshot`] reads a workspace, its sessions, blocks, terminal
+//! blocks included, sources, queries and artifacts in one read transaction,
+//! so they are the state right after the
 //! event numbered by the workspace's `last_seq`, which is the snapshot's
 //! sequence number ([`Snapshot::seq`]).
 //! [`Store::events_after`] reads, in one read transaction, the events after
@@ -212,6 +227,7 @@ mod devices;
 mod migrations;
 mod queries;
 mod records;
+mod terminals;
 
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
@@ -238,9 +254,13 @@ pub use records::{
     AgentQuery, Artifact, Block, BlockConfig, BlockLifecycle, BlockLimits, BlockType, Committed,
     Event, EventKind, EventsAfter, ExecutionState, KeyedWrite, NewAgentQuery, NewArtifact,
     NewSource, Query, QueryCompletion, QueryError, Session, SessionState, Snapshot, Source,
-    SourceDiscovery, SourceKind, SqlBlock, TableBlock, TableColumn, Workspace,
+    SourceDiscovery, SourceKind, SqlBlock, TableBlock, TableColumn, TerminalBlock, Workspace,
 };
 pub(crate) use records::{engine_from_name, engine_name};
+pub use terminals::{
+    NewTerminal, Terminal, TerminalExitReason, TerminalExitStatus, TerminalInterruption,
+    TerminalSize, TerminalState,
+};
 
 use crate::id::{
     self, ApprovalId, ArtifactId, BlockId, DeviceId, EnrollmentTokenId, EventId, IdError, IdKind,
@@ -534,6 +554,31 @@ pub enum StoreError {
     TimeoutNeverApproves {
         /// The approval.
         id: ApprovalId,
+    },
+
+    /// No terminal has the ID.
+    #[error("no terminal has the ID {id}")]
+    UnknownTerminal {
+        /// The ID that was asked for.
+        id: BlockId,
+    },
+
+    /// A terminal that left `running` was to be resized or ended; nothing
+    /// was changed.
+    #[error("terminal {id} is {state}, not running")]
+    TerminalNotRunning {
+        /// The terminal.
+        id: BlockId,
+        /// The state it is in.
+        state: TerminalState,
+    },
+
+    /// A terminal, a size or an exit status the store does not record;
+    /// nothing was changed.
+    #[error("{reason}")]
+    InvalidTerminal {
+        /// What is wrong with it.
+        reason: String,
     },
 
     /// A device name is empty.
@@ -1006,12 +1051,20 @@ impl Store {
     /// `workspace_id`, and records its [`EventKind::BlockCreated`] event.
     ///
     /// The block starts [`BlockLifecycle::Draft`] at version 1.
+    /// A terminal configuration is refused with
+    /// [`StoreError::InvalidTerminal`]: a terminal block is recorded with
+    /// its process by [`Store::create_terminal_keyed`].
     pub fn create_block(
         &self,
         workspace_id: &WorkspaceId,
         session_id: &SessionId,
         config: BlockConfig,
     ) -> Result<Committed<Block>, StoreError> {
+        if let BlockConfig::Terminal(_) = config {
+            return Err(StoreError::InvalidTerminal {
+                reason: "a terminal block is created with its process, as a terminal".to_owned(),
+            });
+        }
         self.write(|transaction, path| {
             require_workspace(transaction, path, workspace_id)?;
             require_open_session(transaction, path, workspace_id, session_id)?;
@@ -1121,8 +1174,9 @@ impl Store {
         })
     }
 
-    /// Every block of the workspace `workspace_id`, in the order they were
-    /// created.
+    /// Every SQL and Table block of the workspace `workspace_id`, in the
+    /// order they were created; its terminal blocks are read with
+    /// [`Store::terminals`].
     pub fn blocks(&self, workspace_id: &WorkspaceId) -> Result<Vec<Block>, StoreError> {
         self.read(|connection, path| {
             require_workspace(connection, path, workspace_id)?;
@@ -1348,15 +1402,16 @@ impl Store {
         self.read(|connection, path| stored_response(connection, path, key, fingerprint))
     }
 
-    /// The workspace `workspace_id` with its sessions, blocks, sources,
-    /// queries and artifacts, read in one read transaction; its `last_seq`
-    /// is the sequence number the snapshot reflects.
+    /// The workspace `workspace_id` with its sessions, blocks, its terminal
+    /// blocks among them, sources, queries and artifacts, read in one read
+    /// transaction; its `last_seq` is the sequence number the snapshot
+    /// reflects.
     pub fn snapshot(&self, workspace_id: &WorkspaceId) -> Result<Snapshot, StoreError> {
         self.read(|connection, path| {
             Ok(Snapshot {
                 workspace: require_workspace(connection, path, workspace_id)?,
                 sessions: list_sessions(connection, path, workspace_id)?,
-                blocks: list_blocks(connection, path, workspace_id)?,
+                blocks: terminals::list_all_blocks(connection, path, workspace_id)?,
                 sources: list_sources(connection, path, workspace_id)?,
                 queries: queries::list_queries(connection, path, workspace_id)?,
                 artifacts: queries::list_artifacts(connection, path, Some(workspace_id))?,
@@ -1422,7 +1477,8 @@ impl Store {
         })
     }
 
-    /// The block `id`.
+    /// The SQL or Table block `id`; a terminal block is read with
+    /// [`Store::terminal`].
     pub fn block(&self, id: &BlockId) -> Result<Block, StoreError> {
         self.read(|connection, path| require_block(connection, path, id))
     }

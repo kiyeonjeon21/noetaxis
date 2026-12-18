@@ -1,6 +1,9 @@
 //! The records the store keeps, workspaces, sessions, blocks, sources,
 //! queries, artifacts and events, and how a block's configuration is written
 //! as JSON in the `config` column and read back.
+//! The records of terminals, whose blocks have a table of their own, are in
+//! the `terminals` submodule; a terminal block's configuration
+//! ([`TerminalBlock`]) is here with the other configurations.
 //!
 //! Every text a record is stored as is checked when it is read: an unknown
 //! block type, lifecycle state, session state, source kind, execution state
@@ -85,20 +88,27 @@ pub enum BlockType {
     Sql,
     /// A table result, held in an artifact.
     Table,
+    /// A process on a pseudo-terminal that the daemon runs; its block is a
+    /// row of the `terminals` table, not of `blocks`.
+    Terminal,
 }
 
 impl BlockType {
+    /// Every type, in declaration order.
+    pub const ALL: [Self; 3] = [Self::Sql, Self::Table, Self::Terminal];
+
     /// The type as the store writes it.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Sql => "sql",
             Self::Table => "table",
+            Self::Terminal => "terminal",
         }
     }
 
     /// The type the store wrote as `text`.
     pub fn parse(text: &str) -> Option<Self> {
-        [Self::Sql, Self::Table]
+        Self::ALL
             .into_iter()
             .find(|block_type| block_type.as_str() == text)
     }
@@ -112,8 +122,11 @@ impl fmt::Display for BlockType {
 
 /// The lifecycle state of a block.
 ///
-/// A new block is [`BlockLifecycle::Draft`]; this milestone records any move
-/// between states and enforces no order among them.
+/// A new SQL or Table block is [`BlockLifecycle::Draft`], and the store
+/// records any move of one between states and enforces no order among them.
+/// A terminal block's lifecycle is its terminal's state: it is created
+/// [`BlockLifecycle::Running`] and leaves it once, to
+/// [`BlockLifecycle::Exited`] or [`BlockLifecycle::Interrupted`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BlockLifecycle {
     /// Created or edited, not yet run.
@@ -128,19 +141,22 @@ pub enum BlockLifecycle {
     Failed,
     /// Cancelled before it completed.
     Cancelled,
+    /// A terminal block whose process ended and was reaped.
+    Exited,
     /// Was running when the daemon stopped.
     Interrupted,
 }
 
 impl BlockLifecycle {
     /// Every state, in declaration order.
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Draft,
         Self::Queued,
         Self::Running,
         Self::Completed,
         Self::Failed,
         Self::Cancelled,
+        Self::Exited,
         Self::Interrupted,
     ];
 
@@ -153,6 +169,7 @@ impl BlockLifecycle {
             Self::Completed => "completed",
             Self::Failed => "failed",
             Self::Cancelled => "cancelled",
+            Self::Exited => "exited",
             Self::Interrupted => "interrupted",
         }
     }
@@ -219,6 +236,26 @@ pub struct TableBlock {
     pub artifact_available: bool,
 }
 
+/// The configuration of a terminal block: what its terminal runs, fixed
+/// when it is created.
+///
+/// It is read from the terminal's row of the `terminals` table, never from
+/// a `config` column; its JSON form is the block's `config` on the wire.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TerminalBlock {
+    /// The program it runs.
+    pub command: String,
+    /// The program's arguments.
+    pub args: Vec<String>,
+    /// The absolute directory the program started in.
+    pub working_directory: String,
+    /// The names of the environment variables the program was given besides
+    /// `TERM`, in the order of the request; never their values.
+    pub env_names: Vec<String>,
+    /// The most bytes of history the terminal keeps.
+    pub scrollback_max_bytes: u64,
+}
+
 /// The configuration of a block; its variant is the block's type.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BlockConfig {
@@ -226,6 +263,11 @@ pub enum BlockConfig {
     Sql(SqlBlock),
     /// A table block.
     Table(TableBlock),
+    /// A terminal block, which only [`Store::create_terminal_keyed`]
+    /// creates.
+    ///
+    /// [`Store::create_terminal_keyed`]: super::Store::create_terminal_keyed
+    Terminal(TerminalBlock),
 }
 
 impl BlockConfig {
@@ -234,6 +276,7 @@ impl BlockConfig {
         match self {
             Self::Sql(_) => BlockType::Sql,
             Self::Table(_) => BlockType::Table,
+            Self::Terminal(_) => BlockType::Terminal,
         }
     }
 
@@ -241,14 +284,14 @@ impl BlockConfig {
     pub(super) fn source_id(&self) -> Option<&str> {
         match self {
             Self::Sql(sql) => sql.source_id.as_ref().map(SourceId::as_str),
-            Self::Table(_) => None,
+            Self::Table(_) | Self::Terminal(_) => None,
         }
     }
 
     /// The artifact the block shows, if any.
     pub(super) fn artifact_id(&self) -> Option<&str> {
         match self {
-            Self::Sql(_) => None,
+            Self::Sql(_) | Self::Terminal(_) => None,
             Self::Table(table) => Some(table.artifact_id.as_str()),
         }
     }
@@ -279,6 +322,13 @@ impl BlockConfig {
                     .collect::<Vec<_>>(),
                 "row_count": table.row_count,
                 "artifact_available": table.artifact_available,
+            }),
+            Self::Terminal(terminal) => json!({
+                "command": terminal.command,
+                "args": terminal.args,
+                "working_directory": terminal.working_directory,
+                "env_names": terminal.env_names,
+                "scrollback_max_bytes": terminal.scrollback_max_bytes,
             }),
         }
     }
@@ -337,6 +387,14 @@ impl BlockConfig {
                         .unwrap_or(true),
                 }))
             }
+            BlockType::Terminal => Ok(Self::Terminal(TerminalBlock {
+                command: required_string(object, "command")?.to_owned(),
+                args: required_strings(object, "args")?,
+                working_directory: required_string(object, "working_directory")?.to_owned(),
+                env_names: required_strings(object, "env_names")?,
+                scrollback_max_bytes: optional_u64(object, "scrollback_max_bytes")?
+                    .ok_or("`scrollback_max_bytes` is not a whole number")?,
+            })),
         }
     }
 }
@@ -818,11 +876,22 @@ pub enum EventKind {
     /// An approval was denied, by a person or by its timeout; its payload
     /// has the `approval` as it is after the decision, with its decider.
     ApprovalDenied,
+    /// A terminal's process ended and was reaped; its payload has the
+    /// terminal's `state`, `exit_status` (the JSON object `{kind, code}` or
+    /// `{kind, signal}`), `exit_reason` and final `output_offset`, and its
+    /// block's `block_lifecycle` and `block_version` after the transaction.
+    TerminalExited,
+    /// A stop of the daemon ended a terminal; its payload has what
+    /// [`EventKind::TerminalExited`] has, `exit_status` null when the daemon
+    /// did not see the process end.
+    TerminalInterrupted,
+    /// A terminal took a new size; its payload has its `rows` and `cols`.
+    TerminalResized,
 }
 
 impl EventKind {
     /// Every kind, in declaration order.
-    pub const ALL: [Self; 21] = [
+    pub const ALL: [Self; 24] = [
         Self::WorkspaceCreated,
         Self::WorkspaceRenamed,
         Self::SessionCreated,
@@ -844,6 +913,9 @@ impl EventKind {
         Self::ApprovalRequested,
         Self::ApprovalApproved,
         Self::ApprovalDenied,
+        Self::TerminalExited,
+        Self::TerminalInterrupted,
+        Self::TerminalResized,
     ];
 
     /// The kind as the store writes it.
@@ -870,6 +942,9 @@ impl EventKind {
             Self::ApprovalRequested => "approval.requested",
             Self::ApprovalApproved => "approval.approved",
             Self::ApprovalDenied => "approval.denied",
+            Self::TerminalExited => "terminal.exited",
+            Self::TerminalInterrupted => "terminal.interrupted",
+            Self::TerminalResized => "terminal.resized",
         }
     }
 
@@ -909,8 +984,9 @@ pub struct Event {
     pub seq: u64,
     /// What the transition did.
     pub kind: EventKind,
-    /// The ID of the workspace, session, block, source, query, artifact or
-    /// approval the transition changed.
+    /// The ID of the workspace, session, block, source, query, artifact,
+    /// approval or terminal the transition changed; a terminal's ID is its
+    /// block's.
     pub subject_id: String,
     /// The details of the transition, a small JSON object.
     pub payload: Value,
@@ -1003,7 +1079,10 @@ pub struct Snapshot {
     /// Every session of the workspace, open and closed, in the order they
     /// were created.
     pub sessions: Vec<Session>,
-    /// Every block of the workspace, in the order they were created.
+    /// Every block of the workspace, its SQL and Table blocks and its
+    /// terminals' blocks, of type [`BlockType::Terminal`], in the order they
+    /// were created: by creation time, and of two created in the same
+    /// millisecond, in the order their IDs were minted.
     pub blocks: Vec<Block>,
     /// Every source registered in the workspace and not removed, in the
     /// order they were registered.
@@ -1084,6 +1163,20 @@ fn optional_string<'a>(
     }
 }
 
+fn required_strings(object: &Map<String, Value>, key: &str) -> Result<Vec<String>, String> {
+    object
+        .get(key)
+        .and_then(Value::as_array)
+        .ok_or_else(|| format!("`{key}` is not a JSON array"))?
+        .iter()
+        .map(|item| {
+            item.as_str()
+                .map(str::to_owned)
+                .ok_or_else(|| format!("an item of `{key}` is not a string"))
+        })
+        .collect()
+}
+
 fn optional_bool(object: &Map<String, Value>, key: &str) -> Result<Option<bool>, String> {
     match object.get(key) {
         None | Some(Value::Null) => Ok(None),
@@ -1133,9 +1226,19 @@ mod tests {
         })
     }
 
+    fn terminal() -> BlockConfig {
+        BlockConfig::Terminal(TerminalBlock {
+            command: "/bin/sh".to_owned(),
+            args: vec!["-c".to_owned(), "top".to_owned()],
+            working_directory: "/home/ada".to_owned(),
+            env_names: vec!["PATH".to_owned(), "LANG".to_owned()],
+            scrollback_max_bytes: 65_536,
+        })
+    }
+
     #[test]
     fn configurations_round_trip_through_json() {
-        for config in [sql(), table()] {
+        for config in [sql(), table(), terminal()] {
             let text = config.to_json();
             assert_eq!(
                 BlockConfig::from_json(config.block_type(), &text).unwrap(),
@@ -1148,6 +1251,16 @@ mod tests {
     fn a_configuration_of_another_type_is_refused() {
         assert!(BlockConfig::from_json(BlockType::Table, &sql().to_json()).is_err());
         assert!(BlockConfig::from_json(BlockType::Sql, &table().to_json()).is_err());
+        assert!(BlockConfig::from_json(BlockType::Terminal, &sql().to_json()).is_err());
+        assert!(BlockConfig::from_json(BlockType::Table, &terminal().to_json()).is_err());
+        assert!(
+            BlockConfig::from_json(
+                BlockType::Terminal,
+                r#"{"command": "sh", "args": [1], "working_directory": "/",
+                    "env_names": [], "scrollback_max_bytes": 1}"#
+            )
+            .is_err()
+        );
         assert!(BlockConfig::from_json(BlockType::Sql, "[]").is_err());
         assert!(BlockConfig::from_json(BlockType::Sql, "not json").is_err());
         assert!(
@@ -1164,7 +1277,7 @@ mod tests {
         for state in BlockLifecycle::ALL {
             assert_eq!(BlockLifecycle::parse(state.as_str()), Some(state));
         }
-        for block_type in [BlockType::Sql, BlockType::Table] {
+        for block_type in BlockType::ALL {
             assert_eq!(BlockType::parse(block_type.as_str()), Some(block_type));
         }
         for kind in SourceKind::ALL {

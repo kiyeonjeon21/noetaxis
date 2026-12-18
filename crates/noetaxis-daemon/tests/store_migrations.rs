@@ -1,11 +1,12 @@
 //! Opening the workspace store: every migration step applied and recorded
 //! on a fresh database, none on a reopen, the missing steps of an older
 //! database, a version 1, a version 2, a version 3, a version 4, a version
-//! 5, a version 6 and a version 7 store with data migrated to the current
-//! version with their data intact, the table set, the shape of the sources,
-//! queries, artifacts, devices, query policy, approvals and approval policy
-//! tables, the connection settings, the file modes, and the refusal of a
-//! newer or foreign database with its bytes unchanged.
+//! 5, a version 6, a version 7 and a version 8 store with data migrated to
+//! the current version with their data intact, the table set, the shape of
+//! the sources, queries, artifacts, devices, query policy, approvals,
+//! approval policy and terminals tables, the connection settings, the file
+//! modes, and the refusal of a newer or foreign database with its bytes
+//! unchanged.
 //!
 //! Older, newer and foreign databases are built by hand with `rusqlite`.
 //! Every path a test creates lives in its own directory under
@@ -18,15 +19,16 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use noetaxis_daemon::id::{
-    ArtifactId, BlockId, DeviceId, EventId, QueryId, SessionId, SourceId, WorkspaceId,
+    ApprovalId, ArtifactId, BlockId, DeviceId, EventId, QueryId, SessionId, SourceId, WorkspaceId,
 };
 use noetaxis_daemon::policy::{ApprovalPolicy, QueryPolicy};
 use noetaxis_daemon::store::{
-    ApprovalDecider, ApprovalState, BUSY_TIMEOUT, BlockConfig, BlockLifecycle, Committed,
-    DATABASE_FILE, Device, EventKind, ExecutionState, JOURNAL_SIZE_LIMIT_BYTES, KeyedWrite,
-    MIGRATIONS, NewApproval, NewSource, Query, SCHEMA_VERSION, SYNCHRONOUS_FULL, Session,
-    SessionState, SettleOutcome, Settlement, SourceKind, Store, StoreError,
-    WAL_AUTOCHECKPOINT_PAGES,
+    ApprovalDecider, ApprovalState, BUSY_TIMEOUT, BlockConfig, BlockLifecycle, BlockLimits,
+    BlockType, Committed, DATABASE_FILE, Device, EventKind, ExecutionState,
+    JOURNAL_SIZE_LIMIT_BYTES, KeyedWrite, MIGRATIONS, NewApproval, NewSource, NewTerminal, Query,
+    SCHEMA_VERSION, SYNCHRONOUS_FULL, Session, SessionState, SettleOutcome, Settlement, SourceKind,
+    SqlBlock, Store, StoreError, TerminalExitReason, TerminalExitStatus, TerminalSize,
+    TerminalState, WAL_AUTOCHECKPOINT_PAGES,
 };
 use rusqlite::Connection;
 use rusqlite::config::DbConfig;
@@ -166,8 +168,8 @@ fn an_older_database_is_migrated_forward() {
 #[test]
 fn the_store_is_at_version_8_with_keys_sources_queries_device_secret_hashes_attributions_query_policies_and_approvals_by_step()
  {
-    assert_eq!(SCHEMA_VERSION, 8);
-    assert_eq!(all_versions(), [1, 2, 3, 4, 5, 6, 7, 8]);
+    assert_eq!(SCHEMA_VERSION, 9);
+    assert_eq!(all_versions(), [1, 2, 3, 4, 5, 6, 7, 8, 9]);
     assert!(!MIGRATIONS[0].sql.contains("idempotency_keys"));
     assert!(MIGRATIONS[1].sql.contains("CREATE TABLE idempotency_keys"));
     assert!(!MIGRATIONS[1].sql.contains("sources"));
@@ -220,6 +222,17 @@ fn the_store_is_at_version_8_with_keys_sources_queries_device_secret_hashes_attr
     );
     // The ledger of step 1 is left as it is: its kinds are fixed.
     assert!(!MIGRATIONS[7].sql.contains("minted_ids"));
+    // Step 9 adds the terminal blocks in a table of their own, rebuilding
+    // neither `blocks` nor the ledger.
+    assert!(
+        MIGRATIONS[..8]
+            .iter()
+            .all(|step| !step.sql.contains("CREATE TABLE terminals"))
+    );
+    assert!(MIGRATIONS[8].sql.contains("CREATE TABLE terminals"));
+    for untouched in ["TABLE minted_ids", "TABLE blocks", "DROP TABLE"] {
+        assert!(!MIGRATIONS[8].sql.contains(untouched), "{untouched}");
+    }
 }
 
 #[test]
@@ -1185,7 +1198,7 @@ fn a_version_7_store_with_data_is_migrated_to_version_8_with_its_data_intact() {
 
     let store = Store::open(&dir).unwrap();
     assert_eq!(versions(&store), all_versions());
-    assert_eq!(store.schema_version().unwrap(), 8);
+    assert_eq!(store.schema_version().unwrap(), i64::from(SCHEMA_VERSION));
     let applied = store.applied_migrations().unwrap();
     assert_eq!(
         applied[..7]
@@ -1293,6 +1306,440 @@ fn a_version_7_store_with_data_is_migrated_to_version_8_with_its_data_intact() {
     assert_eq!(settled.record.state, ApprovalState::Denied);
     assert_eq!(settled.event.as_ref().map(|event| event.seq), Some(4));
     assert_eq!(store.workspace(&workspace).unwrap().last_seq, 4);
+}
+
+#[test]
+fn a_version_8_store_with_data_is_migrated_to_version_9_with_its_data_intact() {
+    let dir = scratch("version-8-data");
+    let path = older_database(&dir, 8);
+    let workspace = WorkspaceId::mint().unwrap();
+    let session = SessionId::mint().unwrap();
+    let source = SourceId::mint().unwrap();
+    let block = BlockId::mint().unwrap();
+    let device = DeviceId::mint().unwrap();
+    let approval = ApprovalId::mint().unwrap();
+    let events = [
+        EventId::mint().unwrap(),
+        EventId::mint().unwrap(),
+        EventId::mint().unwrap(),
+    ];
+    let config = BlockConfig::Sql(SqlBlock {
+        statement: "SELECT 1".to_owned(),
+        source_id: Some(source.clone()),
+        route: None,
+        limits: BlockLimits::default(),
+    });
+    let connection = Connection::open(&path).unwrap();
+    for (id, kind) in [
+        (workspace.as_str(), "ws"),
+        (session.as_str(), "ses"),
+        (source.as_str(), "src"),
+        (block.as_str(), "blk"),
+        (device.as_str(), "dev"),
+        (events[0].as_str(), "evt"),
+        (events[1].as_str(), "evt"),
+        (events[2].as_str(), "evt"),
+    ] {
+        connection
+            .execute(
+                "INSERT INTO minted_ids (id, kind, minted_at) VALUES (?1, ?2, 10)",
+                [id, kind],
+            )
+            .unwrap();
+    }
+    let hash = "x'0000000000000000000000000000000000000000000000000000000000000000'";
+    connection
+        .execute_batch(&format!(
+            "INSERT INTO workspaces (id, name, created_at, updated_at, last_seq) \
+             VALUES ('{workspace}', 'kept', 10, 10, 3);
+             INSERT INTO sessions (id, workspace_id, state, created_at, closed_at) \
+             VALUES ('{session}', '{workspace}', 'open', 11, NULL);
+             INSERT INTO sources (id, workspace_id, name, kind, location, credential, \
+             created_at, updated_at) VALUES ('{source}', '{workspace}', 'warehouse', 'sqlite', \
+             '/data/w.sqlite3', NULL, 12, 12);
+             INSERT INTO blocks (id, workspace_id, session_id, block_type, lifecycle, version, \
+             config, source_id, artifact_id, created_at, updated_at) VALUES ('{block}', \
+             '{workspace}', '{session}', 'sql', 'draft', 1, '{config}', '{source}', NULL, 13, 13);
+             INSERT INTO events (id, workspace_id, seq, kind, subject_id, payload, recorded_at) \
+             VALUES ('{event_1}', '{workspace}', 1, 'workspace.created', '{workspace}', \
+             '{{\"name\":\"kept\"}}', 10);
+             INSERT INTO events (id, workspace_id, seq, kind, subject_id, payload, recorded_at) \
+             VALUES ('{event_2}', '{workspace}', 2, 'session.created', '{session}', '{{}}', 11);
+             INSERT INTO events (id, workspace_id, seq, kind, subject_id, payload, recorded_at) \
+             VALUES ('{event_3}', '{workspace}', 3, 'block.created', '{block}', '{{}}', 13);
+             INSERT INTO devices (id, name, enrolled_at, revoked_at, secret_hash, \
+             terminal_input_granted_at) VALUES ('{device}', 'laptop', 14, NULL, {hash}, 15);
+             INSERT INTO approvals (id, workspace_id, session_id, requester, block_id, \
+             action_kind, action, state, decided_by, requested_at, expires_at, decided_at) \
+             VALUES ('{approval}', '{workspace}', '{session}', '{{\"kind\":\"agent\"}}', \
+             '{block}', 'semantic_correction', '{{\"kind\":\"semantic_correction\"}}', \
+             'pending', NULL, 16, 9999999999999, NULL);",
+            config = config.to_value(),
+            event_1 = events[0],
+            event_2 = events[1],
+            event_3 = events[2],
+        ))
+        .unwrap();
+    drop(connection);
+
+    let store = Store::open(&dir).unwrap();
+    assert_eq!(versions(&store), all_versions());
+    assert_eq!(store.schema_version().unwrap(), 9);
+    let applied = store.applied_migrations().unwrap();
+    assert_eq!(
+        applied[..8]
+            .iter()
+            .map(|step| step.applied_at)
+            .collect::<Vec<_>>(),
+        [1, 2, 3, 4, 5, 6, 7, 8],
+        "the recorded steps are kept"
+    );
+    assert!(applied[8].applied_at > 9, "{:?}", applied[8]);
+
+    // The workspace, its session, its SQL block, its events, the device's
+    // grant and the pending approval are kept.
+    let kept = store.workspace(&workspace).unwrap();
+    assert_eq!((kept.name.as_str(), kept.last_seq), ("kept", 3));
+    assert_eq!(store.session(&session).unwrap().state, SessionState::Open);
+    let stored = store.block(&block).unwrap();
+    assert_eq!(
+        (&stored.config, stored.lifecycle, stored.version),
+        (&config, BlockLifecycle::Draft, 1)
+    );
+    let recorded: Vec<(EventId, u64, EventKind)> = store
+        .events(&workspace)
+        .unwrap()
+        .into_iter()
+        .map(|event| (event.id, event.seq, event.kind))
+        .collect();
+    assert_eq!(
+        recorded,
+        [
+            (events[0].clone(), 1, EventKind::WorkspaceCreated),
+            (events[1].clone(), 2, EventKind::SessionCreated),
+            (events[2].clone(), 3, EventKind::BlockCreated),
+        ]
+    );
+    let devices = store.devices().unwrap();
+    assert_eq!(devices.len(), 1);
+    assert_eq!(devices[0].terminal_input_granted_at, Some(15));
+    assert!(devices[0].holds_terminal_input());
+    let approvals = store.approvals(&workspace, false).unwrap();
+    assert_eq!(approvals.len(), 1);
+    assert_eq!(approvals[0].id, approval);
+    assert_eq!(approvals[0].state, ApprovalState::Pending);
+
+    // The workspace has no terminal, and its snapshot only its SQL block.
+    assert!(store.terminals(&workspace).unwrap().is_empty());
+    let snapshot = store.snapshot(&workspace).unwrap();
+    assert_eq!(snapshot.blocks, std::slice::from_ref(&stored));
+    assert_eq!(snapshot.seq(), 3);
+
+    // The migrated store takes a terminal and its end, whose events continue
+    // the workspace's sequence, and its snapshot lists the terminal's block
+    // after the older SQL block.
+    let created = match store
+        .create_terminal_keyed(
+            &session,
+            &NewTerminal {
+                command: "/bin/sh".to_owned(),
+                args: vec!["-c".to_owned(), "exit 3".to_owned()],
+                working_directory: "/".to_owned(),
+                env_names: vec!["PATH".to_owned()],
+                size: TerminalSize { rows: 24, cols: 80 },
+                scrollback_max_bytes: 4096,
+            },
+            "migrated-terminal",
+            "fingerprint",
+            |_| Ok::<_, String>("{}".to_owned()),
+        )
+        .unwrap()
+    {
+        KeyedWrite::Applied { committed, .. } => committed,
+        other => panic!("expected Applied, got {other:?}"),
+    };
+    assert_eq!(created.event.as_ref().map(|event| event.seq), Some(4));
+    let terminal = created.record;
+    assert!(terminal.id.as_str().starts_with("blk_"));
+    let exited = store
+        .exit_terminal(&terminal.id, TerminalExitStatus::Code(3), 0)
+        .unwrap();
+    assert_eq!(exited.record.state, TerminalState::Exited);
+    assert_eq!(exited.event.as_ref().map(|event| event.seq), Some(5));
+    let snapshot = store.snapshot(&workspace).unwrap();
+    assert_eq!(snapshot.seq(), 5);
+    assert_eq!(snapshot.blocks, [stored, exited.record.block()]);
+    assert_eq!(snapshot.blocks[1].block_type(), BlockType::Terminal);
+    assert_eq!(snapshot.blocks[1].lifecycle, BlockLifecycle::Exited);
+}
+
+#[test]
+fn the_terminals_table_keeps_what_a_terminal_runs_and_ends_it_once() {
+    let dir = scratch("terminals-shape");
+    let store = Store::open(&dir).unwrap();
+    let workspace = store.create_workspace("terminals").unwrap().record.id;
+    let other_workspace = store.create_workspace("other").unwrap().record.id;
+    let session = store.create_session(&workspace).unwrap().record.id;
+    let other_session = store.create_session(&workspace).unwrap().record.id;
+    let connection = Connection::open(dir.join(DATABASE_FILE)).unwrap();
+    connection
+        .pragma_update(None, "foreign_keys", true)
+        .unwrap();
+    assert_eq!(
+        columns(&connection, "terminals"),
+        expected_columns(&[
+            ("id", "TEXT", true),
+            ("workspace_id", "TEXT", true),
+            ("session_id", "TEXT", true),
+            ("lifecycle", "TEXT", true),
+            ("version", "INTEGER", true),
+            ("command", "TEXT", true),
+            ("args", "TEXT", true),
+            ("working_directory", "TEXT", true),
+            ("env_names", "TEXT", true),
+            ("size_rows", "INTEGER", true),
+            ("size_cols", "INTEGER", true),
+            ("scrollback_max_bytes", "INTEGER", true),
+            ("state", "TEXT", true),
+            ("exit_code", "INTEGER", false),
+            ("exit_signal", "INTEGER", false),
+            ("exit_reason", "TEXT", false),
+            ("final_output_offset", "INTEGER", false),
+            ("created_at", "INTEGER", true),
+            ("updated_at", "INTEGER", true),
+            ("ended_at", "INTEGER", false),
+        ])
+    );
+    assert_eq!(
+        index_columns(&connection, "terminals_by_workspace"),
+        ["workspace_id", "created_at"]
+    );
+    assert_eq!(
+        index_columns(&connection, "terminals_running"),
+        ["created_at"]
+    );
+
+    // A terminal's ID is a block ID minted into the ledger.
+    let mint_block = || {
+        let id = BlockId::mint().unwrap();
+        connection
+            .execute(
+                "INSERT INTO minted_ids (id, kind, minted_at) VALUES (?1, 'blk', 1)",
+                [id.as_str()],
+            )
+            .unwrap();
+        id
+    };
+    // Inserts a running terminal with the columns of `changes` changed.
+    let insert = |id: &str, changes: &[(&str, &str)]| {
+        let mut row = vec![
+            ("id", format!("'{id}'")),
+            ("workspace_id", format!("'{workspace}'")),
+            ("session_id", format!("'{session}'")),
+            ("lifecycle", "'running'".to_owned()),
+            ("version", "1".to_owned()),
+            ("command", "'sh'".to_owned()),
+            ("args", "'[\"-c\", \"top\"]'".to_owned()),
+            ("working_directory", "'/'".to_owned()),
+            ("env_names", "'[\"PATH\"]'".to_owned()),
+            ("size_rows", "24".to_owned()),
+            ("size_cols", "80".to_owned()),
+            ("scrollback_max_bytes", "4096".to_owned()),
+            ("state", "'running'".to_owned()),
+            ("exit_code", "NULL".to_owned()),
+            ("exit_signal", "NULL".to_owned()),
+            ("exit_reason", "NULL".to_owned()),
+            ("final_output_offset", "NULL".to_owned()),
+            ("created_at", "10".to_owned()),
+            ("updated_at", "10".to_owned()),
+            ("ended_at", "NULL".to_owned()),
+        ];
+        for (column, value) in changes {
+            let slot = row.iter_mut().find(|(name, _)| name == column).unwrap();
+            slot.1 = (*value).to_owned();
+        }
+        let names: Vec<&str> = row.iter().map(|(name, _)| *name).collect();
+        let values: Vec<&str> = row.iter().map(|(_, value)| value.as_str()).collect();
+        connection.execute(
+            &format!(
+                "INSERT INTO terminals ({}) VALUES ({})",
+                names.join(", "),
+                values.join(", ")
+            ),
+            [],
+        )
+    };
+    let exited: &[(&str, &str)] = &[
+        ("lifecycle", "'exited'"),
+        ("state", "'exited'"),
+        ("exit_reason", "'process_exited'"),
+        ("final_output_offset", "0"),
+        ("ended_at", "11"),
+    ];
+    let interrupted: &[(&str, &str)] = &[
+        ("lifecycle", "'interrupted'"),
+        ("state", "'interrupted'"),
+        ("final_output_offset", "0"),
+        ("ended_at", "11"),
+    ];
+    let with = |base: &[(&'static str, &'static str)], more: &[(&'static str, &'static str)]| {
+        let mut changes = base.to_vec();
+        changes.extend_from_slice(more);
+        changes
+    };
+
+    let id = mint_block();
+    let unminted = BlockId::mint().unwrap();
+    assert!(insert(unminted.as_str(), &[]).is_err(), "an unminted ID");
+    let source = SourceId::mint().unwrap();
+    connection
+        .execute(
+            "INSERT INTO minted_ids (id, kind, minted_at) VALUES (?1, 'src', 1)",
+            [source.as_str()],
+        )
+        .unwrap();
+    assert!(insert(source.as_str(), &[]).is_err(), "a source ID");
+    let refused: Vec<Vec<(&str, &str)>> = vec![
+        // An unknown workspace or session.
+        vec![("workspace_id", "'ws_01jfz8m7r1n5c2h3k4p5q6r7s8'")],
+        vec![("session_id", "'ses_01jfz8m7r1n5c2h3k4p5q6r7s8'")],
+        // A lifecycle that is not the state, an unknown state, a version
+        // below 1.
+        vec![("lifecycle", "'exited'")],
+        vec![("lifecycle", "'paused'"), ("state", "'paused'")],
+        vec![("version", "0")],
+        // What it runs, out of shape.
+        vec![("command", "''")],
+        vec![("args", "'not json'")],
+        vec![("args", "'{}'")],
+        vec![("working_directory", "'relative/dir'")],
+        vec![("env_names", "'\"PATH\"'")],
+        vec![("size_rows", "0")],
+        vec![("size_cols", "0")],
+        vec![("size_rows", "65536")],
+        vec![("scrollback_max_bytes", "-1")],
+        // A running terminal with any part of an end.
+        vec![("exit_reason", "'process_exited'")],
+        vec![("exit_code", "0")],
+        vec![("exit_signal", "9")],
+        vec![("final_output_offset", "0")],
+        vec![("ended_at", "11")],
+        // An exited terminal without a status, with both, with another
+        // reason, without its end time or final offset, or with a signal
+        // below 1.
+        exited.to_vec(),
+        with(exited, &[("exit_code", "0"), ("exit_signal", "9")]),
+        with(
+            exited,
+            &[("exit_code", "0"), ("exit_reason", "'daemon_shutdown'")],
+        ),
+        with(exited, &[("exit_code", "0"), ("ended_at", "NULL")]),
+        with(
+            exited,
+            &[("exit_code", "0"), ("final_output_offset", "NULL")],
+        ),
+        with(exited, &[("exit_signal", "0")]),
+        // An interrupted terminal without a reason or with the process's, a
+        // restart that saw a status, and an unknown reason.
+        interrupted.to_vec(),
+        with(interrupted, &[("exit_reason", "'process_exited'")]),
+        with(
+            interrupted,
+            &[("exit_reason", "'daemon_restart'"), ("exit_code", "0")],
+        ),
+        with(interrupted, &[("exit_reason", "'crashed'")]),
+    ];
+    for changes in &refused {
+        assert!(insert(id.as_str(), changes).is_err(), "{changes:?}");
+    }
+    // Every end the store records is accepted.
+    for changes in [
+        with(exited, &[("exit_code", "3")]),
+        with(exited, &[("exit_signal", "15")]),
+        with(
+            interrupted,
+            &[("exit_reason", "'daemon_shutdown'"), ("exit_signal", "9")],
+        ),
+        with(interrupted, &[("exit_reason", "'daemon_shutdown'")]),
+        with(interrupted, &[("exit_reason", "'daemon_restart'")]),
+    ] {
+        insert(mint_block().as_str(), &changes).unwrap();
+    }
+    insert(id.as_str(), &[]).unwrap();
+
+    // A running terminal keeps its workspace, its session and what it runs;
+    // only its size and its end change.
+    for change in [
+        format!("UPDATE terminals SET workspace_id = '{other_workspace}'"),
+        format!("UPDATE terminals SET session_id = '{other_session}'"),
+        "UPDATE terminals SET command = 'bash'".to_owned(),
+        "UPDATE terminals SET args = '[]'".to_owned(),
+        "UPDATE terminals SET working_directory = '/tmp'".to_owned(),
+        "UPDATE terminals SET env_names = '[]'".to_owned(),
+        "UPDATE terminals SET scrollback_max_bytes = 1".to_owned(),
+        "UPDATE terminals SET created_at = 1".to_owned(),
+    ] {
+        let refused = connection
+            .execute(&format!("{change} WHERE id = ?1"), [id.as_str()])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            refused.contains("a terminal keeps its workspace, its session and what it runs"),
+            "{change}: {refused}"
+        );
+    }
+    connection
+        .execute(
+            "UPDATE terminals SET size_rows = 50, size_cols = 132, updated_at = 11 WHERE id = ?1",
+            [id.as_str()],
+        )
+        .unwrap();
+    connection
+        .execute(
+            "UPDATE terminals SET state = 'exited', lifecycle = 'exited', version = 2, \
+             exit_code = 0, exit_reason = 'process_exited', final_output_offset = 7, \
+             updated_at = 12, ended_at = 12 WHERE id = ?1",
+            [id.as_str()],
+        )
+        .unwrap();
+    // A terminal that left running is never changed again, not even back.
+    for change in [
+        "UPDATE terminals SET size_rows = 30",
+        "UPDATE terminals SET exit_code = 1",
+        "UPDATE terminals SET state = 'running', lifecycle = 'running', exit_code = NULL, \
+         exit_reason = NULL, final_output_offset = NULL, ended_at = NULL",
+    ] {
+        let refused = connection
+            .execute(&format!("{change} WHERE id = ?1"), [id.as_str()])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            refused.contains("a terminal that left running is never changed"),
+            "{change}: {refused}"
+        );
+    }
+    drop(connection);
+
+    // The store reads the row back as it was ended.
+    let terminal = store.terminal(&id).unwrap();
+    assert_eq!(terminal.state, TerminalState::Exited);
+    assert_eq!(terminal.exit_status, Some(TerminalExitStatus::Code(0)));
+    assert_eq!(
+        terminal.exit_reason,
+        Some(TerminalExitReason::ProcessExited)
+    );
+    assert_eq!(terminal.final_output_offset, Some(7));
+    assert_eq!(
+        terminal.size,
+        TerminalSize {
+            rows: 50,
+            cols: 132
+        }
+    );
+    assert_eq!(terminal.args, ["-c", "top"]);
+    assert_eq!(terminal.env_names, ["PATH"]);
+    assert_eq!((terminal.version, terminal.ended_at), (2, Some(12)));
+    assert_eq!(store.terminals(&workspace).unwrap().len(), 6);
 }
 
 #[test]
@@ -1919,6 +2366,7 @@ fn every_entity_table_exists_after_migration() {
             "schema_migrations",
             "sessions",
             "sources",
+            "terminals",
             "workspace_approval_policies",
             "workspace_query_policies",
             "workspaces",

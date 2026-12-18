@@ -47,6 +47,10 @@ pub const MIGRATIONS: &[Migration] = &[
         version: 8,
         sql: MIGRATION_8,
     },
+    Migration {
+        version: 9,
+        sql: MIGRATION_9,
+    },
 ];
 
 /// The schema version this binary writes and the newest it opens.
@@ -521,6 +525,94 @@ CREATE TABLE workspace_approval_policies (
 ) STRICT;
 
 ALTER TABLE devices ADD COLUMN terminal_input_granted_at INTEGER;
+";
+
+/// Version 9: the terminal blocks.
+///
+/// - `terminals`: one row per terminal block, a process on a
+///   pseudo-terminal that the daemon runs, in the workspace and session it
+///   was created in.
+///   Its `id` is a block ID, minted into `minted_ids` with the kind `blk`.
+///   The block lives in this table and not in `blocks`: the check of the
+///   `block_type` column of `blocks`, from step 1, admits only `sql` and
+///   `table` and cannot be widened in a migration, since rebuilding that
+///   table fails the foreign keys of `queries`, `artifacts` and `approvals`,
+///   which reference it, as rebuilding `minted_ids` does (see step 8).
+///   A row holds the block's `lifecycle`, always equal to the terminal's
+///   `state`, and its `version`, 1 at creation and one more when the state
+///   changes; the `command`, its `args` (a JSON array), the absolute
+///   `working_directory` and `env_names`, the JSON array of the names of the
+///   environment variables the process was given, never their values; the
+///   size in `size_rows` and `size_cols`; `scrollback_max_bytes`, the most
+///   bytes of history the terminal keeps; its `state`, `running`, then
+///   `exited` or `interrupted`; how the process ended, by `exit_code` or by
+///   `exit_signal`, at most one of them; the `exit_reason`
+///   (`process_exited` for `exited`, `daemon_shutdown` or `daemon_restart`
+///   for `interrupted`); `final_output_offset`, how many bytes the process
+///   wrote when the terminal left `running`; and when it was created, last
+///   changed and ended (`ended_at`).
+///   While it runs, every exit field, `final_output_offset` and `ended_at`
+///   are `NULL`; once it left `running`, the reason, the final offset and
+///   `ended_at` are set, an `exited` terminal has an exit code or signal,
+///   and a `daemon_restart` has neither, since the daemon did not see the
+///   process end.
+///   A row keeps its workspace, its session and what it runs for its whole
+///   life, and a row that left `running` is never changed again.
+///
+/// Times are Unix milliseconds.
+const MIGRATION_9: &str = "
+CREATE TABLE terminals (
+    id TEXT PRIMARY KEY REFERENCES minted_ids (id) CHECK (substr(id, 1, 4) = 'blk_'),
+    workspace_id TEXT NOT NULL REFERENCES workspaces (id),
+    session_id TEXT NOT NULL REFERENCES sessions (id),
+    lifecycle TEXT NOT NULL CHECK (lifecycle = state),
+    version INTEGER NOT NULL CHECK (version >= 1),
+    command TEXT NOT NULL CHECK (length(command) > 0),
+    args TEXT NOT NULL CHECK (json_valid(args) AND json_type(args) IS 'array'),
+    working_directory TEXT NOT NULL CHECK (substr(working_directory, 1, 1) = '/'),
+    env_names TEXT NOT NULL CHECK (json_valid(env_names) AND json_type(env_names) IS 'array'),
+    size_rows INTEGER NOT NULL CHECK (size_rows BETWEEN 1 AND 65535),
+    size_cols INTEGER NOT NULL CHECK (size_cols BETWEEN 1 AND 65535),
+    scrollback_max_bytes INTEGER NOT NULL CHECK (scrollback_max_bytes >= 0),
+    state TEXT NOT NULL CHECK (state IN ('running', 'exited', 'interrupted')),
+    exit_code INTEGER,
+    exit_signal INTEGER CHECK (exit_signal IS NULL OR exit_signal >= 1),
+    exit_reason TEXT CHECK (exit_reason IS NULL
+        OR exit_reason IN ('process_exited', 'daemon_shutdown', 'daemon_restart')),
+    final_output_offset INTEGER CHECK (final_output_offset IS NULL OR final_output_offset >= 0),
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    ended_at INTEGER,
+    CHECK (exit_code IS NULL OR exit_signal IS NULL),
+    CHECK ((state = 'running') = (exit_reason IS NULL)),
+    CHECK ((state = 'running') = (final_output_offset IS NULL)),
+    CHECK ((state = 'running') = (ended_at IS NULL)),
+    CHECK (state <> 'running' OR (exit_code IS NULL AND exit_signal IS NULL)),
+    CHECK (state <> 'exited' OR (exit_reason IS 'process_exited'
+        AND (exit_code IS NOT NULL OR exit_signal IS NOT NULL))),
+    CHECK (state <> 'interrupted' OR exit_reason IN ('daemon_shutdown', 'daemon_restart')),
+    CHECK (exit_reason IS NOT 'daemon_restart' OR (exit_code IS NULL AND exit_signal IS NULL))
+) STRICT;
+CREATE INDEX terminals_by_workspace ON terminals (workspace_id, created_at);
+CREATE INDEX terminals_running ON terminals (created_at) WHERE state = 'running';
+CREATE TRIGGER terminals_keep_what_they_run BEFORE UPDATE ON terminals
+WHEN NEW.id IS NOT OLD.id
+    OR NEW.workspace_id IS NOT OLD.workspace_id
+    OR NEW.session_id IS NOT OLD.session_id
+    OR NEW.command IS NOT OLD.command
+    OR NEW.args IS NOT OLD.args
+    OR NEW.working_directory IS NOT OLD.working_directory
+    OR NEW.env_names IS NOT OLD.env_names
+    OR NEW.scrollback_max_bytes IS NOT OLD.scrollback_max_bytes
+    OR NEW.created_at IS NOT OLD.created_at
+BEGIN
+    SELECT RAISE(ABORT, 'a terminal keeps its workspace, its session and what it runs');
+END;
+CREATE TRIGGER ended_terminals_are_not_changed BEFORE UPDATE ON terminals
+WHEN OLD.state <> 'running'
+BEGIN
+    SELECT RAISE(ABORT, 'a terminal that left running is never changed');
+END;
 ";
 
 #[cfg(test)]

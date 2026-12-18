@@ -36,6 +36,14 @@
 //! the commit leaving neither the change nor its event, an open session and
 //! a block of its workspace required, and every approval read back with its
 //! decision after a reopen.
+//! Terminals: created `running` once per key in an open session with their
+//! block's one `block.created` event, an invalid terminal, an unknown or
+//! closed session and an unknown ID refused, one event per resize and none
+//! for the same size, one event for the end, every change of an ended
+//! terminal refused with the record and the event log unchanged, a running
+//! terminal interrupted exactly once, by a graceful stop or by the restart
+//! that finds it running, and the terminal blocks of a snapshot among the
+//! other blocks in creation order.
 //!
 //! Deleted and corrupted records are made by hand with `rusqlite`, since the
 //! store offers no delete.
@@ -58,8 +66,10 @@ use noetaxis_daemon::store::{
     AgentQuery, Approval, ApprovalDecider, ApprovalState, Artifact, Block, BlockConfig,
     BlockLifecycle, BlockLimits, BlockType, Committed, DATABASE_FILE, Event, EventKind,
     EventsAfter, ExecutionState, KeyedWrite, NewAgentQuery, NewApproval, NewArtifact, NewSource,
-    Query, QueryError, Session, SessionState, SettleOutcome, Settlement, Snapshot, Source,
-    SourceDiscovery, SourceKind, SqlBlock, Store, StoreError, TableBlock, TableColumn, Workspace,
+    NewTerminal, Query, QueryError, Session, SessionState, SettleOutcome, Settlement, Snapshot,
+    Source, SourceDiscovery, SourceKind, SqlBlock, Store, StoreError, TableBlock, TableColumn,
+    Terminal, TerminalBlock, TerminalExitReason, TerminalExitStatus, TerminalInterruption,
+    TerminalSize, TerminalState, Workspace,
 };
 use rusqlite::Connection;
 use serde_json::json;
@@ -438,6 +448,7 @@ fn blocks_keep_their_type_and_id_and_advance_their_version_only_on_a_change() {
         let changed_config = match &config {
             BlockConfig::Sql(_) => sql_config("SELECT 2"),
             BlockConfig::Table(_) => table_config(4),
+            BlockConfig::Terminal(_) => panic!("a terminal block is not created here"),
         };
         let changed = store
             .update_block_config(&block.id, changed_config.clone())
@@ -1300,6 +1311,18 @@ fn project_events(events: &[Event]) -> Projection {
             EventKind::ApprovalRequested
             | EventKind::ApprovalApproved
             | EventKind::ApprovalDenied => {}
+            // A terminal's end moves its block as the event says; a resize
+            // leaves it.
+            EventKind::TerminalExited | EventKind::TerminalInterrupted => {
+                let block = projection
+                    .blocks
+                    .iter_mut()
+                    .find(|(id, _, _)| *id == event.subject_id)
+                    .unwrap();
+                block.1 = BlockLifecycle::parse(&text("block_lifecycle")).unwrap();
+                block.2 = event.payload["block_version"].as_u64().unwrap();
+            }
+            EventKind::TerminalResized => {}
         }
     }
     projection
@@ -1339,6 +1362,27 @@ fn a_snapshot_is_the_state_at_its_sequence_number_while_a_writer_commits() {
                         store
                             .set_block_state(&block.id, BlockLifecycle::Running)
                             .unwrap();
+                        let terminal = create_terminal(
+                            &store,
+                            session,
+                            &new_terminal("/bin/sh"),
+                            &format!("terminal-{round}"),
+                        )
+                        .record;
+                        store
+                            .resize_terminal(
+                                &terminal.id,
+                                TerminalSize {
+                                    rows: 40,
+                                    cols: 100,
+                                },
+                            )
+                            .unwrap();
+                        if round % 8 == 2 {
+                            store
+                                .exit_terminal(&terminal.id, TerminalExitStatus::Code(0), 0)
+                                .unwrap();
+                        }
                     }
                     _ => {
                         store.close_session(&open.remove(0)).unwrap();
@@ -1366,7 +1410,20 @@ fn a_snapshot_is_the_state_at_its_sequence_number_while_a_writer_commits() {
     assert_eq!(last.seq(), u64::try_from(events.len()).unwrap());
     assert_eq!(last.workspace, store.workspace(&id).unwrap());
     assert_eq!(last.sessions, store.sessions(&id).unwrap());
-    assert_eq!(last.blocks, store.blocks(&id).unwrap());
+    let (terminal_blocks, blocks): (Vec<Block>, Vec<Block>) = last
+        .blocks
+        .iter()
+        .cloned()
+        .partition(|block| block.block_type() == BlockType::Terminal);
+    assert_eq!(blocks, store.blocks(&id).unwrap());
+    let terminals: Vec<Block> = store
+        .terminals(&id)
+        .unwrap()
+        .iter()
+        .map(Terminal::block)
+        .collect();
+    assert_eq!(terminal_blocks, terminals);
+    assert_eq!(terminals.len(), 20);
     assert_eq!(last.sources, store.sources(&id).unwrap());
     for snapshot in &snapshots {
         let seq = usize::try_from(snapshot.seq()).unwrap();
@@ -4165,4 +4222,619 @@ fn pending_approvals_of_every_workspace_are_listed_by_expiry() {
         [late.clone(), middle.clone()]
     );
     assert_eq!(store.approvals(&second.id, true).unwrap(), [soon]);
+}
+
+/// A terminal to record: a shell at 24 by 80 with a 4 KiB scrollback cap.
+fn new_terminal(command: &str) -> NewTerminal {
+    NewTerminal {
+        command: command.to_owned(),
+        args: vec!["-c".to_owned(), "top".to_owned()],
+        working_directory: "/home/ada".to_owned(),
+        env_names: vec!["PATH".to_owned(), "LANG".to_owned()],
+        size: TerminalSize { rows: 24, cols: 80 },
+        scrollback_max_bytes: 4096,
+    }
+}
+
+/// The response the tests store for a keyed terminal write.
+fn render_terminal(committed: &Committed<Terminal>) -> Result<String, String> {
+    Ok(json!({
+        "id": committed.record.id.as_str(),
+        "state": committed.record.state.as_str(),
+        "seq": committed.event.as_ref().map(|event| event.seq),
+    })
+    .to_string())
+}
+
+/// Records `terminal` in `session` under `key` and answers what it
+/// committed.
+fn create_terminal(
+    store: &Store,
+    session: &SessionId,
+    terminal: &NewTerminal,
+    key: &str,
+) -> Committed<Terminal> {
+    applied(
+        store
+            .create_terminal_keyed(session, terminal, key, "fingerprint", render_terminal)
+            .unwrap(),
+    )
+    .0
+}
+
+#[test]
+fn a_terminal_is_created_once_per_key_in_an_open_session_with_its_block_created_event() {
+    let dir = scratch("terminal-create");
+    let store = Store::open(&dir).unwrap();
+    let workspace = store.create_workspace("w").unwrap().record;
+    let session = store.create_session(&workspace.id).unwrap().record;
+    let terminal = new_terminal("/bin/sh");
+
+    let (created, response) = applied(
+        store
+            .create_terminal_keyed(&session.id, &terminal, "key-1", "fp-1", render_terminal)
+            .unwrap(),
+    );
+    let record = created.record.clone();
+    assert!(record.id.as_str().starts_with("blk_"));
+    assert!(ledger(&dir).contains(record.id.as_str()));
+    assert_eq!(
+        (
+            &record.workspace_id,
+            &record.session_id,
+            record.command.as_str(),
+            record.args.as_slice(),
+            record.working_directory.as_str(),
+            record.env_names.as_slice(),
+            record.size,
+            record.scrollback_max_bytes,
+        ),
+        (
+            &workspace.id,
+            &session.id,
+            "/bin/sh",
+            terminal.args.as_slice(),
+            "/home/ada",
+            terminal.env_names.as_slice(),
+            TerminalSize { rows: 24, cols: 80 },
+            4096,
+        )
+    );
+    assert_eq!(record.state, TerminalState::Running);
+    assert_eq!(
+        (
+            record.exit_status,
+            record.exit_reason,
+            record.final_output_offset,
+            record.ended_at,
+        ),
+        (None, None, None, None)
+    );
+    assert_eq!(record.version, 1);
+    assert_eq!(record.created_at, record.updated_at);
+    assert_eq!(created.events.len(), 1);
+    let event = created.event.clone().unwrap();
+    assert_eq!(event.kind, EventKind::BlockCreated);
+    assert_eq!(event.subject_id, record.id.as_str());
+    assert_eq!(event.seq, 3);
+    assert_eq!(
+        event.payload,
+        json!({
+            "session_id": session.id.as_str(),
+            "block_type": "terminal",
+            "lifecycle": "running",
+            "version": 1,
+        })
+    );
+    assert_eq!(store.terminal(&record.id).unwrap(), record);
+    assert_eq!(
+        store.terminals(&workspace.id).unwrap(),
+        std::slice::from_ref(&record)
+    );
+    // Its block is not one of the SQL and Table blocks.
+    assert!(store.blocks(&workspace.id).unwrap().is_empty());
+    assert!(matches!(
+        store.block(&record.id),
+        Err(StoreError::UnknownBlock { .. })
+    ));
+
+    // The same key and request records nothing again and answers the same
+    // response; another request under the key is refused.
+    let events = store.events(&workspace.id).unwrap();
+    assert_eq!(
+        replayed(
+            store
+                .create_terminal_keyed(&session.id, &terminal, "key-1", "fp-1", render_terminal)
+                .unwrap()
+        ),
+        response
+    );
+    assert!(matches!(
+        store.create_terminal_keyed(&session.id, &terminal, "key-1", "fp-2", render_terminal),
+        Err(StoreError::IdempotencyKeyReused { .. })
+    ));
+    assert_eq!(store.events(&workspace.id).unwrap(), events);
+    assert_eq!(
+        store.terminals(&workspace.id).unwrap(),
+        std::slice::from_ref(&record)
+    );
+
+    // A terminal the store does not record is refused, records nothing and
+    // stores no key.
+    let keys = stored_keys(&dir);
+    let mut invalid = Vec::new();
+    for change in [
+        |terminal: &mut NewTerminal| terminal.command.clear(),
+        |terminal: &mut NewTerminal| terminal.working_directory = "relative".to_owned(),
+        |terminal: &mut NewTerminal| terminal.size.rows = 0,
+        |terminal: &mut NewTerminal| terminal.size.cols = 0,
+        |terminal: &mut NewTerminal| terminal.env_names.push(String::new()),
+        |terminal: &mut NewTerminal| terminal.env_names.push("A=B".to_owned()),
+        |terminal: &mut NewTerminal| terminal.env_names.push("A\0".to_owned()),
+        |terminal: &mut NewTerminal| terminal.scrollback_max_bytes = u64::MAX,
+    ] {
+        let mut terminal = new_terminal("/bin/sh");
+        change(&mut terminal);
+        invalid.push(terminal);
+    }
+    for (index, terminal) in invalid.iter().enumerate() {
+        let refused = store.create_terminal_keyed(
+            &session.id,
+            terminal,
+            &format!("invalid-{index}"),
+            "fp",
+            render_terminal,
+        );
+        assert!(
+            matches!(refused, Err(StoreError::InvalidTerminal { .. })),
+            "{terminal:?}: {refused:?}"
+        );
+    }
+    // A terminal block is not created as a block.
+    let config = BlockConfig::Terminal(record.config());
+    assert!(matches!(
+        store.create_block(&workspace.id, &session.id, config),
+        Err(StoreError::InvalidTerminal { .. })
+    ));
+    // An unknown or closed session is refused.
+    assert!(matches!(
+        store.create_terminal_keyed(
+            &SessionId::mint().unwrap(),
+            &terminal,
+            "unknown-session",
+            "fp",
+            render_terminal
+        ),
+        Err(StoreError::UnknownSession { .. })
+    ));
+    store.close_session(&session.id).unwrap();
+    let events = store.events(&workspace.id).unwrap();
+    assert!(matches!(
+        store.create_terminal_keyed(&session.id, &terminal, "closed", "fp", render_terminal),
+        Err(StoreError::SessionClosed { .. })
+    ));
+    assert_eq!(store.events(&workspace.id).unwrap(), events);
+    assert_eq!(stored_keys(&dir), keys);
+    assert_eq!(store.terminals(&workspace.id).unwrap(), [record]);
+
+    // An ID that names no terminal is refused by every read and write.
+    let unknown = BlockId::mint().unwrap();
+    assert!(matches!(
+        store.terminal(&unknown),
+        Err(StoreError::UnknownTerminal { .. })
+    ));
+    assert!(matches!(
+        store.resize_terminal(&unknown, TerminalSize { rows: 1, cols: 1 }),
+        Err(StoreError::UnknownTerminal { .. })
+    ));
+    assert!(matches!(
+        store.exit_terminal(&unknown, TerminalExitStatus::Code(0), 0),
+        Err(StoreError::UnknownTerminal { .. })
+    ));
+    assert!(matches!(
+        store.interrupt_terminal(&unknown, TerminalInterruption::DaemonRestart, 0),
+        Err(StoreError::UnknownTerminal { .. })
+    ));
+    assert!(matches!(
+        store.terminals(&WorkspaceId::mint().unwrap()),
+        Err(StoreError::UnknownWorkspace { .. })
+    ));
+
+    // The key survives a reopen.
+    drop(store);
+    let store = Store::open(&dir).unwrap();
+    assert_eq!(
+        replayed(
+            store
+                .create_terminal_keyed(&session.id, &terminal, "key-1", "fp-1", render_terminal)
+                .unwrap()
+        ),
+        response
+    );
+}
+
+#[test]
+fn every_terminal_transition_records_exactly_one_event_and_an_ended_terminal_refuses_every_other() {
+    let dir = scratch("terminal-transitions");
+    let store = Store::open(&dir).unwrap();
+    let workspace = store.create_workspace("w").unwrap().record;
+    let session = store.create_session(&workspace.id).unwrap().record;
+    let created = create_terminal(&store, &session.id, &new_terminal("/bin/sh"), "a").record;
+
+    // A resize records one event and leaves the block's lifecycle and
+    // version; the size it has records none.
+    let resized = store
+        .resize_terminal(
+            &created.id,
+            TerminalSize {
+                rows: 50,
+                cols: 132,
+            },
+        )
+        .unwrap();
+    assert_eq!(resized.events.len(), 1);
+    let event = resized.event.clone().unwrap();
+    assert_eq!(
+        (event.kind, event.subject_id.as_str(), event.seq),
+        (EventKind::TerminalResized, created.id.as_str(), 4)
+    );
+    assert_eq!(event.payload, json!({"rows": 50, "cols": 132}));
+    assert_eq!(
+        resized.record.size,
+        TerminalSize {
+            rows: 50,
+            cols: 132
+        }
+    );
+    assert_eq!(
+        (resized.record.state, resized.record.version),
+        (TerminalState::Running, 1)
+    );
+    assert_eq!(store.terminal(&created.id).unwrap(), resized.record);
+    let same = store
+        .resize_terminal(
+            &created.id,
+            TerminalSize {
+                rows: 50,
+                cols: 132,
+            },
+        )
+        .unwrap();
+    assert_eq!((same.event, same.events.len()), (None, 0));
+    assert_eq!(same.record, resized.record);
+    // A size with no row or column is refused.
+    assert!(matches!(
+        store.resize_terminal(&created.id, TerminalSize { rows: 0, cols: 80 }),
+        Err(StoreError::InvalidTerminal { .. })
+    ));
+    // A signal number below 1 is refused.
+    assert!(matches!(
+        store.exit_terminal(&created.id, TerminalExitStatus::Signal(0), 1),
+        Err(StoreError::InvalidTerminal { .. })
+    ));
+    assert_eq!(store.terminal(&created.id).unwrap(), resized.record);
+
+    // The process ends by a signal: one event, the block `exited` at
+    // version 2.
+    let exited = store
+        .exit_terminal(&created.id, TerminalExitStatus::Signal(15), 20_480)
+        .unwrap();
+    assert_eq!(exited.events.len(), 1);
+    let record = exited.record.clone();
+    assert_eq!(record.state, TerminalState::Exited);
+    assert_eq!(record.exit_status, Some(TerminalExitStatus::Signal(15)));
+    assert_eq!(record.exit_reason, Some(TerminalExitReason::ProcessExited));
+    assert_eq!(record.final_output_offset, Some(20_480));
+    assert_eq!(record.version, 2);
+    assert_eq!(record.ended_at, Some(record.updated_at));
+    assert_eq!(record.block().lifecycle, BlockLifecycle::Exited);
+    let event = exited.event.clone().unwrap();
+    assert_eq!(
+        (event.kind, event.subject_id.as_str(), event.seq),
+        (EventKind::TerminalExited, created.id.as_str(), 5)
+    );
+    assert_eq!(
+        event.payload,
+        json!({
+            "state": "exited",
+            "exit_status": {"kind": "signal", "signal": 15},
+            "exit_reason": "process_exited",
+            "output_offset": 20_480,
+            "block_lifecycle": "exited",
+            "block_version": 2,
+        })
+    );
+    assert_eq!(store.terminal(&created.id).unwrap(), record);
+
+    // Every change of an ended terminal is refused and changes nothing.
+    let events = store.events(&workspace.id).unwrap();
+    let refusals = [
+        store.resize_terminal(&created.id, TerminalSize { rows: 10, cols: 10 }),
+        store.exit_terminal(&created.id, TerminalExitStatus::Code(0), 30_000),
+        store.interrupt_terminal(&created.id, TerminalInterruption::DaemonRestart, 30_000),
+        store.interrupt_terminal(
+            &created.id,
+            TerminalInterruption::DaemonShutdown {
+                exit_status: Some(TerminalExitStatus::Signal(9)),
+            },
+            30_000,
+        ),
+    ];
+    for refused in refusals {
+        match refused {
+            Err(StoreError::TerminalNotRunning { id, state }) => {
+                assert_eq!((id, state), (created.id.clone(), TerminalState::Exited));
+            }
+            other => panic!("expected TerminalNotRunning, got {other:?}"),
+        }
+    }
+    assert_eq!(store.events(&workspace.id).unwrap(), events);
+    assert_eq!(store.terminal(&created.id).unwrap(), record);
+
+    // A process that exits with a code records it the same way.
+    let coded = create_terminal(&store, &session.id, &new_terminal("make"), "b").record;
+    let exited = store
+        .exit_terminal(&coded.id, TerminalExitStatus::Code(2), 0)
+        .unwrap();
+    assert_eq!(
+        exited.event.unwrap().payload["exit_status"],
+        json!({"kind": "code", "code": 2})
+    );
+    assert_eq!(exited.record.exit_status, Some(TerminalExitStatus::Code(2)));
+
+    // One event per transition, with the next sequence number each.
+    let events = store.events(&workspace.id).unwrap();
+    assert_eq!(seqs(&events), one_to(7));
+    let kinds: Vec<EventKind> = events.iter().map(|event| event.kind).collect();
+    assert_eq!(
+        kinds,
+        [
+            EventKind::WorkspaceCreated,
+            EventKind::SessionCreated,
+            EventKind::BlockCreated,
+            EventKind::TerminalResized,
+            EventKind::TerminalExited,
+            EventKind::BlockCreated,
+            EventKind::TerminalExited,
+        ]
+    );
+}
+
+#[test]
+fn a_running_terminal_is_interrupted_exactly_once() {
+    let dir = scratch("terminal-interrupt");
+    let store = Store::open(&dir).unwrap();
+    let workspace = store.create_workspace("w").unwrap().record;
+    let session = store.create_session(&workspace.id).unwrap().record;
+    let other = store.create_workspace("other").unwrap().record;
+    let other_session = store.create_session(&other.id).unwrap().record;
+    let stopped = create_terminal(&store, &session.id, &new_terminal("a"), "a").record;
+    let left = create_terminal(&store, &session.id, &new_terminal("b"), "b").record;
+    let ended = create_terminal(&store, &session.id, &new_terminal("c"), "c").record;
+    let elsewhere = create_terminal(&store, &other_session.id, &new_terminal("d"), "d").record;
+    store
+        .exit_terminal(&ended.id, TerminalExitStatus::Code(0), 3)
+        .unwrap();
+
+    // A graceful stop records the status it reaped.
+    let shutdown = store
+        .interrupt_terminal(
+            &stopped.id,
+            TerminalInterruption::DaemonShutdown {
+                exit_status: Some(TerminalExitStatus::Signal(9)),
+            },
+            512,
+        )
+        .unwrap();
+    assert_eq!(shutdown.events.len(), 1);
+    assert_eq!(shutdown.record.state, TerminalState::Interrupted);
+    assert_eq!(
+        shutdown.record.exit_reason,
+        Some(TerminalExitReason::DaemonShutdown)
+    );
+    assert_eq!(
+        shutdown.record.block().lifecycle,
+        BlockLifecycle::Interrupted
+    );
+    let event = shutdown.event.unwrap();
+    assert_eq!(event.kind, EventKind::TerminalInterrupted);
+    assert_eq!(
+        event.payload,
+        json!({
+            "state": "interrupted",
+            "exit_status": {"kind": "signal", "signal": 9},
+            "exit_reason": "daemon_shutdown",
+            "output_offset": 512,
+            "block_lifecycle": "interrupted",
+            "block_version": 2,
+        })
+    );
+    match store.interrupt_terminal(&stopped.id, TerminalInterruption::DaemonRestart, 600) {
+        Err(StoreError::TerminalNotRunning { state, .. }) => {
+            assert_eq!(state, TerminalState::Interrupted);
+        }
+        other => panic!("expected TerminalNotRunning, got {other:?}"),
+    }
+
+    // A restart interrupts every terminal still running, in every
+    // workspace, with no status and the offset it is given, one event each.
+    drop(store);
+    let store = Store::open(&dir).unwrap();
+    let before = store.events(&workspace.id).unwrap();
+    let mut asked = Vec::new();
+    let interrupted = store
+        .interrupt_running_terminals(|terminal| {
+            asked.push(terminal.id.clone());
+            if terminal.id == left.id { 9_216 } else { 0 }
+        })
+        .unwrap();
+    assert_eq!(asked, [left.id.clone(), elsewhere.id.clone()]);
+    let ids: Vec<&BlockId> = interrupted
+        .iter()
+        .map(|committed| &committed.record.id)
+        .collect();
+    assert_eq!(ids, [&left.id, &elsewhere.id]);
+    for committed in &interrupted {
+        assert_eq!(committed.events.len(), 1);
+        assert_eq!(committed.record.state, TerminalState::Interrupted);
+        assert_eq!(committed.record.exit_status, None);
+        assert_eq!(
+            committed.record.exit_reason,
+            Some(TerminalExitReason::DaemonRestart)
+        );
+    }
+    assert_eq!(
+        interrupted[0].event.as_ref().unwrap().payload,
+        json!({
+            "state": "interrupted",
+            "exit_status": null,
+            "exit_reason": "daemon_restart",
+            "output_offset": 9_216,
+            "block_lifecycle": "interrupted",
+            "block_version": 2,
+        })
+    );
+    let after = store.events(&workspace.id).unwrap();
+    assert_eq!(after.len(), before.len() + 1);
+    assert_eq!(after.last().unwrap().kind, EventKind::TerminalInterrupted);
+    assert_eq!(after.last().unwrap().subject_id, left.id.as_str());
+    let elsewhere_events = store.events(&other.id).unwrap();
+    assert_eq!(
+        elsewhere_events.last().unwrap().kind,
+        EventKind::TerminalInterrupted
+    );
+
+    // A second call finds nothing to interrupt and changes nothing.
+    let all_events = (
+        store.events(&workspace.id).unwrap(),
+        store.events(&other.id).unwrap(),
+    );
+    let terminals = store.terminals(&workspace.id).unwrap();
+    let again = store
+        .interrupt_running_terminals(|terminal| panic!("{} is not running", terminal.id))
+        .unwrap();
+    assert!(again.is_empty());
+    assert_eq!(
+        (
+            store.events(&workspace.id).unwrap(),
+            store.events(&other.id).unwrap()
+        ),
+        all_events
+    );
+    assert_eq!(store.terminals(&workspace.id).unwrap(), terminals);
+    let states: Vec<(TerminalState, Option<TerminalExitReason>)> = terminals
+        .iter()
+        .map(|terminal| (terminal.state, terminal.exit_reason))
+        .collect();
+    assert_eq!(
+        states,
+        [
+            (
+                TerminalState::Interrupted,
+                Some(TerminalExitReason::DaemonShutdown)
+            ),
+            (
+                TerminalState::Interrupted,
+                Some(TerminalExitReason::DaemonRestart)
+            ),
+            (
+                TerminalState::Exited,
+                Some(TerminalExitReason::ProcessExited)
+            ),
+        ]
+    );
+}
+
+#[test]
+fn a_snapshot_lists_terminal_blocks_with_the_other_blocks_in_creation_order() {
+    let dir = scratch("terminal-snapshot");
+    let store = Store::open(&dir).unwrap();
+    let workspace = store.create_workspace("w").unwrap().record;
+    let session = store.create_session(&workspace.id).unwrap().record;
+    let earlier = store
+        .create_block(&workspace.id, &session.id, sql_config("SELECT 1"))
+        .unwrap()
+        .record;
+    let terminal = create_terminal(&store, &session.id, &new_terminal("htop"), "t").record;
+    let tied = store
+        .create_block(&workspace.id, &session.id, table_config(1))
+        .unwrap()
+        .record;
+    let later = store
+        .create_block(&workspace.id, &session.id, table_config(2))
+        .unwrap()
+        .record;
+    // Place the blocks around the terminal's creation time by hand: one
+    // before it, one in the same millisecond, created after it, and one
+    // after it.
+    let at = terminal.created_at;
+    let connection = raw(&dir);
+    for (block, created_at) in [(&earlier, at - 1), (&tied, at), (&later, at + 1)] {
+        connection
+            .execute(
+                "UPDATE blocks SET created_at = ?2 WHERE id = ?1",
+                rusqlite::params![block.id.as_str(), created_at],
+            )
+            .unwrap();
+    }
+    drop(connection);
+    let earlier = store.block(&earlier.id).unwrap();
+    let tied = store.block(&tied.id).unwrap();
+    let later = store.block(&later.id).unwrap();
+
+    let snapshot = store.snapshot(&workspace.id).unwrap();
+    assert_eq!(snapshot.seq(), 6);
+    assert_eq!(
+        snapshot.blocks,
+        [
+            earlier.clone(),
+            terminal.block(),
+            tied.clone(),
+            later.clone()
+        ]
+    );
+    let block = &snapshot.blocks[1];
+    assert_eq!(block.id, terminal.id);
+    assert_eq!(block.block_type(), BlockType::Terminal);
+    assert_eq!(
+        (block.lifecycle, block.version),
+        (BlockLifecycle::Running, 1)
+    );
+    assert_eq!(
+        block.config.to_value(),
+        json!({
+            "command": "htop",
+            "args": ["-c", "top"],
+            "working_directory": "/home/ada",
+            "env_names": ["PATH", "LANG"],
+            "scrollback_max_bytes": 4096,
+        })
+    );
+    assert_eq!(
+        block.config,
+        BlockConfig::Terminal(TerminalBlock {
+            command: "htop".to_owned(),
+            args: vec!["-c".to_owned(), "top".to_owned()],
+            working_directory: "/home/ada".to_owned(),
+            env_names: vec!["PATH".to_owned(), "LANG".to_owned()],
+            scrollback_max_bytes: 4096,
+        })
+    );
+    // The SQL and Table blocks alone are the workspace's blocks.
+    assert_eq!(
+        store.blocks(&workspace.id).unwrap(),
+        [earlier.clone(), tied.clone(), later.clone()]
+    );
+
+    // The snapshot follows the terminal's end.
+    let exited = store
+        .exit_terminal(&terminal.id, TerminalExitStatus::Code(0), 64)
+        .unwrap();
+    let snapshot = store.snapshot(&workspace.id).unwrap();
+    assert_eq!(snapshot.seq(), exited.event.unwrap().seq);
+    assert_eq!(snapshot.blocks[1], exited.record.block());
+    assert_eq!(
+        (snapshot.blocks[1].lifecycle, snapshot.blocks[1].version),
+        (BlockLifecycle::Exited, 2)
+    );
 }
