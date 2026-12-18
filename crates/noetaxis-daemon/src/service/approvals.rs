@@ -374,7 +374,13 @@ impl Service {
             .blocking(move |store| store.approval(&reading).map_err(store_error))
             .await?;
         if approval.state == ApprovalState::Pending && unix_millis() >= approval.expires_at {
-            approval = deny_by_timeout(&self.store, &self.advanced, &approval).await?;
+            approval = deny_by_timeout(
+                &self.store,
+                &self.advanced,
+                &approval.id,
+                approval.expires_at,
+            )
+            .await?;
         }
         if approval.state != ApprovalState::Pending {
             return already_settled(approval, to);
@@ -426,7 +432,13 @@ impl Service {
         let mut resumed = Resumed::default();
         for approval in pending {
             if unix_millis() >= approval.expires_at {
-                deny_by_timeout(&self.store, &self.advanced, &approval).await?;
+                deny_by_timeout(
+                    &self.store,
+                    &self.advanced,
+                    &approval.id,
+                    approval.expires_at,
+                )
+                .await?;
                 resumed.denied += 1;
             } else {
                 self.arm(approval.id.clone(), approval.expires_at);
@@ -524,56 +536,36 @@ impl Timeout {
         if *self.phase.borrow() != Phase::Serving {
             return;
         }
-        let (store, settling) = (Arc::clone(&self.store), id.clone());
-        let settled = task::spawn_blocking(move || {
-            let decided_at = unix_millis().max(expires_at);
-            store.settle_approval(
-                &settling,
-                Settlement::Denied,
-                &ApprovalDecider::Timeout,
-                decided_at,
-            )
-        })
-        .await;
-        match settled {
-            Ok(Ok(SettleOutcome::Settled(committed))) => {
-                announce_timeout(&self.signals, &committed.record, committed.event.as_ref());
-            }
-            // Settled before, by a decision; or no longer there.
-            Ok(Ok(
-                SettleOutcome::AlreadySame(_) | SettleOutcome::Conflict(_) | SettleOutcome::Unknown,
-            )) => {}
-            Ok(Err(error)) => {
+        match deny_by_timeout(&self.store, &self.signals, &id, expires_at).await {
+            // Denied now, or settled before by a decision; or no longer
+            // there.
+            Ok(_) => {}
+            Err(error) if error.code == ErrorCode::UnknownApproval => {}
+            Err(error) => {
                 tracing::warn!(
                     approval_id = %id,
                     error = %error,
                     "an approval timeout was not recorded"
                 );
             }
-            Err(error) => {
-                tracing::warn!(
-                    approval_id = %id,
-                    error = %error,
-                    "an approval timeout task failed"
-                );
-            }
         }
     }
 }
 
-/// Denies the pending `approval`, whose `expires_at` has come, with the
+/// Denies the pending approval `id`, whose `expires_at` has come, with the
 /// decider `timeout`, and answers it as it stands after; an approval settled
 /// meanwhile is answered as it stands.
 async fn deny_by_timeout(
     store: &Arc<Store>,
     signals: &Signals,
-    approval: &Approval,
+    id: &ApprovalId,
+    expires_at: i64,
 ) -> Result<Approval, ErrorBody> {
-    let (store, id, expires_at) = (Arc::clone(store), approval.id.clone(), approval.expires_at);
+    let (store, settling) = (Arc::clone(store), id.clone());
     let settled = task::spawn_blocking(move || {
         let decided_at = unix_millis().max(expires_at);
         store.settle_approval(
-            &id,
+            &settling,
             Settlement::Denied,
             &ApprovalDecider::Timeout,
             decided_at,
@@ -584,25 +576,20 @@ async fn deny_by_timeout(
     .map_err(store_error)?;
     match settled {
         SettleOutcome::Settled(committed) => {
-            announce_timeout(signals, &committed.record, committed.event.as_ref());
-            Ok(committed.record)
+            let approval = committed.record;
+            if let Some(event) = &committed.event {
+                signals.raise(&event.workspace_id, event.seq);
+            }
+            tracing::info!(
+                approval_id = %approval.id,
+                workspace_id = %approval.workspace_id,
+                "approval denied by its timeout"
+            );
+            Ok(approval)
         }
         SettleOutcome::AlreadySame(approval) | SettleOutcome::Conflict(approval) => Ok(approval),
-        SettleOutcome::Unknown => Err(unknown_approval(&approval.id)),
+        SettleOutcome::Unknown => Err(unknown_approval(id)),
     }
-}
-
-/// Raises the advanced signal for the denial of `approval` by its timeout,
-/// recorded by `event`, and logs it.
-fn announce_timeout(signals: &Signals, approval: &Approval, event: Option<&store::Event>) {
-    if let Some(event) = event {
-        signals.raise(&event.workspace_id, event.seq);
-    }
-    tracing::info!(
-        approval_id = %approval.id,
-        workspace_id = %approval.workspace_id,
-        "approval denied by its timeout"
-    );
 }
 
 /// The answer to the decision `to` on the settled `approval`: the approval
