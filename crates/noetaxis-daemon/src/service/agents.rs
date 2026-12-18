@@ -89,9 +89,13 @@
 //!
 //! No Claude Code process outlives the daemon that runs it, and nothing
 //! starts one again but a client's message or resume.
-//! Each driver is counted live from its start to its end, and the
-//! shutdown's report gives how many were live when it began
-//! ([`ShutDown::agent_turns`](super::ShutDown::agent_turns)).
+//! Each turn is counted live from its start until its driver recorded its
+//! end, its result, its failure or its interruption, or found the block
+//! running no turn anymore, and the shutdown's report gives how many were
+//! live when it began
+//! ([`ShutDown::agent_turns`](super::ShutDown::agent_turns)): a driver that
+//! recorded the result and only waits for its process to end does not count,
+//! since its block is `idle`.
 //! When the daemon stops gracefully ([`Service::shut_down`]), the driver of
 //! each turn sees the phase move to `ShuttingDown`, kills the process with
 //! its process group, reaps it and records the block `interrupted` with the
@@ -211,12 +215,14 @@ pub(super) struct Agents {
     live: LiveTurns,
 }
 
-/// How many drivers of turns run.
+/// How many turns run: each is counted from its start until its driver
+/// recorded its end; see "Stopping and restarting" in the module
+/// documentation.
 #[derive(Debug, Clone, Default)]
 struct LiveTurns(Arc<AtomicUsize>);
 
 impl LiveTurns {
-    /// Counts one more driver until the answer is dropped.
+    /// Counts one more turn until the answer is dropped.
     fn enter(&self) -> LiveTurn {
         self.0.fetch_add(1, Ordering::SeqCst);
         LiveTurn(Arc::clone(&self.0))
@@ -227,7 +233,7 @@ impl LiveTurns {
     }
 }
 
-/// One driver of a turn, counted live until it is dropped.
+/// One running turn, counted live until it is dropped.
 #[derive(Debug)]
 struct LiveTurn(Arc<AtomicUsize>);
 
@@ -447,7 +453,7 @@ impl Service {
         self
     }
 
-    /// How many Agent blocks run a turn whose driver has not ended; see
+    /// How many Agent blocks run a turn whose end is not recorded yet; see
     /// "Stopping and restarting" in the module documentation.
     pub(super) fn live_agent_turns(&self) -> usize {
         self.agents.live.count()
@@ -644,7 +650,7 @@ impl Service {
             },
             message,
             _config: config,
-            _live: self.agents.live.enter(),
+            live: Some(self.agents.live.enter()),
             _admitted: admitted,
         };
         tokio::spawn(driver.run());
@@ -842,8 +848,9 @@ struct Driver {
     message: String,
     /// Removed when the driver ends.
     _config: McpConfigFile,
-    /// Counts the driver live until it ends.
-    _live: LiveTurn,
+    /// Counts the turn live until the driver recorded its end, or found the
+    /// block running no turn anymore; dropped then, or when the driver ends.
+    live: Option<LiveTurn>,
     /// Held until the turn's end is recorded, so the shutdown waits for it.
     _admitted: Admitted,
 }
@@ -904,8 +911,12 @@ impl Driver {
                                     Recorded::Finished => {
                                         finished = true;
                                         grace = Some(Instant::now() + EXIT_GRACE);
+                                        drop(self.live.take());
                                     }
-                                    Recorded::Stopped => recording = false,
+                                    Recorded::Stopped => {
+                                        recording = false;
+                                        drop(self.live.take());
+                                    }
                                 }
                             }
                             Ok(Some(_)) => {}

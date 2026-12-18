@@ -563,6 +563,8 @@ fn a_graceful_stop_interrupts_a_running_agent_block_and_leaves_no_claude_code_pr
     assert_eq!(run_files(&state_dir), 0);
     let fields = logged(&stopped.stderr, "service shut down");
     assert_eq!(fields.len(), 1, "{}", stopped.stderr);
+    // Only the running turn counts: the first block's turn recorded its
+    // result before the stop, whatever its driver still had to do.
     assert_eq!(fields[0]["agent_turns"], 1, "{}", stopped.stderr);
     assert_eq!(fields[0]["work_ended"], true, "{}", stopped.stderr);
     let stopped_events = recorded(&state_dir, &workspace_id);
