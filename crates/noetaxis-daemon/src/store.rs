@@ -41,6 +41,9 @@
 //! Requesting and settling an approval are writes of this kind too, each
 //! with its one event (see "Approvals" below), and so are creating, resizing,
 //! ending and interrupting a terminal (see "Terminals" below).
+//! The writes of an Agent block record one event per change too, several
+//! in one transaction where they change several things at once, such as a
+//! turn's start with its user message (see "Agent blocks" below).
 //! The sequence number is read and written inside the immediate transaction,
 //! which holds SQLite's write lock, so it rises by one per event of a
 //! workspace across threads and across processes, and each workspace has its
@@ -78,8 +81,11 @@
 //! ([`Store::create_block_keyed`], [`Store::start_query_keyed`],
 //! [`Store::queue_agent_query_keyed`], [`Store::cancel_query_keyed`],
 //! [`Store::delete_artifact_keyed`]), requesting an approval
-//! ([`Store::request_approval_keyed`]) and creating a terminal
-//! ([`Store::create_terminal_keyed`]).
+//! ([`Store::request_approval_keyed`]), creating a terminal
+//! ([`Store::create_terminal_keyed`]), and creating an Agent block, starting
+//! its turn and recording its tool permission request
+//! ([`Store::create_agent_keyed`], [`Store::start_agent_turn_keyed`],
+//! [`Store::request_agent_permission_keyed`]).
 //! The store treats the fingerprint and the response as opaque text and
 //! compares fingerprints for equality only.
 //!
@@ -160,6 +166,21 @@
 //! The store never holds a terminal's output.
 //! See the `terminals` submodule for the states, the writes and the reads.
 //!
+//! # Agent blocks
+//!
+//! An Agent block is the record of a Claude Code session that the daemon
+//! runs headless, kept in a table of its own with the `blk_` ID of its
+//! block, and its transcript, whose items are appended with an index of
+//! their own and never changed.
+//! It is created `running` with its block's `block.created` event and its
+//! first user message; each turn ends exactly once, `idle` or `failed` with
+//! one `agent.turn_ended` event or `interrupted` with one `agent.interrupted`
+//! event, and only a message or a resume starts the next one.
+//! The approval of a Claude Code tool permission belongs to its Agent
+//! block, and an agent query its MCP server made names it as its origin.
+//! See the `agents` submodule for the states, the transcripts, the writes
+//! and the reads.
+//!
 //! # Query policies
 //!
 //! A workspace has at most one query policy, the bounds of its agent
@@ -205,10 +226,10 @@
 //! sees one committed state and never waits for a write.
 //!
 //! [`Store::snapshot`] reads a workspace, its sessions, blocks, terminal
-//! blocks included, sources, queries and artifacts in one read transaction,
-//! so they are the state right after the
-//! event numbered by the workspace's `last_seq`, which is the snapshot's
-//! sequence number ([`Snapshot::seq`]).
+//! and Agent blocks included, sources, queries and artifacts in one read
+//! transaction, so they are the state right after the event numbered by the
+//! workspace's `last_seq`, which is the snapshot's sequence number
+//! ([`Snapshot::seq`]).
 //! [`Store::events_after`] reads, in one read transaction, the events after
 //! a cursor in order with the oldest retained and the latest sequence
 //! number, or answers [`EventsAfter::TooOld`] when retention deleted events
@@ -222,6 +243,7 @@
 //! [`Store::recorded_artifacts`] reads the artifacts such a copy records
 //! without writing to it, for the portable export (`crate::export`).
 
+mod agents;
 mod approvals;
 mod devices;
 mod migrations;
@@ -245,6 +267,11 @@ use rusqlite::{
 };
 use serde_json::{Value, json};
 
+pub use agents::{
+    Agent, AgentInterruption, AgentItems, AgentPermission, AgentPermissionDecision, AgentState,
+    AgentStateReason, AgentTranscriptPage, AgentTurnStart, MAX_AGENT_ENTRY_BYTES,
+    MAX_AGENT_NAME_BYTES, NewAgent, NewAgentPermission, NewAgentTurn,
+};
 pub use approvals::{
     Approval, ApprovalDecider, ApprovalState, NewApproval, SettleOutcome, Settlement,
 };
@@ -577,6 +604,55 @@ pub enum StoreError {
     /// nothing was changed.
     #[error("{reason}")]
     InvalidTerminal {
+        /// What is wrong with it.
+        reason: String,
+    },
+
+    /// No Agent block has the ID.
+    #[error("no Agent block has the ID {id}")]
+    UnknownAgent {
+        /// The ID that was asked for.
+        id: BlockId,
+    },
+
+    /// A turn was to start on an Agent block that runs one; nothing was
+    /// changed.
+    #[error("Agent block {id} runs a turn; send the message when it ends")]
+    AgentBusy {
+        /// The Agent block.
+        id: BlockId,
+    },
+
+    /// A resume was asked of an Agent block that is `idle` or has no
+    /// recorded Claude Code session; nothing was changed.
+    #[error(
+        "Agent block {id} is {state}{}; {}",
+        if *has_session { "" } else { " without a recorded Claude Code session" },
+        if *state == AgentState::Idle { "send it a message" } else { "send it a message to start a new session" }
+    )]
+    AgentNotResumable {
+        /// The Agent block.
+        id: BlockId,
+        /// The state it is in.
+        state: AgentState,
+        /// Whether it has a recorded Claude Code session ID.
+        has_session: bool,
+    },
+
+    /// Claude Code's output, a turn's end or a permission request was to be
+    /// recorded for an Agent block that runs no turn; nothing was changed.
+    #[error("Agent block {id} runs no turn; it is {state}")]
+    AgentNotRunning {
+        /// The Agent block.
+        id: BlockId,
+        /// The state it is in.
+        state: AgentState,
+    },
+
+    /// An Agent block, a transcript entry, a session ID or a permission
+    /// request the store does not record; nothing was changed.
+    #[error("{reason}")]
+    InvalidAgent {
         /// What is wrong with it.
         reason: String,
     },
@@ -1053,17 +1129,29 @@ impl Store {
     /// The block starts [`BlockLifecycle::Draft`] at version 1.
     /// A terminal configuration is refused with
     /// [`StoreError::InvalidTerminal`]: a terminal block is recorded with
-    /// its process by [`Store::create_terminal_keyed`].
+    /// its process by [`Store::create_terminal_keyed`]; and an Agent
+    /// configuration with [`StoreError::InvalidAgent`]: an Agent block is
+    /// recorded with its first turn by [`Store::create_agent_keyed`].
     pub fn create_block(
         &self,
         workspace_id: &WorkspaceId,
         session_id: &SessionId,
         config: BlockConfig,
     ) -> Result<Committed<Block>, StoreError> {
-        if let BlockConfig::Terminal(_) = config {
-            return Err(StoreError::InvalidTerminal {
-                reason: "a terminal block is created with its process, as a terminal".to_owned(),
-            });
+        match config {
+            BlockConfig::Terminal(_) => {
+                return Err(StoreError::InvalidTerminal {
+                    reason: "a terminal block is created with its process, as a terminal"
+                        .to_owned(),
+                });
+            }
+            BlockConfig::Agent => {
+                return Err(StoreError::InvalidAgent {
+                    reason: "an Agent block is created with its first message, as an Agent block"
+                        .to_owned(),
+                });
+            }
+            BlockConfig::Sql(_) | BlockConfig::Table(_) => {}
         }
         self.write(|transaction, path| {
             require_workspace(transaction, path, workspace_id)?;
@@ -1176,7 +1264,7 @@ impl Store {
 
     /// Every SQL and Table block of the workspace `workspace_id`, in the
     /// order they were created; its terminal blocks are read with
-    /// [`Store::terminals`].
+    /// [`Store::terminals`] and its Agent blocks with [`Store::agents`].
     pub fn blocks(&self, workspace_id: &WorkspaceId) -> Result<Vec<Block>, StoreError> {
         self.read(|connection, path| {
             require_workspace(connection, path, workspace_id)?;
@@ -1403,9 +1491,9 @@ impl Store {
     }
 
     /// The workspace `workspace_id` with its sessions, blocks, its terminal
-    /// blocks among them, sources, queries and artifacts, read in one read
-    /// transaction; its `last_seq` is the sequence number the snapshot
-    /// reflects.
+    /// and Agent blocks among them, sources, queries and artifacts, read in
+    /// one read transaction; its `last_seq` is the sequence number the
+    /// snapshot reflects.
     pub fn snapshot(&self, workspace_id: &WorkspaceId) -> Result<Snapshot, StoreError> {
         self.read(|connection, path| {
             Ok(Snapshot {
@@ -1478,7 +1566,7 @@ impl Store {
     }
 
     /// The SQL or Table block `id`; a terminal block is read with
-    /// [`Store::terminal`].
+    /// [`Store::terminal`] and an Agent block with [`Store::agent`].
     pub fn block(&self, id: &BlockId) -> Result<Block, StoreError> {
         self.read(|connection, path| require_block(connection, path, id))
     }

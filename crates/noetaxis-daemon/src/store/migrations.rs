@@ -51,6 +51,10 @@ pub const MIGRATIONS: &[Migration] = &[
         version: 9,
         sql: MIGRATION_9,
     },
+    Migration {
+        version: 10,
+        sql: MIGRATION_10,
+    },
 ];
 
 /// The schema version this binary writes and the newest it opens.
@@ -613,6 +617,198 @@ WHEN OLD.state <> 'running'
 BEGIN
     SELECT RAISE(ABORT, 'a terminal that left running is never changed');
 END;
+";
+
+/// Version 10: the Agent blocks, their transcripts, the approvals of their
+/// tool permissions and the Agent block an agent query came from.
+///
+/// - `agents`: one row per Agent block, a Claude Code session the daemon
+///   runs headless, in the workspace and session it was created in.
+///   Its `id` is a block ID, minted into `minted_ids` with the kind `blk`;
+///   the block lives in this table and not in `blocks`, for the reason step
+///   9 gives for terminals.
+///   A row holds the principal that created the block (`creator`, the JSON
+///   object of a principal on the wire, such as `{"type": "local_owner"}`),
+///   the block's `lifecycle`, always equal to the Agent block's `state`, and
+///   its `version`, 1 at creation and one more when the state changes; its
+///   `state`, `running`, `idle`, `failed` or `interrupted`, with the
+///   `state_reason` it left `running` for (`turn_completed` for `idle`,
+///   `process_failed` for `failed`, `daemon_shutdown` or `daemon_restart`
+///   for `interrupted`, `NULL` while it runs); the Claude Code session ID
+///   the daemon recorded from Claude Code's output, 1 to 1024 bytes, or
+///   `NULL`; `last_turn`, the JSON object of the result of its last turn
+///   that ended with one, or `NULL`; `transcript_len`, the index of its
+///   last transcript item, always the highest `item_index` of its items or
+///   0; and when it was created and last changed.
+///   A row keeps its workspace, its session, its creator and its creation
+///   time for its whole life, and is never deleted.
+/// - `agent_transcript_items`: the transcript of each Agent block, one row
+///   per item, keyed by the block and the item's `item_index`, 1 for its
+///   first item and one more for each next one, with no gap: an item whose
+///   index is not its block's `transcript_len` plus one is refused.
+///   A row holds the item's `kind`, the `entry`, the JSON object of the
+///   transcript entry on the wire, whose `kind` is the column's and whose
+///   text is at most 1 MiB, whether a text of the entry was cut to its cap
+///   (`truncated`), and when it was recorded.
+///   Items are never changed or deleted.
+/// - `approvals` is rebuilt with its rows, in their order, so that its
+///   `block_id` references the ID ledger instead of `blocks`: an approval of
+///   a Claude Code tool permission belongs to an Agent block, which is not a
+///   row of `blocks`.
+///   Only that reference changes; a block ID is still required to be a
+///   minted `blk_` ID, and the indexes and triggers of step 8 are created
+///   again as they were.
+///   No table references `approvals`, so it can be rebuilt, unlike `blocks`
+///   and `minted_ids` (see step 8).
+/// - `queries` and `artifacts` gain `origin_block_id`, the Agent block whose
+///   MCP server made the agent query, or `NULL` for every other query and
+///   for every query of an earlier version; only a query with an
+///   attribution, an agent query, can have one.
+///   A query keeps the origin it was queued with, and its artifact copies
+///   it when it is recorded.
+///
+/// Times are Unix milliseconds.
+const MIGRATION_10: &str = "
+CREATE TABLE agents (
+    id TEXT PRIMARY KEY REFERENCES minted_ids (id) CHECK (substr(id, 1, 4) = 'blk_'),
+    workspace_id TEXT NOT NULL REFERENCES workspaces (id),
+    session_id TEXT NOT NULL REFERENCES sessions (id),
+    creator TEXT NOT NULL CHECK (json_valid(creator) AND json_type(creator) IS 'object'
+        AND json_type(creator, '$.type') IS 'text'),
+    lifecycle TEXT NOT NULL CHECK (lifecycle = state),
+    version INTEGER NOT NULL CHECK (version >= 1),
+    state TEXT NOT NULL CHECK (state IN ('running', 'idle', 'failed', 'interrupted')),
+    state_reason TEXT CHECK (state_reason IS NULL OR state_reason IN
+        ('turn_completed', 'process_failed', 'daemon_shutdown', 'daemon_restart')),
+    claude_code_session_id TEXT CHECK (claude_code_session_id IS NULL
+        OR length(CAST(claude_code_session_id AS BLOB)) BETWEEN 1 AND 1024),
+    last_turn TEXT CHECK (last_turn IS NULL
+        OR (json_valid(last_turn) AND json_type(last_turn) IS 'object')),
+    transcript_len INTEGER NOT NULL CHECK (transcript_len >= 0),
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    CHECK ((state = 'running') = (state_reason IS NULL)),
+    CHECK (state <> 'idle' OR state_reason IS 'turn_completed'),
+    CHECK (state <> 'failed' OR state_reason IS 'process_failed'),
+    CHECK (state <> 'interrupted' OR state_reason IN ('daemon_shutdown', 'daemon_restart'))
+) STRICT;
+CREATE INDEX agents_by_workspace ON agents (workspace_id, created_at);
+CREATE INDEX agents_running ON agents (created_at) WHERE state = 'running';
+CREATE TRIGGER agents_keep_their_identity BEFORE UPDATE ON agents
+WHEN NEW.id IS NOT OLD.id
+    OR NEW.workspace_id IS NOT OLD.workspace_id
+    OR NEW.session_id IS NOT OLD.session_id
+    OR NEW.creator IS NOT OLD.creator
+    OR NEW.created_at IS NOT OLD.created_at
+BEGIN
+    SELECT RAISE(ABORT, 'an Agent block keeps its workspace, its session and its creator');
+END;
+CREATE TRIGGER agents_are_not_deleted BEFORE DELETE ON agents
+BEGIN
+    SELECT RAISE(ABORT, 'Agent blocks are never deleted');
+END;
+CREATE TRIGGER agents_start_with_an_empty_transcript BEFORE INSERT ON agents
+WHEN NEW.transcript_len IS NOT 0
+BEGIN
+    SELECT RAISE(ABORT, 'an Agent block starts with an empty transcript');
+END;
+
+CREATE TABLE agent_transcript_items (
+    block_id TEXT NOT NULL REFERENCES agents (id),
+    item_index INTEGER NOT NULL CHECK (item_index >= 1),
+    kind TEXT NOT NULL CHECK (length(kind) > 0),
+    entry TEXT NOT NULL CHECK (json_valid(entry) AND json_type(entry) IS 'object'
+        AND json_extract(entry, '$.kind') IS kind
+        AND length(CAST(entry AS BLOB)) <= 1048576),
+    truncated INTEGER NOT NULL CHECK (truncated IN (0, 1)),
+    recorded_at INTEGER NOT NULL,
+    PRIMARY KEY (block_id, item_index)
+) STRICT;
+CREATE TRIGGER agent_transcript_items_have_no_gap BEFORE INSERT ON agent_transcript_items
+WHEN NEW.item_index IS NOT
+    (SELECT transcript_len + 1 FROM agents WHERE id = NEW.block_id)
+BEGIN
+    SELECT RAISE(ABORT, 'a transcript item takes the index after its block''s last item');
+END;
+CREATE TRIGGER agent_transcript_items_are_not_changed BEFORE UPDATE ON agent_transcript_items
+BEGIN
+    SELECT RAISE(ABORT, 'transcript items are never changed');
+END;
+CREATE TRIGGER agent_transcript_items_are_not_deleted BEFORE DELETE ON agent_transcript_items
+BEGIN
+    SELECT RAISE(ABORT, 'transcript items are never deleted');
+END;
+CREATE TRIGGER agents_count_their_transcript BEFORE UPDATE OF transcript_len ON agents
+WHEN NEW.transcript_len IS NOT coalesce(
+    (SELECT max(item_index) FROM agent_transcript_items WHERE block_id = NEW.id), 0)
+BEGIN
+    SELECT RAISE(ABORT, 'an Agent block''s transcript length is the index of its last item');
+END;
+
+CREATE TABLE approvals_rebuilt (
+    id TEXT PRIMARY KEY CHECK (substr(id, 1, 4) = 'apr_' AND length(id) = 30),
+    workspace_id TEXT NOT NULL REFERENCES workspaces (id),
+    session_id TEXT NOT NULL REFERENCES sessions (id),
+    requester TEXT NOT NULL
+        CHECK (json_valid(requester) AND json_type(requester) IS 'object'),
+    block_id TEXT REFERENCES minted_ids (id)
+        CHECK (block_id IS NULL OR substr(block_id, 1, 4) = 'blk_'),
+    action_kind TEXT NOT NULL CHECK (length(action_kind) > 0),
+    action TEXT NOT NULL CHECK (json_valid(action) AND json_type(action) IS 'object'
+        AND json_type(action, '$.kind') IS 'text'
+        AND json_extract(action, '$.kind') IS action_kind),
+    state TEXT NOT NULL CHECK (state IN ('pending', 'approved', 'denied')),
+    decided_by TEXT CHECK (decided_by IS NULL OR (json_valid(decided_by)
+        AND json_type(decided_by) IS 'object'
+        AND json_type(decided_by, '$.kind') IS 'text')),
+    requested_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL CHECK (expires_at > requested_at),
+    decided_at INTEGER,
+    CHECK ((state = 'pending') = (decided_by IS NULL)),
+    CHECK ((state = 'pending') = (decided_at IS NULL)),
+    CHECK (NOT (state = 'approved' AND json_extract(decided_by, '$.kind') IS 'timeout'))
+) STRICT;
+INSERT INTO approvals_rebuilt (id, workspace_id, session_id, requester, block_id, action_kind,
+    action, state, decided_by, requested_at, expires_at, decided_at)
+SELECT id, workspace_id, session_id, requester, block_id, action_kind, action, state,
+    decided_by, requested_at, expires_at, decided_at
+FROM approvals ORDER BY rowid;
+DROP TABLE approvals;
+ALTER TABLE approvals_rebuilt RENAME TO approvals;
+CREATE INDEX approvals_by_workspace ON approvals (workspace_id, requested_at);
+CREATE INDEX approvals_pending_by_expiry ON approvals (expires_at) WHERE state = 'pending';
+CREATE TRIGGER approvals_are_not_deleted BEFORE DELETE ON approvals
+BEGIN
+    SELECT RAISE(ABORT, 'approvals are never deleted, so no approval ID is minted twice');
+END;
+CREATE TRIGGER settled_approvals_are_not_changed BEFORE UPDATE ON approvals
+WHEN OLD.state <> 'pending'
+BEGIN
+    SELECT RAISE(ABORT, 'a settled approval is never changed');
+END;
+CREATE TRIGGER approvals_keep_their_request BEFORE UPDATE ON approvals
+WHEN NEW.id IS NOT OLD.id
+    OR NEW.workspace_id IS NOT OLD.workspace_id
+    OR NEW.session_id IS NOT OLD.session_id
+    OR NEW.requester IS NOT OLD.requester
+    OR NEW.block_id IS NOT OLD.block_id
+    OR NEW.action_kind IS NOT OLD.action_kind
+    OR NEW.action IS NOT OLD.action
+    OR NEW.requested_at IS NOT OLD.requested_at
+    OR NEW.expires_at IS NOT OLD.expires_at
+BEGIN
+    SELECT RAISE(ABORT, 'an approval keeps what was requested; only its decision is recorded');
+END;
+
+ALTER TABLE queries ADD COLUMN origin_block_id TEXT REFERENCES agents (id)
+    CHECK (origin_block_id IS NULL OR attribution IS NOT NULL);
+CREATE TRIGGER queries_keep_their_origin_block BEFORE UPDATE OF origin_block_id ON queries
+WHEN NEW.origin_block_id IS NOT OLD.origin_block_id
+BEGIN
+    SELECT RAISE(ABORT, 'a query keeps the Agent block it was queued from');
+END;
+ALTER TABLE artifacts ADD COLUMN origin_block_id TEXT REFERENCES agents (id)
+    CHECK (origin_block_id IS NULL OR attribution IS NOT NULL);
 ";
 
 #[cfg(test)]

@@ -27,6 +27,12 @@
 //! timeout as its decider is refused with
 //! [`StoreError::TimeoutNeverApproves`], and the table refuses such a row.
 //!
+//! The block an approval belongs to is a block of its workspace: an SQL or
+//! Table block, or the Agent block of a Claude Code tool permission, whose
+//! approval of the action `claude_code_tool` the `agents` submodule requests
+//! with the permission's transcript item in one transaction
+//! ([`Store::request_agent_permission_keyed`]).
+//!
 //! Every event of an approval has the payload `{"approval": ...}`, the
 //! approval after its transition in its form on the wire
 //! ([`Approval::to_value`]).
@@ -50,6 +56,7 @@ use std::path::Path;
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde_json::{Value, json};
 
+use super::agents::find_agent;
 use super::{
     Committed, EventKind, KeyedWrite, MINT_ATTEMPTS, Store, StoreError, at, corrupt, query_rows,
     record_event, require_block, require_open_session, require_session, require_workspace,
@@ -259,8 +266,8 @@ impl Store {
     /// committed, and records its [`EventKind::ApprovalRequested`] event;
     /// see "Approvals" in the module documentation.
     ///
-    /// A block it names must belong to the session's workspace; another one
-    /// is refused as unknown.
+    /// A block it names, an SQL, Table or Agent block, must belong to the
+    /// session's workspace; another one is refused as unknown.
     pub fn request_approval_keyed<E: fmt::Display>(
         &self,
         session_id: &SessionId,
@@ -454,8 +461,7 @@ impl Store {
 }
 
 /// Inserts the pending approval `new` in the open session `session_id` and
-/// its [`EventKind::ApprovalRequested`] event, drawing its ID again while
-/// the table holds the drawn one.
+/// its [`EventKind::ApprovalRequested`] event.
 fn insert_approval(
     transaction: &Connection,
     path: &Path,
@@ -465,8 +471,14 @@ fn insert_approval(
     let workspace_id = require_session(transaction, path, session_id)?.workspace_id;
     require_open_session(transaction, path, &workspace_id, session_id)?;
     if let Some(block_id) = &new.block_id {
-        let block = require_block(transaction, path, block_id)?;
-        if block.workspace_id != workspace_id {
+        let block_workspace = match require_block(transaction, path, block_id) {
+            Ok(block) => Some(block.workspace_id),
+            Err(StoreError::UnknownBlock { .. }) => {
+                find_agent(transaction, path, block_id)?.map(|agent| agent.workspace_id)
+            }
+            Err(error) => return Err(error),
+        };
+        if block_workspace.as_ref() != Some(&workspace_id) {
             // A block of another workspace is not told apart from an unknown
             // one.
             return Err(StoreError::UnknownBlock {
@@ -474,6 +486,20 @@ fn insert_approval(
             });
         }
     }
+    insert_pending_approval(transaction, path, &workspace_id, session_id, new)
+}
+
+/// Inserts the pending approval `new` in the session `session_id` of the
+/// workspace `workspace_id`, which the caller checked, with its
+/// [`EventKind::ApprovalRequested`] event, drawing its ID again while the
+/// table holds the drawn one.
+pub(super) fn insert_pending_approval(
+    transaction: &Connection,
+    path: &Path,
+    workspace_id: &WorkspaceId,
+    session_id: &SessionId,
+    new: &NewApproval,
+) -> Result<Committed<Approval>, StoreError> {
     let requested_at = unix_millis();
     let timeout = i64::try_from(new.timeout_ms).unwrap_or(i64::MAX);
     let expires_at = requested_at.saturating_add(timeout);
@@ -511,7 +537,7 @@ fn insert_approval(
         let event = record_event(
             transaction,
             path,
-            &workspace_id,
+            workspace_id,
             EventKind::ApprovalRequested,
             id.as_str(),
             json!({ "approval": approval.to_value() }),
@@ -525,7 +551,7 @@ fn insert_approval(
 }
 
 /// The approval `id`, if there is one.
-fn read_approval(
+pub(super) fn read_approval(
     connection: &Connection,
     path: &Path,
     id: &ApprovalId,

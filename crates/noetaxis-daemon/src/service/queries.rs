@@ -531,6 +531,7 @@ impl Service {
                             sql,
                             route: Some(route),
                             attribution,
+                            origin_block_id: None,
                         },
                         &key,
                         &fingerprint,
@@ -1341,6 +1342,7 @@ mod tests {
             finished_at: None,
             updated_at: 1,
             attribution: None,
+            origin_block_id: None,
         };
         let limits = BlockLimits {
             max_rows: Some(10),

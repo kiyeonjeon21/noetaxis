@@ -74,9 +74,17 @@
 //! `artifact.created` and the Table block's `block.created`.
 //! No event of any other query has the field.
 //!
+//! An agent query that an Agent block's MCP server made names that block
+//! ([`NewAgentQuery::origin_block_id`]): it must be an Agent block of the
+//! query's session, or the write is refused with
+//! [`StoreError::UnknownAgent`] and records nothing.
+//! The query keeps it as its `origin_block_id`, its artifact copies it, and
+//! the artifact's `artifact.created` event carries it as `origin_block_id`;
+//! no event of an artifact without one has the field.
+//!
 //! No payload holds a result row, a statement or a credential: only IDs,
-//! states, counts, an error code and the attribution, whose client label is
-//! the one text a client chose.
+//! states, counts, an error code, the attribution, whose client label is
+//! the one text a client chose, and the ID of an origin Agent block.
 
 use std::fmt;
 use std::path::Path;
@@ -85,6 +93,7 @@ use noetaxis_core::Engine;
 use rusqlite::{Connection, Row, params};
 use serde_json::{Value, json};
 
+use super::agents::require_agent;
 use super::records::{engine_from_name, engine_name};
 use super::{
     AgentQuery, Artifact, Block, BlockConfig, BlockLifecycle, Committed, Event, EventKind,
@@ -164,7 +173,7 @@ impl Store {
         self.write_keyed(
             key,
             fingerprint,
-            |transaction, path| insert_query(transaction, path, block_id, route, None),
+            |transaction, path| insert_query(transaction, path, block_id, route, None, None),
             |query| &query.workspace_id,
             render,
         )
@@ -176,7 +185,8 @@ impl Store {
     /// response `render` makes of what it committed; see "Agent queries" in
     /// the module documentation.
     ///
-    /// The block must name a source registered in the session's workspace.
+    /// The block must name a source registered in the session's workspace,
+    /// and an origin Agent block must be an Agent block of the session.
     /// It records two events, the block's [`EventKind::BlockCreated`] and
     /// the query's [`EventKind::QueryQueued`], each with the attribution;
     /// the committed block is the block after the query was queued, in
@@ -193,6 +203,7 @@ impl Store {
             sql,
             route,
             attribution,
+            origin_block_id,
         } = new;
         self.write_keyed(
             key,
@@ -205,6 +216,14 @@ impl Store {
                     .as_ref()
                     .ok_or(StoreError::SqlBlockWithoutSource)?;
                 require_workspace_source(transaction, path, &workspace_id, source_id)?;
+                if let Some(origin) = &origin_block_id {
+                    let agent = require_agent(transaction, path, origin)?;
+                    if agent.session_id != *session_id {
+                        // An Agent block of another session is not told
+                        // apart from an unknown one.
+                        return Err(StoreError::UnknownAgent { id: origin.clone() });
+                    }
+                }
                 let created = insert_block(
                     transaction,
                     path,
@@ -216,8 +235,14 @@ impl Store {
                 )?;
                 let block_created =
                     record_block_created(transaction, path, &created, Some(&attribution))?;
-                let queued =
-                    insert_query(transaction, path, &created.id, route, Some(attribution))?;
+                let queued = insert_query(
+                    transaction,
+                    path,
+                    &created.id,
+                    route,
+                    Some(attribution),
+                    origin_block_id,
+                )?;
                 let block = require_block(transaction, path, &created.id)?;
                 let mut events = vec![block_created];
                 events.extend(queued.events);
@@ -393,8 +418,8 @@ impl Store {
     }
 }
 
-/// Inserts a queued query of the SQL block `block_id` with `attribution`,
-/// which becomes the block's most recent query, moves the block to
+/// Inserts a queued query of the SQL block `block_id` with `attribution`
+/// and the Agent block `origin_block_id` it came from, which becomes the block's most recent query, moves the block to
 /// [`BlockLifecycle::Queued`] and inserts the [`EventKind::QueryQueued`]
 /// event.
 fn insert_query(
@@ -403,6 +428,7 @@ fn insert_query(
     block_id: &BlockId,
     route: Option<Engine>,
     attribution: Option<Value>,
+    origin_block_id: Option<BlockId>,
 ) -> Result<Committed<Query>, StoreError> {
     let block = require_block(transaction, path, block_id)?;
     let BlockConfig::Sql(sql) = &block.config else {
@@ -435,13 +461,14 @@ fn insert_query(
         finished_at: None,
         updated_at: now,
         attribution,
+        origin_block_id,
     };
     transaction
         .execute(
             &format!(
                 "INSERT INTO queries ({QUERY_COLUMNS}) \
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL, NULL, NULL, ?11, NULL, \
-                 NULL, ?11, ?12)"
+                 NULL, ?11, ?12, ?13)"
             ),
             params![
                 query.id.as_str(),
@@ -455,7 +482,8 @@ fn insert_query(
                 query.statement_timeout_ms.map(to_stored),
                 query.state.as_str(),
                 now,
-                query.attribution.as_ref().map(Value::to_string)
+                query.attribution.as_ref().map(Value::to_string),
+                query.origin_block_id.as_ref().map(BlockId::as_str)
             ],
         )
         .map_err(at(path, "insert the query"))?;
@@ -610,12 +638,14 @@ fn insert_completion(
         execution: new.execution,
         created_at: now,
         attribution: query.attribution.clone(),
+        origin_block_id: query.origin_block_id.clone(),
     };
     transaction
         .execute(
             &format!(
                 "INSERT INTO artifacts ({ARTIFACT_COLUMNS}) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)"
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, \
+                 ?17)"
             ),
             params![
                 artifact.id.as_str(),
@@ -633,11 +663,22 @@ fn insert_completion(
                 artifact.provenance.to_string(),
                 artifact.execution.to_string(),
                 now,
-                artifact.attribution.as_ref().map(Value::to_string)
+                artifact.attribution.as_ref().map(Value::to_string),
+                artifact.origin_block_id.as_ref().map(BlockId::as_str)
             ],
         )
         .map_err(at(path, "insert the artifact"))?;
 
+    let mut created = json!({
+        "query_id": artifact.query_id.as_str(),
+        "block_id": artifact.block_id.as_str(),
+        "row_count": artifact.row_count,
+        "byte_size": artifact.byte_size,
+        "truncated": artifact.truncated,
+    });
+    if let (Some(origin), Some(object)) = (&artifact.origin_block_id, created.as_object_mut()) {
+        object.insert("origin_block_id".to_owned(), json!(origin.as_str()));
+    }
     let mut events: Vec<Event> = Vec::with_capacity(3);
     events.push(record_event(
         transaction,
@@ -666,16 +707,7 @@ fn insert_completion(
         &artifact.workspace_id,
         EventKind::ArtifactCreated,
         artifact.id.as_str(),
-        attributed(
-            json!({
-                "query_id": artifact.query_id.as_str(),
-                "block_id": artifact.block_id.as_str(),
-                "row_count": artifact.row_count,
-                "byte_size": artifact.byte_size,
-                "truncated": artifact.truncated,
-            }),
-            artifact.attribution.as_ref(),
-        ),
+        attributed(created, artifact.attribution.as_ref()),
         now,
     )?);
     events.push(record_block_created(
@@ -864,7 +896,8 @@ pub(super) fn list_artifacts(
 /// Every artifact of a database at the schema version `version`, which no
 /// migration brought to the current one, in the order they were recorded;
 /// one of a version before [`ATTRIBUTION_VERSION`] reads with no
-/// attribution.
+/// attribution, and one of a version before [`ORIGIN_BLOCK_VERSION`] with
+/// no origin Agent block.
 pub(super) fn list_recorded_artifacts(
     connection: &Connection,
     path: &Path,
@@ -872,6 +905,8 @@ pub(super) fn list_recorded_artifacts(
 ) -> Result<Vec<Artifact>, StoreError> {
     let columns = if version < ATTRIBUTION_VERSION {
         UNATTRIBUTED_ARTIFACT_COLUMNS
+    } else if version < ORIGIN_BLOCK_VERSION {
+        UNORIGINATED_ARTIFACT_COLUMNS
     } else {
         ARTIFACT_COLUMNS
     };
@@ -944,10 +979,14 @@ fn to_stored(value: u64) -> i64 {
 /// `queries` and `artifacts`.
 const ATTRIBUTION_VERSION: i64 = 6;
 
+/// The schema version whose step added the `origin_block_id` columns of
+/// `queries` and `artifacts`.
+const ORIGIN_BLOCK_VERSION: i64 = 10;
+
 const QUERY_COLUMNS: &str = "id, workspace_id, session_id, block_id, source_id, statement, \
                              route, max_rows, statement_timeout_ms, execution_state, error, \
                              artifact_id, table_block_id, created_at, started_at, finished_at, \
-                             updated_at, attribution";
+                             updated_at, attribution, origin_block_id";
 
 struct QueryRow {
     id: String,
@@ -968,6 +1007,7 @@ struct QueryRow {
     finished_at: Option<i64>,
     updated_at: i64,
     attribution: Option<String>,
+    origin_block_id: Option<String>,
 }
 
 fn query_row(row: &Row<'_>) -> rusqlite::Result<QueryRow> {
@@ -990,6 +1030,7 @@ fn query_row(row: &Row<'_>) -> rusqlite::Result<QueryRow> {
         finished_at: row.get(15)?,
         updated_at: row.get(16)?,
         attribution: row.get(17)?,
+        origin_block_id: row.get(18)?,
     })
 }
 
@@ -1045,6 +1086,10 @@ fn query_from(path: &Path, row: QueryRow) -> Result<Query, StoreError> {
         finished_at: row.finished_at,
         updated_at: row.updated_at,
         attribution,
+        origin_block_id: row
+            .origin_block_id
+            .map(|id| stored_id(path, &id))
+            .transpose()?,
     })
 }
 
@@ -1067,15 +1112,25 @@ fn stored_attribution(path: &Path, what: &str, id: &str, text: &str) -> Result<V
 const ARTIFACT_COLUMNS: &str = "id, workspace_id, query_id, block_id, content_type, \
                                 relative_path, schema, row_count, byte_size, batch_rows, \
                                 truncated, retention, provenance, execution, created_at, \
-                                attribution";
+                                attribution, origin_block_id";
 
 /// [`ARTIFACT_COLUMNS`] of a database before [`ATTRIBUTION_VERSION`], whose
-/// artifacts have no `attribution` column.
+/// artifacts have neither an `attribution` nor an `origin_block_id`
+/// column.
 const UNATTRIBUTED_ARTIFACT_COLUMNS: &str = "id, workspace_id, query_id, block_id, \
                                              content_type, relative_path, schema, row_count, \
                                              byte_size, batch_rows, truncated, retention, \
                                              provenance, execution, created_at, \
-                                             NULL AS attribution";
+                                             NULL AS attribution, NULL AS origin_block_id";
+
+/// [`ARTIFACT_COLUMNS`] of a database from [`ATTRIBUTION_VERSION`] and
+/// before [`ORIGIN_BLOCK_VERSION`], whose artifacts have no
+/// `origin_block_id` column.
+const UNORIGINATED_ARTIFACT_COLUMNS: &str = "id, workspace_id, query_id, block_id, \
+                                             content_type, relative_path, schema, row_count, \
+                                             byte_size, batch_rows, truncated, retention, \
+                                             provenance, execution, created_at, attribution, \
+                                             NULL AS origin_block_id";
 
 struct ArtifactRow {
     id: String,
@@ -1094,6 +1149,7 @@ struct ArtifactRow {
     execution: String,
     created_at: i64,
     attribution: Option<String>,
+    origin_block_id: Option<String>,
 }
 
 fn artifact_row(row: &Row<'_>) -> rusqlite::Result<ArtifactRow> {
@@ -1114,6 +1170,7 @@ fn artifact_row(row: &Row<'_>) -> rusqlite::Result<ArtifactRow> {
         execution: row.get(13)?,
         created_at: row.get(14)?,
         attribution: row.get(15)?,
+        origin_block_id: row.get(16)?,
     })
 }
 
@@ -1163,5 +1220,9 @@ fn artifact_from(path: &Path, row: ArtifactRow) -> Result<Artifact, StoreError> 
         retention: row.retention,
         created_at: row.created_at,
         attribution,
+        origin_block_id: row
+            .origin_block_id
+            .map(|id| stored_id(path, &id))
+            .transpose()?,
     })
 }

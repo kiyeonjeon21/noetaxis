@@ -99,6 +99,7 @@ use std::path::Path;
 use rusqlite::{Connection, Row, params};
 use serde_json::{Value, json};
 
+use super::agents::{Agent, list_agents};
 use super::{
     Block, BlockConfig, BlockLifecycle, Committed, EventKind, KeyedWrite, Store, StoreError,
     TerminalBlock, at, corrupt, list_blocks, mint, query_rows, record_block_created, record_event,
@@ -771,10 +772,10 @@ pub(super) fn list_terminals(
 }
 
 /// The SQL and Table blocks of the workspace `workspace_id` and the blocks
-/// of its terminals, in the order they were created: by creation time, and
-/// of two created in the same millisecond, in the order their IDs were
-/// minted, which the row order of the `minted_ids` ledger records, since its
-/// rows are never deleted.
+/// of its terminals and Agent blocks, in the order they were created: by
+/// creation time, and of two created in the same millisecond, in the order
+/// their IDs were minted, which the row order of the `minted_ids` ledger
+/// records, since its rows are never deleted.
 pub(super) fn list_all_blocks(
     connection: &Connection,
     path: &Path,
@@ -786,13 +787,19 @@ pub(super) fn list_all_blocks(
             .iter()
             .map(Terminal::block),
     );
+    blocks.extend(
+        list_agents(connection, path, workspace_id)?
+            .iter()
+            .map(Agent::block),
+    );
     let minted: HashMap<String, i64> = query_rows(
         connection,
         path,
         "read the order the blocks were minted in",
         "SELECT id, rowid FROM minted_ids WHERE id IN \
          (SELECT id FROM blocks WHERE workspace_id = ?1 \
-         UNION ALL SELECT id FROM terminals WHERE workspace_id = ?1)",
+         UNION ALL SELECT id FROM terminals WHERE workspace_id = ?1 \
+         UNION ALL SELECT id FROM agents WHERE workspace_id = ?1)",
         [workspace_id.as_str()],
         |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
         |_, minted| Ok(minted),

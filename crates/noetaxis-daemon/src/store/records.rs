@@ -1,9 +1,10 @@
 //! The records the store keeps, workspaces, sessions, blocks, sources,
 //! queries, artifacts and events, and how a block's configuration is written
 //! as JSON in the `config` column and read back.
-//! The records of terminals, whose blocks have a table of their own, are in
-//! the `terminals` submodule; a terminal block's configuration
-//! ([`TerminalBlock`]) is here with the other configurations.
+//! The records of terminals and of Agent blocks, whose blocks have tables of
+//! their own, are in the `terminals` and `agents` submodules; a terminal
+//! block's configuration ([`TerminalBlock`]) is here with the other
+//! configurations, and an Agent block has none ([`BlockConfig::Agent`]).
 //!
 //! Every text a record is stored as is checked when it is read: an unknown
 //! block type, lifecycle state, session state, source kind, execution state
@@ -91,11 +92,14 @@ pub enum BlockType {
     /// A process on a pseudo-terminal that the daemon runs; its block is a
     /// row of the `terminals` table, not of `blocks`.
     Terminal,
+    /// A Claude Code session that the daemon runs headless; its block is a
+    /// row of the `agents` table, not of `blocks`.
+    Agent,
 }
 
 impl BlockType {
     /// Every type, in declaration order.
-    pub const ALL: [Self; 3] = [Self::Sql, Self::Table, Self::Terminal];
+    pub const ALL: [Self; 4] = [Self::Sql, Self::Table, Self::Terminal, Self::Agent];
 
     /// The type as the store writes it.
     pub fn as_str(self) -> &'static str {
@@ -103,6 +107,7 @@ impl BlockType {
             Self::Sql => "sql",
             Self::Table => "table",
             Self::Terminal => "terminal",
+            Self::Agent => "agent",
         }
     }
 
@@ -127,6 +132,10 @@ impl fmt::Display for BlockType {
 /// A terminal block's lifecycle is its terminal's state: it is created
 /// [`BlockLifecycle::Running`] and leaves it once, to
 /// [`BlockLifecycle::Exited`] or [`BlockLifecycle::Interrupted`].
+/// An Agent block's lifecycle is its Agent block's state: it is created
+/// [`BlockLifecycle::Running`], and each turn ends in
+/// [`BlockLifecycle::Idle`] or [`BlockLifecycle::Failed`], or is ended by a
+/// stop of the daemon in [`BlockLifecycle::Interrupted`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BlockLifecycle {
     /// Created or edited, not yet run.
@@ -145,11 +154,13 @@ pub enum BlockLifecycle {
     Exited,
     /// Was running when the daemon stopped.
     Interrupted,
+    /// An Agent block whose last turn ended with Claude Code's result.
+    Idle,
 }
 
 impl BlockLifecycle {
     /// Every state, in declaration order.
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Draft,
         Self::Queued,
         Self::Running,
@@ -158,6 +169,7 @@ impl BlockLifecycle {
         Self::Cancelled,
         Self::Exited,
         Self::Interrupted,
+        Self::Idle,
     ];
 
     /// The state as the store writes it.
@@ -171,6 +183,7 @@ impl BlockLifecycle {
             Self::Cancelled => "cancelled",
             Self::Exited => "exited",
             Self::Interrupted => "interrupted",
+            Self::Idle => "idle",
         }
     }
 
@@ -268,6 +281,12 @@ pub enum BlockConfig {
     ///
     /// [`Store::create_terminal_keyed`]: super::Store::create_terminal_keyed
     Terminal(TerminalBlock),
+    /// An Agent block, which only [`Store::create_agent_keyed`] creates;
+    /// its configuration is empty, and its status and transcript are read
+    /// from its Agent block.
+    ///
+    /// [`Store::create_agent_keyed`]: super::Store::create_agent_keyed
+    Agent,
 }
 
 impl BlockConfig {
@@ -277,6 +296,7 @@ impl BlockConfig {
             Self::Sql(_) => BlockType::Sql,
             Self::Table(_) => BlockType::Table,
             Self::Terminal(_) => BlockType::Terminal,
+            Self::Agent => BlockType::Agent,
         }
     }
 
@@ -284,14 +304,14 @@ impl BlockConfig {
     pub(super) fn source_id(&self) -> Option<&str> {
         match self {
             Self::Sql(sql) => sql.source_id.as_ref().map(SourceId::as_str),
-            Self::Table(_) | Self::Terminal(_) => None,
+            Self::Table(_) | Self::Terminal(_) | Self::Agent => None,
         }
     }
 
     /// The artifact the block shows, if any.
     pub(super) fn artifact_id(&self) -> Option<&str> {
         match self {
-            Self::Sql(_) | Self::Terminal(_) => None,
+            Self::Sql(_) | Self::Terminal(_) | Self::Agent => None,
             Self::Table(table) => Some(table.artifact_id.as_str()),
         }
     }
@@ -330,6 +350,7 @@ impl BlockConfig {
                 "env_names": terminal.env_names,
                 "scrollback_max_bytes": terminal.scrollback_max_bytes,
             }),
+            Self::Agent => json!({}),
         }
     }
 
@@ -395,6 +416,8 @@ impl BlockConfig {
                 scrollback_max_bytes: optional_u64(object, "scrollback_max_bytes")?
                     .ok_or("`scrollback_max_bytes` is not a whole number")?,
             })),
+            BlockType::Agent if object.is_empty() => Ok(Self::Agent),
+            BlockType::Agent => Err("an Agent block's configuration is not empty".to_owned()),
         }
     }
 }
@@ -699,6 +722,11 @@ pub struct Query {
     /// query recorded before schema version 6.
     /// It is set when the query is queued and never changed.
     pub attribution: Option<Value>,
+    /// The Agent block whose MCP server made the agent query; `None` for an
+    /// agent query made outside any Agent block, for every other query and
+    /// for every query recorded before schema version 10.
+    /// It is set when the query is queued and never changed.
+    pub origin_block_id: Option<BlockId>,
 }
 
 /// An agent query to queue: its SQL block, the engine its query is to run
@@ -711,6 +739,9 @@ pub struct NewAgentQuery {
     pub route: Option<Engine>,
     /// Who asked for it, as the JSON object to keep with the query.
     pub attribution: Value,
+    /// The Agent block of the query's session whose MCP server made it, if
+    /// one did.
+    pub origin_block_id: Option<BlockId>,
 }
 
 /// What queueing an agent query committed: its new SQL block, as it stands
@@ -760,6 +791,10 @@ pub struct Artifact {
     /// The attribution of the query that produced it, copied from the query
     /// when it was recorded; `None` when the query had none.
     pub attribution: Option<Value>,
+    /// The Agent block whose MCP server made the query that produced it,
+    /// copied from the query when it was recorded; `None` when the query had
+    /// none.
+    pub origin_block_id: Option<BlockId>,
 }
 
 /// An artifact to record with the completion of its query: its file is
@@ -861,7 +896,8 @@ pub enum EventKind {
     QueryInterrupted,
     /// An artifact was recorded; its payload has its `query_id`, the
     /// `block_id` of the Table block that shows it, its `row_count`,
-    /// `byte_size` and whether it is `truncated`.
+    /// `byte_size` and whether it is `truncated`, and the `origin_block_id`
+    /// of an artifact whose query an Agent block made.
     ArtifactCreated,
     /// An artifact was deleted; its payload has its `query_id`, the
     /// `block_id` of its Table block with the block's new `block_version`,
@@ -1013,8 +1049,8 @@ pub struct Event {
     /// What the transition did.
     pub kind: EventKind,
     /// The ID of the workspace, session, block, source, query, artifact,
-    /// approval or terminal the transition changed; a terminal's ID is its
-    /// block's.
+    /// approval, terminal or Agent block the transition changed; a
+    /// terminal's and an Agent block's ID is its block's.
     pub subject_id: String,
     /// The details of the transition, a small JSON object.
     pub payload: Value,
@@ -1107,9 +1143,10 @@ pub struct Snapshot {
     /// Every session of the workspace, open and closed, in the order they
     /// were created.
     pub sessions: Vec<Session>,
-    /// Every block of the workspace, its SQL and Table blocks and its
-    /// terminals' blocks, of type [`BlockType::Terminal`], in the order they
-    /// were created: by creation time, and of two created in the same
+    /// Every block of the workspace, its SQL and Table blocks, its
+    /// terminals' blocks, of type [`BlockType::Terminal`], and its Agent
+    /// blocks' blocks, of type [`BlockType::Agent`], in the order they were
+    /// created: by creation time, and of two created in the same
     /// millisecond, in the order their IDs were minted.
     pub blocks: Vec<Block>,
     /// Every source registered in the workspace and not removed, in the
@@ -1252,6 +1289,19 @@ mod tests {
             row_count: Some(3),
             artifact_available: true,
         })
+    }
+
+    #[test]
+    fn an_agent_configuration_is_empty() {
+        assert_eq!(BlockConfig::Agent.to_value(), json!({}));
+        assert_eq!(
+            BlockConfig::from_json(BlockType::Agent, "{}").unwrap(),
+            BlockConfig::Agent
+        );
+        assert!(BlockConfig::from_json(BlockType::Agent, &sql().to_json()).is_err());
+        assert!(BlockConfig::from_json(BlockType::Agent, "[]").is_err());
+        assert_eq!(BlockConfig::Agent.block_type(), BlockType::Agent);
+        assert_eq!(BlockLifecycle::parse("idle"), Some(BlockLifecycle::Idle));
     }
 
     fn terminal() -> BlockConfig {

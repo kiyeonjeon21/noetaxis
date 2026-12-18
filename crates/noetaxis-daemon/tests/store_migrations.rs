@@ -1,12 +1,12 @@
 //! Opening the workspace store: every migration step applied and recorded
 //! on a fresh database, none on a reopen, the missing steps of an older
 //! database, a version 1, a version 2, a version 3, a version 4, a version
-//! 5, a version 6, a version 7 and a version 8 store with data migrated to
-//! the current version with their data intact, the table set, the shape of
-//! the sources, queries, artifacts, devices, query policy, approvals,
-//! approval policy and terminals tables, the connection settings, the file
-//! modes, and the refusal of a newer or foreign database with its bytes
-//! unchanged.
+//! 5, a version 6, a version 7, a version 8 and a version 9 store with data
+//! migrated to the current version with their data intact, the table set,
+//! the shape of the sources, queries, artifacts, devices, query policy,
+//! approvals, approval policy, terminals, Agent blocks and transcript items
+//! tables, the connection settings, the file modes, and the refusal of a
+//! newer or foreign database with its bytes unchanged.
 //!
 //! Older, newer and foreign databases are built by hand with `rusqlite`.
 //! Every path a test creates lives in its own directory under
@@ -23,13 +23,15 @@ use noetaxis_daemon::id::{
 };
 use noetaxis_daemon::policy::{ApprovalPolicy, QueryPolicy};
 use noetaxis_daemon::store::{
-    ApprovalDecider, ApprovalState, BUSY_TIMEOUT, BlockConfig, BlockLifecycle, BlockLimits,
-    BlockType, Committed, DATABASE_FILE, Device, EventKind, ExecutionState,
-    JOURNAL_SIZE_LIMIT_BYTES, KeyedWrite, MIGRATIONS, NewApproval, NewSource, NewTerminal, Query,
-    SCHEMA_VERSION, SYNCHRONOUS_FULL, Session, SessionState, SettleOutcome, Settlement, SourceKind,
-    SqlBlock, Store, StoreError, TerminalExitReason, TerminalExitStatus, TerminalSize,
-    TerminalState, WAL_AUTOCHECKPOINT_PAGES,
+    AgentPermissionDecision, AgentState, AgentStateReason, ApprovalDecider, ApprovalState,
+    BUSY_TIMEOUT, BlockConfig, BlockLifecycle, BlockLimits, BlockType, Committed, DATABASE_FILE,
+    Device, EventKind, ExecutionState, JOURNAL_SIZE_LIMIT_BYTES, KeyedWrite, MIGRATIONS, NewAgent,
+    NewAgentPermission, NewAgentQuery, NewApproval, NewSource, NewTerminal, Query, SCHEMA_VERSION,
+    SYNCHRONOUS_FULL, Session, SessionState, SettleOutcome, Settlement, SourceKind, SqlBlock,
+    Store, StoreError, TerminalExitReason, TerminalExitStatus, TerminalSize, TerminalState,
+    WAL_AUTOCHECKPOINT_PAGES,
 };
+use noetaxis_protocol::{AgentTranscriptEntry, BoundedText, Principal};
 use rusqlite::Connection;
 use rusqlite::config::DbConfig;
 use serde_json::json;
@@ -166,10 +168,10 @@ fn an_older_database_is_migrated_forward() {
 }
 
 #[test]
-fn the_store_is_at_version_9_with_keys_sources_queries_device_secret_hashes_attributions_query_policies_approvals_and_terminals_by_step()
+fn the_store_is_at_version_10_with_keys_sources_queries_device_secret_hashes_attributions_query_policies_approvals_terminals_and_agent_blocks_by_step()
  {
-    assert_eq!(SCHEMA_VERSION, 9);
-    assert_eq!(all_versions(), [1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    assert_eq!(SCHEMA_VERSION, 10);
+    assert_eq!(all_versions(), [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
     assert!(!MIGRATIONS[0].sql.contains("idempotency_keys"));
     assert!(MIGRATIONS[1].sql.contains("CREATE TABLE idempotency_keys"));
     assert!(!MIGRATIONS[1].sql.contains("sources"));
@@ -232,6 +234,28 @@ fn the_store_is_at_version_9_with_keys_sources_queries_device_secret_hashes_attr
     assert!(MIGRATIONS[8].sql.contains("CREATE TABLE terminals"));
     for untouched in ["TABLE minted_ids", "TABLE blocks", "DROP TABLE"] {
         assert!(!MIGRATIONS[8].sql.contains(untouched), "{untouched}");
+    }
+    // Step 10 adds the Agent blocks and their transcripts in tables of
+    // their own, rebuilds `approvals`, which no table references, and adds
+    // the origin Agent block of a query and an artifact, rebuilding neither
+    // `blocks` nor the ledger.
+    assert!(
+        MIGRATIONS[..9]
+            .iter()
+            .all(|step| !step.sql.contains("agent") && !step.sql.contains("origin_block_id"))
+    );
+    for added in [
+        "CREATE TABLE agents",
+        "CREATE TABLE agent_transcript_items",
+        "CREATE TABLE approvals_rebuilt",
+        "DROP TABLE approvals;",
+        "ALTER TABLE queries ADD COLUMN origin_block_id",
+        "ALTER TABLE artifacts ADD COLUMN origin_block_id",
+    ] {
+        assert!(MIGRATIONS[9].sql.contains(added), "{added}");
+    }
+    for untouched in ["TABLE minted_ids", "TABLE blocks", "DROP TABLE queries"] {
+        assert!(!MIGRATIONS[9].sql.contains(untouched), "{untouched}");
     }
 }
 
@@ -1384,7 +1408,7 @@ fn a_version_8_store_with_data_is_migrated_to_version_9_with_its_data_intact() {
 
     let store = Store::open(&dir).unwrap();
     assert_eq!(versions(&store), all_versions());
-    assert_eq!(store.schema_version().unwrap(), 9);
+    assert_eq!(store.schema_version().unwrap(), i64::from(SCHEMA_VERSION));
     let applied = store.applied_migrations().unwrap();
     assert_eq!(
         applied[..8]
@@ -1471,6 +1495,592 @@ fn a_version_8_store_with_data_is_migrated_to_version_9_with_its_data_intact() {
     assert_eq!(snapshot.blocks, [stored, exited.record.block()]);
     assert_eq!(snapshot.blocks[1].block_type(), BlockType::Terminal);
     assert_eq!(snapshot.blocks[1].lifecycle, BlockLifecycle::Exited);
+}
+
+#[test]
+fn a_version_9_store_with_data_is_migrated_to_version_10_with_its_data_intact() {
+    let dir = scratch("version-9-data");
+    let path = older_database(&dir, 9);
+    let workspace = WorkspaceId::mint().unwrap();
+    let session = SessionId::mint().unwrap();
+    let source = SourceId::mint().unwrap();
+    let block = BlockId::mint().unwrap();
+    let terminal = BlockId::mint().unwrap();
+    let query = QueryId::mint().unwrap();
+    let artifact = ArtifactId::mint().unwrap();
+    let approvals = [ApprovalId::mint().unwrap(), ApprovalId::mint().unwrap()];
+    let events = [
+        EventId::mint().unwrap(),
+        EventId::mint().unwrap(),
+        EventId::mint().unwrap(),
+    ];
+    let config = BlockConfig::Sql(SqlBlock {
+        statement: "SELECT 1".to_owned(),
+        source_id: Some(source.clone()),
+        route: None,
+        limits: BlockLimits::default(),
+    });
+    let connection = Connection::open(&path).unwrap();
+    for (id, kind) in [
+        (workspace.as_str(), "ws"),
+        (session.as_str(), "ses"),
+        (source.as_str(), "src"),
+        (block.as_str(), "blk"),
+        (terminal.as_str(), "blk"),
+        (query.as_str(), "qry"),
+        (artifact.as_str(), "art"),
+        (events[0].as_str(), "evt"),
+        (events[1].as_str(), "evt"),
+        (events[2].as_str(), "evt"),
+    ] {
+        connection
+            .execute(
+                "INSERT INTO minted_ids (id, kind, minted_at) VALUES (?1, ?2, 10)",
+                [id, kind],
+            )
+            .unwrap();
+    }
+    let attribution = r#"{"kind":"agent","principal":{"type":"local_owner"}}"#;
+    connection
+        .execute_batch(&format!(
+            "INSERT INTO workspaces (id, name, created_at, updated_at, last_seq) \
+             VALUES ('{workspace}', 'kept', 10, 10, 3);
+             INSERT INTO sessions (id, workspace_id, state, created_at, closed_at) \
+             VALUES ('{session}', '{workspace}', 'open', 11, NULL);
+             INSERT INTO sources (id, workspace_id, name, kind, location, credential, \
+             created_at, updated_at) VALUES ('{source}', '{workspace}', 'warehouse', 'sqlite', \
+             '/data/w.sqlite3', NULL, 12, 12);
+             INSERT INTO blocks (id, workspace_id, session_id, block_type, lifecycle, version, \
+             config, source_id, artifact_id, created_at, updated_at) VALUES ('{block}', \
+             '{workspace}', '{session}', 'sql', 'completed', 3, '{config}', '{source}', NULL, \
+             13, 13);
+             INSERT INTO queries (id, workspace_id, session_id, block_id, source_id, statement, \
+             execution_state, artifact_id, created_at, started_at, finished_at, updated_at, \
+             attribution) VALUES ('{query}', '{workspace}', '{session}', '{block}', '{source}', \
+             'SELECT 1', 'completed', '{artifact}', 14, 14, 15, 15, '{attribution}');
+             INSERT INTO artifacts (id, workspace_id, query_id, block_id, content_type, \
+             relative_path, schema, row_count, byte_size, batch_rows, truncated, retention, \
+             provenance, execution, created_at, attribution) VALUES ('{artifact}', \
+             '{workspace}', '{query}', '{block}', 'application/vnd.apache.arrow.file', \
+             'artifacts/{artifact}.arrow', '{{}}', 1, 10, '[1]', 0, 'until_deleted', '{{}}', \
+             '{{}}', 15, '{attribution}');
+             INSERT INTO terminals (id, workspace_id, session_id, lifecycle, version, command, \
+             args, working_directory, env_names, size_rows, size_cols, scrollback_max_bytes, \
+             state, exit_code, exit_reason, final_output_offset, created_at, updated_at, \
+             ended_at) VALUES ('{terminal}', '{workspace}', '{session}', 'exited', 2, 'sh', \
+             '[]', '/', '[]', 24, 80, 4096, 'exited', 0, 'process_exited', 7, 16, 17, 17);
+             INSERT INTO events (id, workspace_id, seq, kind, subject_id, payload, recorded_at) \
+             VALUES ('{event_1}', '{workspace}', 1, 'workspace.created', '{workspace}', \
+             '{{\"name\":\"kept\"}}', 10);
+             INSERT INTO events (id, workspace_id, seq, kind, subject_id, payload, recorded_at) \
+             VALUES ('{event_2}', '{workspace}', 2, 'session.created', '{session}', '{{}}', 11);
+             INSERT INTO events (id, workspace_id, seq, kind, subject_id, payload, recorded_at) \
+             VALUES ('{event_3}', '{workspace}', 3, 'block.created', '{block}', '{{}}', 13);
+             INSERT INTO approvals (id, workspace_id, session_id, requester, block_id, \
+             action_kind, action, state, decided_by, requested_at, expires_at, decided_at) \
+             VALUES ('{approval_1}', '{workspace}', '{session}', '{{\"kind\":\"agent\"}}', \
+             '{block}', 'semantic_correction', '{{\"kind\":\"semantic_correction\"}}', \
+             'pending', NULL, 18, 9999999999999, NULL);
+             INSERT INTO approvals (id, workspace_id, session_id, requester, block_id, \
+             action_kind, action, state, decided_by, requested_at, expires_at, decided_at) \
+             VALUES ('{approval_2}', '{workspace}', '{session}', '{{\"kind\":\"agent\"}}', \
+             NULL, 'semantic_correction', '{{\"kind\":\"semantic_correction\"}}', \
+             'denied', '{{\"kind\":\"timeout\"}}', 18, 19, 19);",
+            config = config.to_value(),
+            event_1 = events[0],
+            event_2 = events[1],
+            event_3 = events[2],
+            approval_1 = approvals[0],
+            approval_2 = approvals[1],
+        ))
+        .unwrap();
+    drop(connection);
+    // A copy that no migration touches reads its artifact with no origin.
+    let unmigrated = dir.join("version-9.sqlite3");
+    fs::copy(&path, &unmigrated).unwrap();
+    let recorded = Store::recorded_artifacts(&unmigrated).unwrap();
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded[0].origin_block_id, None);
+    assert!(recorded[0].attribution.is_some());
+
+    let store = Store::open(&dir).unwrap();
+    assert_eq!(versions(&store), all_versions());
+    assert_eq!(store.schema_version().unwrap(), 10);
+    let applied = store.applied_migrations().unwrap();
+    assert_eq!(
+        applied[..9]
+            .iter()
+            .map(|step| step.applied_at)
+            .collect::<Vec<_>>(),
+        [1, 2, 3, 4, 5, 6, 7, 8, 9],
+        "the recorded steps are kept"
+    );
+    assert!(applied[9].applied_at > 10, "{:?}", applied[9]);
+    assert!(
+        !store
+            .table_names()
+            .unwrap()
+            .contains(&"approvals_rebuilt".to_owned())
+    );
+
+    // The workspace, its blocks, its query and artifact, which have no
+    // origin, its terminal and its approvals, in their order, are kept.
+    let kept = store.workspace(&workspace).unwrap();
+    assert_eq!((kept.name.as_str(), kept.last_seq), ("kept", 3));
+    let stored = store.block(&block).unwrap();
+    assert_eq!(
+        (&stored.config, stored.lifecycle, stored.version),
+        (&config, BlockLifecycle::Completed, 3)
+    );
+    let stored_query = store.query(&query).unwrap();
+    assert_eq!(stored_query.state, ExecutionState::Completed);
+    assert!(stored_query.attribution.is_some());
+    assert_eq!(stored_query.origin_block_id, None);
+    let stored_artifact = store.artifact(&artifact).unwrap();
+    assert_eq!(stored_artifact.origin_block_id, None);
+    assert_eq!(stored_artifact.attribution, recorded[0].attribution.clone());
+    let stored_terminal = store.terminal(&terminal).unwrap();
+    assert_eq!(
+        (stored_terminal.state, stored_terminal.final_output_offset),
+        (TerminalState::Exited, Some(7))
+    );
+    let listed = store.approvals(&workspace, false).unwrap();
+    assert_eq!(
+        listed
+            .iter()
+            .map(|approval| (approval.id.clone(), approval.state))
+            .collect::<Vec<_>>(),
+        [
+            (approvals[0].clone(), ApprovalState::Pending),
+            (approvals[1].clone(), ApprovalState::Denied),
+        ]
+    );
+    assert_eq!(listed[0].block_id.as_ref(), Some(&block));
+    assert_eq!(listed[1].decided_by, Some(ApprovalDecider::Timeout));
+    assert!(store.agents(&workspace).unwrap().is_empty());
+    let snapshot = store.snapshot(&workspace).unwrap();
+    assert_eq!(snapshot.seq(), 3);
+    assert_eq!(snapshot.blocks, [stored.clone(), stored_terminal.block()]);
+
+    // The rebuilt approvals table keeps its rules.
+    let connection = Connection::open(&path).unwrap();
+    let refused = connection
+        .execute("DELETE FROM approvals", [])
+        .unwrap_err()
+        .to_string();
+    assert!(refused.contains("approvals are never deleted"), "{refused}");
+    let refused = connection
+        .execute(
+            "UPDATE approvals SET state = 'pending', decided_by = NULL, decided_at = NULL \
+             WHERE id = ?1",
+            [approvals[1].as_str()],
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(
+        refused.contains("a settled approval is never changed"),
+        "{refused}"
+    );
+    assert_eq!(
+        index_columns(&connection, "approvals_pending_by_expiry"),
+        ["expires_at"]
+    );
+    drop(connection);
+
+    // The migrated store takes an Agent block, whose events continue the
+    // workspace's sequence, an approval of its tool permission, which
+    // belongs to it, and an agent query it made; the pending approval of
+    // version 9 is still decided.
+    let agent = match store
+        .create_agent_keyed(
+            &session,
+            &NewAgent {
+                creator: Principal::LocalOwner,
+                message: "How many rows?".to_owned(),
+            },
+            "migrated-agent",
+            "fingerprint",
+            |_| Ok::<_, String>("{}".to_owned()),
+        )
+        .unwrap()
+    {
+        KeyedWrite::Applied { committed, .. } => {
+            assert_eq!(
+                committed
+                    .events
+                    .iter()
+                    .map(|event| event.seq)
+                    .collect::<Vec<_>>(),
+                [4, 5]
+            );
+            committed.record
+        }
+        other => panic!("expected Applied, got {other:?}"),
+    };
+    let permission = match store
+        .request_agent_permission_keyed(
+            &agent.id,
+            &NewAgentPermission {
+                tool_use_id: "toolu_01".to_owned(),
+                tool: "Bash".to_owned(),
+                input: BoundedText::new("{}", 16),
+                decision: AgentPermissionDecision::NeedsApproval {
+                    requester: json!({"kind": "agent"}),
+                    timeout_ms: 300_000,
+                },
+            },
+            "migrated-permission",
+            "fingerprint",
+            |_| Ok::<_, String>("{}".to_owned()),
+        )
+        .unwrap()
+    {
+        KeyedWrite::Applied { committed, .. } => committed.record,
+        other => panic!("expected Applied, got {other:?}"),
+    };
+    let requested = permission.approval.unwrap();
+    assert_eq!(requested.block_id.as_ref(), Some(&agent.id));
+    assert_eq!(store.approvals(&workspace, false).unwrap().len(), 3);
+    assert!(matches!(
+        store
+            .settle_approval(
+                &approvals[0],
+                Settlement::Approved,
+                &ApprovalDecider::LocalOwner,
+                20,
+            )
+            .unwrap(),
+        SettleOutcome::Settled(_)
+    ));
+    let queued = match store
+        .queue_agent_query_keyed(
+            &session,
+            NewAgentQuery {
+                sql: SqlBlock {
+                    statement: "SELECT 2".to_owned(),
+                    source_id: Some(source),
+                    route: None,
+                    limits: BlockLimits::default(),
+                },
+                route: None,
+                attribution: json!({"kind": "agent"}),
+                origin_block_id: Some(agent.id.clone()),
+            },
+            "migrated-query",
+            "fingerprint",
+            |_| Ok::<_, String>("{}".to_owned()),
+        )
+        .unwrap()
+    {
+        KeyedWrite::Applied { committed, .. } => committed.record.query,
+        other => panic!("expected Applied, got {other:?}"),
+    };
+    assert_eq!(queued.origin_block_id, Some(agent.id.clone()));
+    let snapshot = store.snapshot(&workspace).unwrap();
+    assert_eq!(snapshot.blocks[2], store.agent(&agent.id).unwrap().block());
+    assert_eq!(snapshot.blocks[2].block_type(), BlockType::Agent);
+}
+
+/// Whether `result` is a refusal by a constraint or a trigger of the
+/// schema, not an error of the statement itself.
+fn violates(result: rusqlite::Result<usize>) -> bool {
+    matches!(
+        result,
+        Err(rusqlite::Error::SqliteFailure(error, _))
+            if error.code == rusqlite::ErrorCode::ConstraintViolation
+    )
+}
+
+#[test]
+fn the_agent_tables_keep_each_block_and_its_transcript_in_order() {
+    let dir = scratch("agents-shape");
+    let store = Store::open(&dir).unwrap();
+    let workspace = store.create_workspace("agents").unwrap().record.id;
+    let other_workspace = store.create_workspace("other").unwrap().record.id;
+    let session = store.create_session(&workspace).unwrap().record.id;
+    let other_session = store.create_session(&workspace).unwrap().record.id;
+    let connection = Connection::open(dir.join(DATABASE_FILE)).unwrap();
+    connection
+        .pragma_update(None, "foreign_keys", true)
+        .unwrap();
+    assert_eq!(
+        columns(&connection, "agents"),
+        expected_columns(&[
+            ("id", "TEXT", true),
+            ("workspace_id", "TEXT", true),
+            ("session_id", "TEXT", true),
+            ("creator", "TEXT", true),
+            ("lifecycle", "TEXT", true),
+            ("version", "INTEGER", true),
+            ("state", "TEXT", true),
+            ("state_reason", "TEXT", false),
+            ("claude_code_session_id", "TEXT", false),
+            ("last_turn", "TEXT", false),
+            ("transcript_len", "INTEGER", true),
+            ("created_at", "INTEGER", true),
+            ("updated_at", "INTEGER", true),
+        ])
+    );
+    assert_eq!(
+        columns(&connection, "agent_transcript_items"),
+        expected_columns(&[
+            ("block_id", "TEXT", true),
+            ("item_index", "INTEGER", true),
+            ("kind", "TEXT", true),
+            ("entry", "TEXT", true),
+            ("truncated", "INTEGER", true),
+            ("recorded_at", "INTEGER", true),
+        ])
+    );
+    assert_eq!(
+        index_columns(&connection, "agents_by_workspace"),
+        ["workspace_id", "created_at"]
+    );
+    assert_eq!(index_columns(&connection, "agents_running"), ["created_at"]);
+
+    // An Agent block's ID is a block ID minted into the ledger.
+    let mint_block = || {
+        let id = BlockId::mint().unwrap();
+        connection
+            .execute(
+                "INSERT INTO minted_ids (id, kind, minted_at) VALUES (?1, 'blk', 1)",
+                [id.as_str()],
+            )
+            .unwrap();
+        id
+    };
+    // Inserts a running Agent block with the columns of `changes` changed.
+    let insert = |id: &str, changes: &[(&str, &str)]| {
+        let mut row = vec![
+            ("id", format!("'{id}'")),
+            ("workspace_id", format!("'{workspace}'")),
+            ("session_id", format!("'{session}'")),
+            ("creator", "'{\"type\": \"local_owner\"}'".to_owned()),
+            ("lifecycle", "'running'".to_owned()),
+            ("version", "1".to_owned()),
+            ("state", "'running'".to_owned()),
+            ("state_reason", "NULL".to_owned()),
+            ("claude_code_session_id", "NULL".to_owned()),
+            ("last_turn", "NULL".to_owned()),
+            ("transcript_len", "0".to_owned()),
+            ("created_at", "10".to_owned()),
+            ("updated_at", "10".to_owned()),
+        ];
+        for (column, value) in changes {
+            let slot = row.iter_mut().find(|(name, _)| name == column).unwrap();
+            slot.1 = (*value).to_owned();
+        }
+        let names: Vec<&str> = row.iter().map(|(name, _)| *name).collect();
+        let values: Vec<&str> = row.iter().map(|(_, value)| value.as_str()).collect();
+        connection.execute(
+            &format!(
+                "INSERT INTO agents ({}) VALUES ({})",
+                names.join(", "),
+                values.join(", ")
+            ),
+            [],
+        )
+    };
+    let ended = |state: &'static str, reason: &'static str| {
+        vec![
+            ("lifecycle", state),
+            ("state", state),
+            ("state_reason", reason),
+        ]
+    };
+    let with = |mut base: Vec<(&'static str, &'static str)>,
+                more: &[(&'static str, &'static str)]| {
+        base.extend_from_slice(more);
+        base
+    };
+
+    let id = mint_block();
+    let unminted = BlockId::mint().unwrap();
+    assert!(violates(insert(unminted.as_str(), &[])), "an unminted ID");
+    let source = SourceId::mint().unwrap();
+    connection
+        .execute(
+            "INSERT INTO minted_ids (id, kind, minted_at) VALUES (?1, 'src', 1)",
+            [source.as_str()],
+        )
+        .unwrap();
+    assert!(violates(insert(source.as_str(), &[])), "a source ID");
+    let long_session = format!("'{}'", "s".repeat(1025));
+    let refused: Vec<Vec<(&str, &str)>> = vec![
+        // An unknown workspace or session.
+        vec![("workspace_id", "'ws_01jfz8m7r1n5c2h3k4p5q6r7s8'")],
+        vec![("session_id", "'ses_01jfz8m7r1n5c2h3k4p5q6r7s8'")],
+        // A creator that is not a principal's object.
+        vec![("creator", "'not json'")],
+        vec![("creator", "'[]'")],
+        vec![("creator", "'{\"kind\": \"local_owner\"}'")],
+        // A lifecycle that is not the state, an unknown state, a version
+        // below 1, a transcript length below 0.
+        vec![("lifecycle", "'idle'")],
+        vec![("lifecycle", "'paused'"), ("state", "'paused'")],
+        vec![("version", "0")],
+        vec![("transcript_len", "-1")],
+        // A session ID out of bounds, a last turn that is not an object.
+        vec![("claude_code_session_id", "''")],
+        vec![("claude_code_session_id", long_session.as_str())],
+        vec![("last_turn", "'[]'")],
+        // A running block with a reason, and every other state without its
+        // own.
+        vec![("state_reason", "'turn_completed'")],
+        ended("'idle'", "NULL"),
+        ended("'idle'", "'process_failed'"),
+        ended("'failed'", "'turn_completed'"),
+        ended("'interrupted'", "'process_failed'"),
+        ended("'interrupted'", "'crashed'"),
+        // A transcript length its items do not have.
+        vec![("transcript_len", "1")],
+    ];
+    for changes in &refused {
+        assert!(violates(insert(id.as_str(), changes)), "{changes:?}");
+    }
+    // Every state with its reasons is accepted.
+    for changes in [
+        ended("'idle'", "'turn_completed'"),
+        ended("'failed'", "'process_failed'"),
+        ended("'interrupted'", "'daemon_shutdown'"),
+        with(
+            ended("'interrupted'", "'daemon_restart'"),
+            &[
+                ("claude_code_session_id", "'6e1f0a2b'"),
+                (
+                    "last_turn",
+                    "'{\"outcome\": \"success\", \"text\": {\"text\": \"done\", \
+                     \"truncated\": false}, \"duration_ms\": 5}'",
+                ),
+            ],
+        ),
+    ] {
+        insert(mint_block().as_str(), &changes).unwrap();
+    }
+    insert(id.as_str(), &[]).unwrap();
+
+    // A block keeps its workspace, its session and its creator, and is
+    // never deleted.
+    for change in [
+        format!("UPDATE agents SET workspace_id = '{other_workspace}'"),
+        format!("UPDATE agents SET session_id = '{other_session}'"),
+        "UPDATE agents SET creator = '{\"type\": \"device\", \"device_id\": \"x\"}'".to_owned(),
+        "UPDATE agents SET created_at = 1".to_owned(),
+    ] {
+        let refused = connection
+            .execute(&format!("{change} WHERE id = ?1"), [id.as_str()])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            refused.contains("an Agent block keeps its workspace, its session and its creator"),
+            "{change}: {refused}"
+        );
+    }
+    let refused = connection
+        .execute("DELETE FROM agents WHERE id = ?1", [id.as_str()])
+        .unwrap_err()
+        .to_string();
+    assert!(
+        refused.contains("Agent blocks are never deleted"),
+        "{refused}"
+    );
+
+    // Items take the next index of their block, with their kind and a
+    // bounded entry, and are never changed or deleted.
+    let item = |index: i64, kind: &str, entry: &str, truncated: i64| {
+        connection.execute(
+            "INSERT INTO agent_transcript_items \
+             (block_id, item_index, kind, entry, truncated, recorded_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, 11)",
+            rusqlite::params![id.as_str(), index, kind, entry, truncated],
+        )
+    };
+    let progress = r#"{"kind": "progress", "text": {"text": "started", "truncated": false}}"#;
+    let huge = format!(
+        r#"{{"kind": "progress", "text": {{"text": "{}", "truncated": false}}}}"#,
+        "x".repeat(1_048_576)
+    );
+    for (index, kind, entry, truncated) in [
+        (2, "progress", progress, 0),
+        (0, "progress", progress, 0),
+        (1, "assistant_message", progress, 0),
+        (1, "progress", "not json", 0),
+        (1, "progress", "[]", 0),
+        (1, "progress", huge.as_str(), 0),
+        (1, "progress", progress, 2),
+    ] {
+        assert!(
+            violates(item(index, kind, entry, truncated)),
+            "{index} {kind} {truncated}"
+        );
+    }
+    let unknown = connection.execute(
+        "INSERT INTO agent_transcript_items \
+         (block_id, item_index, kind, entry, truncated, recorded_at) \
+         VALUES (?1, 1, 'progress', ?2, 0, 11)",
+        [mint_block().as_str(), progress],
+    );
+    assert!(violates(unknown), "an item of no Agent block");
+    item(1, "progress", progress, 0).unwrap();
+    // The length follows the last item, and only it.
+    for length in [0, 2] {
+        let refused = connection
+            .execute(
+                "UPDATE agents SET transcript_len = ?2 WHERE id = ?1",
+                rusqlite::params![id.as_str(), length],
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(
+            refused.contains("transcript length is the index of its last item"),
+            "{length}: {refused}"
+        );
+    }
+    connection
+        .execute(
+            "UPDATE agents SET transcript_len = 1, lifecycle = 'idle', state = 'idle', \
+             state_reason = 'turn_completed', version = 2, updated_at = 12 WHERE id = ?1",
+            [id.as_str()],
+        )
+        .unwrap();
+    assert!(violates(item(1, "progress", progress, 0)), "a taken index");
+    for change in [
+        "UPDATE agent_transcript_items SET truncated = 1",
+        "DELETE FROM agent_transcript_items",
+    ] {
+        let refused = connection.execute(change, []).unwrap_err().to_string();
+        assert!(
+            refused.contains("transcript items are never"),
+            "{change}: {refused}"
+        );
+    }
+    drop(connection);
+
+    // The store reads the rows back as they were written.
+    let agent = store.agent(&id).unwrap();
+    assert_eq!(
+        (
+            agent.state,
+            agent.state_reason,
+            agent.version,
+            agent.transcript_len
+        ),
+        (
+            AgentState::Idle,
+            Some(AgentStateReason::TurnCompleted),
+            2,
+            1
+        )
+    );
+    let page = store.agent_transcript(&id, 0, 10).unwrap();
+    assert_eq!(page.items.len(), 1);
+    assert_eq!(
+        page.items[0].entry,
+        AgentTranscriptEntry::Progress {
+            text: BoundedText::new("started", 64),
+        }
+    );
+    assert_eq!(store.agents(&workspace).unwrap().len(), 5);
 }
 
 #[test]
@@ -2086,6 +2696,7 @@ fn the_queries_and_artifacts_tables_hold_what_their_records_need() {
             ("finished_at", "INTEGER", false),
             ("updated_at", "INTEGER", true),
             ("attribution", "TEXT", false),
+            ("origin_block_id", "TEXT", false),
         ])
     );
     assert_eq!(
@@ -2107,6 +2718,7 @@ fn the_queries_and_artifacts_tables_hold_what_their_records_need() {
             ("execution", "TEXT", true),
             ("created_at", "INTEGER", true),
             ("attribution", "TEXT", false),
+            ("origin_block_id", "TEXT", false),
         ])
     );
     assert_eq!(
@@ -2244,6 +2856,64 @@ fn the_queries_and_artifacts_tables_hold_what_their_records_need() {
             )
             .is_err()
     );
+
+    // An origin Agent block is one the `agents` table holds, only for a
+    // query with an attribution, kept as the query was queued with it.
+    let agent = BlockId::mint().unwrap();
+    connection
+        .execute(
+            "INSERT INTO minted_ids (id, kind, minted_at) VALUES (?1, 'blk', 1)",
+            [agent.as_str()],
+        )
+        .unwrap();
+    connection
+        .execute(
+            "INSERT INTO agents (id, workspace_id, session_id, creator, lifecycle, version, \
+             state, transcript_len, created_at, updated_at) \
+             VALUES (?1, ?2, ?3, '{\"type\":\"local_owner\"}', 'running', 1, 'running', 0, 1, 1)",
+            [agent.as_str(), workspace.as_str(), session.as_str()],
+        )
+        .unwrap();
+    let originated = |attribution: Option<&str>, origin: &str| {
+        let id = QueryId::mint().unwrap();
+        connection.execute(
+            "INSERT INTO minted_ids (id, kind, minted_at) VALUES (?1, 'qry', 1)",
+            [id.as_str()],
+        )?;
+        connection
+            .execute(
+                "INSERT INTO queries (id, workspace_id, session_id, block_id, statement, \
+                 execution_state, created_at, updated_at, attribution, origin_block_id) \
+                 VALUES (?1, ?2, ?3, ?4, 'SELECT 1', 'queued', 1, 1, ?5, ?6)",
+                rusqlite::params![
+                    id.as_str(),
+                    workspace.as_str(),
+                    session.as_str(),
+                    block.as_str(),
+                    attribution,
+                    origin
+                ],
+            )
+            .map(|_| id)
+    };
+    let attribution = r#"{"kind":"agent"}"#;
+    let from_agent = originated(Some(attribution), agent.as_str()).unwrap();
+    assert!(originated(None, agent.as_str()).is_err(), "no attribution");
+    assert!(
+        originated(Some(attribution), block.as_str()).is_err(),
+        "not an Agent block"
+    );
+    let refused = connection
+        .execute(
+            "UPDATE queries SET origin_block_id = NULL WHERE id = ?1",
+            [from_agent.as_str()],
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(
+        refused.contains("a query keeps the Agent block it was queued from"),
+        "{refused}"
+    );
 }
 
 #[test]
@@ -2354,6 +3024,8 @@ fn every_entity_table_exists_after_migration() {
     assert_eq!(
         store.table_names().unwrap(),
         [
+            "agent_transcript_items",
+            "agents",
             "approvals",
             "artifacts",
             "blocks",
