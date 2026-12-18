@@ -724,7 +724,10 @@ fn decider_of(principal: &Principal) -> Result<ApprovalDecider, ErrorBody> {
 
 /// The principal of `principal` as the policy tells principals apart, with
 /// a device's grant as its store record holds it.
-fn policy_principal(store: &Store, principal: &Principal) -> Result<PolicyPrincipal, ErrorBody> {
+pub(super) fn policy_principal(
+    store: &Store,
+    principal: &Principal,
+) -> Result<PolicyPrincipal, ErrorBody> {
     match decider_of(principal)? {
         ApprovalDecider::Device { device_id } => {
             let device = store

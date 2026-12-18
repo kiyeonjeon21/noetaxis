@@ -1,8 +1,9 @@
 //! The daemon's state directory: where it is, how it is created and who may
 //! use it.
 //!
-//! The state directory holds the workspace store and the daemon lock, and
-//! the [`GRAPHS_DIR`] directory of the graph files of registered sources.
+//! The state directory holds the workspace store and the daemon lock, the
+//! [`GRAPHS_DIR`] directory of the graph files of registered sources, and
+//! the [`TERMINALS_DIR`] directory of the persisted screens of terminals.
 //! It is chosen, first match wins, by:
 //!
 //! 1. the `--state-dir` flag of `noetaxisd`;
@@ -48,6 +49,11 @@ pub const FILE_MODE: u32 = 0o600;
 /// The directory of the source graphs in the state directory: one graph
 /// file per registered source, named `<SOURCE_ID>.sqlite3`.
 pub const GRAPHS_DIR: &str = "graphs";
+
+/// The directory of the terminals in the state directory: one directory
+/// per terminal, named by its `blk_` ID, holding its persisted screen; see
+/// "Persistence" in [`crate::service::terminals`].
+pub const TERMINALS_DIR: &str = "terminals";
 
 /// Everything that can go wrong with the state directory.
 #[derive(Debug, thiserror::Error)]

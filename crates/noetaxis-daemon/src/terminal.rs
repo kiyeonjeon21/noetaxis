@@ -65,7 +65,7 @@ pub mod snapshot;
 use std::sync::Arc;
 
 use emulator::{Emulator, EmulatorError, OutputError, OutputPosition, Subscription};
-use pty::{Exit, PtyCommand, PtyError, PtyProcess, Signal};
+use pty::{Exit, PtyCommand, PtyError, PtyProcess, PtyWriter, Signal};
 use snapshot::{Screen, Scrollback, Snapshot};
 
 /// The scrollback cap of [`HostOptions::default`], in bytes.
@@ -218,6 +218,16 @@ impl TerminalHost {
     /// turn with every other write and with the terminal's replies.
     pub async fn write(&self, bytes: &[u8]) -> Result<(), TerminalError> {
         Ok(self.process.write(bytes).await?)
+    }
+
+    /// A writer of the PTY that shares its lock with [`TerminalHost::write`]
+    /// and the terminal's replies, for a caller that writes while another
+    /// task holds the host to wait for the child or to resize it.
+    ///
+    /// A writer keeps the PTY open, so a caller drops every writer it took
+    /// before [`TerminalHost::shutdown`] for the PTY to close with it.
+    pub fn writer(&self) -> PtyWriter {
+        self.process.writer()
     }
 
     /// The size the terminal and the PTY both have.

@@ -34,6 +34,18 @@
 //! query parameter `state=pending`; any other value of it is
 //! `invalid_request`.
 //! The approval policy of a workspace is read only, like the query policy.
+//! The terminal operations pass the principal the same way: creating a
+//! terminal, sending input, resizing and sending a signal are decided by the
+//! service's policy for that principal, while showing a terminal and taking
+//! its snapshot take none.
+//! A resize is idempotent by its own rule, a resize to the size a terminal
+//! has changing nothing, so it takes no idempotency key; it holds an
+//! admission like every mutating request.
+//! A terminal's snapshot takes the rows of history to answer by the query
+//! parameter `scrollback`, a whole number, lowered to
+//! [`MAX_SNAPSHOT_SCROLLBACK_ROWS`]; any other value of it is
+//! `invalid_request`.
+//! The output stream of a terminal is the WebSocket of `terminal_ws`.
 //!
 //! [`Caller`]: crate::service::sources::Caller
 //!
@@ -67,23 +79,28 @@ use noetaxis_protocol::local::{
     PAGE_LIMIT_PARAM, PAGE_OFFSET_PARAM, PENDING_APPROVAL_STATE, QUERY_PATH, QUERY_POLICY_PATH,
     REMOVE_SOURCE_PATH, RENAME_WORKSPACE_PATH, RESOLVE_TERMS_PATH, SEMANTIC_MODEL_PATH,
     SESSIONS_PATH, SNAPSHOT_PATH, SOURCE_PATH, SOURCE_SCHEMA_PATH, SOURCES_PATH,
+    TERMINAL_INPUT_PATH, TERMINAL_OUTPUT_PATH, TERMINAL_PATH, TERMINAL_RESIZE_PATH,
+    TERMINAL_SCROLLBACK_PARAM, TERMINAL_SIGNAL_PATH, TERMINAL_SNAPSHOT_PATH, TERMINALS_PATH,
     VALIDATE_STATEMENT_PATH, VERIFIED_KNOWLEDGE_PATH, WORKSPACE_PATH, WORKSPACES_PATH,
 };
 use noetaxis_protocol::remote::{DEVICES_PATH, ENROLL_PATH, REVOKE_DEVICE_PATH};
 use noetaxis_protocol::{
     AgentQueryRequest, AgentQueryResponse, AttachResponse, CancelQueryResponse,
     CloseSessionResponse, CreateSessionRequest, CreateSessionResponse, CreateSqlBlockRequest,
-    CreateSqlBlockResponse, CreateWorkspaceRequest, CreateWorkspaceResponse, DecideApprovalRequest,
-    DecideApprovalResponse, DeleteArtifactResponse, DetachResponse, DiscoverSourceRequest,
-    DiscoverSourceResponse, EnrollRequest, EnrollResponse, ErrorBody, ErrorCode,
-    ExecuteBlockResponse, IdempotencyKey, ListApprovalsResponse, ListDevicesResponse,
-    ListSessionsResponse, ListSourcesResponse, ListWorkspacesResponse, NegotiateRequest,
-    NegotiateResponse, Principal, ProposeCorrectionRequest, ProposeCorrectionResponse,
-    RegisterSourceRequest, RegisterSourceResponse, RemoveSourceResponse, RenameWorkspaceRequest,
-    RenameWorkspaceResponse, ResolveTermsRequest, ResolveTermsResponse, RevokeDeviceResponse,
-    SemanticModelResponse, ShowApprovalPolicyResponse, ShowApprovalResponse, ShowArtifactResponse,
-    ShowQueryPolicyResponse, ShowQueryResponse, ShowSourceResponse, ShowWorkspaceResponse,
-    Snapshot, SourceSchemaResponse, ValidateStatementRequest, ValidateStatementResponse,
+    CreateSqlBlockResponse, CreateTerminalRequest, CreateTerminalResponse, CreateWorkspaceRequest,
+    CreateWorkspaceResponse, DecideApprovalRequest, DecideApprovalResponse, DeleteArtifactResponse,
+    DetachResponse, DiscoverSourceRequest, DiscoverSourceResponse, EnrollRequest, EnrollResponse,
+    ErrorBody, ErrorCode, ExecuteBlockResponse, IdempotencyKey, ListApprovalsResponse,
+    ListDevicesResponse, ListSessionsResponse, ListSourcesResponse, ListWorkspacesResponse,
+    MAX_SNAPSHOT_SCROLLBACK_ROWS, NegotiateRequest, NegotiateResponse, Principal,
+    ProposeCorrectionRequest, ProposeCorrectionResponse, RegisterSourceRequest,
+    RegisterSourceResponse, RemoveSourceResponse, RenameWorkspaceRequest, RenameWorkspaceResponse,
+    ResizeTerminalRequest, ResizeTerminalResponse, ResolveTermsRequest, ResolveTermsResponse,
+    RevokeDeviceResponse, SemanticModelResponse, ShowApprovalPolicyResponse, ShowApprovalResponse,
+    ShowArtifactResponse, ShowQueryPolicyResponse, ShowQueryResponse, ShowSourceResponse,
+    ShowTerminalResponse, ShowWorkspaceResponse, SignalTerminalRequest, SignalTerminalResponse,
+    Snapshot, SourceSchemaResponse, TerminalInputRequest, TerminalInputResponse,
+    TerminalSnapshotResponse, ValidateStatementRequest, ValidateStatementResponse,
     VerifiedKnowledgeResponse,
 };
 use serde::de::DeserializeOwned;
@@ -146,7 +163,7 @@ fn with_fallbacks(router: Router<Connection>) -> Router<Connection> {
 }
 
 /// The routes both listeners serve: those of protocol version 1, the event
-/// stream of `ws` included.
+/// stream of `ws` and the terminal output stream of `terminal_ws` included.
 fn routes() -> Router<Connection> {
     Router::new()
         .route(NEGOTIATE_PATH, post(negotiate))
@@ -182,6 +199,13 @@ fn routes() -> Router<Connection> {
         .route(ARTIFACT_PATH, get(show_artifact))
         .route(ARTIFACT_PAGE_PATH, get(artifact_page))
         .route(DELETE_ARTIFACT_PATH, post(delete_artifact))
+        .route(TERMINALS_PATH, post(create_terminal))
+        .route(TERMINAL_PATH, get(show_terminal))
+        .route(TERMINAL_SNAPSHOT_PATH, get(terminal_snapshot))
+        .route(TERMINAL_OUTPUT_PATH, get(super::terminal_ws::output))
+        .route(TERMINAL_INPUT_PATH, post(terminal_input))
+        .route(TERMINAL_RESIZE_PATH, post(resize_terminal))
+        .route(TERMINAL_SIGNAL_PATH, post(signal_terminal))
 }
 
 async fn not_found() -> Refusal {
@@ -595,6 +619,107 @@ async fn delete_artifact(
     Ok(Json(connection.service.delete_artifact(&id, &key).await?))
 }
 
+async fn create_terminal(
+    State(connection): State<Connection>,
+    device: Option<Extension<AuthenticatedDevice>>,
+    id: Result<Path<String>, PathRejection>,
+    headers: HeaderMap,
+    body: Result<Bytes, BytesRejection>,
+) -> Reply<CreateTerminalResponse> {
+    let _admitted = connection.service.admit()?;
+    let id = path_id(id)?;
+    let key = idempotency_key(&headers)?;
+    let request: CreateTerminalRequest = parse_body(body)?;
+    let principal = principal(connection.caller, device)?;
+    Ok(Json(
+        connection
+            .service
+            .create_terminal(&id, &key, request, principal)
+            .await?,
+    ))
+}
+
+async fn show_terminal(
+    State(connection): State<Connection>,
+    id: Result<Path<String>, PathRejection>,
+) -> Reply<ShowTerminalResponse> {
+    let id = path_id(id)?;
+    Ok(Json(connection.service.show_terminal(&id).await?))
+}
+
+async fn terminal_snapshot(
+    State(connection): State<Connection>,
+    id: Result<Path<String>, PathRejection>,
+    RawQuery(query): RawQuery,
+) -> Reply<TerminalSnapshotResponse> {
+    let id = path_id(id)?;
+    let scrollback = scrollback_rows(query.as_deref())?;
+    Ok(Json(
+        connection
+            .service
+            .terminal_snapshot(&id, scrollback)
+            .await?,
+    ))
+}
+
+async fn terminal_input(
+    State(connection): State<Connection>,
+    device: Option<Extension<AuthenticatedDevice>>,
+    id: Result<Path<String>, PathRejection>,
+    headers: HeaderMap,
+    body: Result<Bytes, BytesRejection>,
+) -> Reply<TerminalInputResponse> {
+    let _admitted = connection.service.admit()?;
+    let id = path_id(id)?;
+    let key = idempotency_key(&headers)?;
+    let request: TerminalInputRequest = parse_body(body)?;
+    let principal = principal(connection.caller, device)?;
+    Ok(Json(
+        connection
+            .service
+            .terminal_input(&id, &key, request, principal)
+            .await?,
+    ))
+}
+
+async fn resize_terminal(
+    State(connection): State<Connection>,
+    device: Option<Extension<AuthenticatedDevice>>,
+    id: Result<Path<String>, PathRejection>,
+    body: Result<Bytes, BytesRejection>,
+) -> Reply<ResizeTerminalResponse> {
+    let _admitted = connection.service.admit()?;
+    let id = path_id(id)?;
+    let request: ResizeTerminalRequest = parse_body(body)?;
+    let principal = principal(connection.caller, device)?;
+    Ok(Json(
+        connection
+            .service
+            .resize_terminal(&id, request, principal)
+            .await?,
+    ))
+}
+
+async fn signal_terminal(
+    State(connection): State<Connection>,
+    device: Option<Extension<AuthenticatedDevice>>,
+    id: Result<Path<String>, PathRejection>,
+    headers: HeaderMap,
+    body: Result<Bytes, BytesRejection>,
+) -> Reply<SignalTerminalResponse> {
+    let _admitted = connection.service.admit()?;
+    let id = path_id(id)?;
+    let key = idempotency_key(&headers)?;
+    let request: SignalTerminalRequest = parse_body(body)?;
+    let principal = principal(connection.caller, device)?;
+    Ok(Json(
+        connection
+            .service
+            .signal_terminal(&id, &key, request, principal)
+            .await?,
+    ))
+}
+
 async fn enroll(
     State(connection): State<Connection>,
     body: Result<Bytes, BytesRejection>,
@@ -683,6 +808,27 @@ fn pending_only(query: Option<&str>) -> Result<bool, Refusal> {
     Ok(pending_only)
 }
 
+/// The rows of history a terminal snapshot's query string asks for with
+/// `scrollback`, a whole number lowered to [`MAX_SNAPSHOT_SCROLLBACK_ROWS`],
+/// or `None` without it; other parameters are ignored.
+fn scrollback_rows(query: Option<&str>) -> Result<Option<u64>, Refusal> {
+    let mut rows = None;
+    for pair in query.unwrap_or_default().split('&') {
+        let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
+        if name != TERMINAL_SCROLLBACK_PARAM {
+            continue;
+        }
+        let asked = whole_number(value).ok_or_else(|| {
+            Refusal(ErrorBody::new(
+                ErrorCode::InvalidRequest,
+                format!("the {TERMINAL_SCROLLBACK_PARAM} of a snapshot must be a whole number"),
+            ))
+        })?;
+        rows = Some(asked.min(MAX_SNAPSHOT_SCROLLBACK_ROWS));
+    }
+    Ok(rows)
+}
+
 /// `text` as a whole number written with decimal digits only.
 fn whole_number(text: &str) -> Option<u64> {
     if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
@@ -755,6 +901,32 @@ mod tests {
             "offset",
         ] {
             let Refusal(refusal) = page_range(Some(query)).unwrap_err();
+            assert_eq!(refusal.code, ErrorCode::InvalidRequest, "{query}");
+        }
+    }
+
+    #[test]
+    fn a_snapshot_takes_whole_rows_of_history_lowered_to_the_most() {
+        for (query, rows) in [
+            (None, None),
+            (Some(""), None),
+            (Some("other=x"), None),
+            (Some("scrollback=0"), Some(0)),
+            (Some("scrollback=200&other=x"), Some(200)),
+            (
+                Some("scrollback=99999999"),
+                Some(MAX_SNAPSHOT_SCROLLBACK_ROWS),
+            ),
+        ] {
+            assert_eq!(scrollback_rows(query).unwrap(), rows, "{query:?}");
+        }
+        for query in [
+            "scrollback=",
+            "scrollback=-1",
+            "scrollback=1.5",
+            "scrollback",
+        ] {
+            let Refusal(refusal) = scrollback_rows(Some(query)).unwrap_err();
             assert_eq!(refusal.code, ErrorCode::InvalidRequest, "{query}");
         }
     }

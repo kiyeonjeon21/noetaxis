@@ -666,7 +666,7 @@ fn ordered_tables<'a>(metadata: &'a SourceMetadata, stems: &[String]) -> Vec<&'a
 
 /// The credential reference the store keeps for `source`, if it has one the
 /// daemon wrote.
-fn reference(source: &store::Source) -> Option<SecretRef> {
+pub(super) fn reference(source: &store::Source) -> Option<SecretRef> {
     source
         .credential
         .as_ref()

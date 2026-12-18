@@ -13,6 +13,11 @@
 //! | a Claude Code tool           | allow when the workspace's allow list names the tool, else needs approval |
 //! | remote terminal input        | allow for the local owner and for a device holding the grant, else deny |
 //!
+//! The terminal operations of the service ([`crate::service::terminals`])
+//! take the decision for [`ActionKind::TerminalInput`] for every creation,
+//! input, resize and signal of a terminal, and refuse every outcome but
+//! [`Outcome::Allow`].
+//!
 //! The decision takes the policy, the kind of action and the principal, and
 //! nothing else: never a statement, a reason, a label, a row nor any other
 //! text a request carries, so no such text changes its outcome.

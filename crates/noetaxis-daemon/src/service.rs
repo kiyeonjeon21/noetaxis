@@ -14,9 +14,12 @@
 //! [`artifacts`], showing, paging and
 //! deleting the artifacts that completed queries keep, in [`devices`],
 //! enrolling, listing, revoking and authenticating the devices of the
-//! remote listener, and, in [`approvals`], proposing semantic corrections,
+//! remote listener, in [`approvals`], proposing semantic corrections,
 //! listing, showing and deciding their approvals, showing the approval
-//! policy and denying an approval no one decided in time.
+//! policy and denying an approval no one decided in time, and, in
+//! [`terminals`], creating terminal blocks, showing them, taking snapshots
+//! of their screens, following their output, and sending them input,
+//! resizes and signals.
 //! It takes and returns the types of `noetaxis-protocol` and refuses with
 //! its structured [`ErrorBody`]; the transport only carries them.
 //!
@@ -54,7 +57,8 @@
 //! ([`Service::watch_advanced`]).
 //! It is raised after a commit, never before, by every mutation of this
 //! service, by the driver of each query after each of its transitions, by
-//! the timeout of each approval that denies it, and by the control lines of
+//! the timeout of each approval that denies it, by the owner of each
+//! terminal that records its end, and by the control lines of
 //! `noetaxisd run` ([`Service::advanced`]); it
 //! carries no event, so a watcher reads the events from the store, where
 //! they already are.
@@ -70,8 +74,8 @@
 //! each query's driver holds one until its query reached a terminal state;
 //! once the service stops serving, [`Service::admit`] refuses with
 //! [`ErrorCode::ShuttingDown`].
-//! Each event stream holds a [`Streaming`] ticket from
-//! [`Service::open_stream`] until its close is written.
+//! Each event stream and each terminal output stream holds a [`Streaming`]
+//! ticket from [`Service::open_stream`] until its close is written.
 //!
 //! [`Service::shut_down`], run once on SIGTERM or SIGINT, then:
 //!
@@ -99,6 +103,7 @@ pub mod knowledge;
 pub mod queries;
 pub mod sources;
 pub mod stream;
+pub mod terminals;
 
 use std::collections::{HashMap, HashSet};
 use std::future::pending;
@@ -130,6 +135,10 @@ pub use stream::{
     DEFAULT_EVENT_RETENTION, EVENT_BUFFER, EVENT_BUFFER_VAR, EVENT_RETENTION_VAR,
     EXTERNAL_COMMIT_CHECK, Next, StreamEnd, SubscribeAnswer, Subscription,
 };
+pub use terminals::{
+    DEFAULT_SCROLLBACK_BYTES as DEFAULT_TERMINAL_SCROLLBACK_BYTES, FollowAnswer, OutputEnd,
+    OutputNext, OutputStream, SCROLLBACK_BYTES_VAR as TERMINAL_SCROLLBACK_BYTES_VAR,
+};
 
 /// The session operations of the protocol over one store.
 #[derive(Debug)]
@@ -143,6 +152,7 @@ pub struct Service {
     lifecycle: Lifecycle,
     revocations: devices::Revocations,
     settling: approvals::Settling,
+    terminals: terminals::Terminals,
 }
 
 /// How long [`Service::shut_down`] waits for the admitted work, the drivers
@@ -338,9 +348,12 @@ impl Drop for ClientConnection {
 impl Service {
     /// The service over `store`, whose sources open, keep their secrets and
     /// record their graphs through `sources`, whose queries run and keep
-    /// their artifacts through `queries`, and whose subscriptions queue at
-    /// most [`EVENT_BUFFER`] events.
+    /// their artifacts through `queries`, whose subscriptions queue at most
+    /// [`EVENT_BUFFER`] events, and whose terminals keep at most
+    /// [`DEFAULT_TERMINAL_SCROLLBACK_BYTES`] of history each and persist
+    /// their screens in the state directory of `sources`.
     pub fn new(store: Arc<Store>, sources: SourceHost, queries: QueryHost) -> Self {
+        let terminals = terminals::Terminals::new(&sources.state_dir());
         Self {
             store,
             advanced: Signals::default(),
@@ -351,6 +364,7 @@ impl Service {
             lifecycle: Lifecycle::default(),
             revocations: devices::Revocations::default(),
             settling: approvals::Settling::default(),
+            terminals,
         }
     }
 
@@ -411,7 +425,8 @@ impl Service {
         })
     }
 
-    /// A ticket for one event stream, held until its close is written.
+    /// A ticket for one event stream or terminal output stream, held until
+    /// its close is written.
     pub fn open_stream(&self) -> Streaming {
         let streams = &self.lifecycle.streams;
         streams.send_modify(|count| *count = count.saturating_add(1));
@@ -824,6 +839,9 @@ fn store_error(error: StoreError) -> ErrorBody {
         StoreError::EnrollmentTokenUsed { .. } => ErrorCode::EnrollmentTokenUsed,
         StoreError::EnrollmentTokenExpired { .. } => ErrorCode::EnrollmentTokenExpired,
         StoreError::UnknownDevice { .. } => ErrorCode::UnknownDevice,
+        StoreError::UnknownTerminal { .. } => ErrorCode::UnknownTerminal,
+        StoreError::TerminalNotRunning { .. } => ErrorCode::TerminalNotRunning,
+        StoreError::InvalidTerminal { .. } => ErrorCode::InvalidRequest,
         _ => ErrorCode::Internal,
     };
     ErrorBody::new(code, error.to_string())
@@ -1090,6 +1108,25 @@ mod tests {
                     id: crate::id::ApprovalId::mint().unwrap(),
                 },
                 ErrorCode::Internal,
+            ),
+            (
+                StoreError::UnknownTerminal {
+                    id: crate::id::BlockId::mint().unwrap(),
+                },
+                ErrorCode::UnknownTerminal,
+            ),
+            (
+                StoreError::TerminalNotRunning {
+                    id: crate::id::BlockId::mint().unwrap(),
+                    state: store::TerminalState::Exited,
+                },
+                ErrorCode::TerminalNotRunning,
+            ),
+            (
+                StoreError::InvalidTerminal {
+                    reason: "no command".to_owned(),
+                },
+                ErrorCode::InvalidRequest,
             ),
         ] {
             assert_eq!(store_error(error).code, code);

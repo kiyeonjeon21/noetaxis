@@ -1,5 +1,7 @@
 //! The event stream on a WebSocket: `GET /v1/workspaces/{workspace_id}/events`
 //! with an upgrade.
+//! The output stream of a terminal, in `terminal_ws`, shares its timeouts,
+//! its close and its revocation watch.
 //!
 //! The local token check of `auth`, or on the remote listener the device
 //! credential check of `device`, runs before this route, so an upgrade
@@ -73,7 +75,7 @@ pub const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The largest message a client may send; a subscription is a few dozen
 /// bytes.
-const MAX_CLIENT_MESSAGE: usize = 64 * 1024;
+pub(super) const MAX_CLIENT_MESSAGE: usize = 64 * 1024;
 
 /// The upgrade of the event stream of the workspace in the path, for the
 /// device the request authenticated as on the remote listener, if any.
@@ -205,7 +207,7 @@ async fn stream(
 
 /// Resolves once `device`, the device the stream was opened with, is
 /// revoked; never for a stream of the local listener.
-async fn revocation(service: &Service, device: Option<&DeviceId>) {
+pub(super) async fn revocation(service: &Service, device: Option<&DeviceId>) {
     match device {
         Some(device) => service.revoked(device).await,
         None => pending().await,
@@ -291,7 +293,7 @@ async fn send(socket: &mut WebSocket, message: &ServerMessage) -> Option<()> {
 
 /// Closes the stream with `reason`: writes the close and reads until the
 /// client's reply, for at most [`WRITE_TIMEOUT`].
-async fn close(socket: &mut WebSocket, reason: DisconnectReason) {
+pub(super) async fn close(socket: &mut WebSocket, reason: DisconnectReason) {
     let frame = CloseFrame {
         code: reason.close_code(),
         reason: Utf8Bytes::from_static(reason.as_str()),
@@ -308,7 +310,7 @@ async fn close(socket: &mut WebSocket, reason: DisconnectReason) {
 
 /// Reads until the connection ends, which writes the reply to a client's
 /// close, for at most [`WRITE_TIMEOUT`].
-async fn drain(socket: &mut WebSocket) {
+pub(super) async fn drain(socket: &mut WebSocket) {
     let _ = time::timeout(WRITE_TIMEOUT, async {
         while let Some(Ok(_)) = socket.recv().await {}
     })

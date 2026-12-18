@@ -3,7 +3,8 @@
 //! local token appears in none, and stdout still starts with the readiness
 //! line and carries the control answers; at the default level a quiet run
 //! leaves stderr empty; the level and the secret backend come from their
-//! flags or environment variables, and a wrong value is one `error:` line.
+//! flags or environment variables, and a wrong value is one `error:` line,
+//! as is a terminal scrollback cap that is not a positive integer.
 //!
 //! Each daemon gets its settings explicitly, with the file secret backend
 //! unless a test selects another, and its state directory under
@@ -68,6 +69,7 @@ fn run_command(state_dir: &Path, args: &[&str]) -> Command {
         .env_remove("NOETAXIS_EVENT_RETENTION")
         .env_remove("NOETAXIS_EVENT_BUFFER")
         .env_remove("NOETAXIS_LOG_LEVEL")
+        .env_remove("NOETAXIS_TERMINAL_SCROLLBACK_BYTES")
         .env("NOETAXIS_SECRET_BACKEND", "file");
     command
 }
@@ -303,6 +305,45 @@ fn a_wrong_level_or_backend_flag_is_a_usage_error() {
         assert_eq!(out.status.code(), Some(2), "{args:?}");
         let stderr = String::from_utf8(out.stderr).unwrap();
         assert!(stderr.contains(args[0]), "{stderr}");
+    }
+}
+
+#[test]
+fn a_terminal_scrollback_cap_that_is_not_a_positive_integer_is_refused_and_documented() {
+    let state_dir = scratch("terminal_scrollback");
+    for value in ["0", "-1", "lots", "1.5"] {
+        let out =
+            output(run_command(&state_dir, &[]).env("NOETAXIS_TERMINAL_SCROLLBACK_BYTES", value));
+        assert_eq!(out.status.code(), Some(1), "{value}");
+        assert_eq!(String::from_utf8(out.stdout).unwrap(), "");
+        assert_eq!(
+            String::from_utf8(out.stderr).unwrap(),
+            format!(
+                "error: NOETAXIS_TERMINAL_SCROLLBACK_BYTES must be a positive integer, not \
+                 {value:?}\n"
+            )
+        );
+        let flag = format!("--terminal-scrollback-bytes={value}");
+        let out = output(&mut run_command(&state_dir, &[&flag]));
+        assert_eq!(out.status.code(), Some(2), "{value}");
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert!(stderr.contains("--terminal-scrollback-bytes"), "{stderr}");
+    }
+    assert_eq!(
+        fs::read_dir(&state_dir).unwrap().count(),
+        0,
+        "a refused setting touches no state"
+    );
+
+    let out = output(Command::new(env!("CARGO_BIN_EXE_noetaxisd")).args(["run", "--help"]));
+    assert_eq!(out.status.code(), Some(0));
+    let help = String::from_utf8(out.stdout).unwrap();
+    for text in [
+        "--terminal-scrollback-bytes <BYTES>",
+        "NOETAXIS_TERMINAL_SCROLLBACK_BYTES",
+        "the default is 4194304 (4 MiB)",
+    ] {
+        assert!(help.contains(text), "{text} is missing from:\n{help}");
     }
 }
 

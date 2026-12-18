@@ -35,8 +35,9 @@ use noetaxis_daemon::local_auth::{self, LocalToken};
 use noetaxis_daemon::logging::{self, LOG_LEVEL_VAR, LogLevel, Redactor};
 use noetaxis_daemon::secret::{self, BackendKind, Resolver, SECRET_BACKEND_VAR};
 use noetaxis_daemon::service::{
-    DEFAULT_EVENT_RETENTION, EVENT_BUFFER, EVENT_BUFFER_VAR, EVENT_RETENTION_VAR, QueryHost,
-    Resumed, Service, SourceHost, Swept,
+    DEFAULT_EVENT_RETENTION, DEFAULT_TERMINAL_SCROLLBACK_BYTES, EVENT_BUFFER, EVENT_BUFFER_VAR,
+    EVENT_RETENTION_VAR, QueryHost, Resumed, Service, SourceHost, Swept,
+    TERMINAL_SCROLLBACK_BYTES_VAR,
 };
 use noetaxis_daemon::state_dir::{self, Environment, Platform, StateDirLock};
 use noetaxis_daemon::store::Store;
@@ -109,6 +110,12 @@ enum Commands {
     /// machine, over TLS only, and prints `noetaxisd remote
     /// listen=<HOST:PORT> fingerprint=<SHA256>` right before the readiness
     /// line.
+    ///
+    /// Clients create terminal blocks: the daemon runs each one's process on
+    /// a pseudo-terminal of its own, with only the environment variables the
+    /// client names and TERM, keeps its screen whether or not a client is
+    /// attached, and persists that screen in the terminals directory of the
+    /// state directory.
     ///
     /// It writes its log on stderr, one JSON object per line with the keys
     /// timestamp (RFC 3339, UTC), level, target, message and fields (the
@@ -212,6 +219,18 @@ enum Commands {
         /// variable sets it; the default is 10737418240 (10 GiB).
         #[arg(long, value_name = "BYTES")]
         workspace_quota_bytes: Option<NonZeroU64>,
+
+        /// The most bytes of history one terminal keeps.
+        ///
+        /// It bounds the rows of history a terminal's emulator keeps above
+        /// its screen and the output the daemon keeps in memory to replay to
+        /// a client that follows the terminal from an earlier offset; older
+        /// history is dropped, and the terminal's status tells how much. A
+        /// terminal created with a lower cap keeps that one. Without this
+        /// flag, the NOETAXIS_TERMINAL_SCROLLBACK_BYTES environment variable
+        /// sets it; the default is 4194304 (4 MiB).
+        #[arg(long, value_name = "BYTES")]
+        terminal_scrollback_bytes: Option<NonZeroU64>,
     },
 
     /// Prints the state directory and exits, without creating it or starting
@@ -577,6 +596,7 @@ fn execute(flag: Option<&Path>, command: Commands) -> Result<(), Failure> {
             artifact_max_rows,
             artifact_max_bytes,
             workspace_quota_bytes,
+            terminal_scrollback_bytes,
         } => {
             const POSITIVE: &str = "a positive integer";
             let positive = |value: u64| NonZeroU64::new(value).unwrap_or(NonZeroU64::MIN);
@@ -625,6 +645,13 @@ fn execute(flag: Option<&Path>, command: Commands) -> Result<(), Failure> {
                     POSITIVE,
                 )?
                 .get(),
+                terminal_scrollback: setting(
+                    terminal_scrollback_bytes,
+                    TERMINAL_SCROLLBACK_BYTES_VAR,
+                    positive(DEFAULT_TERMINAL_SCROLLBACK_BYTES),
+                    POSITIVE,
+                )?
+                .get(),
             };
             run(&state_dir, &settings)
         }
@@ -657,6 +684,7 @@ struct Settings {
     secret_backend: BackendKind,
     caps: Caps,
     workspace_quota: u64,
+    terminal_scrollback: u64,
 }
 
 /// The value of a setting: the flag's `flag`, else the environment
@@ -759,7 +787,9 @@ fn run(state_dir: &Path, settings: &Settings) -> Result<(), Failure> {
         settings.workspace_quota,
     );
     let service = Arc::new(
-        Service::new(Arc::clone(&store), sources, queries).with_event_buffer(settings.event_buffer),
+        Service::new(Arc::clone(&store), sources, queries)
+            .with_event_buffer(settings.event_buffer)
+            .with_terminal_scrollback_bytes(settings.terminal_scrollback),
     );
     // Beside the interrupted queries, before anything is served: every
     // approval left pending whose deadline passed while no daemon ran is

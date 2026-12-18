@@ -41,6 +41,9 @@
 //! A test of approvals includes `approvals.rs` beside this file, a client
 //! with a discovered source that proposes corrections, reads approvals and
 //! reads the state of the source's graph a decision may change.
+//! A test of terminals includes `terminals.rs` beside this file, which
+//! creates terminals, follows their output streams and waits for their
+//! states and persisted screens.
 
 use std::fs;
 use std::io::{BufRead, BufReader, Read};
@@ -113,6 +116,7 @@ impl Daemon {
             .env_remove("NOETAXIS_ARTIFACT_MAX_ROWS")
             .env_remove("NOETAXIS_ARTIFACT_MAX_BYTES")
             .env_remove("NOETAXIS_WORKSPACE_QUOTA_BYTES")
+            .env_remove("NOETAXIS_TERMINAL_SCROLLBACK_BYTES")
             .env("NOETAXIS_SECRET_BACKEND", "file")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())

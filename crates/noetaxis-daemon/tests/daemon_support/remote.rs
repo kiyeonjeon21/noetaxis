@@ -239,7 +239,10 @@ fn client_config(fingerprint: &str) -> Arc<ClientConfig> {
 /// A blocking TLS stream to `address`, pinned to `fingerprint`, whose
 /// reads and writes wait at most [`DEADLINE`]; the handshake runs on the
 /// first read or write.
-fn tls_stream(address: SocketAddr, fingerprint: &str) -> StreamOwned<ClientConnection, TcpStream> {
+pub fn tls_stream(
+    address: SocketAddr,
+    fingerprint: &str,
+) -> StreamOwned<ClientConnection, TcpStream> {
     let socket = TcpStream::connect(address).unwrap();
     socket.set_read_timeout(Some(DEADLINE)).unwrap();
     socket.set_write_timeout(Some(DEADLINE)).unwrap();

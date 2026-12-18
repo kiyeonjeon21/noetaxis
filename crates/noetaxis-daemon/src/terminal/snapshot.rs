@@ -102,10 +102,28 @@ impl Snapshot {
     /// Decodes the bytes into a new libghostty-vt terminal and returns what
     /// it shows.
     pub fn restore(&self) -> Result<Screen, SnapshotError> {
-        let terminal = Decoder::new(self.bytes.as_slice())
+        Screen::read(&self.decode()?)
+    }
+
+    /// Decodes the bytes into a new libghostty-vt terminal and returns what
+    /// it shows and its scrollback, with the text of the newest `max_rows`
+    /// rows of its history.
+    pub fn restore_with_scrollback(
+        &self,
+        max_rows: usize,
+    ) -> Result<(Screen, Scrollback), SnapshotError> {
+        let terminal = self.decode()?;
+        Ok((
+            Screen::read(&terminal)?,
+            Scrollback::read(&terminal, max_rows)?,
+        ))
+    }
+
+    /// A new libghostty-vt terminal decoded from the bytes.
+    fn decode(&self) -> Result<Terminal, SnapshotError> {
+        Decoder::new(self.bytes.as_slice())
             .and_then(Decoder::decode)
-            .map_err(SnapshotError::Decode)?;
-        Screen::read(&terminal)
+            .map_err(SnapshotError::Decode)
     }
 }
 

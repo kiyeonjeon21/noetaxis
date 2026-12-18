@@ -39,9 +39,11 @@
 //!   to one terminal state and a completed result kept as an artifact file,
 //!   the agent queries, attributed to the principal the daemon
 //!   authenticated and run under the query policy,
-//!   and the enrolled devices of the remote listener with the revocation
-//!   watch that closes a revoked device's event streams; it knows no
-//!   transport.
+//!   the enrolled devices of the remote listener with the revocation
+//!   watch that closes a revoked device's event streams, and the terminal
+//!   blocks, whose processes it runs on the PTY host with their snapshots,
+//!   output streams, input, resizes and signals under the terminal input
+//!   policy; it knows no transport.
 //! - [`local_auth`]: the local token and the owner-only files in the state
 //!   directory through which a local client finds and authenticates to the
 //!   daemon.
@@ -60,15 +62,17 @@
 //!   pseudo-terminal, writes to it, resizes and signals it and reaps it, and
 //!   its terminal emulation, a libghostty-vt terminal on a thread of its own
 //!   that follows the child's output whether or not anyone reads it, with
-//!   snapshots restored from their bytes alone; not yet used by the service.
+//!   snapshots restored from their bytes alone; the terminal blocks of the
+//!   service run on it.
 //! - [`tls_identity`]: the self-signed certificate and private key of the
 //!   remote listener, created once in the state directory and read back on
 //!   every later start, and the certificate's fingerprint.
 //! - [`transport`]: the loopback listener, which checks the local token,
 //!   the TLS remote listener, which checks the credential of an enrolled
 //!   device on every request, and the HTTP requests and the WebSocket event
-//!   stream of the protocol on both, which call the service; the only module
-//!   that knows the HTTP and WebSocket crates.
+//!   stream and the terminal output stream of the protocol on both, which
+//!   call the service; the only module that knows the HTTP and WebSocket
+//!   crates.
 
 #![cfg_attr(
     not(test),
