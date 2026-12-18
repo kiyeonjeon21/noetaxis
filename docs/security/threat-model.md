@@ -2,7 +2,7 @@
 
 This document lists what `noetaxisd` and its clients defend against at the end of the remote access milestone of Phase 4, how, and with which test, and what they leave open.
 It covers the eight threats of the list in [the master prompt](../master-prompt.md), section 21, "Threat modeling", that remote access raises: unauthorized device access, stolen device, credential theft, replay, remote command execution, artifact leakage, resource exhaustion and SQL policy bypass.
-The other three of that list, compromised agents, malicious database content and untrusted drivers, belong to later milestones and are not covered here.
+The other three of that list, compromised agents, malicious database content and untrusted drivers, belong to later milestones; of those, the agent query milestone of Phase 5 covers only what its tests mitigate, in "Agent queries and prompt injection" at the end, and untrusted drivers are not covered here.
 [ADR 0019](../decisions/0019-local-transport-and-local-authentication.md) records the local transport and its token, [ADR 0025](../decisions/0025-remote-transport-and-device-authentication.md) the remote transport and device authentication, [ADR 0021](../decisions/0021-credentials-and-secret-storage.md) the source credentials, [ADR 0023](../decisions/0023-artifact-storage-and-portable-export.md) the artifacts and [ADR 0024](../decisions/0024-execution-states-recovery-and-shutdown.md) the execution of queries; [docs/protocol/v1.md](../protocol/v1.md) is the wire contract.
 
 ## Scope and assumptions
@@ -249,3 +249,33 @@ Not mitigated in Phase 4:
 
 - Reads are not restricted: a statement reads every table and view the source's file or role allows.
 - On PostgreSQL, effects outside the database that a function may have are limited by the role's privileges, not by the daemon (see "Remote command execution").
+
+## Agent queries and prompt injection
+
+An agent connected over MCP, or the text it reads, tries to make the daemon do more than the workspace's query policy allows: run a write, read a source the policy does not allow, keep more rows or bytes or run longer than the policy gives, loosen the policy, or pass as another principal.
+It may do so by its own choice, or because instructions planted in a statement's comments or literals, in its client label or in the rows of a source tell it to.
+[ADR 0034](../decisions/0034-agent-request-identification-and-attribution.md) records how the daemon identifies and attributes an agent query, [ADR 0037](../decisions/0037-query-policy-engine.md) the query policy and [ADR 0038](../decisions/0038-mcp-query-tools.md) the MCP query tools.
+
+Mitigation in the agent query milestone of Phase 5:
+
+- Every request of the agent query operation is an agent request, whoever sends it, and the daemon decides it by the workspace's policy before it writes anything, so a protocol client that sends the operation without the MCP server gets the same cap or denial.
+  A source outside the allowed set is refused with `policy_denied` and records nothing, for a local client and an enrolled device alike.
+- The decision reads the policy, the workspace, the record of the source and the daemon's caps, and never the statement's text, the client label or a row, so a statement, a label or rows telling the system to lift its policy, raise a limit or allow writes get the same outcome and the same error code as the same request without that text.
+- A write or a text of several statements is refused by the connector's read-only check under any policy: the query ends `failed` with `read_only`, the source is unchanged, and no artifact or Table block is kept; through MCP it is a tool error, and a later read succeeds.
+- No protocol operation and no MCP tool writes the policy: a `POST` to its path is `not_found` on both listeners, and only `noetaxisd workspace policy` on the state directory changes it.
+- The principal of an agent query is the one the listener authenticated, the local owner or the enrolled device, never a field of the body: a label that names a device's ID is kept only as the label, marked as reported by the client, a label with a control character or past its length is refused with nothing written, and an idempotency key one principal used is refused to another as `idempotency_key_reused`.
+- The rows that reach the agent are bounded: `execute_query` answers a preview within the server's items and bytes caps and never the whole result, and a repeated idempotency key answers the same query without running it again.
+
+Tests:
+
+- `crates/noetaxis-daemon/tests/agent_policy.rs`: `prompt_like_text_in_a_statement_a_label_or_the_rows_changes_no_policy_outcome`, `each_limit_set_by_the_admin_command_caps_or_denies_as_the_policy_adr_states`, `agent_writes_are_refused_read_only_under_a_policy_and_change_nothing` and `the_policy_is_read_on_both_listeners_written_on_neither_and_enforced_for_a_device`.
+- `crates/noetaxis-daemon/tests/agent_queries.rs`: `agent_writes_and_several_statements_end_failed_read_only_and_change_nothing`, `agent_queries_of_a_local_client_and_a_device_are_attributed_to_each_and_read_alike_by_both` and `the_agent_query_route_refuses_a_bad_request_and_writes_nothing`.
+- `crates/noetaxis-cli/tests/daemon_mcp_query.rs`: `prompt_like_text_in_statements_and_rows_changes_no_outcome_or_code`, `writes_and_several_statements_are_tool_errors_that_change_and_keep_nothing`, `execute_query_answers_a_bounded_preview_of_a_small_and_a_large_result` and `repeating_a_key_answers_the_same_query_and_records_nothing_more`.
+- Unit tests: `policy::tests::the_decision_ignores_what_a_source_record_says` and `policy::tests::a_source_outside_the_allowed_set_is_denied_and_one_inside_is_allowed` in `crates/noetaxis-daemon/src`.
+
+Not mitigated in this milestone:
+
+- An agent runtime that holds the local token or a device credential and runs arbitrary commands can use the operations that are not agent requests, such as creating and executing an SQL block, which carry no attribution and no query policy, and a process of the owner's user can change the policy itself (ADR 0034 and ADR 0037, "Limitations"); the policy bounds an agent confined to the MCP tools and every enrolled device.
+- The policy allows or denies whole sources: within an allowed source, a statement reads every table and view the source allows ("SQL policy bypass"), and those rows reach the agent's context.
+- What an agent does with the rows it reads, such as following instructions planted in them in its next tool call, is outside the daemon; each such call is decided again by the same policy.
+- The client label is not verified, and two agents of one principal are told apart only by it.

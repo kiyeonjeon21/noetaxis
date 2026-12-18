@@ -1,16 +1,20 @@
-//! The tools of `noetaxis mcp`: the nine read tools ([ADR 0033]) and the two
-//! query tools ([ADR 0038]), their declarations with their JSON Schema
+//! The tools of `noetaxis mcp`: the read tools of discovery ([ADR 0033]) and
+//! the query tools ([ADR 0038]), their declarations with their JSON Schema
 //! inputs, and what each call asks the daemon.
+//! [`declared`] lists them in the order of the table below, the read tools
+//! first, and the unit tests check that order and every schema, so a test
+//! names the tool set without counting it.
 //!
-//! The nine read tools read only: they change no workspace, session, source,
-//! block, query, artifact or graph, record no event and take no idempotency
-//! key.
-//! `execute_query` runs one read-only statement as an agent query of the
-//! bound session, with the idempotency key the agent gives, so the daemon
-//! records its SQL block, query, artifact and Table block, attributed to the
-//! principal it authenticated, under the workspace's query policy; it then
-//! waits, within [`QUERY_WAIT`], for the query's final state and answers a
-//! bounded preview of its rows.
+//! Every tool but `execute_query` only reads: it changes no workspace,
+//! session, source, block, query, artifact, graph or query policy, records no
+//! event and takes no idempotency key.
+//! `execute_query` is the one tool that records workspace state.
+//! It runs one read-only statement as an agent query of the bound session,
+//! with the idempotency key the agent gives, so the daemon records its SQL
+//! block, query, artifact and Table block, attributed to the principal it
+//! authenticated, under the workspace's query policy; it then waits, within
+//! [`QUERY_WAIT`], for the query's final state and answers a bounded preview
+//! of its rows.
 //! `inspect_artifact` reads a bounded page of an artifact of the bound
 //! workspace.
 //! Each call opens one protocol connection to the daemon through the CLI's
@@ -1036,7 +1040,7 @@ mod tests {
     }
 
     #[test]
-    fn nine_tools_are_declared_in_order_with_object_schemas_that_allow_nothing_else() {
+    fn the_tools_are_declared_in_order_with_object_schemas_that_allow_nothing_else() {
         let tools = declared();
         let names: Vec<&str> = tools.iter().map(|tool| tool.name.as_ref()).collect();
         assert_eq!(

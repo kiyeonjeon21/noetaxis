@@ -193,7 +193,7 @@ fn assert_only_mcp_messages(stdout: &str) {
 }
 
 #[test]
-fn the_server_completes_the_handshake_lists_nine_tools_and_answers_every_tool() {
+fn the_server_completes_the_handshake_lists_its_tools_and_answers_every_tool() {
     let Some(fixture) = Fixture::start("every-tool") else {
         return;
     };

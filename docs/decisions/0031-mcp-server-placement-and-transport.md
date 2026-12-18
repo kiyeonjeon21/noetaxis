@@ -85,7 +85,7 @@ A stopped daemon is a tool error with the code `daemon_unreachable`, and a later
 ### Protocol revisions
 
 The server keeps rmcp's default set of protocol revisions, every revision the SDK knows (`src/handler/server.rs`, lines 500 to 502; `src/model.rs`, lines 204 to 210).
-rmcp's client asks for `2025-11-25`, the newest revision with an `initialize` handshake (`src/model.rs`, line 201), and the server agrees to it, as `the_server_completes_the_handshake_lists_nine_tools_and_answers_every_tool` asserts.
+rmcp's client asks for `2025-11-25`, the newest revision with an `initialize` handshake (`src/model.rs`, line 201), and the server agrees to it, as `the_server_completes_the_handshake_lists_its_tools_and_answers_every_tool` asserts.
 
 ### What stays a JSON-RPC error
 
@@ -114,7 +114,7 @@ Changing to rmcp's macros changes no tool's name, schema or result, so it can be
 ## Evidence
 
 - `crates/noetaxis-cli/src/mcp.rs` (the subcommand, the binding check, stdio serving and the handler) and `src/daemon_client.rs` (the shared `Target`, `Endpoint`, `Client` and the typed calls).
-- `crates/noetaxis-cli/tests/daemon_mcp.rs`, against a real `noetaxisd` and the built `noetaxis mcp` driven by rmcp's client: `the_server_completes_the_handshake_lists_nine_tools_and_answers_every_tool` (handshake, revision `2025-11-25`, every stdout line a JSON-RPC message, nothing on stderr, exit status 0 when stdin closes), `daemon_errors_are_tool_errors_and_a_later_call_succeeds` (an unknown tool is a JSON-RPC error with `-32602`; a stopped daemon is `daemon_unreachable` and a restarted one answers the same server) and `a_workspace_or_session_that_is_not_open_is_refused_at_startup` (one `error:` line and status 1 for an unknown workspace, an unknown session, another workspace's session, a closed session and no daemon; status 2 for caps out of range; the flags in `--help`).
+- `crates/noetaxis-cli/tests/daemon_mcp.rs`, against a real `noetaxisd` and the built `noetaxis mcp` driven by rmcp's client: `the_server_completes_the_handshake_lists_its_tools_and_answers_every_tool` (handshake, revision `2025-11-25`, every stdout line a JSON-RPC message, nothing on stderr, exit status 0 when stdin closes), `daemon_errors_are_tool_errors_and_a_later_call_succeeds` (an unknown tool is a JSON-RPC error with `-32602`; a stopped daemon is `daemon_unreachable` and a restarted one answers the same server) and `a_workspace_or_session_that_is_not_open_is_refused_at_startup` (one `error:` line and status 1 for an unknown workspace, an unknown session, another workspace's session, a closed session and no daemon; status 2 for caps out of range; the flags in `--help`).
 - `crates/noetaxis-cli/tests/mcp_support/mod.rs`: the child owned by the test, killed on drop, with its stdout and stderr kept.
 - `crates/noetaxis-cli/tests/mcp_boundary.rs`: `the_cli_reaches_rmcp_and_never_the_daemon` and `the_core_and_the_protocol_crate_never_reach_rmcp`, from `cargo metadata --locked`; `cargo tree -p noetaxis-cli -i noetaxis-daemon --target all -e normal,build` fails with "package ID specification `noetaxis-daemon` did not match any packages", and so does `cargo tree -i rmcp` for `-p noetaxis-core` and `-p noetaxis-protocol`.
 - rmcp 3.16.0 source, as section 14 of [technology-evaluation.md](../architecture/technology-evaluation.md) records with its lines.
