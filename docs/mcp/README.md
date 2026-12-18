@@ -6,6 +6,7 @@ It is bound to one workspace and one open session of a running `noetaxisd`, and 
 The discovery tools and `inspect_artifact` change nothing and record no event.
 `execute_query` runs one read-only statement as a query of the bound session, which the daemon records in the workspace, attributed to the agent, for every attached client to see; it never changes a data source, a source registration, a graph or the query policy.
 `propose_semantic_correction` records a pending approval and waits for a person's decision; only a person's approval changes the graph, and no tool answers an approval.
+Bound to an Agent block, as the daemon's run-local MCP configuration of a Claude Code turn launches it, the server also offers `permission_prompt`, the tool Claude Code asks before it uses a tool ("Agent blocks").
 
 The server reaches the daemon only through the session protocol and the same client as `noetaxis daemon`, as a local client or as an enrolled device, so every tool call passes the daemon's authentication.
 It is part of the `noetaxis` binary and never depends on the daemon's crate.
@@ -18,7 +19,8 @@ It is part of the `noetaxis` binary and never depends on the daemon's crate.
 - [ADR 0034](../decisions/0034-agent-request-identification-and-attribution.md) records how the daemon identifies and attributes an agent query.
 - [ADR 0037](../decisions/0037-query-policy-engine.md) records the query policy of agent queries, its limits and its defaults.
 - [ADR 0038](../decisions/0038-mcp-query-tools.md) records the two query tools, the idempotency key the agent gives, the preview and page caps, and the wait for a query's end.
-- [Session protocol version 1](../protocol/v1.md), "Approvals", specifies the correction proposal, the approval and its decision, and the approval timeout.
+- [Session protocol version 1](../protocol/v1.md), "Approvals", specifies the correction proposal, the approval and its decision, and the approval timeout, and "Agent blocks" the tool permissions of an Agent block.
+- [ADR 0041](../decisions/0041-claude-code-adapter.md) records the Claude Code adapter, its run-local MCP configuration and the permission prompt mechanism.
 
 ## Launching
 
@@ -77,6 +79,7 @@ The operator guide, [docs/guides/operator.md](../guides/operator.md), describes 
 | --- | --- |
 | `--workspace <WORKSPACE_ID>` | The workspace the server is bound to; required. |
 | `--session <SESSION_ID>` | The session of that workspace the server is bound to, open when the server starts; required. |
+| `--agent-block <BLOCK_ID>` | The Agent block of that session the server runs for, which adds `permission_prompt` and names the block in every query ("Agent blocks"). |
 | `--state-dir <DIR>` | The daemon's state directory, for a local client. |
 | `--address <HOST:PORT>` | The daemon's address, instead of the one in the `listen-address` file or in the device credential file. |
 | `--token-file <FILE>` | The file that holds the local token, instead of the `local-token` file of the state directory. |
@@ -88,8 +91,8 @@ The caps flags can only lower the caps: a value above the default or below the l
 
 ### Startup, output and exit
 
-At startup the server connects to the daemon once and checks the workspace and the session.
-A daemon it cannot find or reach, a workspace the daemon does not know, a session that is not one of the workspace's sessions and a closed session are each one `error:` line on stderr and exit status 1, before the server reads stdin.
+At startup the server connects to the daemon once and checks the workspace, the session and, with `--agent-block`, the Agent block.
+A daemon it cannot find or reach, a workspace the daemon does not know, a session that is not one of the workspace's sessions, a closed session and an Agent block that is not one of the session's are each one `error:` line on stderr and exit status 1, before the server reads stdin.
 A usage error, such as a cap out of its range, is exit status 2.
 After the check, stdout carries only MCP messages, one JSON-RPC message per line, and anything else goes to stderr.
 The server exits with status 0 when its stdin closes.
@@ -132,6 +135,7 @@ A successful tool result is one JSON object.
 It is the result's structured content and, as the same compact JSON text, its one text content.
 It holds the fields that say what it answers, such as `source_id` and `revision`, one array of items, such as `tables`, `relationships` or the `rows` of a query result, and the boolean `truncated`, which every successful result carries.
 The result of `propose_semantic_correction` answers one outcome and has no array of items, so its `truncated` is always false.
+The answer of `permission_prompt` is the one exception: it has the shape Claude Code reads from a permission prompt tool, without `truncated`, and the caps do not apply to it ("Agent blocks").
 
 ### Caps and `truncated`
 
@@ -224,6 +228,42 @@ A refused proposal records no approval:
 }
 ```
 
+## Agent blocks
+
+An Agent block is a Claude Code session the daemon runs headless in a session ([session protocol version 1](../protocol/v1.md), "Agent blocks"; [ADR 0041](../decisions/0041-claude-code-adapter.md)).
+For each of its turns the daemon writes a run-local MCP configuration in its own state directory, owner-only, which names this server bound to the block's workspace, session and block, and holds no secret, as the server reads the local token from the state directory:
+
+<!-- example-config -->
+```json
+{
+  "mcpServers": {
+    "noetaxis": {
+      "type": "stdio",
+      "command": "/usr/local/bin/noetaxis",
+      "args": [
+        "mcp",
+        "--state-dir",
+        "/var/lib/noetaxis",
+        "--workspace",
+        "ws_01jfz8m7r1n5c2h3k4p5q6r7s8",
+        "--session",
+        "ses_01jfz8n2a7b8c9d0e1f2g3h4j5",
+        "--agent-block",
+        "blk_01jfz94a5b6c7d8e9f0g1h2j3k"
+      ]
+    }
+  }
+}
+```
+
+Claude Code runs with that file alone (`--mcp-config` and `--strict-mcp-config`) and with `--permission-prompt-tool mcp__noetaxis__permission_prompt`, so it asks `permission_prompt` before it uses a tool it would otherwise ask a person about.
+The daemon decides each request by the tool's name and the workspace's approval policy: a tool on the workspace's Claude Code allow list is allowed at once, with no approval; any other waits for a person's approval, from anyone attached, the local owner or an enrolled device, or for the approval timeout, which denies.
+The answer is `{"behavior": "allow", "updatedInput": <INPUT>}` with the input Claude Code gave, or `{"behavior": "deny", "message": <WHY>}`; it is a denial for every error, never a tool error and never an allow.
+The request, the approval and the outcome are in the block's transcript and events for every attached client.
+An administrator sets the allow list on the daemon's machine with `noetaxisd workspace approvals set <WORKSPACE_ID> --allow-tool <NAME>`, repeated for each tool; no tool and no request of the session protocol changes it.
+
+The queries `execute_query` runs for such a server name the block: the daemon records it as the `origin_block_id` of the artifact's provenance, which `noetaxis daemon artifact show` prints as `origin_block=<BLOCK_ID>` and the artifact's `artifact.created` event carries.
+
 ## Errors
 
 Every failure of a declared tool is a tool result with `isError: true`, not a JSON-RPC error, so the agent sees the reason.
@@ -275,7 +315,7 @@ The daemon's other error codes of [session protocol version 1](../protocol/v1.md
 
 A JSON-RPC error is left for what is not a call of a declared tool:
 
-- a call naming a tool the server does not declare, answered with the code `-32602` (invalid params) and the tool's name;
+- a call naming a tool the server does not declare, `permission_prompt` on a server bound to no Agent block included, answered with the code `-32602` (invalid params) and the tool's name;
 - a request that is not valid JSON-RPC or not a valid MCP request;
 - a protocol revision the server cannot agree to;
 - a method the server does not implement, such as the resources and prompts methods, answered as method not found.
@@ -294,11 +334,11 @@ Each JSON block of these documents follows a marker comment that says what it is
 
 - `<!-- schema: TOOL -->`: the exact input schema the server declares for the tool `TOOL`;
 - `<!-- example-call: TOOL -->`: the `params` of a `tools/call` request, the tool's `name` and its `arguments`;
-- `<!-- example-result: TOOL -->`: the structured content of a successful result of that tool;
+- `<!-- example-result: TOOL -->`: the structured content of a successful result of that tool, with `truncated`, or for `permission_prompt` with `behavior`;
 - `<!-- example-error -->`: the structured content of a failed tool call, of which there may be several;
 - `<!-- example-config -->`: an agent's MCP server configuration.
 
-The test `crates/noetaxis-cli/tests/daemon_mcp_docs.rs` starts a real `noetaxisd`, launches `noetaxis mcp` and takes the tools from the server's own `tools/list`.
+The test `crates/noetaxis-cli/tests/daemon_mcp_docs.rs` starts a real `noetaxisd`, whose Claude Code is the fake executable of the daemon's tests, creates an Agent block, launches `noetaxis mcp` bound to it and takes the tools from the server's own `tools/list`, checking that a server bound to no Agent block lists the same tools but `permission_prompt`.
 It fails when a declared tool has no documented schema or no example call, when an example names a tool the server does not declare, when a documented schema is not equal to the declared one, or when an example call's arguments do not validate against the declared schema.
-It also runs every example call, in order, against the committed fixtures and checks that the documented result has the fields of the real answer, the artifact of the `inspect_artifact` example being the one the `execute_query` example created and the approval of the `propose_semantic_correction` example being approved by a second client while the call waits; it checks the flags of the table above against `noetaxis mcp --help`, the error codes against real failures, the policy defaults against `noetaxisd workspace policy show`, and the documented policy denial against a real one.
+It also runs every example call, in order, against the committed fixtures and checks that the documented result has the fields of the real answer, the artifact of the `inspect_artifact` example being the one the `execute_query` example created and the approval of the `propose_semantic_correction` example being approved by a second client while the call waits, the `Read` example of `permission_prompt` being on the allow list and the approval of its `Bash` example being denied by a second client; it checks the flags of the table above against `noetaxis mcp --help`, the error codes against real failures, the policy defaults against `noetaxisd workspace policy show`, and the documented policy denial against a real one.
 Run it alone with `cargo build --workspace` and then `cargo test --workspace --test daemon_mcp_docs`.

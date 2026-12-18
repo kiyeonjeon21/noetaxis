@@ -1,9 +1,11 @@
 //! The tools of `noetaxis mcp`: the read tools of discovery ([ADR 0033]), the
-//! query tools ([ADR 0038]) and the correction proposal, their declarations
+//! query tools ([ADR 0038]), the correction proposal and, for a server bound
+//! to an Agent block, the permission tool ([ADR 0041]), their declarations
 //! with their JSON Schema inputs, and what each call asks the daemon.
 //! [`declared`] lists them in the order of the table below, the read tools
-//! first, and the unit tests check that order and every schema, so a test
-//! names the tool set without counting it.
+//! first and the permission tool last, only when the server is bound to an
+//! Agent block, and the unit tests check that order and every schema, so a
+//! test names the tool set without counting it.
 //!
 //! Every tool but `execute_query` and `propose_semantic_correction` only
 //! reads: it changes no workspace, session, source, block, query, artifact,
@@ -33,6 +35,33 @@
 //! timeout, which only ever denies, are answers, not tool errors.
 //! No tool lists, shows or answers approvals, so an agent cannot settle its
 //! own proposal through this server.
+//!
+//! `permission_prompt` is the tool Claude Code asks before it uses a tool,
+//! named by `--permission-prompt-tool` in the arguments of an Agent block's
+//! turn, and declared only by a server bound to an Agent block
+//! (`--agent-block`); a server bound to none answers a call of it as of an
+//! unknown tool.
+//! Its input and its answer are those of Claude Code's permission prompt
+//! tool: it takes `tool_name`, `input` and `tool_use_id`, other fields being
+//! ignored, and answers one text block holding
+//! `{"behavior":"allow","updatedInput":<INPUT>}`, the input it was given
+//! unchanged, or `{"behavior":"deny","message":<WHY>}`, which is also its
+//! structured content.
+//! It sends the request to the daemon as a permission request of the bound
+//! block, with the idempotency key `permission-<BLOCK_ID>-<TOOL_USE_ID>`,
+//! and the daemon decides it by the tool's name and the workspace's
+//! approval policy alone: `allow` is answered allow at once; `pending` names
+//! an approval, which the tool waits for as `propose_semantic_correction`
+//! waits for its own ([`decision`], [`approval_wait`]), answering allow when
+//! it is approved and deny when a person denied it or its timeout did.
+//! Every other end is deny, never allow and never a tool error: a `deny`
+//! answer, arguments it cannot read or without a `tool_use_id`, a daemon
+//! that refuses the request, cannot be reached or does not settle the
+//! approval within the wait, and an outcome or state this server does not
+//! know; its message names the error's code and message
+//! ([`ToolError::describe`]).
+//! Its answer is not bounded by `--max-items` or `--max-bytes`: Claude Code
+//! needs the input whole, and the input is what Claude Code sent.
 //! Each call opens one protocol connection to the daemon through the CLI's
 //! client ([`crate::daemon_client`]) and asks only protocol operations of
 //! session protocol version 1 ([ADR 0030]); no tool opens a source or a graph
@@ -57,6 +86,7 @@
 //! | `execute_query` | `source_id`, `statement`, `idempotency_key` | list sources, agent query, show query until final, show artifact, artifact page | `rows` |
 //! | `inspect_artifact` | `artifact_id`, `offset`?, `limit`? | show artifact, artifact page | `rows` |
 //! | `propose_semantic_correction` | `source_id`, `relationship_key`, `verdict`, `reason`?, `idempotency_key` | list sources, propose correction, show approval until settled | none |
+//! | `permission_prompt` | `tool_name`, `input`, `tool_use_id`? | request a tool permission, show approval until settled | none, and no `truncated` |
 //!
 //! Each successful result is bounded by [`super::bounds`]; rows are decoded
 //! by [`super::rows`].
@@ -64,15 +94,17 @@
 //! [ADR 0030]: ../../../../docs/decisions/0030-protocol-read-operations-for-discovery.md
 //! [ADR 0033]: ../../../../docs/decisions/0033-mcp-read-tools-and-output-bounds.md
 //! [ADR 0038]: ../../../../docs/decisions/0038-mcp-query-tools.md
+//! [ADR 0041]: ../../../../docs/decisions/0041-claude-code-adapter.md
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use noetaxis_protocol::{
-    AgentQueryRequest, Approval, ApprovalAction, ApprovalDecider, ApprovalState, Artifact,
-    ClientLabel, CorrectionVerdict, ErrorCode, ExecutionState, IdempotencyKey,
-    MAX_CORRECTION_REASON_LEN, MAX_TERM_MATCHES, ProposeCorrectionRequest, Query,
-    ResolveTermsRequest, SchemaTable, Source, ValidateStatementRequest,
+    AgentPermissionOutcome, AgentPermissionRequest, AgentQueryRequest, Approval, ApprovalAction,
+    ApprovalDecider, ApprovalState, Artifact, ClientLabel, CorrectionVerdict, ErrorCode,
+    ExecutionState, IdempotencyKey, MAX_CORRECTION_REASON_LEN, MAX_TERM_MATCHES,
+    ProposeCorrectionRequest, Query, ResolveTermsRequest, SchemaTable, Source,
+    ValidateStatementRequest,
 };
 use rmcp::model::{JsonObject, Tool, ToolAnnotations};
 use serde::Serialize;
@@ -113,6 +145,10 @@ const EXECUTE_QUERY: &str = "execute_query";
 const INSPECT_ARTIFACT: &str = "inspect_artifact";
 /// Proposes a verdict on a relationship and waits for a person's decision.
 const PROPOSE_SEMANTIC_CORRECTION: &str = "propose_semantic_correction";
+/// Answers Claude Code's permission request for a tool of the bound Agent
+/// block; the name the daemon's Agent block arguments give
+/// `--permission-prompt-tool`, after the server's prefix.
+const PERMISSION_PROMPT: &str = "permission_prompt";
 
 /// The most rows of the preview `execute_query` answers, and of a page of
 /// `inspect_artifact` without `limit`; `--max-items` and `--max-bytes` can
@@ -137,8 +173,9 @@ const MAX_POLL: Duration = Duration::from_millis(250);
 /// deny it and for the read that sees the denial.
 pub(crate) const APPROVAL_WAIT_MARGIN: Duration = Duration::from_secs(5);
 
-/// The declarations of every tool, in the order `tools/list` lists them.
-pub(crate) fn declared() -> Vec<Tool> {
+/// The declarations of every tool, in the order `tools/list` lists them;
+/// the permission tool last, only for a server `bound` to an Agent block.
+pub(crate) fn declared(bound: bool) -> Vec<Tool> {
     let source_id = || {
         json!({
             "type": "string",
@@ -146,7 +183,7 @@ pub(crate) fn declared() -> Vec<Tool> {
                             such as src_01jfz8m7r1n5c2h3k4p5q6r7sb."
         })
     };
-    vec![
+    let mut tools = vec![
         tool(
             LIST_SOURCES,
             "List sources",
@@ -397,7 +434,62 @@ pub(crate) fn declared() -> Vec<Tool> {
             ],
             Effect::Records,
         ),
-    ]
+    ];
+    if bound {
+        tools.push(permission_tool());
+    }
+    tools
+}
+
+/// The declaration of `permission_prompt`, whose input is the one Claude
+/// Code passes to a permission prompt tool, other fields allowed.
+fn permission_tool() -> Tool {
+    let mut schema = JsonObject::new();
+    schema.insert("type".to_owned(), json!("object"));
+    schema.insert(
+        "properties".to_owned(),
+        json!({
+            "tool_name": {
+                "type": "string",
+                "minLength": 1,
+                "description": "The name of the tool Claude Code asks to use, such as Bash or \
+                                mcp__noetaxis__execute_query."
+            },
+            "input": {
+                "type": "object",
+                "description": "The input Claude Code would call the tool with."
+            },
+            "tool_use_id": {
+                "type": "string",
+                "minLength": 1,
+                "description": "The ID of the tool call, under which the daemon records the \
+                                request and its outcome; a request without it is denied."
+            }
+        }),
+    );
+    schema.insert("required".to_owned(), json!(["tool_name", "input"]));
+    let title = "Permission prompt";
+    Tool::new(
+        PERMISSION_PROMPT,
+        "Answers Claude Code's request to use a tool in the Agent block this server runs for, \
+         with behavior allow and the tool's input as updatedInput, or behavior deny and a \
+         message. The daemon records the request and its outcome in the block's transcript \
+         and decides it by the tool's name and the workspace's approval policy: a tool on its \
+         Claude Code allow list is allowed at once; any other tool waits for a person to \
+         approve or deny it with noetaxis daemon approval, on the daemon's machine or an \
+         enrolled device, or for the workspace's approval timeout, which denies. Anything \
+         else, an error included, is a denial; nothing but the allow list or an approval \
+         allows a tool.",
+        Arc::new(schema),
+    )
+    .with_title(title)
+    .with_annotations(
+        ToolAnnotations::with_title(title)
+            .read_only(false)
+            .destructive(false)
+            .idempotent(true)
+            .open_world(false),
+    )
 }
 
 /// What calling a tool does, which its annotations declare.
@@ -441,7 +533,8 @@ fn tool(
 }
 
 /// Calls the tool `name` with `arguments` for `binding`, or `None` when no
-/// tool has that name; `client` is the label the MCP client reported in its
+/// tool has that name, as for `permission_prompt` on a server bound to no
+/// Agent block; `client` is the label the MCP client reported in its
 /// handshake, which `execute_query` and `propose_semantic_correction` pass
 /// on as reported by the client.
 pub(crate) async fn call(
@@ -465,6 +558,12 @@ pub(crate) async fn call(
         PROPOSE_SEMANTIC_CORRECTION => {
             propose_semantic_correction(binding, arguments, client).await
         }
+        PERMISSION_PROMPT => match &binding.agent_block_id {
+            Some(block_id) => Ok(permission_prompt(binding, block_id, arguments)
+                .await
+                .into_value()),
+            None => return None,
+        },
         _ => return None,
     };
     Some(result)
@@ -914,7 +1013,7 @@ async fn execute_query(
         statement,
         source_id: source.id,
         client: client_label,
-        agent_block_id: None,
+        agent_block_id: binding.agent_block_id.clone(),
     };
     let queued = client
         .agent_query(&binding.session_id, &key, &request)
@@ -1199,6 +1298,122 @@ fn outcome(approval: &Approval) -> &'static str {
     }
 }
 
+/// The arguments of `permission_prompt`: what Claude Code passes to a
+/// permission prompt tool; any other field is ignored.
+#[derive(Debug, serde::Deserialize)]
+struct PermissionArguments {
+    tool_name: String,
+    input: Value,
+    #[serde(default)]
+    tool_use_id: Option<String>,
+}
+
+/// What `permission_prompt` answers Claude Code.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Answer {
+    /// Use the tool with this input, the one Claude Code gave.
+    Allow(Value),
+    /// Do not use the tool, for this reason.
+    Deny(String),
+}
+
+impl Answer {
+    /// The answer in the shape of Claude Code's permission prompt tool.
+    fn into_value(self) -> Value {
+        match self {
+            Self::Allow(input) => json!({"behavior": "allow", "updatedInput": input}),
+            Self::Deny(message) => json!({"behavior": "deny", "message": message}),
+        }
+    }
+}
+
+/// Answers Claude Code's permission request `given` for a tool of the Agent
+/// block `block_id`; see the module documentation.
+async fn permission_prompt(binding: &Binding, block_id: &str, given: Option<JsonObject>) -> Answer {
+    let PermissionArguments {
+        tool_name,
+        input,
+        tool_use_id,
+    } = match arguments(PERMISSION_PROMPT, given) {
+        Ok(read) => read,
+        Err(error) => return Answer::Deny(error.describe()),
+    };
+    let Some(tool_use_id) = tool_use_id.filter(|id| !id.is_empty()) else {
+        return Answer::Deny(
+            "the permission request names no tool_use_id, so it cannot be recorded".to_owned(),
+        );
+    };
+    let Ok(key) = IdempotencyKey::new(format!("permission-{block_id}-{tool_use_id}")) else {
+        return Answer::Deny(format!(
+            "the tool_use_id {tool_use_id} cannot name a permission request: it is too long or \
+             not printable ASCII"
+        ));
+    };
+    let request = AgentPermissionRequest {
+        tool_name,
+        input,
+        tool_use_id,
+    };
+    match ask(binding, block_id, &key, &request).await {
+        Ok(None) => Answer::Allow(request.input),
+        Ok(Some(reason)) => Answer::Deny(reason),
+        Err(error) => Answer::Deny(error.describe()),
+    }
+}
+
+/// Sends the permission request `request` of the Agent block `block_id`
+/// under `key` and waits for its approval when one decides it: `None` when
+/// the tool is allowed, else why it is denied.
+async fn ask(
+    binding: &Binding,
+    block_id: &str,
+    key: &IdempotencyKey,
+    request: &AgentPermissionRequest,
+) -> Result<Option<String>, ToolError> {
+    let mut client = binding.connect().await?;
+    let answered = client
+        .request_agent_permission(block_id, key, request)
+        .await?;
+    match (&answered.outcome, answered.approval) {
+        (AgentPermissionOutcome::Allow, _) => Ok(None),
+        (AgentPermissionOutcome::Pending, Some(pending)) => {
+            if !asks_for(&pending, block_id, &request.tool_name) {
+                return Ok(Some(format!(
+                    "approval {} is not the approval of this permission request",
+                    pending.id
+                )));
+            }
+            let approval = decision(&mut client, &pending.id, approval_wait(&pending)).await?;
+            Ok(match outcome(&approval) {
+                "approved" => None,
+                "timed_out" => Some(format!(
+                    "approval {} was denied by the workspace's approval timeout",
+                    approval.id
+                )),
+                _ => Some(format!("approval {} was denied", approval.id)),
+            })
+        }
+        (AgentPermissionOutcome::Deny, _) => {
+            Ok(Some(answered.message.unwrap_or_else(|| {
+                format!("the daemon denied the tool {}", request.tool_name)
+            })))
+        }
+        (other, _) => Ok(Some(format!(
+            "the daemon answered {other}, which this server does not take for an allow"
+        ))),
+    }
+}
+
+/// Whether `approval` asks to let Claude Code use `tool` in the Agent block
+/// `block_id`.
+fn asks_for(approval: &Approval, block_id: &str, tool: &str) -> bool {
+    matches!(
+        &approval.action,
+        ApprovalAction::ClaudeCodeTool { tool: asked, block_id: of, .. }
+            if asked == tool && of == block_id
+    )
+}
+
 /// What reads an approval's current state, the daemon's client or, in the
 /// unit tests, a script of states.
 trait ApprovalReader {
@@ -1280,7 +1495,7 @@ mod tests {
 
     #[test]
     fn the_tools_are_declared_in_order_with_object_schemas_that_allow_nothing_else() {
-        let tools = declared();
+        let tools = declared(false);
         let names: Vec<&str> = tools.iter().map(|tool| tool.name.as_ref()).collect();
         assert_eq!(
             names,
@@ -1367,6 +1582,103 @@ mod tests {
                 assert!(!tool.name.contains(word), "{}", tool.name);
             }
         }
+    }
+
+    #[test]
+    fn only_a_server_bound_to_an_agent_block_declares_the_permission_tool_last() {
+        let unbound = declared(false);
+        let bound = declared(true);
+        assert_eq!(bound.len(), unbound.len() + 1);
+        for (left, right) in unbound.iter().zip(&bound) {
+            assert_eq!(left.name, right.name);
+            assert_eq!(left.input_schema, right.input_schema);
+        }
+        let permission = bound.last().unwrap();
+        assert_eq!(permission.name, PERMISSION_PROMPT);
+        assert!(unbound.iter().all(|tool| tool.name != PERMISSION_PROMPT));
+        // The input of a permission prompt tool, other fields allowed, as
+        // Claude Code may pass more.
+        let schema = &permission.input_schema;
+        assert_eq!(schema.get("type"), Some(&json!("object")));
+        assert_eq!(schema.get("additionalProperties"), None);
+        assert_eq!(schema.get("required"), Some(&json!(["tool_name", "input"])));
+        let properties = schema.get("properties").and_then(Value::as_object).unwrap();
+        let names: Vec<&str> = properties.keys().map(String::as_str).collect();
+        assert_eq!(names, ["input", "tool_name", "tool_use_id"]);
+        assert_eq!(properties["input"]["type"], "object");
+        let annotations = permission.annotations.as_ref().unwrap();
+        assert_eq!(annotations.read_only_hint, Some(false));
+        assert_eq!(annotations.destructive_hint, Some(false));
+        assert_eq!(annotations.idempotent_hint, Some(true));
+    }
+
+    #[test]
+    fn a_permission_answer_has_the_shape_of_a_permission_prompt_tool() {
+        let input = json!({"command": "ls", "description": "List files"});
+        assert_eq!(
+            Answer::Allow(input.clone()).into_value(),
+            json!({"behavior": "allow", "updatedInput": input})
+        );
+        assert_eq!(
+            Answer::Deny("approval apr_a was denied".to_owned()).into_value(),
+            json!({"behavior": "deny", "message": "approval apr_a was denied"})
+        );
+        // Claude Code's fields are read, and a field it adds is ignored.
+        let read: PermissionArguments = arguments(
+            PERMISSION_PROMPT,
+            json!({
+                "tool_name": "Bash",
+                "input": input,
+                "tool_use_id": "toolu_01",
+                "permission_suggestions": [],
+            })
+            .as_object()
+            .cloned(),
+        )
+        .unwrap();
+        assert_eq!(read.tool_name, "Bash");
+        assert_eq!(read.input, input);
+        assert_eq!(read.tool_use_id.as_deref(), Some("toolu_01"));
+        let without_id: PermissionArguments = arguments(
+            PERMISSION_PROMPT,
+            json!({"tool_name": "Read", "input": {}})
+                .as_object()
+                .cloned(),
+        )
+        .unwrap();
+        assert_eq!(without_id.tool_use_id, None);
+        let refused = arguments::<PermissionArguments>(
+            PERMISSION_PROMPT,
+            json!({"input": {}}).as_object().cloned(),
+        )
+        .unwrap_err();
+        assert!(
+            refused.describe().starts_with("invalid_arguments: "),
+            "{refused:?}"
+        );
+        assert!(refused.describe().contains("tool_name"), "{refused:?}");
+    }
+
+    #[test]
+    fn only_the_approval_of_the_tool_in_the_block_answers_a_permission() {
+        let tool = |tool: &str, block: &str| -> Approval {
+            let mut approval = approval("pending", Value::Null);
+            approval.block_id = Some(block.to_owned());
+            approval.action = ApprovalAction::ClaudeCodeTool {
+                tool: tool.to_owned(),
+                input: noetaxis_protocol::BoundedText::new("{}", 16),
+                block_id: block.to_owned(),
+            };
+            approval
+        };
+        assert!(asks_for(&tool("Bash", "blk_a"), "blk_a", "Bash"));
+        assert!(!asks_for(&tool("Bash", "blk_b"), "blk_a", "Bash"));
+        assert!(!asks_for(&tool("Read", "blk_a"), "blk_a", "Bash"));
+        assert!(!asks_for(
+            &approval("pending", Value::Null),
+            "blk_a",
+            "Bash"
+        ));
     }
 
     #[test]

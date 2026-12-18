@@ -19,6 +19,11 @@
 //! and the client's own messages name addresses and files, never their
 //! secret content.
 //!
+//! `permission_prompt` never answers this shape: every failure of it is a
+//! denial whose message is the error's code and message
+//! ([`ToolError::describe`]), so Claude Code reads deny, never an error it
+//! could take for anything else.
+//!
 //! [ADR 0033]: ../../../../docs/decisions/0033-mcp-read-tools-and-output-bounds.md
 //! [ADR 0038]: ../../../../docs/decisions/0038-mcp-query-tools.md
 
@@ -121,6 +126,12 @@ impl ToolError {
     #[cfg(test)]
     pub(crate) fn message(&self) -> &str {
         &self.message
+    }
+
+    /// The error as one text, `<CODE>: <MESSAGE>`, for the message of a
+    /// denial `permission_prompt` answers instead of a tool error.
+    pub(crate) fn describe(&self) -> String {
+        format!("{}: {}", self.code, self.message)
     }
 
     /// The tool result of this error: `isError: true` with

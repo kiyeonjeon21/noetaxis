@@ -4,18 +4,19 @@
 The first nine are discovery tools: they only read, run no query and record nothing.
 `execute_query` runs one read-only SQL statement as an agent query of the bound session, which the daemon records in the workspace; `inspect_artifact` reads the rows of its result by pages and records nothing.
 `propose_semantic_correction` proposes a verdict on a relationship, which the daemon records as a pending approval, and waits for a person's decision; no tool lists, shows, approves or denies an approval.
-Every tool but `execute_query` and `propose_semantic_correction` is declared read-only in its annotations; every tool is declared non-destructive, idempotent and closed-world, those two because a repeated call with the same idempotency key records nothing more.
+A server bound to an Agent block with `--agent-block` declares a thirteenth tool last, `permission_prompt`, the tool Claude Code asks before it uses a tool; a server bound to none does not declare it and answers a call of it as of an unknown tool.
+Every tool but `execute_query`, `propose_semantic_correction` and `permission_prompt` is declared read-only in its annotations; every tool is declared non-destructive, idempotent and closed-world, those three because a repeated call with the same idempotency key records nothing more.
 [README.md](README.md) describes how to launch the server, the result and its caps, the query policy and the error shape.
 
 ## Rules every tool follows
 
-Each tool's input schema is a JSON Schema object that names its properties and allows no other (`additionalProperties: false`).
+Each tool's input schema is a JSON Schema object that names its properties and allows no other (`additionalProperties: false`), but that of `permission_prompt`, whose input is what Claude Code passes to a permission prompt tool and may hold more.
 Arguments that do not fit it are the tool error `invalid_arguments`.
 Every tool but `list_sources` takes a `source_id`, the ID of a source of the bound workspace as `list_sources` gives it.
 It first lists the bound workspace's sources and refuses any other ID with `unknown_source`, with the same message whether no source has the ID or a source of another workspace has it.
 The tools that read a source's graph answer its latest recorded discovery, and refuse a source that was never discovered with `source_not_discovered`; `validate_sql` needs no discovery.
 
-Every successful result is one JSON object with its fields, one array of items and the boolean `truncated`; the result of `propose_semantic_correction` answers one outcome and has no array of items.
+Every successful result is one JSON object with its fields, one array of items and the boolean `truncated`; the result of `propose_semantic_correction` answers one outcome and has no array of items, and the answer of `permission_prompt` is the one Claude Code reads from a permission prompt tool, without `truncated`.
 Two caps bound it, the same for every tool: at most 200 items by default (`--max-items`, from 1 to 200) and at most 65536 bytes of compact JSON text by default (`--max-bytes`, from 256 to 65536).
 The server keeps the longest prefix of the items that fits both caps, and `truncated` is true exactly when it dropped one.
 The items of the two query tools are rows, so a row is kept or dropped whole, and the items cap is also their rows cap; their pages hold at most 50 rows unless `inspect_artifact` is given another `limit`.
@@ -31,6 +32,7 @@ They are the committed fixtures `crates/noetaxis-core/tests/fixtures/sample.db` 
 Each example call is the `params` of a `tools/call` request; an example result is the structured content of the answer, also its text content as compact JSON.
 An example says when the server was started with a lowered cap.
 The artifact `art_01jfz8m7r1n5c2h3k4p5q6r7sd` of the `inspect_artifact` example is the one the `execute_query` example created.
+The examples of `permission_prompt` call a server bound to the Agent block `blk_01jfz94a5b6c7d8e9f0g1h2j3k` of that session, which runs a turn, in a workspace whose Claude Code allow list names `Read`.
 
 ## `list_sources`
 
@@ -657,6 +659,7 @@ Runs one read-only SQL statement on a source of the bound workspace as an agent 
 The daemon records it as any query of the session is recorded: an SQL block, its query, and, once it completes, its artifact and the Table block that shows it, each with an event every attached client receives.
 Each of these records and events carries the attribution the daemon recorded: the principal it authenticated, the local owner or the enrolled device of this server, the bound workspace and session, and the client name and version the agent reported in its MCP handshake, marked as reported by the client.
 The artifact's provenance names the same attribution, the session and the query.
+A server bound to an Agent block names the block in the request, and the daemon, which checks that it is an Agent block of the bound session, records it as the `origin_block_id` of the artifact's provenance and of its `artifact.created` event; a server bound to none names no block, and the `origin_block_id` is null.
 The statement runs through the daemon's execution path and the read-only check of the source's connector, under the workspace's query policy ([README.md](README.md), "Queries and the query policy").
 
 - A write, such as an `INSERT`, `UPDATE`, `DELETE`, `DROP` or `CREATE`, or several statements in one, fails with `read_only`: the query is recorded as failed, no artifact or Table block is kept, and the source is unchanged.
@@ -917,5 +920,99 @@ After the local owner ran `noetaxis daemon approval approve apr_01jfz8x1a2b3c4d5
   "relationship_key": "Shipments.order_id->Orders.id",
   "verdict": "accepted",
   "truncated": false
+}
+```
+
+## `permission_prompt`
+
+Answers Claude Code's request to use a tool in the Agent block the server runs for.
+Only a server launched with `--agent-block` declares it, as the run-local MCP configuration of an Agent block launches `noetaxis mcp`, and the arguments of each of the block's turns name it to Claude Code as `--permission-prompt-tool mcp__noetaxis__permission_prompt` ([ADR 0041](../decisions/0041-claude-code-adapter.md)).
+Claude Code calls it before it uses a tool it would otherwise ask a person about; an agent has no reason to call it itself, and its answer gives nothing but the decision.
+
+The server sends the request to the daemon as a permission request of the bound block, `POST /v1/agent-blocks/{block_id}/permission-requests` of [session protocol version 1](../protocol/v1.md) ("Tool permissions"), with the idempotency key `permission-<BLOCK_ID>-<TOOL_USE_ID>`.
+The daemon records the request in the block's transcript and decides it by the tool's name and the workspace's approval policy alone; nothing in the input or in any message changes the outcome:
+
+- a tool the workspace's Claude Code allow list names is allowed at once, with no approval and no `approval.requested` event;
+- any other tool waits for an approval of the action `claude_code_tool`, which names the block, the tool and its input: a person approves or denies it with `noetaxis daemon approval approve` or `deny`, on the daemon's machine or an enrolled device, or the workspace's approval timeout denies it.
+
+The call answers allow only for a tool on the allow list or an approved one.
+Every other end is a denial, never a tool error and never an allow: a person's denial, the approval timeout, arguments the server cannot read, a request without `tool_use_id`, a block that runs no turn, a daemon that refuses the request or cannot be reached, and an approval still pending past the server's wait, the approval's own timeout and 5 seconds.
+The message of a denial says why: the approval and who denied it, or the error's code and message.
+The daemon appends the outcome to the block's transcript once the approval is settled; an administrator sets the allow list with `noetaxisd workspace approvals set <WORKSPACE_ID> --allow-tool <NAME>`.
+
+<!-- schema: permission_prompt -->
+```json
+{
+  "type": "object",
+  "properties": {
+    "tool_name": {
+      "type": "string",
+      "minLength": 1,
+      "description": "The name of the tool Claude Code asks to use, such as Bash or mcp__noetaxis__execute_query."
+    },
+    "input": {
+      "type": "object",
+      "description": "The input Claude Code would call the tool with."
+    },
+    "tool_use_id": {
+      "type": "string",
+      "minLength": 1,
+      "description": "The ID of the tool call, under which the daemon records the request and its outcome; a request without it is denied."
+    }
+  },
+  "required": ["tool_name", "input"]
+}
+```
+
+Caps: the answer is the one Claude Code reads from a permission prompt tool, not a bounded result: it has no items and no `truncated`, and an allow holds the tool's input whole, as Claude Code sent it, so the bytes cap does not apply to it.
+The daemon keeps at most 16384 bytes of the input's JSON text in the transcript and the approval, flagged when it was cut.
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `behavior` | string | `allow` or `deny`. |
+| `updatedInput` | object | With `allow` only: the input Claude Code gave, unchanged, which it calls the tool with. |
+| `message` | string | With `deny` only: why the tool may not be used. |
+
+<!-- example-call: permission_prompt -->
+```json
+{
+  "name": "permission_prompt",
+  "arguments": {
+    "tool_name": "Read",
+    "input": {"file_path": "notes/regions.md"},
+    "tool_use_id": "toolu_01P4q5R6s7T8v9W0x1Y2z3A4"
+  }
+}
+```
+
+`Read` is on the workspace's allow list, so the call answers at once:
+
+<!-- example-result: permission_prompt -->
+```json
+{
+  "behavior": "allow",
+  "updatedInput": {"file_path": "notes/regions.md"}
+}
+```
+
+<!-- example-call: permission_prompt -->
+```json
+{
+  "name": "permission_prompt",
+  "arguments": {
+    "tool_name": "Bash",
+    "input": {"command": "ls data", "description": "List the data files"},
+    "tool_use_id": "toolu_01N3p4Q5r6S7t8V9w0X1y2Z3"
+  }
+}
+```
+
+`Bash` is not, so the call waits for its approval; after the local owner ran `noetaxis daemon approval deny apr_01jfz94c7d8e9f0g1h2j3k4m5n` while it waited:
+
+<!-- example-result: permission_prompt -->
+```json
+{
+  "behavior": "deny",
+  "message": "approval apr_01jfz94c7d8e9f0g1h2j3k4m5n was denied"
 }
 ```

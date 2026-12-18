@@ -5,6 +5,10 @@
 //! queries with the inspection of their results ([ADR 0038]), and the
 //! proposal of a semantic correction, which waits for a person's decision
 //! and which no tool of the server can decide.
+//! Bound to an Agent block with `--agent-block`, as the run-local MCP
+//! configuration of an Agent block launches it ([ADR 0041]), it also offers
+//! the permission tool Claude Code asks before it uses a tool, which the
+//! daemon decides by the workspace's approval policy or a person's decision.
 //!
 //! The server reaches the daemon only through `noetaxis-protocol` and the
 //! CLI's client ([`crate::daemon_client`]), as a local client with the state
@@ -13,8 +17,10 @@
 //! depends on the daemon crate ([ADR 0027]).
 //!
 //! - At startup it connects once and checks that the workspace exists and
-//!   that the session is one of its open sessions; otherwise it prints one
-//!   `error:` line on stderr and exits with status 1 before it reads stdin.
+//!   that the session is one of its open sessions, and, with
+//!   `--agent-block`, that the block is an Agent block of that session;
+//!   otherwise it prints one `error:` line on stderr and exits with status 1
+//!   before it reads stdin.
 //! - It then serves MCP on stdin and stdout with rmcp's stdio transport:
 //!   stdout carries only MCP messages, anything else goes to stderr, and the
 //!   server exits with status 0 when stdin closes.
@@ -38,6 +44,10 @@
 //! as reported by the client, beside the principal it authenticated itself
 //! ([ADR 0034]); a label the protocol would refuse, an empty name or one
 //! longer than 128 bytes or with a control character, is left out instead.
+//! A server bound to an Agent block names the block in every agent query
+//! `execute_query` makes, so the daemon records it as the origin of the
+//! query's artifact, and in every permission request of its permission tool
+//! ([`tools`]).
 //!
 //! [ADR 0027]: ../../../docs/decisions/0027-phase-5-crate-boundary.md
 //! [ADR 0031]: ../../../docs/decisions/0031-mcp-server-placement-and-transport.md
@@ -45,6 +55,7 @@
 //! [ADR 0033]: ../../../docs/decisions/0033-mcp-read-tools-and-output-bounds.md
 //! [ADR 0034]: ../../../docs/decisions/0034-agent-request-identification-and-attribution.md
 //! [ADR 0038]: ../../../docs/decisions/0038-mcp-query-tools.md
+//! [ADR 0041]: ../../../docs/decisions/0041-claude-code-adapter.md
 
 mod bounds;
 mod error;
@@ -54,7 +65,7 @@ mod tools;
 use std::path::PathBuf;
 
 use clap::Args;
-use noetaxis_protocol::{ClientLabel, SessionState};
+use noetaxis_protocol::{ClientLabel, ErrorCode, SessionState};
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, Implementation, ListToolsResult,
     PaginatedRequestParams, ServerCapabilities, ServerConfig,
@@ -85,6 +96,13 @@ pub struct McpArgs {
     #[arg(long = "session", value_name = "SESSION_ID")]
     session_id: String,
 
+    /// The Agent block of that session the server runs for, as the MCP
+    /// configuration of an Agent block names it: the server then offers the
+    /// permission tool Claude Code asks before it uses a tool, and names the
+    /// block in every query it runs.
+    #[arg(long = "agent-block", value_name = "BLOCK_ID")]
+    agent_block_id: Option<String>,
+
     /// The most items of one tool result, such as tables, columns or
     /// relationships, 200 by default and at most; the first ones are kept and
     /// the result says truncated: true.
@@ -109,13 +127,15 @@ pub struct McpArgs {
 }
 
 /// What every tool call of one server needs: how to find the daemon, the
-/// workspace and session it is bound to, and its caps.
+/// workspace and session it is bound to, the Agent block it runs for, if
+/// any, and its caps.
 pub(crate) struct Binding {
     target: Target,
     device: Option<PathBuf>,
     environment: StateDirEnvironment,
     workspace_id: String,
     session_id: String,
+    agent_block_id: Option<String>,
     caps: Caps,
 }
 
@@ -128,8 +148,9 @@ impl Binding {
         Client::open(&endpoint).await
     }
 
-    /// Checks that the bound workspace exists and that the bound session is
-    /// one of its sessions and open.
+    /// Checks that the bound workspace exists, that the bound session is one
+    /// of its sessions and open, and that the bound Agent block, if any, is
+    /// an Agent block of that session.
     async fn check(&self) -> Result<(), ClientError> {
         let mut client = self.connect().await?;
         let shown = client.show_workspace(&self.workspace_id).await?;
@@ -144,14 +165,35 @@ impl Binding {
                     self.workspace_id, self.session_id
                 ))
             })?;
-        if session.state == SessionState::Open {
-            Ok(())
-        } else {
-            Err(ClientError::Local(format!(
+        if session.state != SessionState::Open {
+            return Err(ClientError::Local(format!(
                 "the session {} of the workspace {} is closed; give an open session with \
                  --session",
                 self.session_id, self.workspace_id
-            )))
+            )));
+        }
+        let Some(block_id) = &self.agent_block_id else {
+            return Ok(());
+        };
+        let not_of_session = || {
+            ClientError::Local(format!(
+                "the session {} has no Agent block {block_id}; give an Agent block of it with \
+                 --agent-block",
+                self.session_id
+            ))
+        };
+        // An Agent block of another session is not told apart from none.
+        let agent = match client.show_agent(block_id).await {
+            Ok(shown) => shown.agent,
+            Err(ClientError::Refused(body)) if body.code == ErrorCode::UnknownAgentBlock => {
+                return Err(not_of_session());
+            }
+            Err(error) => return Err(error),
+        };
+        if agent.session_id == self.session_id && agent.workspace_id == self.workspace_id {
+            Ok(())
+        } else {
+            Err(not_of_session())
         }
     }
 }
@@ -177,8 +219,18 @@ impl ServerHandler for Server {
                  relationship from list_relationships and waits until a person approves or \
                  denies it, or the workspace's approval timeout denies it; only an approval \
                  records the verdict, and no tool of this server can decide. Every result is \
-                 bounded and says truncated: true when it was cut.",
-                self.binding.workspace_id, self.binding.session_id
+                 bounded and says truncated: true when it was cut.{}",
+                self.binding.workspace_id,
+                self.binding.session_id,
+                self.binding
+                    .agent_block_id
+                    .as_ref()
+                    .map(|block_id| format!(
+                        " This server runs for the Agent block {block_id}: Claude Code asks \
+                         permission_prompt before it uses a tool, and the answer is allow or \
+                         deny with the documented permission prompt shape."
+                    ))
+                    .unwrap_or_default()
             ))
     }
 
@@ -187,7 +239,9 @@ impl ServerHandler for Server {
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
-        Ok(ListToolsResult::with_all_items(tools::declared()))
+        Ok(ListToolsResult::with_all_items(tools::declared(
+            self.binding.agent_block_id.is_some(),
+        )))
     }
 
     async fn call_tool(
@@ -230,6 +284,7 @@ pub fn run(args: McpArgs) -> Result<(), Failure> {
         environment: StateDirEnvironment::from_process(),
         workspace_id: args.workspace_id,
         session_id: args.session_id,
+        agent_block_id: args.agent_block_id,
         caps: Caps::new(args.max_items, args.max_bytes),
     };
     let runtime = tokio::runtime::Builder::new_current_thread()

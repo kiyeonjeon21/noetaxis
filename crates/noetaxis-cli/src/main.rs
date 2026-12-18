@@ -501,8 +501,8 @@ enum Command {
     /// error code when the daemon refused the request, and exit status 1.
     Daemon(daemon_client::DaemonArgs),
     /// Serve discovery, agent query and correction proposal tools of a
-    /// running noetaxisd to an agent over the Model Context Protocol on stdin
-    /// and stdout.
+    /// running noetaxisd, and the permission tool of an Agent block, to an
+    /// agent over the Model Context Protocol on stdin and stdout.
     ///
     /// An agent launches it as a stdio MCP server, bound to one workspace and
     /// one open session: --workspace <WORKSPACE_ID> --session <SESSION_ID>.
@@ -532,10 +532,21 @@ enum Command {
     /// each failure is a tool result with isError true and
     /// {"error":{"code","message"}}.
     ///
+    /// With --agent-block <BLOCK_ID>, as the MCP configuration noetaxisd
+    /// writes for an Agent block launches it, the server runs for that
+    /// Agent block of the session: execute_query names the block as the
+    /// origin of its artifact, and the server also offers
+    /// permission_prompt, the tool Claude Code asks before it uses a tool.
+    /// It answers {"behavior":"allow","updatedInput":...} only for a tool
+    /// on the workspace's Claude Code allow list or one a person approved,
+    /// and {"behavior":"deny","message":...} for a denial, the approval
+    /// timeout and every error.
+    ///
     /// stdout carries only MCP messages. A workspace that does not exist, a
-    /// session that is not one of its open sessions or a daemon that cannot
-    /// be reached at startup is one error line on stderr and exit status 1;
-    /// the server exits with status 0 when stdin closes.
+    /// session that is not one of its open sessions, an Agent block that is
+    /// not one of that session or a daemon that cannot be reached at startup
+    /// is one error line on stderr and exit status 1; the server exits with
+    /// status 0 when stdin closes.
     Mcp(mcp::McpArgs),
 }
 

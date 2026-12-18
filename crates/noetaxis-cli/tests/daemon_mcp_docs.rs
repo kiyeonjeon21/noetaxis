@@ -1,9 +1,13 @@
 //! docs/mcp/ checked against the tools the built `noetaxis mcp` declares,
 //! with a real `noetaxisd` behind it ([ADR 0033]).
 //!
-//! The schemas come only from the server: each test starts a daemon, launches
-//! `noetaxis mcp` and takes the tools from its own `tools/list`; no schema is
-//! copied into this file.
+//! The schemas come only from the server: each test starts a daemon, creates
+//! an Agent block, launches `noetaxis mcp` bound to it and takes the tools
+//! from its own `tools/list`, which a server bound to no Agent block lists
+//! but for `permission_prompt`; no schema is copied into this file.
+//! The daemon's Claude Code is the fake executable of the daemon's tests
+//! (tests/mcp_support/agents.rs), whose one turn waits, so the block runs
+//! while the documented calls of `permission_prompt` are made.
 //!
 //! Every ```` ```json ```` block under docs/mcp/ follows a marker comment,
 //! with only blank lines between them (docs/mcp/README.md, "How these
@@ -13,7 +17,9 @@
 //!   server declares for `TOOL`, and given once per tool;
 //! - `<!-- example-call: TOOL -->`: `{"name": TOOL, "arguments": {...}}`,
 //!   whose arguments validate against the declared schema of `TOOL`;
-//! - `<!-- example-result: TOOL -->`: an object with a boolean `truncated`;
+//! - `<!-- example-result: TOOL -->`: an object with a boolean `truncated`,
+//!   or for `permission_prompt`, whose answer is Claude Code's permission
+//!   prompt shape, a `behavior` of `allow` or `deny`;
 //! - `<!-- example-error -->`: `{"error":{"code","message"}}` and nothing
 //!   else, as often as the documents show one;
 //! - `<!-- example-config -->`: an `mcpServers` object whose servers run
@@ -26,9 +32,10 @@
 //! test feeds it diverging documents and expects each to be refused.
 //! Two more tests run the documents against the server: every example call
 //! answers a result with the fields of its documented result, the documented
-//! correction proposal approved by a second client while it waits, and the
-//! documented flags, error codes, refusals and JSON-RPC error match what the
-//! server does.
+//! correction proposal approved and the documented `Bash` permission denied
+//! by a second client while each waits, the documented `Read` permission on
+//! the workspace's allow list, and the documented flags, error codes,
+//! refusals and JSON-RPC error match what the server does.
 //!
 //! The sources are the committed fixtures, read in place: the core's SQLite
 //! fixture as `shop` and the CSV files of fixtures/data as `activity`, the two
@@ -40,6 +47,9 @@
 
 mod mcp_support;
 
+#[path = "mcp_support/agents.rs"]
+mod agent_support;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fs;
@@ -48,6 +58,7 @@ use std::process::{Command, Stdio};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use agent_support::{FakeClaude, create_agent};
 use mcp_support::{
     DEADLINE, Daemon, Mcp, csv_dir, failure, mcp_output, noetaxis, noetaxisd, repository, scratch,
     sqlite_file, success,
@@ -72,6 +83,14 @@ const APPROVED: &str = "OrderItems.sku->Products.sku";
 /// The ID docs/mcp/tools.md gives the artifact of its `execute_query`
 /// example, which its `inspect_artifact` example reads.
 const DOC_ARTIFACT: &str = "art_01jfz8m7r1n5c2h3k4p5q6r7sd";
+
+/// The tool only a server bound to an Agent block declares, whose answer is
+/// Claude Code's permission prompt shape rather than a bounded result.
+const PERMISSION_PROMPT: &str = "permission_prompt";
+
+/// The Claude Code tool docs/mcp/tools.md puts on the workspace's allow
+/// list; its other `permission_prompt` example waits for an approval.
+const ALLOWED_TOOL: &str = "Read";
 
 /// What a marked block of docs/mcp/ is.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -279,7 +298,15 @@ fn check(blocks: &[Block], tools: &[Tool], flags: &BTreeSet<String>) -> Vec<Stri
                 Err(problem) => problems.push(problem),
                 Ok(_) => {
                     *results.entry(tool.as_str()).or_default() += 1;
-                    if !value.get("truncated").is_some_and(Value::is_boolean) {
+                    if tool == PERMISSION_PROMPT {
+                        let behavior = value.get("behavior").and_then(Value::as_str);
+                        if !matches!(behavior, Some("allow" | "deny")) {
+                            problems.push(format!(
+                                "{place}: the example result of {tool} has no behavior allow \
+                                 or deny"
+                            ));
+                        }
+                    } else if !value.get("truncated").is_some_and(Value::is_boolean) {
                         problems.push(format!(
                             "{place}: the example result of {tool} has no boolean truncated"
                         ));
@@ -410,11 +437,14 @@ fn check_config(config: &Value, flags: &BTreeSet<String>) -> Result<(), String> 
     Ok(())
 }
 
-/// One running daemon with the workspace `sales` and its open session.
+/// One running daemon with the workspace `sales`, its open session and an
+/// Agent block of it whose turn runs until the fake is told `done`.
 struct Fixture {
     daemon: Daemon,
     workspace_id: String,
     session_id: String,
+    fake: FakeClaude,
+    agent_block_id: String,
     // Dropped last, so the daemon stops before its directory goes.
     dir: mcp_support::Scratch,
 }
@@ -424,26 +454,55 @@ impl Fixture {
     fn start(test: &str) -> Option<Self> {
         let binary = noetaxisd(SUITE)?;
         let dir = scratch(GROUP, test);
-        let daemon = Daemon::start(&binary, &dir.join("state"), &[]);
+        let fake = FakeClaude::install(&dir.join("fake"), SUITE)?;
+        fake.play(&[json!({ "steps": [{"wait": "done"}] })]);
+        let daemon = Daemon::start(&binary, &dir.join("state"), &["--claude-code", fake.path()]);
         let (workspace_id, session_id) = daemon.workspace("sales");
+        let address = daemon
+            .readiness
+            .split(' ')
+            .find_map(|field| field.strip_prefix("listen="))
+            .unwrap()
+            .to_owned();
+        let agent_block_id = create_agent(
+            &address,
+            &daemon.token(),
+            &session_id,
+            "Answer as documented.",
+        );
         Some(Self {
             daemon,
             workspace_id,
             session_id,
+            fake,
+            agent_block_id,
             dir,
         })
     }
 
-    /// A server bound to `sales`, as a local client.
+    /// A server bound to `sales` and its Agent block, as a local client.
     fn mcp(&self) -> Mcp {
-        Mcp::start(&self.daemon.mcp_args(&self.workspace_id, &self.session_id))
+        let mut args = self.daemon.mcp_args(&self.workspace_id, &self.session_id);
+        args.extend([
+            OsString::from("--agent-block"),
+            OsString::from(&self.agent_block_id),
+        ]);
+        Mcp::start(&args)
     }
 
-    /// The tools a server bound to `sales` declares, from its `tools/list`.
+    /// The tools a server bound to `sales` and its Agent block declares,
+    /// from its `tools/list`, checked to be those of a server bound to no
+    /// Agent block and `permission_prompt` last.
     fn tools(&self) -> Vec<Tool> {
         let mcp = self.mcp();
         let tools = mcp.tools();
         assert_eq!(mcp.close().code(), Some(0));
+        let unbound = Mcp::start(&self.daemon.mcp_args(&self.workspace_id, &self.session_id));
+        let without = unbound.tools();
+        assert_eq!(unbound.close().code(), Some(0));
+        let (last, rest) = tools.split_last().unwrap();
+        assert_eq!(last.name, PERMISSION_PROMPT);
+        assert_eq!(rest, without.as_slice());
         tools
     }
 }
@@ -617,13 +676,22 @@ fn the_check_refuses_diverging_missing_and_undeclared_documentation() {
         );
     }
 
-    // A result without truncated, an error of another shape, and a
-    // configuration with an undocumented flag.
+    // A result without truncated, a permission answer without its behavior,
+    // an error of another shape, and a configuration with an undocumented
+    // flag.
     let problems = refused(&original, &tools, &flags, |blocks| {
         let result = block(blocks, &Kind::Result("describe_schema".to_owned()));
         result.as_object_mut().unwrap().remove("truncated");
     });
     assert!(problems.contains("has no boolean truncated"), "{problems}");
+    let problems = refused(&original, &tools, &flags, |blocks| {
+        let result = block(blocks, &Kind::Result(PERMISSION_PROMPT.to_owned()));
+        result["behavior"] = json!("ask");
+    });
+    assert!(
+        problems.contains("has no behavior allow or deny"),
+        "{problems}"
+    );
     let problems = refused(&original, &tools, &flags, |blocks| {
         block(blocks, &Kind::Error)["error"]["detail"] = json!("more");
     });
@@ -672,11 +740,15 @@ fn arguments(call: &Value, ids: &[(&str, &str)]) -> Value {
     arguments
 }
 
-/// A second client that approves the first pending approval of the
-/// workspace `workspace_id` of the daemon on `state_dir` as soon as it is
-/// listed, as a person would while the documented proposal waits; its
-/// thread answers the approval's ID.
-fn approve_when_pending(state_dir: PathBuf, workspace_id: String) -> JoinHandle<String> {
+/// A second client that decides the first pending approval of the
+/// workspace `workspace_id` of the daemon on `state_dir` with `decision`,
+/// `approve` or `deny`, as soon as it is listed, as a person would while a
+/// documented call waits; its thread answers the approval's ID.
+fn decide_when_pending(
+    state_dir: PathBuf,
+    workspace_id: String,
+    decision: &'static str,
+) -> JoinHandle<String> {
     thread::spawn(move || {
         let client = |args: &[&str]| {
             let output = Command::new(noetaxis())
@@ -709,7 +781,7 @@ fn approve_when_pending(state_dir: PathBuf, workspace_id: String) -> JoinHandle<
             );
             thread::sleep(Duration::from_millis(20));
         };
-        client(&["approval", "approve", &approval_id]);
+        client(&["approval", decision, &approval_id]);
         approval_id
     })
 }
@@ -738,6 +810,16 @@ fn every_example_call_answers_a_result_with_the_documented_fields() {
         .unwrap();
     assert_eq!(accepted.status.code(), Some(0), "{accepted:?}");
     let mut ids = vec![(DOC_SHOP, shop.clone()), (DOC_ACTIVITY, activity.clone())];
+    // The allow list the documented permissions are decided by.
+    let set = daemon.admin(&[
+        "workspace",
+        "approvals",
+        "set",
+        &fixture.workspace_id,
+        "--allow-tool",
+        ALLOWED_TOOL,
+    ]);
+    assert_eq!(set.status.code(), Some(0), "{set:?}");
 
     let (blocks, problems) = blocks(&documents());
     assert_eq!(problems, Vec::<String>::new());
@@ -751,16 +833,44 @@ fn every_example_call_answers_a_result_with_the_documented_fields() {
                     .iter()
                     .map(|(doc, real)| (*doc, real.as_str()))
                     .collect();
-                // The documented proposal waits for a person, whom a second
-                // client plays.
-                let person = (tool == "propose_semantic_correction").then(|| {
-                    approve_when_pending(daemon.state_dir.clone(), fixture.workspace_id.clone())
+                // The documented proposal, and the permission of a tool off
+                // the allow list, wait for a person, whom a second client
+                // plays.
+                let asked = block.value["arguments"]["tool_name"].as_str();
+                let decision = match tool.as_str() {
+                    "propose_semantic_correction" => Some("approve"),
+                    PERMISSION_PROMPT if asked != Some(ALLOWED_TOOL) => Some("deny"),
+                    _ => None,
+                };
+                let person = decision.map(|decision| {
+                    decide_when_pending(
+                        daemon.state_dir.clone(),
+                        fixture.workspace_id.clone(),
+                        decision,
+                    )
                 });
-                let answer = success(&mcp.call(tool, arguments(&block.value, &pairs)));
+                let result = mcp.call(tool, arguments(&block.value, &pairs));
+                let answer = if tool == PERMISSION_PROMPT {
+                    // Claude Code's shape, never a tool error.
+                    assert_eq!(result.is_error, Some(false), "{result:?}");
+                    result.structured_content.clone().unwrap()
+                } else {
+                    success(&result)
+                };
                 if let Some(person) = person {
                     let approval_id = person.join().unwrap();
-                    assert_eq!(answer["approval_id"], approval_id.as_str());
-                    assert_eq!(answer["outcome"], "approved");
+                    if tool == PERMISSION_PROMPT {
+                        assert_eq!(answer["behavior"], "deny");
+                        assert!(
+                            answer["message"]
+                                .as_str()
+                                .is_some_and(|message| message.contains(&approval_id)),
+                            "{answer}"
+                        );
+                    } else {
+                        assert_eq!(answer["approval_id"], approval_id.as_str());
+                        assert_eq!(answer["outcome"], "approved");
+                    }
                 }
                 // The artifact the documented query created is the one the
                 // documented page reads.
@@ -812,6 +922,10 @@ fn every_example_call_answers_a_result_with_the_documented_fields() {
                         );
                     }
                 }
+                // A documented permission is answered the way it says.
+                if tool == PERMISSION_PROMPT {
+                    assert_eq!(documented["behavior"], real["behavior"], "{}", block.place);
+                }
                 // Each documented status of the knowledge is in the real one.
                 if tool == "get_verified_knowledge" {
                     let statuses = |items: &Value| -> BTreeSet<String> {
@@ -835,7 +949,9 @@ fn every_example_call_answers_a_result_with_the_documented_fields() {
         .map(|tool| tool.name.to_string())
         .collect();
     assert_eq!(answered, declared);
+    assert!(answered.contains(PERMISSION_PROMPT));
     assert_eq!(mcp.close().code(), Some(0));
+    fixture.fake.tell("done");
 }
 
 #[test]

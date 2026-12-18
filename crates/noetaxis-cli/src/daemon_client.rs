@@ -107,6 +107,7 @@ use noetaxis_protocol::local::{
     self, ADDRESS_FILE, ARROW_STREAM_CONTENT_TYPE, DEFAULT_PAGE_LIMIT, IDEMPOTENCY_KEY_HEADER,
     NEGOTIATE_PATH, TOKEN_FILE, WORKSPACES_PATH,
 };
+use noetaxis_protocol::{AgentPermissionRequest, AgentPermissionResponse, ShowAgentBlockResponse};
 use noetaxis_protocol::{
     AgentQueryRequest, AgentQueryResponse, Artifact, Attribution, CancelQueryResponse,
     CreateSqlBlockRequest, CreateSqlBlockResponse, DeleteArtifactResponse, ExecuteBlockResponse,
@@ -1947,6 +1948,28 @@ impl Client {
             Some(&SignalTerminalRequest { signal }),
         )
         .await
+    }
+
+    /// Shows the Agent block `block_id` as it stands.
+    pub(crate) async fn show_agent(
+        &mut self,
+        block_id: &str,
+    ) -> Result<ShowAgentBlockResponse, ClientError> {
+        self.get(&local::agent_block_path(block_id)).await
+    }
+
+    /// Asks, for Claude Code running in the Agent block `block_id`, whether
+    /// it may use the tool of `request`, with the idempotency key `key`: the
+    /// daemon answers allow or deny by the workspace's approval policy, or
+    /// pending with the approval a person decides.
+    pub(crate) async fn request_agent_permission(
+        &mut self,
+        block_id: &str,
+        key: &IdempotencyKey,
+        request: &AgentPermissionRequest,
+    ) -> Result<AgentPermissionResponse, ClientError> {
+        self.post(&local::agent_permissions_path(block_id), key, Some(request))
+            .await
     }
 
     /// Sends `method path` and reads the answer as `T`, or the daemon's
