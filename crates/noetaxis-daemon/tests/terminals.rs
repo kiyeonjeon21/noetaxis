@@ -197,9 +197,10 @@ fn two_attached_clients_receive_identical_bytes() {
     let dir = scratch("identical");
     let daemon = Daemon::start(&dir.join("state"));
     let mut desk = Desk::open(&daemon, "identical");
-    let script = "read go; i=0; \
-                  while [ $i -lt 2000 ]; do i=$((i+1)); printf 'line %05d\\n' $i; done; \
-                  printf 'done\\n'; read rest";
+    // Exact line endings, as in `TWO_BURSTS`.
+    let script = "read go; stty -onlcr; i=0; \
+                  while [ $i -lt 2000 ]; do i=$((i+1)); printf 'line %05d\\r\\n' $i; done; \
+                  printf 'done\\r\\n'; read rest";
     let terminal = create(
         &mut desk.client,
         &desk.session_id,
@@ -223,11 +224,22 @@ fn two_attached_clients_receive_identical_bytes() {
 
 /// Prints `line 00001` to `line 02000`, waits for a line, prints `line
 /// 02001` to `line 04000` and `end`, and waits.
-const TWO_BURSTS: &str = "read go; i=0; \
-     while [ $i -lt 2000 ]; do i=$((i+1)); printf 'line %05d\\n' $i; done; \
+///
+/// Like every script here that prints a burst of lines, it turns the PTY's
+/// line feed translation off with `stty -onlcr` and ends each line with
+/// `\r\n` itself.
+/// With the translation on, the PTY turns a line feed into a carriage
+/// return and a line feed, and when its output queue fills between the two,
+/// as it does when the daemon reads slower than a burst is printed, the
+/// macOS kernel writes the carriage return again once there is room, so a
+/// line may end in `\r\r\n`.
+/// Without it, every byte the script prints is a byte of the output, and a
+/// marker or a count of the output's bytes holds however fast it is read.
+const TWO_BURSTS: &str = "read go; stty -onlcr; i=0; \
+     while [ $i -lt 2000 ]; do i=$((i+1)); printf 'line %05d\\r\\n' $i; done; \
      read more; \
-     while [ $i -lt 4000 ]; do i=$((i+1)); printf 'line %05d\\n' $i; done; \
-     printf 'end\\n'; read rest";
+     while [ $i -lt 4000 ]; do i=$((i+1)); printf 'line %05d\\r\\n' $i; done; \
+     printf 'end\\r\\n'; read rest";
 
 /// The rows of a screen of `rows` rows that starts as `screen` with the
 /// cursor at `cursor`, after the plain text `bytes`: printable ASCII, a
@@ -817,10 +829,11 @@ fn a_small_scrollback_cap_keeps_the_newest_history_and_bounds_the_files() {
         command.args(["--terminal-scrollback-bytes", &SMALL_CAP.to_string()]);
     });
     let mut desk = Desk::open(&daemon, "scrollback");
+    // Exact line endings, as in `TWO_BURSTS`, for the count below.
     let script = format!(
-        "read go; i=0; \
-         while [ $i -lt {SCROLLBACK_LINES} ]; do i=$((i+1)); printf 'line %05d\\n' $i; done; \
-         printf 'end\\n'; read rest"
+        "read go; stty -onlcr; i=0; \
+         while [ $i -lt {SCROLLBACK_LINES} ]; do i=$((i+1)); printf 'line %05d\\r\\n' $i; done; \
+         printf 'end\\r\\n'; read rest"
     );
     let mut body = sh(&script, &dir.join("work"), 24, 80);
     // A creation may not keep more than the daemon's cap.
@@ -828,7 +841,8 @@ fn a_small_scrollback_cap_keeps_the_newest_history_and_bounds_the_files() {
     let terminal = create(&mut desk.client, &desk.session_id, &body);
     assert_eq!(terminal.scrollback_max_bytes, SMALL_CAP);
     input(&mut desk.client, &terminal.id, b"go\n");
-    // The echo of `go`, every line and `end`, each with the PTY's CR LF.
+    // The echo of `go`, with the PTY's CR LF, and every line and `end`, each
+    // with the script's own.
     let total = 4 + SCROLLBACK_LINES * 12 + 5;
     let now = wait_persisted(&mut desk.client, &terminal.id, total);
     assert_eq!(now.output_offset, total);

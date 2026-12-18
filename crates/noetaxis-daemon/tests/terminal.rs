@@ -330,13 +330,25 @@ async fn read_to_end(output: &mut Subscription) -> Vec<u8> {
 
 /// Prints `line 00001` to `line 02000`, waits for a line, prints `line
 /// 02001` to `line 04000` and `end`, and waits.
-const TWO_BURSTS: &str = "read go; i=0; \
-     while [ $i -lt 2000 ]; do i=$((i+1)); printf 'line %05d\\n' $i; done; \
+///
+/// Like every script here that prints a burst of lines, it turns the PTY's
+/// line feed translation off with `stty -onlcr` and ends each line with
+/// `\r\n` itself.
+/// With the translation on, the PTY turns a line feed into a carriage
+/// return and a line feed, and when its output queue fills between the two,
+/// as it does when the host reads slower than a burst is printed, the macOS
+/// kernel writes the carriage return again once there is room, so a line
+/// may end in `\r\r\n`.
+/// Without it, every byte the script prints is a byte of the output, and a
+/// marker or a count of the output's bytes holds however fast it is read.
+const TWO_BURSTS: &str = "read go; stty -onlcr; i=0; \
+     while [ $i -lt 2000 ]; do i=$((i+1)); printf 'line %05d\\r\\n' $i; done; \
      read more; \
-     while [ $i -lt 4000 ]; do i=$((i+1)); printf 'line %05d\\n' $i; done; \
-     printf 'end\\n'; read rest";
+     while [ $i -lt 4000 ]; do i=$((i+1)); printf 'line %05d\\r\\n' $i; done; \
+     printf 'end\\r\\n'; read rest";
 
-/// The last bytes of [`TWO_BURSTS`], as the PTY turns its line ending.
+/// The last bytes of [`TWO_BURSTS`] and of the other scripts that print a
+/// burst of lines and then `end`.
 const END: &[u8] = b"end\r\n";
 
 #[tokio::test(flavor = "multi_thread")]
@@ -397,9 +409,10 @@ async fn an_offset_older_than_the_replay_ring_is_refused_and_the_drop_is_reporte
         replay_bytes: 1024,
         ..HostOptions::default()
     };
-    let script = "read go; i=0; \
-                  while [ $i -lt 300 ]; do i=$((i+1)); printf 'line %05d\\n' $i; done; \
-                  printf 'end\\n'; read rest";
+    // Exact line endings, as in `TWO_BURSTS`.
+    let script = "read go; stty -onlcr; i=0; \
+                  while [ $i -lt 300 ]; do i=$((i+1)); printf 'line %05d\\r\\n' $i; done; \
+                  printf 'end\\r\\n'; read rest";
     let host = TerminalHost::spawn(sh(script, SIZE), options)
         .await
         .unwrap();
@@ -636,10 +649,11 @@ async fn output_past_a_small_scrollback_cap_drops_the_oldest_history_and_reports
         scrollback_bytes: 64 * 1024,
         replay_bytes: 4096,
     };
+    // Exact line endings, as in `TWO_BURSTS`.
     let script = format!(
-        "read go; i=0; \
-         while [ $i -lt {SCROLLBACK_LINES} ]; do i=$((i+1)); printf 'line %05d\\n' $i; done; \
-         printf 'end\\n'; read rest"
+        "read go; stty -onlcr; i=0; \
+         while [ $i -lt {SCROLLBACK_LINES} ]; do i=$((i+1)); printf 'line %05d\\r\\n' $i; done; \
+         printf 'end\\r\\n'; read rest"
     );
     let host = TerminalHost::spawn(sh(&script, SIZE), options)
         .await
