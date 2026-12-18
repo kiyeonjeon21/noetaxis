@@ -62,6 +62,13 @@
 //! principal it authenticated as the decider.
 //! `approval watch` is `follow` printing only the approval events, each with
 //! the approval line of its payload.
+//! The `terminal` commands of terminal blocks live in
+//! [`crate::daemon_terminal`]: a terminal is `terminal <ID> state=<STATE>
+//! ...`, its screen a `screen <ID> ...` header and its rows, and a
+//! `terminal.exited` or `terminal.interrupted` event line ends with `
+//! state=<STATE> exit=<code:N|signal:N|unknown|-> reason=<REASON|->
+//! output_offset=<N>` and a `terminal.resized` one with `
+//! size=<ROWS>x<COLS>`.
 //! `artifact page` reads the page as raw bytes, decodes the Arrow IPC stream
 //! and prints its rows as `noetaxis query` does (crate::query).
 //! No line ever holds a password: a PostgreSQL URL is sent as given, and the
@@ -115,6 +122,11 @@ use noetaxis_protocol::{
     SessionState, ShowWorkspaceResponse, Snapshot, Subscribe, Workspace,
 };
 use noetaxis_protocol::{
+    CreateTerminalRequest, CreateTerminalResponse, ResizeTerminalRequest, ResizeTerminalResponse,
+    ShowTerminalResponse, SignalTerminalRequest, SignalTerminalResponse, TerminalInputRequest,
+    TerminalInputResponse, TerminalSignal, TerminalSize, TerminalSnapshotResponse,
+};
+use noetaxis_protocol::{
     CredentialRef, DiscoverSourceRequest, DiscoverSourceResponse, GraphRelationship,
     ListSourcesResponse, RegisterSourceRequest, RegisterSourceResponse, RemoveSourceResponse,
     ResolveTermsRequest, ResolveTermsResponse, SemanticModelResponse, ShowSourceResponse, Source,
@@ -125,6 +137,7 @@ use noetaxis_protocol::{EnrollRequest, EnrollResponse, EnrollmentPayload, remote
 use rustls::ClientConfig;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::protocol::CloseFrame;
@@ -132,6 +145,7 @@ use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 use crate::daemon_remote::{
     DEVICE_VAR, DaemonStream, DeviceFile, PendingDeviceFile, parse_address, tls_config,
 };
+use crate::daemon_terminal::{self, TerminalCommand};
 use crate::{Failure, query, source};
 
 /// The environment variable that selects the state directory when
@@ -296,6 +310,36 @@ enum DaemonCommand {
     #[command(subcommand)]
     Approval(ApprovalCommand),
 
+    /// Creates terminal blocks, attaches to them, sends them input, resizes
+    /// them, signals them, shows them and prints their screens.
+    ///
+    /// A terminal block is a process noetaxisd runs on a pseudo-terminal of
+    /// its own: it keeps running with no client attached, every client sees
+    /// the same output, and a client that attaches later gets the exact
+    /// current screen. Its ID is the blk_ ID of its block, which `snapshot`
+    /// lists as `block <ID> terminal <running|exited|interrupted>
+    /// version=<V>`. Nothing restarts a terminal after its process ends or
+    /// the daemon stops.
+    ///
+    /// A terminal is printed as one line, `terminal <ID>
+    /// state=<running|exited|interrupted> exit=<code:N|signal:N|unknown|->
+    /// reason=<process_exited|daemon_shutdown|daemon_restart|->
+    /// size=<ROWS>x<COLS> output_offset=<N> persisted_offset=<N|->
+    /// dropped_output_bytes=<N> scrollback_rows=<N> session=<SESSION_ID>
+    /// command=<COMMAND>`, the command last as it may hold spaces:
+    /// output_offset counts the bytes the process wrote, persisted_offset is
+    /// the offset of the screen the daemon last saved in its state
+    /// directory, and dropped_output_bytes and scrollback_rows are its drop
+    /// record, the output no longer held for replay and the rows of history
+    /// kept.
+    ///
+    /// Show, snapshot and attach only read. Create, input, resize and signal
+    /// from an enrolled device need its terminal input grant, which only
+    /// `noetaxisd device grant-terminal-input <DEVICE_ID>` on the daemon's
+    /// machine gives; without it they are refused with policy_denied.
+    #[command(subcommand)]
+    Terminal(TerminalCommand),
+
     /// Attaches to an open session, prints the snapshot of its workspace with
     /// the sequence number it reflects, and detaches.
     ///
@@ -316,7 +360,8 @@ enum DaemonCommand {
     /// <KIND> name=<NAME> location=<LOCATION>` for each source, the line of
     /// `query show` for each query and `artifact <ID> query=<QUERY_ID>
     /// rows=<N> bytes=<N> truncated=<true|false>` for each artifact not
-    /// deleted, as they stand at event N. Following the workspace with
+    /// deleted, as they stand at event N. A terminal is a block of the type
+    /// terminal, whose lifecycle is its state. Following the workspace with
     /// `--after N` continues from it with no gap.
     Snapshot {
         /// The workspace ID.
@@ -331,7 +376,12 @@ enum DaemonCommand {
     /// commits. An event of an agent query also names the attribution the
     /// daemon recorded, ` agent=<local_owner|device:DEVICE_ID>
     /// session=<SESSION_ID>`, then ` client=<NAME>/<VERSION>` when the agent
-    /// reported a client label. Each sequence number is printed at most once: an event whose
+    /// reported a client label. The end of a terminal, terminal.exited or
+    /// terminal.interrupted, also names ` state=<exited|interrupted>
+    /// exit=<code:N|signal:N|unknown|-> reason=<REASON|->
+    /// output_offset=<N>`, and a terminal.resized event `
+    /// size=<ROWS>x<COLS>`; a terminal's output is never an event.
+    /// Each sequence number is printed at most once: an event whose
     /// number is not greater than the last one printed is dropped. An event
     /// or a message of a type this client does not know is skipped with a
     /// `note:` line on stderr. A cursor outside the retained events is
@@ -668,7 +718,7 @@ enum ApprovalCommand {
 
 /// The idempotency key of a mutating command.
 #[derive(Debug, Args)]
-struct KeyArg {
+pub(crate) struct KeyArg {
     /// The idempotency key of the change, 1 to 128 printable ASCII characters
     /// without spaces. Without it, a fresh random key is printed as
     /// `idempotency-key <KEY>` before the request; sending the same command
@@ -753,25 +803,26 @@ pub fn run(args: DaemonArgs) -> Result<(), Failure> {
         .build()
         .map_err(|error| ClientError::Local(format!("cannot start the client runtime: {error}")))?;
     let mut out = io::stdout().lock();
-    match args.command {
-        ClientCommand::Enroll { payload, name } => {
-            runtime.block_on(enroll(
-                &args.target,
-                device.as_deref(),
-                &payload,
-                name,
-                &mut out,
-            ))?;
-        }
-        ClientCommand::Daemon(command) => {
-            let endpoint = Endpoint::find(
-                &args.target,
-                device.as_deref(),
-                &StateDirEnvironment::from_process(),
-            )?;
-            runtime.block_on(execute(&endpoint, command, &mut out))?;
-        }
-    }
+    let result = match args.command {
+        ClientCommand::Enroll { payload, name } => runtime.block_on(enroll(
+            &args.target,
+            device.as_deref(),
+            &payload,
+            name,
+            &mut out,
+        )),
+        ClientCommand::Daemon(command) => Endpoint::find(
+            &args.target,
+            device.as_deref(),
+            &StateDirEnvironment::from_process(),
+        )
+        .map_err(Failure::from)
+        .and_then(|endpoint| runtime.block_on(execute(&endpoint, command, &mut out))),
+    };
+    // `terminal attach` may leave a read of stdin pending on a blocking
+    // thread, which nothing can cancel; the runtime does not wait for it.
+    runtime.shutdown_background();
+    result?;
     out.flush()?;
     Ok(())
 }
@@ -942,6 +993,9 @@ async fn execute(
         DaemonCommand::Artifact(command) => artifact_command(&mut client, command, out).await?,
         DaemonCommand::Approval(command) => {
             approval_command(endpoint, &mut client, command, out).await?;
+        }
+        DaemonCommand::Terminal(command) => {
+            daemon_terminal::run(endpoint, &mut client, command, out).await?;
         }
         DaemonCommand::Attach { session_id } => {
             let attached: AttachResponse = client
@@ -1252,7 +1306,7 @@ fn registration(
 }
 
 /// `path` made absolute against the current directory, as text.
-fn absolute(path: &Path) -> Result<String, ClientError> {
+pub(crate) fn absolute(path: &Path) -> Result<String, ClientError> {
     let absolute = std::path::absolute(path).map_err(|error| {
         ClientError::Local(format!(
             "cannot make the path {} absolute: {error}",
@@ -1270,7 +1324,7 @@ fn absolute(path: &Path) -> Result<String, ClientError> {
 impl KeyArg {
     /// The key given, or a fresh random one, printed as `idempotency-key
     /// <KEY>` so the change can be retried with it.
-    fn resolve(self, out: &mut impl Write) -> Result<IdempotencyKey, Failure> {
+    pub(crate) fn resolve(self, out: &mut impl Write) -> Result<IdempotencyKey, Failure> {
         if let Some(key) = self.idempotency_key {
             return Ok(key);
         }
@@ -1283,7 +1337,7 @@ impl KeyArg {
 
 /// A fresh random idempotency key of [`GENERATED_KEY_BYTES`] random bytes in
 /// hexadecimal.
-fn generate_key() -> Result<IdempotencyKey, ClientError> {
+pub(crate) fn generate_key() -> Result<IdempotencyKey, ClientError> {
     let mut bytes = [0_u8; GENERATED_KEY_BYTES];
     getrandom::fill(&mut bytes).map_err(|error| {
         ClientError::Local(format!("cannot draw a random idempotency key: {error}"))
@@ -1434,6 +1488,54 @@ impl Endpoint {
     /// one.
     async fn open(&self) -> Result<DaemonStream, ClientError> {
         DaemonStream::open(&self.address, self.tls.as_ref()).await
+    }
+
+    /// Whether the daemon is reached on its remote listener, as an enrolled
+    /// device, rather than on this machine.
+    pub(crate) fn is_remote(&self) -> bool {
+        self.tls.is_some()
+    }
+
+    /// Opens the WebSocket at `path`, `what` naming it in errors: WSS for a
+    /// remote daemon, over the pinned TLS connection, WS for the local one,
+    /// with the `Authorization` of every request.
+    pub(crate) async fn open_socket(
+        &self,
+        path: &str,
+        what: &str,
+    ) -> Result<WebSocketStream<DaemonStream>, ClientError> {
+        let scheme = if self.is_remote() { "wss" } else { "ws" };
+        let mut request = format!("{scheme}://{}{path}", self.address)
+            .into_client_request()
+            .map_err(|error| {
+                ClientError::Local(format!("cannot build the {what} request: {error}"))
+            })?;
+        if let Some(authorization) = &self.authorization {
+            request
+                .headers_mut()
+                .insert(AUTHORIZATION, authorization.clone());
+        }
+        let opened = tokio::time::timeout(REQUEST_TIMEOUT, async {
+            let stream = self.open().await?;
+            tokio_tungstenite::client_async(request, stream)
+                .await
+                .map_err(|error| match error {
+                    tokio_tungstenite::tungstenite::Error::Http(response) => refusal(
+                        response.status().as_u16(),
+                        response.body().as_deref().unwrap_or_default(),
+                    ),
+                    other => ClientError::Local(format!("cannot open the {what}: {other}")),
+                })
+        })
+        .await
+        .map_err(|_| {
+            ClientError::Local(format!(
+                "the daemon did not open the {what} within {} seconds",
+                REQUEST_TIMEOUT.as_secs()
+            ))
+        })?;
+        let (socket, _) = opened?;
+        Ok(socket)
     }
 }
 
@@ -1756,6 +1858,90 @@ impl Client {
             .await
     }
 
+    /// Creates the terminal of `request` in the session `session_id` with the
+    /// idempotency key `key`: the daemon starts its process.
+    pub(crate) async fn create_terminal(
+        &mut self,
+        session_id: &str,
+        key: &IdempotencyKey,
+        request: &CreateTerminalRequest,
+    ) -> Result<CreateTerminalResponse, ClientError> {
+        self.post(&local::terminals_path(session_id), key, Some(request))
+            .await
+    }
+
+    /// Shows the terminal `terminal_id` as it stands.
+    pub(crate) async fn show_terminal(
+        &mut self,
+        terminal_id: &str,
+    ) -> Result<ShowTerminalResponse, ClientError> {
+        self.get(&local::terminal_path(terminal_id)).await
+    }
+
+    /// The snapshot of the terminal `terminal_id`'s screen, with at most
+    /// `scrollback` rows of history when given.
+    pub(crate) async fn terminal_snapshot(
+        &mut self,
+        terminal_id: &str,
+        scrollback: Option<u64>,
+    ) -> Result<TerminalSnapshotResponse, ClientError> {
+        let path = match scrollback {
+            Some(rows) => local::terminal_snapshot_uri(terminal_id, rows),
+            None => local::terminal_snapshot_path(terminal_id),
+        };
+        self.get(&path).await
+    }
+
+    /// Writes `bytes` to the terminal `terminal_id` with the idempotency key
+    /// `key`.
+    pub(crate) async fn terminal_input(
+        &mut self,
+        terminal_id: &str,
+        key: &IdempotencyKey,
+        bytes: &[u8],
+    ) -> Result<TerminalInputResponse, ClientError> {
+        self.post(
+            &local::terminal_input_path(terminal_id),
+            key,
+            Some(&TerminalInputRequest::from_bytes(bytes)),
+        )
+        .await
+    }
+
+    /// Resizes the terminal `terminal_id` to `size`. A resize is idempotent
+    /// by its own rule, a repeat changing nothing, so it carries no
+    /// idempotency key.
+    pub(crate) async fn resize_terminal(
+        &mut self,
+        terminal_id: &str,
+        size: TerminalSize,
+    ) -> Result<ResizeTerminalResponse, ClientError> {
+        let body = to_json(&ResizeTerminalRequest { size })?;
+        self.send(
+            Method::POST,
+            &local::terminal_resize_path(terminal_id),
+            None,
+            Some(body),
+        )
+        .await
+    }
+
+    /// Sends `signal` to the process of the terminal `terminal_id` with the
+    /// idempotency key `key`.
+    pub(crate) async fn signal_terminal(
+        &mut self,
+        terminal_id: &str,
+        key: &IdempotencyKey,
+        signal: TerminalSignal,
+    ) -> Result<SignalTerminalResponse, ClientError> {
+        self.post(
+            &local::terminal_signal_path(terminal_id),
+            key,
+            Some(&SignalTerminalRequest { signal }),
+        )
+        .await
+    }
+
     /// Sends `method path` and reads the answer as `T`, or the daemon's
     /// structured refusal.
     async fn send<T: DeserializeOwned>(
@@ -1876,41 +2062,9 @@ async fn follow(
     shown: Shown,
     out: &mut impl Write,
 ) -> Result<(), Failure> {
-    let scheme = if endpoint.tls.is_some() { "wss" } else { "ws" };
-    let mut request = format!(
-        "{scheme}://{}{}",
-        endpoint.address,
-        local::events_path(workspace_id)
-    )
-    .into_client_request()
-    .map_err(|error| {
-        ClientError::Local(format!("cannot build the event stream request: {error}"))
-    })?;
-    if let Some(authorization) = &endpoint.authorization {
-        request
-            .headers_mut()
-            .insert(AUTHORIZATION, authorization.clone());
-    }
-    let opened = tokio::time::timeout(REQUEST_TIMEOUT, async {
-        let stream = endpoint.open().await?;
-        tokio_tungstenite::client_async(request, stream)
-            .await
-            .map_err(|error| match error {
-                tokio_tungstenite::tungstenite::Error::Http(response) => refusal(
-                    response.status().as_u16(),
-                    response.body().as_deref().unwrap_or_default(),
-                ),
-                other => ClientError::Local(format!("cannot open the event stream: {other}")),
-            })
-    })
-    .await
-    .map_err(|_| {
-        ClientError::Local(format!(
-            "the daemon did not open the event stream within {} seconds",
-            REQUEST_TIMEOUT.as_secs()
-        ))
-    })?;
-    let (mut socket, _) = opened?;
+    let mut socket = endpoint
+        .open_socket(&local::events_path(workspace_id), "event stream")
+        .await?;
     let subscribe = ClientMessage::Subscribe(Subscribe {
         versions: SUPPORTED_VERSIONS.to_vec(),
         after,
@@ -2225,7 +2379,7 @@ fn write_graph(out: &mut impl Write, graph: &SourceGraph) -> io::Result<()> {
 
 /// `ok <ID> seq=<N>`, or `ok <ID> unchanged` when the change recorded no
 /// event.
-fn ok_line(id: &str, seq: Option<u64>) -> String {
+pub(crate) fn ok_line(id: &str, seq: Option<u64>) -> String {
     match seq {
         Some(seq) => format!("ok {id} seq={seq}"),
         None => format!("ok {id} unchanged"),
@@ -2327,7 +2481,8 @@ fn relationship_line(relationship: &GraphRelationship) -> String {
     line
 }
 
-/// `event <SEQ> <TYPE> <SUBJECT_ID>`, then ` agent=<PRINCIPAL> ...` when its
+/// `event <SEQ> <TYPE> <SUBJECT_ID>`, then the fields of a terminal event
+/// ([`daemon_terminal::event_fields`]), then ` agent=<PRINCIPAL> ...` when its
 /// payload carries the attribution of an agent request ([`attribution_fields`]),
 /// or ` agent=unknown` for an attribution this client cannot read.
 fn event_line(event: &Event) -> String {
@@ -2337,6 +2492,10 @@ fn event_line(event: &Event) -> String {
         escape(event.event_type.as_str()),
         event.subject_id
     );
+    if let Some(fields) = daemon_terminal::event_fields(event) {
+        line.push(' ');
+        line.push_str(&fields);
+    }
     if let Some(attribution) = event
         .payload
         .get("attribution")
@@ -2440,7 +2599,7 @@ fn approval_line(approval: &Approval) -> String {
 
 /// `text` with every backslash doubled and every control character escaped,
 /// so it fits on one line, as `noetaxisd` prints names.
-fn escape(text: &str) -> String {
+pub(crate) fn escape(text: &str) -> String {
     let mut escaped = String::with_capacity(text.len());
     for character in text.chars() {
         if character == '\\' {
