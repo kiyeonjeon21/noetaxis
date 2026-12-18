@@ -161,7 +161,9 @@
 //! output, with [`FollowAnswer::ResnapshotRequired`], and any other with an
 //! [`OutputStream`]: a feeder task reads a subscription of the host from
 //! the offset, so every byte comes once at its offset, and queues each chunk
-//! in a queue of [`OUTPUT_QUEUE_CHUNKS`] chunks of the client's own.
+//! in a queue of [`OUTPUT_QUEUE_CHUNKS`] chunks of the client's own, a chunk
+//! pushed behind others joining the last one queued when it can (see
+//! [`queue`]).
 //! A chunk that finds the queue full, or a subscription that fell behind the
 //! replay ring, ends the stream with [`OutputEnd::ResnapshotRequired`]
 //! before any chunk still queued, never with a gap.
@@ -243,6 +245,8 @@
 //! [`TERMINALS_DIR`]: crate::state_dir::TERMINALS_DIR
 //! [`Store::interrupt_running_terminals`]: crate::store::Store::interrupt_running_terminals
 
+mod queue;
+
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions, Permissions};
@@ -289,6 +293,7 @@ use crate::terminal::{
     self, DEFAULT_SCROLLBACK_BYTES as HOST_SCROLLBACK_BYTES, HostOptions, Offset, Size,
     TerminalError, TerminalHost,
 };
+use queue::{QueueReceiver, QueueSender, Refused, output_queue};
 
 /// The scrollback cap of a terminal, in bytes, when `noetaxisd run` sets
 /// none: 4 MiB.
@@ -306,7 +311,8 @@ pub const PERSIST_INTERVAL: Duration = Duration::from_millis(500);
 pub const OUTPUT_END_GRACE: Duration = Duration::from_secs(2);
 
 /// How many chunks of output one client's queue holds; a chunk is at most
-/// 16 KiB.
+/// 16 KiB, and one pushed behind others joins the last one queued when it
+/// can (see [`queue`]).
 pub const OUTPUT_QUEUE_CHUNKS: usize = 256;
 
 /// How many of the latest idempotency keys of input and signals a terminal
@@ -1841,7 +1847,7 @@ pub enum OutputNext {
 pub struct OutputStream {
     from: u64,
     output_offset: u64,
-    chunks: mpsc::Receiver<Output>,
+    chunks: QueueReceiver,
     end: Option<oneshot::Receiver<OutputEnd>>,
     /// The end that comes after the chunks still queued, once the feeder
     /// settled it.
@@ -1859,7 +1865,7 @@ impl OutputStream {
         live: &Arc<Live>,
         phase: watch::Receiver<Phase>,
     ) -> Self {
-        let (chunks, receiver) = mpsc::channel(OUTPUT_QUEUE_CHUNKS);
+        let (chunks, receiver) = output_queue();
         let (settle, end) = oneshot::channel();
         let feeder = OutputFeeder {
             subscription,
@@ -1880,7 +1886,7 @@ impl OutputStream {
     /// The stream of a terminal that ended at `from`, which yields nothing
     /// but `ended`.
     fn finished(from: u64, ended: TerminalEnded) -> Self {
-        let (_, chunks) = mpsc::channel(1);
+        let (_, chunks) = output_queue();
         Self {
             from,
             output_offset: from,
@@ -1979,7 +1985,7 @@ fn feeder_gone() -> OutputEnd {
 /// The task that reads one client's subscription and queues its chunks.
 struct OutputFeeder {
     subscription: Subscription,
-    chunks: mpsc::Sender<Output>,
+    chunks: QueueSender,
     live: Arc<Live>,
     phase: watch::Receiver<Phase>,
 }
@@ -2005,12 +2011,10 @@ impl OutputFeeder {
                 next = self.subscription.recv() => next,
             };
             match next {
-                Ok(Some(chunk)) => match self.chunks.try_send(chunk) {
+                Ok(Some(chunk)) => match self.chunks.push(chunk) {
                     Ok(()) => {}
-                    Err(mpsc::error::TrySendError::Full(_)) => {
-                        return Some(self.behind().await);
-                    }
-                    Err(mpsc::error::TrySendError::Closed(_)) => return None,
+                    Err(Refused::Full) => return Some(self.behind().await),
+                    Err(Refused::Closed) => return None,
                 },
                 Ok(None) => return Some(self.end().await),
                 Err(OutputError::Lagged { .. } | OutputError::Expired { .. }) => {
