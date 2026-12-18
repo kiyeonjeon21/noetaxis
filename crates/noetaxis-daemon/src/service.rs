@@ -8,8 +8,9 @@
 //! listing, showing, removing and discovering the sources of a workspace,
 //! in [`knowledge`], reading the schema, the semantic model and the verified
 //! knowledge of a discovered source, resolving terms and validating a
-//! statement without running it, in [`queries`], creating SQL blocks, executing them and showing and
-//! cancelling their queries, in [`artifacts`], showing, paging and
+//! statement without running it, in [`queries`], creating SQL blocks,
+//! executing them and showing and cancelling their queries, in
+//! [`artifacts`], showing, paging and
 //! deleting the artifacts that completed queries keep, and, in [`devices`],
 //! enrolling, listing, revoking and authenticating the devices of the
 //! remote listener.

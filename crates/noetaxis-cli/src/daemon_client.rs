@@ -142,7 +142,7 @@ pub struct DaemonArgs {
 
 /// Where the daemon is and how to authenticate to it; `noetaxis mcp` takes
 /// the same flags.
-#[derive(Debug, Clone, Args)]
+#[derive(Debug, Args)]
 pub(crate) struct Target {
     /// The daemon's state directory, which holds its address and local token
     /// files, listen-address and local-token.

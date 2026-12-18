@@ -32,11 +32,11 @@ hyper = { workspace = true, features = ["client", "http1"] }
 hyper-util = { workspace = true, features = ["tokio"] }
 noetaxis-core = { path = "../noetaxis-core", features = ["sqlite", "duckdb", "postgres", "graph-store"] }
 noetaxis-protocol = { path = "../noetaxis-protocol" }
-# The TLS client of a remote daemon and its certificate verifier, which pins
-# the certificate by the SHA-256 of its DER and compares it in constant time.
 # The MCP server of `noetaxis mcp`: its server handler and the stdio
 # transport, the handler written by hand, so no `macros`.
 rmcp = { workspace = true, features = ["server", "transport-io"] }
+# The TLS client of a remote daemon and its certificate verifier, which pins
+# the certificate by the SHA-256 of its DER and compares it in constant time.
 rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
