@@ -6,7 +6,9 @@
 //! the variable or the platform default without creating it, and
 //! `workspace policy` shows, sets and resets the query policy of a
 //! workspace, printing the policy in effect, and refuses a bad policy, ID
-//! or flag set with one error.
+//! or flag set with one error, and `workspace approvals` does the same for
+//! the approval settings, the timeout and the Claude Code allow list, and
+//! documents both in its help.
 //!
 //! Every child gets its environment set explicitly, so the environment of
 //! the test run cannot choose its state directory; every path lives under
@@ -374,4 +376,235 @@ fn workspace_policy_shows_sets_and_resets_the_policy_and_refuses_a_bad_one() {
     assert_eq!(success(&reset), line("default", defaults, "all"));
     assert_eq!(success(&reset), line("default", defaults, "all"));
     assert_eq!(success(&show), line("default", defaults, "all"));
+}
+
+#[test]
+fn workspace_approvals_shows_sets_and_resets_the_settings_and_refuses_a_bad_one() {
+    let dir = scratch("workspace-approvals");
+    let state_dir = dir.join("state");
+    let state_dir = state_dir.to_str().unwrap();
+    let created = success(&["--state-dir", state_dir, "workspace", "create", "Alpha"]);
+    let workspace = created
+        .strip_prefix("ok ")
+        .and_then(|rest| rest.split_once(' '))
+        .map(|(id, _)| id.to_owned())
+        .unwrap_or_else(|| panic!("not a commit: {created}"));
+    let approvals = |args: &[&str]| -> Vec<String> {
+        ["--state-dir", state_dir, "workspace", "approvals"]
+            .iter()
+            .chain(args)
+            .map(|arg| (*arg).to_owned())
+            .collect()
+    };
+    let run = |args: &[&str]| -> String {
+        let args = approvals(args);
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        success(&args)
+    };
+    let line = |origin: &str, timeout_ms: u64, tools: &str| {
+        format!(
+            "approvals {workspace} origin={origin} timeout_ms={timeout_ms} \
+             claude_code_tools={tools}\n"
+        )
+    };
+
+    // The help documents both settings, their defaults and that no request
+    // of the protocol changes them.
+    let group = success(&["workspace", "--help"]);
+    assert!(
+        group
+            .lines()
+            .any(|line| line.trim_start().starts_with("approvals ")),
+        "{group}"
+    );
+    let help = success(&["workspace", "approvals", "--help"]);
+    for documented in [
+        "timeout_ms",
+        "Claude Code allow list",
+        "a timeout never approves",
+        "300000 ms",
+        "no request of the session protocol changes the settings",
+        "approvals <WORKSPACE_ID> origin=<default|workspace> timeout_ms=<N> \
+         claude_code_tools=<none|NAME,...>",
+    ] {
+        assert!(help.contains(documented), "{documented}: {help}");
+    }
+    let set_help = success(&["workspace", "approvals", "set", "--help"]);
+    for documented in [
+        "--timeout-ms <N>",
+        "--allow-tool <NAME>",
+        "--no-allowed-tools",
+        "86400000",
+    ] {
+        assert!(set_help.contains(documented), "{documented}: {set_help}");
+    }
+
+    assert_eq!(run(&["show", &workspace]), line("default", 300_000, "none"));
+
+    // A set changes the setting it names and keeps the other.
+    assert_eq!(
+        run(&["set", &workspace, "--timeout-ms", "250"]),
+        line("workspace", 250, "none")
+    );
+    assert_eq!(
+        run(&[
+            "set",
+            &workspace,
+            "--allow-tool",
+            "Read",
+            "--allow-tool",
+            "mcp__github__create_issue",
+            "--allow-tool",
+            "Read",
+        ]),
+        line("workspace", 250, "Read,mcp__github__create_issue")
+    );
+    assert_eq!(
+        run(&["show", &workspace]),
+        line("workspace", 250, "Read,mcp__github__create_issue")
+    );
+    // A new list replaces the old one.
+    assert_eq!(
+        run(&["set", &workspace, "--allow-tool", "Grep"]),
+        line("workspace", 250, "Grep")
+    );
+
+    // A refused set changes nothing.
+    let unknown_workspace = "ws_01jfz8m7r1n5c2h3k4p5q6r7s8";
+    let long_name = "a".repeat(129);
+    for (args, expected) in [
+        (
+            vec!["set", workspace.as_str(), "--timeout-ms", "99"],
+            "error: the timeout_ms of an approval policy is from 100 to 86400000, not 99"
+                .to_owned(),
+        ),
+        (
+            vec!["set", workspace.as_str(), "--timeout-ms", "0"],
+            "error: the timeout_ms of an approval policy is from 100 to 86400000, not 0".to_owned(),
+        ),
+        (
+            vec!["set", workspace.as_str(), "--timeout-ms", "86400001"],
+            "error: the timeout_ms of an approval policy is from 100 to 86400000, not 86400001"
+                .to_owned(),
+        ),
+        (
+            vec!["set", workspace.as_str(), "--allow-tool", "Bash(git:*)"],
+            "error: `Bash(git:*)` is not a Claude Code tool name: a tool name is 1 to 128 \
+             ASCII letters, digits, `_`, `-` and `.`"
+                .to_owned(),
+        ),
+        (
+            vec!["set", workspace.as_str(), "--allow-tool", ""],
+            "error: `` is not a Claude Code tool name: a tool name is 1 to 128 ASCII \
+             letters, digits, `_`, `-` and `.`"
+                .to_owned(),
+        ),
+        (
+            vec!["set", workspace.as_str(), "--allow-tool", &long_name],
+            format!(
+                "error: `{long_name}` is not a Claude Code tool name: a tool name is 1 to \
+                 128 ASCII letters, digits, `_`, `-` and `.`"
+            ),
+        ),
+        (
+            vec!["set", unknown_workspace, "--timeout-ms", "250"],
+            "error: no workspace has the ID ws_01jfz8m7r1n5c2h3k4p5q6r7s8".to_owned(),
+        ),
+        (
+            vec!["show", unknown_workspace],
+            "error: no workspace has the ID ws_01jfz8m7r1n5c2h3k4p5q6r7s8".to_owned(),
+        ),
+        (
+            vec!["reset", unknown_workspace],
+            "error: no workspace has the ID ws_01jfz8m7r1n5c2h3k4p5q6r7s8".to_owned(),
+        ),
+    ] {
+        let args = approvals(&args);
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        assert_eq!(failure(&args), expected, "{args:?}");
+    }
+    let too_many: Vec<String> = (0..65).map(|n| format!("tool{n}")).collect();
+    let mut args = vec!["set".to_owned(), workspace.clone()];
+    for tool in &too_many {
+        args.push("--allow-tool".to_owned());
+        args.push(tool.clone());
+    }
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let error = failure(
+        &approvals(&args)
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+    );
+    assert_eq!(
+        error,
+        "error: the Claude Code allow list of an approval policy names at most 64 tools, \
+         not 65"
+    );
+    let error = failure(
+        &approvals(&["show", "not-an-id"])
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+    );
+    assert!(error.contains("is not a workspace ID"), "{error}");
+    // A set without a change, with a timeout that is not a number or with
+    // both a list and no list is a usage error.
+    for (args, expected) in [
+        (
+            vec!["set", workspace.as_str()],
+            "the following required arguments were not provided",
+        ),
+        (
+            vec!["set", workspace.as_str(), "--timeout-ms", "-1"],
+            "--timeout-ms <N>",
+        ),
+        (
+            vec![
+                "set",
+                workspace.as_str(),
+                "--allow-tool",
+                "Read",
+                "--no-allowed-tools",
+            ],
+            "cannot be used with '--no-allowed-tools'",
+        ),
+    ] {
+        let args = approvals(&args);
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let output = noetaxisd(&args);
+        let stderr = text(&output.stderr);
+        assert_eq!(output.status.code(), Some(2), "{args:?}: {stderr}");
+        assert!(output.stdout.is_empty(), "{}", text(&output.stdout));
+        assert!(stderr.starts_with("error: "), "{stderr}");
+        assert!(stderr.contains(expected), "{stderr}");
+    }
+    assert_eq!(run(&["show", &workspace]), line("workspace", 250, "Grep"));
+
+    // No allowed tools empties the list and keeps the timeout.
+    assert_eq!(
+        run(&["set", &workspace, "--no-allowed-tools"]),
+        line("workspace", 250, "none")
+    );
+    // The query policy is a setting of its own, left as it was.
+    let policy = success(&[
+        "--state-dir",
+        state_dir,
+        "workspace",
+        "policy",
+        "show",
+        &workspace,
+    ]);
+    assert!(policy.contains(" origin=default "), "{policy}");
+
+    // A reset brings the defaults back, and a second one changes nothing.
+    assert_eq!(
+        run(&["reset", &workspace]),
+        line("default", 300_000, "none")
+    );
+    assert_eq!(
+        run(&["reset", &workspace]),
+        line("default", 300_000, "none")
+    );
+    assert_eq!(run(&["show", &workspace]), line("default", 300_000, "none"));
 }

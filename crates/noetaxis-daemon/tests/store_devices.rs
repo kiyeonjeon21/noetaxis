@@ -6,14 +6,16 @@
 //! enrollment writes nothing; a device credential verifies, a wrong secret
 //! and an unknown ID are refused alike, and a revoked device is told apart
 //! only with its right secret; a revoke keeps its first time and an unknown
-//! device is refused; the table's constraints on digests and revocations;
-//! and the database and its WAL hold no raw token or secret.
+//! device is refused; the terminal input grant is granted once, revoked,
+//! refused for an unknown device and held by no revoked device; the table's
+//! constraints on digests and revocations; and the database and its WAL
+//! hold no raw token or secret.
 //!
 //! Every path a test creates lives in its own directory under
 //! `CARGO_TARGET_TMPDIR`.
-//! No fixed sleep gates an assertion: the two sleeps are deliberate
-//! wall-clock delays, one past a token's lifetime and one between two
-//! revokes, each documented where it is.
+//! No fixed sleep gates an assertion: the three sleeps are deliberate
+//! wall-clock delays, one past a token's lifetime, one between two revokes
+//! and one between two grants, each documented where it is.
 
 mod scratch_support;
 
@@ -543,6 +545,101 @@ fn revoking_an_unknown_device_is_refused_and_changes_nothing() {
     }
     assert_eq!(store.devices().unwrap(), [kept.device]);
     assert!(store.revoked_device_ids().unwrap().is_empty());
+}
+
+#[test]
+fn the_terminal_input_grant_is_kept_from_its_first_time_until_revoked() {
+    let dir = scratch("terminal-input");
+    let store = Store::open(&dir).unwrap();
+    let enrolled = enroll(&store, "laptop");
+    let other = enroll(&store, "phone");
+    assert_eq!(enrolled.device.terminal_input_granted_at, None);
+    assert!(!enrolled.device.holds_terminal_input());
+
+    let granted = store.grant_terminal_input(&enrolled.device.id).unwrap();
+    let granted_at = granted.terminal_input_granted_at.expect("granted");
+    assert!(granted_at >= enrolled.device.enrolled_at);
+    assert_eq!(
+        granted,
+        Device {
+            terminal_input_granted_at: Some(granted_at),
+            ..enrolled.device.clone()
+        }
+    );
+    assert!(granted.holds_terminal_input());
+    // A deliberate wall-clock delay, so a second grant that wrongly wrote its
+    // own time would show a later one; the assertion below holds without it
+    // and depends on no state the delay waits for.
+    thread::sleep(Duration::from_millis(5));
+    assert_eq!(
+        store.grant_terminal_input(&enrolled.device.id).unwrap(),
+        granted
+    );
+    // The grant is the device's alone.
+    assert_eq!(
+        store.devices().unwrap(),
+        [granted.clone(), other.device.clone()]
+    );
+
+    let revoked = store.revoke_terminal_input(&enrolled.device.id).unwrap();
+    assert_eq!(revoked, enrolled.device);
+    assert!(!revoked.holds_terminal_input());
+    // Revoking a grant the device does not hold changes nothing.
+    assert_eq!(
+        store.revoke_terminal_input(&enrolled.device.id).unwrap(),
+        enrolled.device
+    );
+    assert_eq!(
+        store.devices().unwrap(),
+        [enrolled.device.clone(), other.device.clone()]
+    );
+}
+
+#[test]
+fn a_revoked_device_holds_no_terminal_input_grant() {
+    let dir = scratch("terminal-input-revoked");
+    let store = Store::open(&dir).unwrap();
+    let enrolled = enroll(&store, "laptop");
+    let granted = store.grant_terminal_input(&enrolled.device.id).unwrap();
+    assert!(granted.holds_terminal_input());
+
+    let revoked = store.revoke_device(&enrolled.device.id).unwrap();
+    // The record keeps the grant's time, and the device holds no grant.
+    assert_eq!(
+        revoked.terminal_input_granted_at,
+        granted.terminal_input_granted_at
+    );
+    assert!(revoked.revoked_at.is_some());
+    assert!(!revoked.holds_terminal_input());
+    // Granting it again changes nothing that counts.
+    let again = store.grant_terminal_input(&enrolled.device.id).unwrap();
+    assert_eq!(again, revoked);
+    assert!(!again.holds_terminal_input());
+    assert!(
+        store
+            .devices()
+            .unwrap()
+            .iter()
+            .all(|device| !device.holds_terminal_input())
+    );
+}
+
+#[test]
+fn granting_or_revoking_terminal_input_of_an_unknown_device_is_refused_and_changes_nothing() {
+    let dir = scratch("terminal-input-unknown");
+    let store = Store::open(&dir).unwrap();
+    let kept = enroll(&store, "laptop");
+    let unknown = DeviceId::mint().unwrap();
+    for refused in [
+        store.grant_terminal_input(&unknown),
+        store.revoke_terminal_input(&unknown),
+    ] {
+        match refused.unwrap_err() {
+            StoreError::UnknownDevice { id } => assert_eq!(id, unknown),
+            other => panic!("expected UnknownDevice, got {other:?}"),
+        }
+    }
+    assert_eq!(store.devices().unwrap(), [kept.device]);
 }
 
 #[test]

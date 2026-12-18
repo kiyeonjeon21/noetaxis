@@ -38,6 +38,8 @@
 //! events with consecutive sequence numbers ([`Committed::events`]), and
 //! queueing an agent query, which makes two (its SQL block is created and
 //! its query queued) and records their two events the same way.
+//! Requesting and settling an approval are writes of this kind too, each
+//! with its one event (see "Approvals" below).
 //! The sequence number is read and written inside the immediate transaction,
 //! which holds SQLite's write lock, so it rises by one per event of a
 //! workspace across threads and across processes, and each workspace has its
@@ -47,12 +49,15 @@
 //! A write that fails at any point before its commit, its events included,
 //! rolls back as a whole.
 //! The device writes are the exception: devices belong to no workspace, so
-//! they record no event (see "Devices" below); so are the query policy
-//! writes, which are administrative (see "Query policies" below).
+//! they record no event (see "Devices" below); so are the query and
+//! approval policy writes, which are administrative (see "Query policies"
+//! below).
 //!
 //! A minted ID is drawn again when the ledger already holds it, and ledger
 //! rows are never deleted, so no ID is minted twice, not even the ID of a
 //! record that was deleted.
+//! Approval IDs are the exception: the `approvals` table, whose rows are
+//! never deleted, is their ledger (see "Approvals" below).
 //!
 //! # Keyed writes
 //!
@@ -71,7 +76,8 @@
 //! with its SQL block, cancelling a query and deleting an artifact
 //! ([`Store::create_block_keyed`], [`Store::start_query_keyed`],
 //! [`Store::queue_agent_query_keyed`], [`Store::cancel_query_keyed`],
-//! [`Store::delete_artifact_keyed`]).
+//! [`Store::delete_artifact_keyed`]), and requesting an approval
+//! ([`Store::request_approval_keyed`]).
 //! The store treats the fingerprint and the response as opaque text and
 //! compares fingerprints for equality only.
 //!
@@ -125,7 +131,20 @@
 //! without the write lock.
 //! The store keeps only the SHA-256 digest of a token and of a device's
 //! secret, and compares a presented one in constant time.
+//! Granting a device remote terminal input and revoking the grant are
+//! device writes too; a revoked device holds no grant.
 //! See the `devices` submodule for the writes, the refusals and the reads.
+//!
+//! # Approvals
+//!
+//! An approval waits for a person's decision: it is requested pending, with
+//! its `approval.requested` event, and settled exactly once, approved or
+//! denied, with its `approval.approved` or `approval.denied` event; a
+//! decision on a settled approval changes nothing and records no event.
+//! Approval rows are never deleted and a settled one is never changed.
+//! See the `approvals` submodule for the writes, the reads and the
+//! workspace's approval policy, an administrative write like the query
+//! policy.
 //!
 //! # Query policies
 //!
@@ -188,6 +207,7 @@
 //! [`Store::recorded_artifacts`] reads the artifacts such a copy records
 //! without writing to it, for the portable export (`crate::export`).
 
+mod approvals;
 mod devices;
 mod migrations;
 mod queries;
@@ -209,6 +229,9 @@ use rusqlite::{
 };
 use serde_json::{Value, json};
 
+pub use approvals::{
+    Approval, ApprovalDecider, ApprovalState, NewApproval, SettleOutcome, Settlement,
+};
 pub use devices::{Device, DeviceVerdict, EnrolledDevice, IssuedEnrollmentToken};
 pub use migrations::{MIGRATIONS, Migration, SCHEMA_VERSION};
 pub use records::{
@@ -220,8 +243,8 @@ pub use records::{
 pub(crate) use records::{engine_from_name, engine_name};
 
 use crate::id::{
-    self, ArtifactId, BlockId, DeviceId, EnrollmentTokenId, EventId, IdError, IdKind, QueryId,
-    SessionId, SourceId, WorkspaceId,
+    self, ApprovalId, ArtifactId, BlockId, DeviceId, EnrollmentTokenId, EventId, IdError, IdKind,
+    QueryId, SessionId, SourceId, WorkspaceId,
 };
 use crate::policy::QueryPolicy;
 use crate::state_dir::{self, StateDirError};
@@ -338,6 +361,13 @@ pub enum StoreError {
     MintExhausted {
         /// The kind of ID.
         kind: IdKind,
+        /// How many IDs were drawn.
+        attempts: u32,
+    },
+
+    /// Every ID drawn for a new approval was already an approval's.
+    #[error("cannot mint a new approval ID: {attempts} drawn IDs were all minted before")]
+    ApprovalIdExhausted {
         /// How many IDs were drawn.
         attempts: u32,
     },
@@ -481,6 +511,29 @@ pub enum StoreError {
     InvalidQueryPolicy {
         /// Which limit is outside its bounds, and its bounds.
         reason: String,
+    },
+
+    /// An approval policy is outside the bounds of a policy; nothing was
+    /// changed.
+    #[error("{reason}")]
+    InvalidApprovalPolicy {
+        /// Which setting is outside its bounds, and its bounds.
+        reason: String,
+    },
+
+    /// No approval has the ID.
+    #[error("no approval has the ID {id}")]
+    UnknownApproval {
+        /// The ID that was asked for.
+        id: ApprovalId,
+    },
+
+    /// An approval was to be approved with its timeout as the decider; the
+    /// timeout only ever denies, so nothing was changed.
+    #[error("the timeout of approval {id} only ever denies it")]
+    TimeoutNeverApproves {
+        /// The approval.
+        id: ApprovalId,
     },
 
     /// A device name is empty.

@@ -1,11 +1,11 @@
 //! Opening the workspace store: every migration step applied and recorded
 //! on a fresh database, none on a reopen, the missing steps of an older
 //! database, a version 1, a version 2, a version 3, a version 4, a version
-//! 5 and a version 6 store with data migrated to the current version with
-//! their data intact, the table set, the shape of the sources, queries,
-//! artifacts, devices and query policy tables, the connection settings, the
-//! file modes, and the refusal of a newer or foreign database with its
-//! bytes unchanged.
+//! 5, a version 6 and a version 7 store with data migrated to the current
+//! version with their data intact, the table set, the shape of the sources,
+//! queries, artifacts, devices, query policy, approvals and approval policy
+//! tables, the connection settings, the file modes, and the refusal of a
+//! newer or foreign database with its bytes unchanged.
 //!
 //! Older, newer and foreign databases are built by hand with `rusqlite`.
 //! Every path a test creates lives in its own directory under
@@ -18,17 +18,19 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use noetaxis_daemon::id::{
-    ArtifactId, BlockId, EventId, QueryId, SessionId, SourceId, WorkspaceId,
+    ArtifactId, BlockId, DeviceId, EventId, QueryId, SessionId, SourceId, WorkspaceId,
 };
-use noetaxis_daemon::policy::QueryPolicy;
+use noetaxis_daemon::policy::{ApprovalPolicy, QueryPolicy};
 use noetaxis_daemon::store::{
-    BUSY_TIMEOUT, BlockConfig, BlockLifecycle, Committed, DATABASE_FILE, EventKind, ExecutionState,
-    JOURNAL_SIZE_LIMIT_BYTES, KeyedWrite, MIGRATIONS, NewSource, Query, SCHEMA_VERSION,
-    SYNCHRONOUS_FULL, Session, SessionState, SourceKind, Store, StoreError,
+    ApprovalDecider, ApprovalState, BUSY_TIMEOUT, BlockConfig, BlockLifecycle, Committed,
+    DATABASE_FILE, Device, EventKind, ExecutionState, JOURNAL_SIZE_LIMIT_BYTES, KeyedWrite,
+    MIGRATIONS, NewApproval, NewSource, Query, SCHEMA_VERSION, SYNCHRONOUS_FULL, Session,
+    SessionState, SettleOutcome, Settlement, SourceKind, Store, StoreError,
     WAL_AUTOCHECKPOINT_PAGES,
 };
 use rusqlite::Connection;
 use rusqlite::config::DbConfig;
+use serde_json::json;
 
 use scratch_support::Scratch;
 
@@ -162,10 +164,10 @@ fn an_older_database_is_migrated_forward() {
 }
 
 #[test]
-fn the_store_is_at_version_7_with_keys_sources_queries_device_secret_hashes_attributions_and_query_policies_by_step()
+fn the_store_is_at_version_8_with_keys_sources_queries_device_secret_hashes_attributions_query_policies_and_approvals_by_step()
  {
-    assert_eq!(SCHEMA_VERSION, 7);
-    assert_eq!(all_versions(), [1, 2, 3, 4, 5, 6, 7]);
+    assert_eq!(SCHEMA_VERSION, 8);
+    assert_eq!(all_versions(), [1, 2, 3, 4, 5, 6, 7, 8]);
     assert!(!MIGRATIONS[0].sql.contains("idempotency_keys"));
     assert!(MIGRATIONS[1].sql.contains("CREATE TABLE idempotency_keys"));
     assert!(!MIGRATIONS[1].sql.contains("sources"));
@@ -200,6 +202,24 @@ fn the_store_is_at_version_7_with_keys_sources_queries_device_secret_hashes_attr
             .sql
             .contains("CREATE TABLE workspace_query_policies")
     );
+    assert!(
+        MIGRATIONS[..7]
+            .iter()
+            .all(|step| !step.sql.contains("approval") && !step.sql.contains("terminal_input"))
+    );
+    assert!(MIGRATIONS[7].sql.contains("CREATE TABLE approvals"));
+    assert!(
+        MIGRATIONS[7]
+            .sql
+            .contains("CREATE TABLE workspace_approval_policies")
+    );
+    assert!(
+        MIGRATIONS[7]
+            .sql
+            .contains("ALTER TABLE devices ADD COLUMN terminal_input_granted_at")
+    );
+    // The ledger of step 1 is left as it is: its kinds are fixed.
+    assert!(!MIGRATIONS[7].sql.contains("minted_ids"));
 }
 
 #[test]
@@ -1074,7 +1094,7 @@ fn a_version_6_store_with_data_is_migrated_to_version_7_and_its_workspaces_run_u
 
     let store = Store::open(&dir).unwrap();
     assert_eq!(versions(&store), all_versions());
-    assert_eq!(store.schema_version().unwrap(), 7);
+    assert_eq!(store.schema_version().unwrap(), i64::from(SCHEMA_VERSION));
     let applied = store.applied_migrations().unwrap();
     assert_eq!(
         applied[..6]
@@ -1106,6 +1126,322 @@ fn a_version_6_store_with_data_is_migrated_to_version_7_and_its_workspaces_run_u
     assert!(store.reset_query_policy(&workspace).unwrap());
     assert!(!store.reset_query_policy(&workspace).unwrap());
     assert_eq!(store.query_policy(&workspace).unwrap(), None);
+}
+
+#[test]
+fn a_version_7_store_with_data_is_migrated_to_version_8_with_its_data_intact() {
+    let dir = scratch("version-7-data");
+    let path = older_database(&dir, 7);
+    let workspace = WorkspaceId::mint().unwrap();
+    let session = SessionId::mint().unwrap();
+    let source = SourceId::mint().unwrap();
+    let device = DeviceId::mint().unwrap();
+    let revoked = DeviceId::mint().unwrap();
+    let events = [EventId::mint().unwrap(), EventId::mint().unwrap()];
+    let connection = Connection::open(&path).unwrap();
+    for (id, kind) in [
+        (workspace.as_str(), "ws"),
+        (session.as_str(), "ses"),
+        (source.as_str(), "src"),
+        (device.as_str(), "dev"),
+        (revoked.as_str(), "dev"),
+        (events[0].as_str(), "evt"),
+        (events[1].as_str(), "evt"),
+    ] {
+        connection
+            .execute(
+                "INSERT INTO minted_ids (id, kind, minted_at) VALUES (?1, ?2, 10)",
+                [id, kind],
+            )
+            .unwrap();
+    }
+    let hash = "x'0000000000000000000000000000000000000000000000000000000000000000'";
+    connection
+        .execute_batch(&format!(
+            "INSERT INTO workspaces (id, name, created_at, updated_at, last_seq) \
+             VALUES ('{workspace}', 'kept', 10, 10, 2);
+             INSERT INTO sessions (id, workspace_id, state, created_at, closed_at) \
+             VALUES ('{session}', '{workspace}', 'open', 11, NULL);
+             INSERT INTO sources (id, workspace_id, name, kind, location, credential, \
+             created_at, updated_at) VALUES ('{source}', '{workspace}', 'warehouse', 'sqlite', \
+             '/data/w.sqlite3', NULL, 12, 12);
+             INSERT INTO events (id, workspace_id, seq, kind, subject_id, payload, recorded_at) \
+             VALUES ('{event_1}', '{workspace}', 1, 'workspace.created', '{workspace}', \
+             '{{\"name\":\"kept\"}}', 10);
+             INSERT INTO events (id, workspace_id, seq, kind, subject_id, payload, recorded_at) \
+             VALUES ('{event_2}', '{workspace}', 2, 'session.created', '{session}', '{{}}', 11);
+             INSERT INTO devices (id, name, enrolled_at, revoked_at, secret_hash) \
+             VALUES ('{device}', 'laptop', 13, NULL, {hash});
+             INSERT INTO devices (id, name, enrolled_at, revoked_at, secret_hash) \
+             VALUES ('{revoked}', 'lost phone', 14, 15, {hash});
+             INSERT INTO workspace_query_policies (workspace_id, max_rows, max_result_bytes, \
+             statement_timeout_ms, allowed_source_ids, updated_at) \
+             VALUES ('{workspace}', 3, 65536, 250, '[\"{source}\"]', 16);",
+            event_1 = events[0],
+            event_2 = events[1],
+        ))
+        .unwrap();
+    drop(connection);
+
+    let store = Store::open(&dir).unwrap();
+    assert_eq!(versions(&store), all_versions());
+    assert_eq!(store.schema_version().unwrap(), 8);
+    let applied = store.applied_migrations().unwrap();
+    assert_eq!(
+        applied[..7]
+            .iter()
+            .map(|step| step.applied_at)
+            .collect::<Vec<_>>(),
+        [1, 2, 3, 4, 5, 6, 7],
+        "the recorded steps are kept"
+    );
+    assert!(applied[7].applied_at > 8, "{:?}", applied[7]);
+
+    // The workspace, its session, its events and its query policy are kept.
+    let kept = store.workspace(&workspace).unwrap();
+    assert_eq!((kept.name.as_str(), kept.last_seq), ("kept", 2));
+    assert_eq!(store.session(&session).unwrap().state, SessionState::Open);
+    let recorded: Vec<(EventId, u64, EventKind)> = store
+        .events(&workspace)
+        .unwrap()
+        .into_iter()
+        .map(|event| (event.id, event.seq, event.kind))
+        .collect();
+    assert_eq!(
+        recorded,
+        [
+            (events[0].clone(), 1, EventKind::WorkspaceCreated),
+            (events[1].clone(), 2, EventKind::SessionCreated),
+        ]
+    );
+    assert_eq!(
+        store.query_policy(&workspace).unwrap(),
+        Some(QueryPolicy {
+            max_rows: 3,
+            max_result_bytes: 65_536,
+            statement_timeout_ms: 250,
+            allowed_source_ids: Some(vec![source.clone()]),
+        })
+    );
+
+    // The devices are kept, without a terminal input grant.
+    assert_eq!(
+        store.devices().unwrap(),
+        [
+            Device {
+                id: device.clone(),
+                name: "laptop".to_owned(),
+                enrolled_at: 13,
+                revoked_at: None,
+                terminal_input_granted_at: None,
+            },
+            Device {
+                id: revoked.clone(),
+                name: "lost phone".to_owned(),
+                enrolled_at: 14,
+                revoked_at: Some(15),
+                terminal_input_granted_at: None,
+            },
+        ]
+    );
+    assert!(
+        store
+            .devices()
+            .unwrap()
+            .iter()
+            .all(|device| !device.holds_terminal_input())
+    );
+
+    // The workspace has no approval and runs under the default approval
+    // policy.
+    assert!(store.approvals(&workspace, false).unwrap().is_empty());
+    assert!(store.pending_approvals().unwrap().is_empty());
+    assert_eq!(store.approval_policy(&workspace).unwrap(), None);
+
+    // The migrated store takes an approval, its decision and its events,
+    // which continue the workspace's sequence.
+    let requested = match store
+        .request_approval_keyed(
+            &session,
+            &NewApproval {
+                requester: json!({"kind": "agent", "principal": {"type": "local_owner"}}),
+                block_id: None,
+                action: json!({"kind": "semantic_correction"}),
+                timeout_ms: 300_000,
+            },
+            "migrated-approval",
+            "fingerprint",
+            |_| Ok::<_, String>("{}".to_owned()),
+        )
+        .unwrap()
+    {
+        KeyedWrite::Applied { committed, .. } => committed,
+        other => panic!("expected Applied, got {other:?}"),
+    };
+    assert_eq!(requested.event.as_ref().map(|event| event.seq), Some(3));
+    let SettleOutcome::Settled(settled) = store
+        .settle_approval(
+            &requested.record.id,
+            Settlement::Denied,
+            &ApprovalDecider::LocalOwner,
+            requested.record.requested_at + 1,
+        )
+        .unwrap()
+    else {
+        panic!("expected the approval to settle");
+    };
+    assert_eq!(settled.record.state, ApprovalState::Denied);
+    assert_eq!(settled.event.as_ref().map(|event| event.seq), Some(4));
+    assert_eq!(store.workspace(&workspace).unwrap().last_seq, 4);
+}
+
+#[test]
+fn the_approvals_table_keeps_each_request_and_settles_it_once() {
+    let dir = scratch("approvals-shape");
+    let store = Store::open(&dir).unwrap();
+    let workspace = store.create_workspace("approving").unwrap().record.id;
+    let session = store.create_session(&workspace).unwrap().record.id;
+    let other_session = store.create_session(&workspace).unwrap().record.id;
+    let connection = Connection::open(dir.join(DATABASE_FILE)).unwrap();
+    assert_eq!(
+        columns(&connection, "approvals"),
+        expected_columns(&[
+            ("id", "TEXT", true),
+            ("workspace_id", "TEXT", true),
+            ("session_id", "TEXT", true),
+            ("requester", "TEXT", true),
+            ("block_id", "TEXT", false),
+            ("action_kind", "TEXT", true),
+            ("action", "TEXT", true),
+            ("state", "TEXT", true),
+            ("decided_by", "TEXT", false),
+            ("requested_at", "INTEGER", true),
+            ("expires_at", "INTEGER", true),
+            ("decided_at", "INTEGER", false),
+        ])
+    );
+    assert_eq!(
+        index_columns(&connection, "approvals_by_workspace"),
+        ["workspace_id", "requested_at"]
+    );
+    assert_eq!(
+        index_columns(&connection, "approvals_pending_by_expiry"),
+        ["expires_at"]
+    );
+    assert_eq!(
+        columns(&connection, "workspace_approval_policies"),
+        expected_columns(&[
+            ("workspace_id", "TEXT", true),
+            ("timeout_ms", "INTEGER", true),
+            ("claude_code_allowed_tools", "TEXT", true),
+            ("updated_at", "INTEGER", true),
+        ])
+    );
+
+    let id = "apr_01jfz8m7r1n5c2h3k4p5q6r7sh";
+    let insert = |id: &str, action: &str, state: &str, decided_by: Option<&str>| {
+        connection.execute(
+            "INSERT INTO approvals (id, workspace_id, session_id, requester, block_id, \
+             action_kind, action, state, decided_by, requested_at, expires_at, decided_at) \
+             VALUES (?1, ?2, ?3, '{}', NULL, 'semantic_correction', ?4, ?5, ?6, 10, 20, ?7)",
+            rusqlite::params![
+                id,
+                workspace.as_str(),
+                session.as_str(),
+                action,
+                state,
+                decided_by,
+                decided_by.map(|_| 15)
+            ],
+        )
+    };
+    let correction = r#"{"kind": "semantic_correction"}"#;
+    for (row_id, action, state, decided_by) in [
+        // Not an approval ID.
+        ("ws_01jfz8m7r1n5c2h3k4p5q6r7sh", correction, "pending", None),
+        ("apr_short", correction, "pending", None),
+        // An action whose kind is not the column's, or not an object.
+        (id, r#"{"kind": "terminal_input"}"#, "pending", None),
+        (id, "[]", "pending", None),
+        // An unknown state, a pending row with a decider and a settled one
+        // without.
+        (id, correction, "withdrawn", None),
+        (
+            id,
+            correction,
+            "pending",
+            Some(r#"{"kind": "local_owner"}"#),
+        ),
+        (id, correction, "denied", None),
+        // A decider without a kind, and the timeout approving.
+        (id, correction, "denied", Some("{}")),
+        (id, correction, "approved", Some(r#"{"kind": "timeout"}"#)),
+    ] {
+        assert!(
+            insert(row_id, action, state, decided_by).is_err(),
+            "{row_id} {action} {state} {decided_by:?}"
+        );
+    }
+    insert(id, correction, "pending", None).unwrap();
+    // Only the decision changes, and once: the request is kept as it was.
+    for change in [
+        "UPDATE approvals SET action = '{\"kind\": \"semantic_correction\", \"x\": 1}'".to_owned(),
+        "UPDATE approvals SET expires_at = 30".to_owned(),
+        "UPDATE approvals SET requester = '{\"kind\": \"agent\"}'".to_owned(),
+        format!("UPDATE approvals SET session_id = '{other_session}'"),
+    ] {
+        let refused = connection.execute(&change, []).unwrap_err().to_string();
+        assert!(
+            refused.contains("an approval keeps what was requested"),
+            "{change}: {refused}"
+        );
+    }
+    connection
+        .execute(
+            "UPDATE approvals SET state = 'approved', \
+             decided_by = '{\"kind\": \"local_owner\"}', decided_at = 15",
+            [],
+        )
+        .unwrap();
+    for change in [
+        "UPDATE approvals SET state = 'denied'",
+        "UPDATE approvals SET decided_at = 16",
+        "UPDATE approvals SET state = 'pending', decided_by = NULL, decided_at = NULL",
+    ] {
+        let refused = connection.execute(change, []).unwrap_err().to_string();
+        assert!(
+            refused.contains("a settled approval is never changed"),
+            "{change}: {refused}"
+        );
+    }
+    let refused = connection
+        .execute("DELETE FROM approvals", [])
+        .unwrap_err()
+        .to_string();
+    assert!(refused.contains("approvals are never deleted"), "{refused}");
+
+    // The approval policy has a timeout of at least 1 and a JSON array of
+    // tools, one row per workspace.
+    let policy = |timeout_ms: i64, tools: &str| {
+        connection.execute(
+            "INSERT INTO workspace_approval_policies (workspace_id, timeout_ms, \
+             claude_code_allowed_tools, updated_at) VALUES (?1, ?2, ?3, 1)",
+            rusqlite::params![workspace.as_str(), timeout_ms, tools],
+        )
+    };
+    for (timeout_ms, tools) in [(0, "[]"), (100, "not json"), (100, r#"{"Read": 1}"#)] {
+        assert!(policy(timeout_ms, tools).is_err(), "{timeout_ms} {tools}");
+    }
+    policy(100, r#"["Read"]"#).unwrap();
+    assert!(policy(200, "[]").is_err());
+    drop(connection);
+    assert_eq!(
+        store.approval_policy(&workspace).unwrap(),
+        Some(ApprovalPolicy {
+            timeout_ms: 100,
+            claude_code_allowed_tools: vec!["Read".to_owned()],
+        })
+    );
 }
 
 #[test]
@@ -1227,6 +1563,7 @@ fn the_devices_table_keeps_a_secret_hash_and_never_the_secret() {
             ("enrolled_at", "INTEGER", true),
             ("revoked_at", "INTEGER", false),
             ("secret_hash", "BLOB", false),
+            ("terminal_input_granted_at", "INTEGER", false),
         ])
     );
     assert_eq!(
@@ -1570,6 +1907,7 @@ fn every_entity_table_exists_after_migration() {
     assert_eq!(
         store.table_names().unwrap(),
         [
+            "approvals",
             "artifacts",
             "blocks",
             "devices",
@@ -1581,6 +1919,7 @@ fn every_entity_table_exists_after_migration() {
             "schema_migrations",
             "sessions",
             "sources",
+            "workspace_approval_policies",
             "workspace_query_policies",
             "workspaces",
         ]

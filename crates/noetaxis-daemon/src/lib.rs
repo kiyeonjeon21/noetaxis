@@ -14,15 +14,17 @@
 //! - [`export`]: the portable export of a state directory, the store and
 //!   its artifact files without any secret, taken beside a running daemon,
 //!   and its restore into a new state directory.
-//! - [`id`]: the prefixed, opaque IDs the daemon mints for what it stores.
+//! - [`id`]: the prefixed, opaque IDs the daemon mints for what it stores,
+//!   approvals' included.
 //! - [`device_auth`]: the enrollment tokens and device secrets of remote
 //!   devices, drawn from the operating system's generator, and the SHA-256
 //!   hashes the store keeps of them, compared in constant time.
 //! - [`store`]: the workspace store, one SQLite database in WAL mode in the
 //!   state directory, with its versioned migrations, that keeps workspaces,
-//!   sessions, blocks and their per-workspace sequenced events, and the
-//!   enrolled devices and their enrollment tokens, and writes online
-//!   backups.
+//!   sessions, blocks and their per-workspace sequenced events, the
+//!   approvals of a workspace, each settled exactly once, and the enrolled
+//!   devices with their enrollment tokens and terminal input grants, and
+//!   writes online backups.
 //! - [`control`]: the workspace and session commands of `noetaxisd`, read as
 //!   lines by its foreground run, and the lines it prints for them and for
 //!   its device commands.
@@ -47,7 +49,9 @@
 //!   stderr at a chosen level, and the redactor every line passes through.
 //! - [`policy`]: the query policy of agent requests, decided by the daemon
 //!   before an agent query is written: the sources it may read and the caps
-//!   and statement timeout it runs within.
+//!   and statement timeout it runs within; and the approval rules of a
+//!   workspace, which allow, deny or hold a request for a person's decision
+//!   by its kind of action and principal alone, with the approval timeout.
 //! - [`secret`]: references to source credentials, the secret backends
 //!   (the macOS Keychain and owner-only files in the state directory) and
 //!   the resolver that reads a referenced secret and registers it with the

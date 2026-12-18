@@ -29,6 +29,13 @@
 //! any terminal state after a newer one was queued leaves the block, its
 //! version and the lifecycle its event reports to the newer one, also when
 //! startup recovery interrupts two unfinished queries of one block.
+//! Approvals: requested pending with their one event in one keyed
+//! transaction, settled once with their one event, the same decision again
+//! answered with the same record and no event, a different one refused as a
+//! conflict, an unknown ID, the timeout never approving, a failure before
+//! the commit leaving neither the change nor its event, an open session and
+//! a block of its workspace required, and every approval read back with its
+//! decision after a reopen.
 //!
 //! Deleted and corrupted records are made by hand with `rusqlite`, since the
 //! store offers no delete.
@@ -44,11 +51,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 
 use noetaxis_core::Engine;
-use noetaxis_daemon::id::{ArtifactId, BlockId, QueryId, SessionId, SourceId, WorkspaceId};
+use noetaxis_daemon::id::{
+    ApprovalId, ArtifactId, BlockId, DeviceId, QueryId, SessionId, SourceId, WorkspaceId,
+};
 use noetaxis_daemon::store::{
-    AgentQuery, Artifact, Block, BlockConfig, BlockLifecycle, BlockLimits, BlockType, Committed,
-    DATABASE_FILE, Event, EventKind, EventsAfter, ExecutionState, KeyedWrite, NewAgentQuery,
-    NewArtifact, NewSource, Query, QueryError, Session, SessionState, Snapshot, Source,
+    AgentQuery, Approval, ApprovalDecider, ApprovalState, Artifact, Block, BlockConfig,
+    BlockLifecycle, BlockLimits, BlockType, Committed, DATABASE_FILE, Event, EventKind,
+    EventsAfter, ExecutionState, KeyedWrite, NewAgentQuery, NewApproval, NewArtifact, NewSource,
+    Query, QueryError, Session, SessionState, SettleOutcome, Settlement, Snapshot, Source,
     SourceDiscovery, SourceKind, SqlBlock, Store, StoreError, TableBlock, TableColumn, Workspace,
 };
 use rusqlite::Connection;
@@ -1285,6 +1295,11 @@ fn project_events(events: &[Event]) -> Projection {
                     .unwrap();
                 block.2 = event.payload["block_version"].as_u64().unwrap();
             }
+            // A snapshot holds no approvals: they are read through their
+            // list.
+            EventKind::ApprovalRequested
+            | EventKind::ApprovalApproved
+            | EventKind::ApprovalDenied => {}
         }
     }
     projection
@@ -3599,4 +3614,555 @@ fn an_agent_query_needs_an_open_session_and_a_source_of_its_workspace() {
     ));
     assert!(dump(&dir) == closed, "a refused agent query left a change");
     assert!(before != closed);
+}
+
+/// The response the tests store for a keyed approval request.
+fn render_approval(committed: &Committed<Approval>) -> Result<String, String> {
+    Ok(json!({
+        "id": committed.record.id.as_str(),
+        "seq": committed.event.as_ref().map(|event| event.seq),
+    })
+    .to_string())
+}
+
+/// A semantic correction requested by the local owner, waiting `timeout_ms`.
+fn correction(timeout_ms: u64) -> NewApproval {
+    NewApproval {
+        requester: json!({
+            "kind": "agent",
+            "principal": {"type": "local_owner"},
+            "client": null,
+        }),
+        block_id: None,
+        action: json!({
+            "kind": "semantic_correction",
+            "source_id": "src_01jfz8m7r1n5c2h3k4p5q6r7sb",
+            "relationship_key": "payments.user_id->users.id",
+            "verdict": "accepted",
+            "reason": null,
+        }),
+        timeout_ms,
+    }
+}
+
+/// Requests `new` in `session` under `key`, which must make the write.
+fn request(
+    store: &Store,
+    session: &SessionId,
+    new: &NewApproval,
+    key: &str,
+) -> Committed<Approval> {
+    applied(
+        store
+            .request_approval_keyed(session, new, key, key, render_approval)
+            .unwrap(),
+    )
+    .0
+}
+
+/// The approval a settle moved, with its one event.
+fn settled(outcome: SettleOutcome) -> Committed<Approval> {
+    match outcome {
+        SettleOutcome::Settled(committed) => committed,
+        other => panic!("expected Settled, got {other:?}"),
+    }
+}
+
+#[test]
+fn an_approval_is_requested_pending_with_its_one_event_and_a_retry_records_neither_again() {
+    let dir = scratch("approval-request");
+    let store = Store::open(&dir).unwrap();
+    let workspace = store.create_workspace("w").unwrap().record;
+    let session = store.create_session(&workspace.id).unwrap().record;
+
+    let (requested, response) = applied(
+        store
+            .request_approval_keyed(
+                &session.id,
+                &correction(300_000),
+                "key-1",
+                "f",
+                render_approval,
+            )
+            .unwrap(),
+    );
+    let approval = &requested.record;
+    assert!(approval.id.as_str().starts_with("apr_"), "{}", approval.id);
+    assert_eq!(approval.workspace_id, workspace.id);
+    assert_eq!(approval.session_id, session.id);
+    assert_eq!(approval.state, ApprovalState::Pending);
+    assert_eq!(approval.action_kind, "semantic_correction");
+    assert_eq!(approval.action, correction(300_000).action);
+    assert_eq!(approval.requester, correction(300_000).requester);
+    assert_eq!(approval.block_id, None);
+    assert_eq!(approval.decided_by, None);
+    assert_eq!(approval.decided_at, None);
+    assert_eq!(approval.expires_at, approval.requested_at + 300_000);
+
+    // One event, the next of the workspace's sequence, with the approval as
+    // it was requested.
+    assert_eq!(requested.events.len(), 1);
+    let event = requested.event.clone().unwrap();
+    assert_eq!(event.kind, EventKind::ApprovalRequested);
+    assert_eq!(event.seq, 3);
+    assert_eq!(event.subject_id, approval.id.as_str());
+    assert_eq!(event.payload, json!({ "approval": approval.to_value() }));
+    assert_eq!(event.payload["approval"]["state"], "pending");
+    assert_eq!(event.recorded_at, approval.requested_at);
+    assert_eq!(store.events(&workspace.id).unwrap().last(), Some(&event));
+
+    // A retry of the key returns the stored response and records nothing.
+    assert_eq!(
+        replayed(
+            store
+                .request_approval_keyed(
+                    &session.id,
+                    &correction(300_000),
+                    "key-1",
+                    "f",
+                    render_approval
+                )
+                .unwrap()
+        ),
+        response
+    );
+    assert!(matches!(
+        store.request_approval_keyed(
+            &session.id,
+            &correction(1_000),
+            "key-1",
+            "g",
+            render_approval
+        ),
+        Err(StoreError::IdempotencyKeyReused { .. })
+    ));
+    assert_eq!(seqs(&store.events(&workspace.id).unwrap()), one_to(3));
+    assert_eq!(
+        store.approvals(&workspace.id, false).unwrap(),
+        std::slice::from_ref(approval)
+    );
+    assert_eq!(store.approval(&approval.id).unwrap(), *approval);
+}
+
+#[test]
+fn an_approval_settles_once_and_a_repeat_or_another_decision_changes_nothing() {
+    let dir = scratch("approval-settle");
+    let store = Store::open(&dir).unwrap();
+    let workspace = store.create_workspace("w").unwrap().record;
+    let session = store.create_session(&workspace.id).unwrap().record;
+    let approved = request(&store, &session.id, &correction(300_000), "key-approved").record;
+    let denied = request(&store, &session.id, &correction(300_000), "key-denied").record;
+    let device = ApprovalDecider::Device {
+        device_id: DeviceId::mint().unwrap(),
+    };
+    let at = approved.requested_at + 5;
+
+    let first = settled(
+        store
+            .settle_approval(&approved.id, Settlement::Approved, &device, at)
+            .unwrap(),
+    );
+    assert_eq!(first.record.state, ApprovalState::Approved);
+    assert_eq!(first.record.decided_by.as_ref(), Some(&device));
+    assert_eq!(first.record.decided_at, Some(at));
+    assert_eq!(
+        first.record,
+        Approval {
+            state: ApprovalState::Approved,
+            decided_by: Some(device.clone()),
+            decided_at: Some(at),
+            ..approved.clone()
+        }
+    );
+    let event = first.event.clone().unwrap();
+    assert_eq!(first.events.len(), 1);
+    assert_eq!(event.kind, EventKind::ApprovalApproved);
+    assert_eq!(event.seq, 5);
+    assert_eq!(event.subject_id, approved.id.as_str());
+    assert_eq!(event.recorded_at, at);
+    assert_eq!(
+        event.payload,
+        json!({ "approval": first.record.to_value() })
+    );
+    assert_eq!(event.payload["approval"]["decided_by"]["kind"], "device");
+
+    let denial = settled(
+        store
+            .settle_approval(
+                &denied.id,
+                Settlement::Denied,
+                &ApprovalDecider::LocalOwner,
+                at,
+            )
+            .unwrap(),
+    );
+    assert_eq!(
+        denial.event.as_ref().unwrap().kind,
+        EventKind::ApprovalDenied
+    );
+    assert_eq!(denial.event.as_ref().unwrap().seq, 6);
+    let events = store.events(&workspace.id).unwrap();
+    assert_eq!(seqs(&events), one_to(6));
+
+    // The same decision again, by anyone, answers the settled approval as it
+    // stands and records no event.
+    for decider in [&device, &ApprovalDecider::LocalOwner] {
+        assert_eq!(
+            store
+                .settle_approval(&approved.id, Settlement::Approved, decider, at + 10)
+                .unwrap(),
+            SettleOutcome::AlreadySame(first.record.clone())
+        );
+    }
+    assert_eq!(
+        store
+            .settle_approval(
+                &denied.id,
+                Settlement::Denied,
+                &ApprovalDecider::Timeout,
+                at + 10
+            )
+            .unwrap(),
+        SettleOutcome::AlreadySame(denial.record.clone())
+    );
+    // Another decision is a conflict, with the approval as it stands.
+    assert_eq!(
+        store
+            .settle_approval(
+                &approved.id,
+                Settlement::Denied,
+                &ApprovalDecider::Timeout,
+                at + 10
+            )
+            .unwrap(),
+        SettleOutcome::Conflict(first.record.clone())
+    );
+    assert_eq!(
+        store
+            .settle_approval(&denied.id, Settlement::Approved, &device, at + 10)
+            .unwrap(),
+        SettleOutcome::Conflict(denial.record.clone())
+    );
+    // An unknown approval is neither.
+    assert_eq!(
+        store
+            .settle_approval(
+                &ApprovalId::mint().unwrap(),
+                Settlement::Denied,
+                &ApprovalDecider::LocalOwner,
+                at
+            )
+            .unwrap(),
+        SettleOutcome::Unknown
+    );
+    assert!(matches!(
+        store.approval(&ApprovalId::mint().unwrap()),
+        Err(StoreError::UnknownApproval { .. })
+    ));
+
+    assert_eq!(store.events(&workspace.id).unwrap(), events);
+    assert_eq!(
+        store.approvals(&workspace.id, false).unwrap(),
+        [first.record, denial.record]
+    );
+    assert!(store.approvals(&workspace.id, true).unwrap().is_empty());
+    assert!(store.pending_approvals().unwrap().is_empty());
+}
+
+#[test]
+fn the_timeout_never_approves() {
+    let dir = scratch("approval-timeout");
+    let store = Store::open(&dir).unwrap();
+    let workspace = store.create_workspace("w").unwrap().record;
+    let session = store.create_session(&workspace.id).unwrap().record;
+    let pending = request(&store, &session.id, &correction(100), "key").record;
+    let before = dump(&dir);
+    assert!(matches!(
+        store.settle_approval(
+            &pending.id,
+            Settlement::Approved,
+            &ApprovalDecider::Timeout,
+            pending.expires_at
+        ),
+        Err(StoreError::TimeoutNeverApproves { id }) if id == pending.id
+    ));
+    assert!(dump(&dir) == before, "a refused settle left a change");
+
+    let denied = settled(
+        store
+            .settle_approval(
+                &pending.id,
+                Settlement::Denied,
+                &ApprovalDecider::Timeout,
+                pending.expires_at,
+            )
+            .unwrap(),
+    );
+    assert_eq!(denied.record.decided_by, Some(ApprovalDecider::Timeout));
+    assert_eq!(denied.record.decided_at, Some(pending.expires_at));
+    assert_eq!(
+        denied.event.unwrap().payload["approval"]["decided_by"],
+        json!({"kind": "timeout"})
+    );
+}
+
+#[test]
+fn an_approval_write_failed_before_its_commit_leaves_neither_the_change_nor_its_event() {
+    let dir = scratch("approval-atomic");
+    let store = Store::open(&dir).unwrap();
+    let workspace = store.create_workspace("w").unwrap().record;
+    let session = store.create_session(&workspace.id).unwrap().record;
+    let pending = request(&store, &session.id, &correction(300_000), "key-kept").record;
+    let before = dump(&dir);
+
+    // The check sees, inside the transaction, the approval rows and the
+    // events the write just made, and then fails the write.
+    let counts = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = std::sync::Arc::clone(&counts);
+    store
+        .set_before_commit(Some(Box::new(move |transaction: &Connection| {
+            let count = |sql: &str| {
+                transaction
+                    .query_row(sql, [], |row| row.get::<_, i64>(0))
+                    .map_err(|error| error.to_string())
+            };
+            seen.lock().unwrap().push((
+                count("SELECT count(*) FROM approvals WHERE state = 'pending'")?,
+                count("SELECT count(*) FROM events WHERE kind LIKE 'approval.%'")?,
+            ));
+            Err("injected failure".to_owned())
+        })))
+        .unwrap();
+    let failures = [
+        store
+            .request_approval_keyed(
+                &session.id,
+                &correction(300_000),
+                "key-new",
+                "f",
+                render_approval,
+            )
+            .unwrap_err(),
+        store
+            .settle_approval(
+                &pending.id,
+                Settlement::Approved,
+                &ApprovalDecider::LocalOwner,
+                pending.requested_at + 1,
+            )
+            .unwrap_err(),
+    ];
+    for error in &failures {
+        match error {
+            StoreError::RolledBack { reason, .. } => assert_eq!(reason, "injected failure"),
+            other => panic!("expected RolledBack, got {other:?}"),
+        }
+    }
+    // The request saw two pending approvals and two requested events; the
+    // settle saw none pending and one more event.
+    assert_eq!(*counts.lock().unwrap(), [(2, 2), (0, 2)]);
+    assert!(
+        dump(&dir) == before,
+        "a failed approval write left a change"
+    );
+    assert_eq!(store.approval(&pending.id).unwrap(), pending);
+
+    // Without the check, the same writes are made.
+    store.set_before_commit(None).unwrap();
+    request(&store, &session.id, &correction(300_000), "key-new");
+    settled(
+        store
+            .settle_approval(
+                &pending.id,
+                Settlement::Approved,
+                &ApprovalDecider::LocalOwner,
+                pending.requested_at + 1,
+            )
+            .unwrap(),
+    );
+    assert_eq!(seqs(&store.events(&workspace.id).unwrap()), one_to(5));
+}
+
+#[test]
+fn an_approval_needs_an_open_session_and_a_block_of_its_workspace() {
+    let dir = scratch("approval-refused");
+    let setup = query_setup(&dir);
+    let store = &setup.store;
+    let other = store.create_workspace("other").unwrap().record;
+    let other_session = store.create_session(&other.id).unwrap().record;
+    let foreign = applied(
+        store
+            .create_block_keyed(
+                &other_session.id,
+                sql_on(
+                    &store
+                        .register_source(&other.id, &new_source("foreign", SourceKind::Sqlite))
+                        .unwrap()
+                        .record
+                        .id,
+                    "SELECT 1",
+                ),
+                "key-foreign-block",
+                "foreign-block",
+                render_block,
+            )
+            .unwrap(),
+    )
+    .0
+    .record;
+    let before = dump(&dir);
+    let on_block = |block_id: &BlockId| NewApproval {
+        block_id: Some(block_id.clone()),
+        ..correction(300_000)
+    };
+    assert!(matches!(
+        store.request_approval_keyed(
+            &setup.session.id,
+            &on_block(&foreign.id),
+            "key-foreign",
+            "foreign",
+            render_approval,
+        ),
+        Err(StoreError::UnknownBlock { id }) if id == foreign.id
+    ));
+    assert!(matches!(
+        store.request_approval_keyed(
+            &SessionId::mint().unwrap(),
+            &correction(300_000),
+            "key-unknown",
+            "unknown",
+            render_approval,
+        ),
+        Err(StoreError::UnknownSession { .. })
+    ));
+    assert!(dump(&dir) == before, "a refused approval left a change");
+
+    // A block of the session's workspace is kept with the approval.
+    let on_own = request(
+        store,
+        &setup.session.id,
+        &on_block(&setup.block.id),
+        "key-own",
+    );
+    assert_eq!(on_own.record.block_id.as_ref(), Some(&setup.block.id));
+    assert_eq!(
+        on_own.event.unwrap().payload["approval"]["block_id"],
+        setup.block.id.as_str()
+    );
+
+    store.close_session(&setup.session.id).unwrap();
+    let closed = dump(&dir);
+    assert!(matches!(
+        store.request_approval_keyed(
+            &setup.session.id,
+            &correction(300_000),
+            "key-closed",
+            "closed",
+            render_approval,
+        ),
+        Err(StoreError::SessionClosed { .. })
+    ));
+    assert!(dump(&dir) == closed, "a refused approval left a change");
+}
+
+#[test]
+fn approvals_and_their_decisions_are_read_back_after_a_reopen() {
+    let dir = scratch("approval-reopen");
+    let (workspace, settled_approval, pending, events) = {
+        let store = Store::open(&dir).unwrap();
+        let workspace = store.create_workspace("w").unwrap().record;
+        let session = store.create_session(&workspace.id).unwrap().record;
+        let first = request(&store, &session.id, &correction(300_000), "key-first").record;
+        let pending = request(&store, &session.id, &correction(100_000), "key-pending").record;
+        let settled_approval = settled(
+            store
+                .settle_approval(
+                    &first.id,
+                    Settlement::Denied,
+                    &ApprovalDecider::LocalOwner,
+                    first.requested_at + 3,
+                )
+                .unwrap(),
+        )
+        .record;
+        let events = store.events(&workspace.id).unwrap();
+        (workspace.id, settled_approval, pending, events)
+    };
+
+    let store = Store::open(&dir).unwrap();
+    assert_eq!(
+        store.approval(&settled_approval.id).unwrap(),
+        settled_approval
+    );
+    assert_eq!(store.approval(&pending.id).unwrap(), pending);
+    assert_eq!(
+        store.approvals(&workspace, false).unwrap(),
+        [settled_approval.clone(), pending.clone()]
+    );
+    assert_eq!(
+        store.approvals(&workspace, true).unwrap(),
+        std::slice::from_ref(&pending)
+    );
+    assert_eq!(
+        store.pending_approvals().unwrap(),
+        std::slice::from_ref(&pending)
+    );
+    // The requested and decided events keep their sequence numbers.
+    assert_eq!(store.events(&workspace).unwrap(), events);
+    let kinds: Vec<(u64, EventKind)> = events.iter().map(|event| (event.seq, event.kind)).collect();
+    assert_eq!(
+        kinds,
+        [
+            (1, EventKind::WorkspaceCreated),
+            (2, EventKind::SessionCreated),
+            (3, EventKind::ApprovalRequested),
+            (4, EventKind::ApprovalRequested),
+            (5, EventKind::ApprovalDenied),
+        ]
+    );
+    // The pending one can still be decided once.
+    let approved = settled(
+        store
+            .settle_approval(
+                &pending.id,
+                Settlement::Approved,
+                &ApprovalDecider::LocalOwner,
+                pending.requested_at + 9,
+            )
+            .unwrap(),
+    );
+    assert_eq!(approved.event.unwrap().seq, 6);
+    assert!(store.pending_approvals().unwrap().is_empty());
+    assert!(matches!(
+        store.approvals(&WorkspaceId::mint().unwrap(), false),
+        Err(StoreError::UnknownWorkspace { .. })
+    ));
+}
+
+#[test]
+fn pending_approvals_of_every_workspace_are_listed_by_expiry() {
+    let dir = scratch("approval-pending");
+    let store = Store::open(&dir).unwrap();
+    let first = store.create_workspace("first").unwrap().record;
+    let second = store.create_workspace("second").unwrap().record;
+    let first_session = store.create_session(&first.id).unwrap().record;
+    let second_session = store.create_session(&second.id).unwrap().record;
+    let late = request(
+        &store,
+        &first_session.id,
+        &correction(3_600_000),
+        "key-late",
+    )
+    .record;
+    let soon = request(&store, &second_session.id, &correction(1_000), "key-soon").record;
+    let middle = request(&store, &first_session.id, &correction(60_000), "key-middle").record;
+    assert_eq!(
+        store.pending_approvals().unwrap(),
+        [soon.clone(), middle.clone(), late.clone()]
+    );
+    assert_eq!(
+        store.approvals(&first.id, true).unwrap(),
+        [late.clone(), middle.clone()]
+    );
+    assert_eq!(store.approvals(&second.id, true).unwrap(), [soon]);
 }

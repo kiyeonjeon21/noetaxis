@@ -57,6 +57,16 @@
 //! revoke keeps the first time.
 //! [`Store::devices`] lists the devices and [`Store::revoked_device_ids`]
 //! the revoked ones; neither reads a digest.
+//!
+//! # The terminal input grant
+//!
+//! [`Store::grant_terminal_input`] records when an administrator granted a
+//! device remote terminal input, once: a later grant keeps the first time.
+//! [`Store::revoke_terminal_input`] clears it.
+//! Both refuse an unknown device with [`StoreError::UnknownDevice`] and
+//! change nothing for it.
+//! A revoked device holds no grant, whatever its record says
+//! ([`Device::holds_terminal_input`]).
 
 use std::path::Path;
 use std::time::Duration;
@@ -80,6 +90,20 @@ pub struct Device {
     /// When it was first revoked, in Unix milliseconds; `None` while it may
     /// connect.
     pub revoked_at: Option<i64>,
+    /// When an administrator granted it remote terminal input, in Unix
+    /// milliseconds; `None` for no grant.
+    /// A revoked device holds no grant whatever this says; see
+    /// [`Device::holds_terminal_input`].
+    pub terminal_input_granted_at: Option<i64>,
+}
+
+impl Device {
+    /// Whether the device holds the terminal input grant: an administrator
+    /// granted it and did not revoke the grant since, and the device is not
+    /// revoked.
+    pub fn holds_terminal_input(&self) -> bool {
+        self.revoked_at.is_none() && self.terminal_input_granted_at.is_some()
+    }
 }
 
 /// An enrollment token the store just issued, with its text, which the
@@ -195,6 +219,7 @@ impl Store {
                     name: name.to_owned(),
                     enrolled_at: now,
                     revoked_at: None,
+                    terminal_input_granted_at: None,
                 },
                 secret,
             })
@@ -216,7 +241,7 @@ impl Store {
                     .query_row(
                         &format!("SELECT {DEVICE_COLUMNS}, secret_hash FROM devices WHERE id = ?1"),
                         [id.as_str()],
-                        |row| Ok((device_row(row)?, row.get::<_, Option<Vec<u8>>>(4)?)),
+                        |row| Ok((device_row(row)?, row.get::<_, Option<Vec<u8>>>(5)?)),
                     )
                     .optional()
                     .map_err(at(path, "read the device"))?,
@@ -250,18 +275,41 @@ impl Store {
                     params![id.as_str(), unix_millis()],
                 )
                 .map_err(at(path, "revoke the device"))?;
-            query_rows(
-                transaction,
-                path,
-                "read the device",
-                &format!("SELECT {DEVICE_COLUMNS} FROM devices WHERE id = ?1"),
-                [id.as_str()],
-                device_row,
-                device_from,
-            )?
-            .into_iter()
-            .next()
-            .ok_or_else(|| StoreError::UnknownDevice { id: id.clone() })
+            require_device(transaction, path, id)
+        })
+    }
+
+    /// Grants the device `id` remote terminal input and returns it as it
+    /// stands; see "The terminal input grant" in the module documentation.
+    ///
+    /// A device granted before keeps the time of its first grant; an
+    /// unknown device is refused with [`StoreError::UnknownDevice`].
+    pub fn grant_terminal_input(&self, id: &DeviceId) -> Result<Device, StoreError> {
+        self.write_unsequenced(|transaction, path| {
+            transaction
+                .execute(
+                    "UPDATE devices SET terminal_input_granted_at = ?2 \
+                     WHERE id = ?1 AND terminal_input_granted_at IS NULL",
+                    params![id.as_str(), unix_millis()],
+                )
+                .map_err(at(path, "grant the device terminal input"))?;
+            require_device(transaction, path, id)
+        })
+    }
+
+    /// Revokes the terminal input grant of the device `id` and returns it as
+    /// it stands; a device without a grant is left as it is.
+    ///
+    /// An unknown device is refused with [`StoreError::UnknownDevice`].
+    pub fn revoke_terminal_input(&self, id: &DeviceId) -> Result<Device, StoreError> {
+        self.write_unsequenced(|transaction, path| {
+            transaction
+                .execute(
+                    "UPDATE devices SET terminal_input_granted_at = NULL WHERE id = ?1",
+                    [id.as_str()],
+                )
+                .map_err(at(path, "revoke the terminal input grant of the device"))?;
+            require_device(transaction, path, id)
         })
     }
 
@@ -344,20 +392,47 @@ fn admit_token(
     Ok(id)
 }
 
-const DEVICE_COLUMNS: &str = "id, name, enrolled_at, revoked_at";
+/// The device `id`, or [`StoreError::UnknownDevice`].
+fn require_device(
+    connection: &Connection,
+    path: &Path,
+    id: &DeviceId,
+) -> Result<Device, StoreError> {
+    query_rows(
+        connection,
+        path,
+        "read the device",
+        &format!("SELECT {DEVICE_COLUMNS} FROM devices WHERE id = ?1"),
+        [id.as_str()],
+        device_row,
+        device_from,
+    )?
+    .into_iter()
+    .next()
+    .ok_or_else(|| StoreError::UnknownDevice { id: id.clone() })
+}
 
-type DeviceRow = (String, String, i64, Option<i64>);
+const DEVICE_COLUMNS: &str = "id, name, enrolled_at, revoked_at, terminal_input_granted_at";
+
+type DeviceRow = (String, String, i64, Option<i64>, Option<i64>);
 
 fn device_row(row: &Row<'_>) -> rusqlite::Result<DeviceRow> {
-    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+    Ok((
+        row.get(0)?,
+        row.get(1)?,
+        row.get(2)?,
+        row.get(3)?,
+        row.get(4)?,
+    ))
 }
 
 fn device_from(path: &Path, row: DeviceRow) -> Result<Device, StoreError> {
-    let (id, name, enrolled_at, revoked_at) = row;
+    let (id, name, enrolled_at, revoked_at, terminal_input_granted_at) = row;
     Ok(Device {
         id: stored_id(path, &id)?,
         name,
         enrolled_at,
         revoked_at,
+        terminal_input_granted_at,
     })
 }

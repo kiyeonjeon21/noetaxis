@@ -1,5 +1,8 @@
-//! The query policy of agent requests: what an agent query may read and the
-//! bounds it runs within.
+//! The policies of a workspace: the query policy of agent requests, what an
+//! agent query may read and the bounds it runs within, and the approval
+//! rules, which requests are allowed, denied or held for a person's
+//! decision ([`approvals`], re-exported here as [`ApprovalPolicy`] and its
+//! [`Outcome`]s).
 //!
 //! Every request of the agent query operation is an agent request, whoever
 //! sends it, and the service decides it with [`QueryPolicy::decide`] before
@@ -57,7 +60,14 @@
 //! [`MAX_STATEMENT_TIMEOUT_MS`] milliseconds; no limit passes
 //! [`MAX_LIMIT`], the largest number the store keeps.
 
+pub mod approvals;
+
 use noetaxis_protocol::{self as protocol, ErrorBody, ErrorCode};
+
+pub use approvals::{
+    ActionKind, ApprovalPolicy, DEFAULT_APPROVAL_TIMEOUT_MS, MAX_ALLOWED_TOOLS,
+    MAX_APPROVAL_TIMEOUT_MS, MAX_TOOL_NAME_LEN, MIN_APPROVAL_TIMEOUT_MS, Outcome, PolicyPrincipal,
+};
 
 use crate::artifact::Caps;
 use crate::id::{SourceId, WorkspaceId};

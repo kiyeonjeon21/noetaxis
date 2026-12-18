@@ -43,6 +43,10 @@ pub const MIGRATIONS: &[Migration] = &[
         version: 7,
         sql: MIGRATION_7,
     },
+    Migration {
+        version: 8,
+        sql: MIGRATION_8,
+    },
 ];
 
 /// The schema version this binary writes and the newest it opens.
@@ -423,6 +427,100 @@ CREATE TABLE workspace_query_policies (
         OR (json_valid(allowed_source_ids) AND json_type(allowed_source_ids) IS 'array')),
     updated_at INTEGER NOT NULL
 ) STRICT;
+";
+
+/// Version 8: approvals, the approval policy of a workspace and the
+/// terminal input grant of a device.
+///
+/// - `approvals`: one row per approval, a request that waits for a person's
+///   decision, in the workspace and session it was requested in, with the
+///   block it belongs to or `NULL`, who asked for it (`requester`, the JSON
+///   object of an attribution), what it asks (`action`, a JSON object whose
+///   `kind` is also kept as `action_kind`), its `state`, `pending`, then
+///   `approved` or `denied`, who or what decided it (`decided_by`, a JSON
+///   object with a `kind`, or `NULL` while it is pending), when it was
+///   requested, when its timeout denies it (`expires_at`) and when it was
+///   decided (`decided_at`, `NULL` while it is pending).
+///   A timeout never approves: an approved row's decider is never the
+///   timeout.
+///   Rows are never deleted, a settled row is never changed, and a pending
+///   row changes only its `state`, `decided_by` and `decided_at`, together.
+///   Approval IDs are not recorded in `minted_ids`: the check of its `kind`
+///   column, from step 1, cannot be widened in a migration, since rebuilding
+///   that table fails the foreign keys of every table that references it,
+///   even with `defer_foreign_keys`.
+///   The `approvals` table is their ledger instead: its rows are never
+///   deleted, so an `apr_` ID is never minted twice, and a mint that draws
+///   an ID it holds is drawn again.
+/// - `workspace_approval_policies`: at most one row per workspace, the
+///   approval settings an administrator set: the timeout in milliseconds,
+///   at least 1, and `claude_code_allowed_tools`, a JSON array of the
+///   Claude Code tools whose permission requests are allowed without an
+///   approval, with when it was last set.
+///   A workspace without a row runs under the daemon's defaults; resetting
+///   its settings deletes its row.
+/// - `devices` gains `terminal_input_granted_at`, when an administrator
+///   granted the device remote terminal input, or `NULL` for no grant, as
+///   for every device of an earlier version.
+///
+/// Times are Unix milliseconds.
+const MIGRATION_8: &str = "
+CREATE TABLE approvals (
+    id TEXT PRIMARY KEY CHECK (substr(id, 1, 4) = 'apr_' AND length(id) = 30),
+    workspace_id TEXT NOT NULL REFERENCES workspaces (id),
+    session_id TEXT NOT NULL REFERENCES sessions (id),
+    requester TEXT NOT NULL
+        CHECK (json_valid(requester) AND json_type(requester) IS 'object'),
+    block_id TEXT REFERENCES blocks (id),
+    action_kind TEXT NOT NULL CHECK (length(action_kind) > 0),
+    action TEXT NOT NULL CHECK (json_valid(action) AND json_type(action) IS 'object'
+        AND json_type(action, '$.kind') IS 'text'
+        AND json_extract(action, '$.kind') IS action_kind),
+    state TEXT NOT NULL CHECK (state IN ('pending', 'approved', 'denied')),
+    decided_by TEXT CHECK (decided_by IS NULL OR (json_valid(decided_by)
+        AND json_type(decided_by) IS 'object'
+        AND json_type(decided_by, '$.kind') IS 'text')),
+    requested_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL CHECK (expires_at > requested_at),
+    decided_at INTEGER,
+    CHECK ((state = 'pending') = (decided_by IS NULL)),
+    CHECK ((state = 'pending') = (decided_at IS NULL)),
+    CHECK (NOT (state = 'approved' AND json_extract(decided_by, '$.kind') IS 'timeout'))
+) STRICT;
+CREATE INDEX approvals_by_workspace ON approvals (workspace_id, requested_at);
+CREATE INDEX approvals_pending_by_expiry ON approvals (expires_at) WHERE state = 'pending';
+CREATE TRIGGER approvals_are_not_deleted BEFORE DELETE ON approvals
+BEGIN
+    SELECT RAISE(ABORT, 'approvals are never deleted, so no approval ID is minted twice');
+END;
+CREATE TRIGGER settled_approvals_are_not_changed BEFORE UPDATE ON approvals
+WHEN OLD.state <> 'pending'
+BEGIN
+    SELECT RAISE(ABORT, 'a settled approval is never changed');
+END;
+CREATE TRIGGER approvals_keep_their_request BEFORE UPDATE ON approvals
+WHEN NEW.id IS NOT OLD.id
+    OR NEW.workspace_id IS NOT OLD.workspace_id
+    OR NEW.session_id IS NOT OLD.session_id
+    OR NEW.requester IS NOT OLD.requester
+    OR NEW.block_id IS NOT OLD.block_id
+    OR NEW.action_kind IS NOT OLD.action_kind
+    OR NEW.action IS NOT OLD.action
+    OR NEW.requested_at IS NOT OLD.requested_at
+    OR NEW.expires_at IS NOT OLD.expires_at
+BEGIN
+    SELECT RAISE(ABORT, 'an approval keeps what was requested; only its decision is recorded');
+END;
+
+CREATE TABLE workspace_approval_policies (
+    workspace_id TEXT PRIMARY KEY REFERENCES workspaces (id),
+    timeout_ms INTEGER NOT NULL CHECK (timeout_ms >= 1),
+    claude_code_allowed_tools TEXT NOT NULL CHECK (json_valid(claude_code_allowed_tools)
+        AND json_type(claude_code_allowed_tools) IS 'array'),
+    updated_at INTEGER NOT NULL
+) STRICT;
+
+ALTER TABLE devices ADD COLUMN terminal_input_granted_at INTEGER;
 ";
 
 #[cfg(test)]

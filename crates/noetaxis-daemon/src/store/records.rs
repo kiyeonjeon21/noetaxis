@@ -809,11 +809,20 @@ pub enum EventKind {
     /// `block_id` of its Table block with the block's new `block_version`,
     /// and the `byte_size` it freed.
     ArtifactDeleted,
+    /// An approval was requested; its payload has the `approval` as it
+    /// was requested, pending, in its form on the wire.
+    ApprovalRequested,
+    /// An approval was approved; its payload has the `approval` as it is
+    /// after the decision, with its decider.
+    ApprovalApproved,
+    /// An approval was denied, by a person or by its timeout; its payload
+    /// has the `approval` as it is after the decision, with its decider.
+    ApprovalDenied,
 }
 
 impl EventKind {
     /// Every kind, in declaration order.
-    pub const ALL: [Self; 18] = [
+    pub const ALL: [Self; 21] = [
         Self::WorkspaceCreated,
         Self::WorkspaceRenamed,
         Self::SessionCreated,
@@ -832,6 +841,9 @@ impl EventKind {
         Self::QueryInterrupted,
         Self::ArtifactCreated,
         Self::ArtifactDeleted,
+        Self::ApprovalRequested,
+        Self::ApprovalApproved,
+        Self::ApprovalDenied,
     ];
 
     /// The kind as the store writes it.
@@ -855,6 +867,9 @@ impl EventKind {
             Self::QueryInterrupted => "query.interrupted",
             Self::ArtifactCreated => "artifact.created",
             Self::ArtifactDeleted => "artifact.deleted",
+            Self::ApprovalRequested => "approval.requested",
+            Self::ApprovalApproved => "approval.approved",
+            Self::ApprovalDenied => "approval.denied",
         }
     }
 
@@ -894,8 +909,8 @@ pub struct Event {
     pub seq: u64,
     /// What the transition did.
     pub kind: EventKind,
-    /// The ID of the workspace, session, block, source, query or artifact
-    /// the transition changed.
+    /// The ID of the workspace, session, block, source, query, artifact or
+    /// approval the transition changed.
     pub subject_id: String,
     /// The details of the transition, a small JSON object.
     pub payload: Value,
@@ -1169,6 +1184,14 @@ mod tests {
             );
         }
         assert_eq!(ExecutionState::parse("paused"), None);
+    }
+
+    #[test]
+    fn the_event_kinds_are_the_protocol_event_types_in_order() {
+        let known = noetaxis_protocol::EventType::KNOWN;
+        let types: Vec<&str> = known.iter().map(|event_type| event_type.as_str()).collect();
+        let kinds: Vec<&str> = EventKind::ALL.iter().map(|kind| kind.as_str()).collect();
+        assert_eq!(kinds, types);
     }
 
     #[test]

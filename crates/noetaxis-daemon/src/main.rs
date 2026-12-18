@@ -224,12 +224,14 @@ enum Commands {
     Session(SessionCommand),
 
     /// Issues enrollment tokens for remote devices, lists the enrolled
-    /// devices and revokes one.
+    /// devices, revokes one, and grants and revokes remote terminal input.
     ///
     /// A device on another machine enrolls with a token over the TLS remote
     /// listener and from then on authenticates with the device ID and secret
     /// it was given; the store keeps only a hash of each token and secret.
-    /// These commands work on the store, also while a daemon runs on it.
+    /// No device holds the terminal input grant until an administrator
+    /// grants it here. These commands work on the store, also while a
+    /// daemon runs on it.
     #[command(subcommand)]
     Device(DeviceCommand),
 
@@ -325,6 +327,22 @@ enum WorkspaceCommand {
     /// sources=<all|none|SOURCE_ID,...>`.
     #[command(subcommand)]
     Policy(PolicyCommand),
+    /// Shows, sets and resets the approval settings of a workspace.
+    ///
+    /// Two settings: timeout_ms, how long an approval waits for a person's
+    /// decision before its timeout denies it (a timeout never approves),
+    /// and the Claude Code allow list, the tools whose permission requests
+    /// are allowed without an approval; every other tool needs one. A
+    /// semantic correction always needs an approval, whatever the settings.
+    /// A workspace without settings of its own runs under the defaults,
+    /// 300000 ms (5 minutes) and no allowed tool. These commands work on the
+    /// store, also while a daemon runs on it, whose next request takes the
+    /// change; no request of the session protocol changes the settings.
+    /// Each prints the settings in effect afterwards: `approvals
+    /// <WORKSPACE_ID> origin=<default|workspace> timeout_ms=<N>
+    /// claude_code_tools=<none|NAME,...>`.
+    #[command(subcommand)]
+    Approvals(ApprovalsCommand),
 }
 
 #[derive(Debug, Subcommand)]
@@ -384,6 +402,51 @@ enum PolicyCommand {
 }
 
 #[derive(Debug, Subcommand)]
+enum ApprovalsCommand {
+    /// Prints the approval settings in effect for a workspace.
+    Show {
+        /// The workspace ID.
+        workspace_id: String,
+    },
+    /// Sets the settings given, keeping the other one, and prints the new
+    /// settings.
+    ///
+    /// At least one flag is required. timeout_ms is from 100 to 86400000
+    /// (one day). Each --allow-tool names a Claude Code tool, such as Read
+    /// or mcp__github__create_issue: 1 to 128 ASCII letters, digits, `_`,
+    /// `-` and `.`; together they replace the allow list, of at most 64
+    /// tools.
+    #[command(group(
+        ArgGroup::new("change")
+            .required(true)
+            .multiple(true)
+            .args(["timeout_ms", "allow_tool", "no_allowed_tools"])
+    ))]
+    Set {
+        /// The workspace ID.
+        workspace_id: String,
+        /// How long an approval waits for a decision, in milliseconds,
+        /// before its timeout denies it.
+        #[arg(long, value_name = "N")]
+        timeout_ms: Option<u64>,
+        /// A Claude Code tool allowed without an approval; repeat it for
+        /// each tool. Only the tools named are allowed.
+        #[arg(long, value_name = "NAME", conflicts_with = "no_allowed_tools")]
+        allow_tool: Vec<String>,
+        /// Empties the allow list, so every Claude Code tool needs an
+        /// approval.
+        #[arg(long)]
+        no_allowed_tools: bool,
+    },
+    /// Removes the workspace's own settings, so it runs under the defaults
+    /// again, and prints the settings in effect.
+    Reset {
+        /// The workspace ID.
+        workspace_id: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
 enum SessionCommand {
     /// Creates an open session in a workspace and prints `ok <ID> seq=<N>`.
     Create {
@@ -436,12 +499,15 @@ enum DeviceCommand {
         )]
         ttl: Duration,
     },
-    /// Prints `device <ID> enrolled=<MS> revoked=<MS|-> name=<NAME>` for
-    /// every enrolled device, revoked ones included, in the order they
-    /// enrolled.
+    /// Prints `device <ID> enrolled=<MS> revoked=<MS|->
+    /// terminal_input=<granted|none> name=<NAME>` for every enrolled
+    /// device, revoked ones included, in the order they enrolled.
     ///
     /// The times are Unix milliseconds; revoked is `-` while the device may
-    /// connect. No secret and no hash is printed.
+    /// connect. terminal_input is granted while the device holds the
+    /// terminal input grant, and none without one or once the device is
+    /// revoked. The name comes last, escaped. No secret and no hash is
+    /// printed.
     List,
     /// Revokes a device and prints `ok <DEVICE_ID>`.
     ///
@@ -450,6 +516,25 @@ enum DeviceCommand {
     /// device changes nothing and prints the same line; an unknown device
     /// ID is an error.
     Revoke {
+        /// The device ID, `dev_...`, as `device list` prints it.
+        device_id: String,
+    },
+    /// Grants a device remote terminal input and prints `ok <DEVICE_ID>`.
+    ///
+    /// Remote terminal input from a device is denied without the grant.
+    /// Granting a device that holds it keeps its first grant and prints the
+    /// same line; an unknown device ID is an error. A revoked device holds
+    /// no grant, whatever was granted.
+    GrantTerminalInput {
+        /// The device ID, `dev_...`, as `device list` prints it.
+        device_id: String,
+    },
+    /// Revokes a device's terminal input grant and prints `ok <DEVICE_ID>`.
+    ///
+    /// The device's remote terminal input is denied again. Revoking a grant
+    /// the device does not hold changes nothing and prints the same line;
+    /// an unknown device ID is an error.
+    RevokeTerminalInput {
         /// The device ID, `dev_...`, as `device list` prints it.
         device_id: String,
     },
@@ -868,7 +953,48 @@ fn workspace(store: &Store, command: WorkspaceCommand) -> Result<(), Failure> {
             )
         }
         WorkspaceCommand::Policy(command) => policy(store, command),
+        WorkspaceCommand::Approvals(command) => approvals(store, command),
     }
+}
+
+fn approvals(store: &Store, command: ApprovalsCommand) -> Result<(), Failure> {
+    let workspace_id = match &command {
+        ApprovalsCommand::Show { workspace_id }
+        | ApprovalsCommand::Set { workspace_id, .. }
+        | ApprovalsCommand::Reset { workspace_id } => WorkspaceId::parse(workspace_id)?,
+    };
+    match command {
+        ApprovalsCommand::Show { .. } => {}
+        ApprovalsCommand::Set {
+            timeout_ms,
+            allow_tool,
+            no_allowed_tools,
+            ..
+        } => {
+            let mut policy = store.approval_policy(&workspace_id)?.unwrap_or_default();
+            if let Some(timeout_ms) = timeout_ms {
+                policy.timeout_ms = timeout_ms;
+            }
+            if no_allowed_tools {
+                policy.claude_code_allowed_tools = Vec::new();
+            } else if !allow_tool.is_empty() {
+                let mut allowed: Vec<String> = Vec::new();
+                for tool in allow_tool {
+                    if !allowed.contains(&tool) {
+                        allowed.push(tool);
+                    }
+                }
+                policy.claude_code_allowed_tools = allowed;
+            }
+            store.set_approval_policy(&workspace_id, &policy)?;
+        }
+        ApprovalsCommand::Reset { .. } => {
+            store.reset_approval_policy(&workspace_id)?;
+        }
+    }
+    let stored = store.approval_policy(&workspace_id)?;
+    let is_default = stored.is_none();
+    print(&stored.unwrap_or_default().line(&workspace_id, is_default))
 }
 
 fn policy(store: &Store, command: PolicyCommand) -> Result<(), Failure> {
@@ -975,7 +1101,17 @@ fn device(state_dir: &Path, command: DeviceCommand) -> Result<(), Failure> {
         DeviceCommand::Revoke { device_id } => {
             let id = DeviceId::parse(&device_id)?;
             let device = Store::open(state_dir)?.revoke_device(&id)?;
-            print(&control::revoked_line(&device))
+            print(&control::device_ack_line(&device))
+        }
+        DeviceCommand::GrantTerminalInput { device_id } => {
+            let id = DeviceId::parse(&device_id)?;
+            let device = Store::open(state_dir)?.grant_terminal_input(&id)?;
+            print(&control::device_ack_line(&device))
+        }
+        DeviceCommand::RevokeTerminalInput { device_id } => {
+            let id = DeviceId::parse(&device_id)?;
+            let device = Store::open(state_dir)?.revoke_terminal_input(&id)?;
+            print(&control::device_ack_line(&device))
         }
     }
 }

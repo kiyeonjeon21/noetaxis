@@ -1274,7 +1274,7 @@ fn the_vertical_slice_runs_on_two_clients_against_postgres_and_a_local_dataset()
     assert_eq!(devices.len(), 1, "{devices:?}");
     assert!(
         devices[0].starts_with(&format!("device {device_id} enrolled="))
-            && devices[0].ends_with(" revoked=- name=mobile"),
+            && devices[0].ends_with(" revoked=- terminal_input=none name=mobile"),
         "{devices:?}"
     );
 
