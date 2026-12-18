@@ -35,6 +35,10 @@ pub const MIGRATIONS: &[Migration] = &[
         version: 5,
         sql: MIGRATION_5,
     },
+    Migration {
+        version: 6,
+        sql: MIGRATION_6,
+    },
 ];
 
 /// The schema version this binary writes and the newest it opens.
@@ -364,6 +368,31 @@ WHEN OLD.revoked_at IS NOT NULL AND NEW.revoked_at IS NOT OLD.revoked_at
 BEGIN
     SELECT RAISE(ABORT, 'a revoked device stays revoked from its first revoke');
 END;
+";
+
+/// Version 6: the attribution of an agent query and of its artifact.
+///
+/// - `queries` gains `attribution`, the JSON object the daemon records for
+///   a query of an agent request: who asked for it, by the principal the
+///   daemon authenticated, in which workspace and session, and the client
+///   label the request reported, marked as reported by the client.
+///   It is `NULL` for every other query, and for every query of an earlier
+///   version, which had no agent request; it never holds a statement, a row
+///   or a credential.
+///   A query keeps the attribution it was queued with.
+/// - `artifacts` gains `attribution`, the attribution of the query that
+///   produced the artifact, copied when the artifact is recorded; an
+///   artifact is never changed, so neither is its copy.
+const MIGRATION_6: &str = "
+ALTER TABLE queries ADD COLUMN attribution TEXT
+    CHECK (attribution IS NULL OR (json_valid(attribution) AND json_type(attribution) IS 'object'));
+CREATE TRIGGER queries_keep_their_attribution BEFORE UPDATE OF attribution ON queries
+WHEN NEW.attribution IS NOT OLD.attribution
+BEGIN
+    SELECT RAISE(ABORT, 'a query keeps the attribution it was queued with');
+END;
+ALTER TABLE artifacts ADD COLUMN attribution TEXT
+    CHECK (attribution IS NULL OR (json_valid(attribution) AND json_type(attribution) IS 'object'));
 ";
 
 #[cfg(test)]

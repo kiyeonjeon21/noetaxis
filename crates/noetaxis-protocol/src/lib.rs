@@ -11,7 +11,9 @@
 //! - [`error`]: the structured [`ErrorBody`] and its stable [`ErrorCode`].
 //! - [`message`]: the records and the HTTP request and response bodies,
 //!   [`Snapshot`], the registered [`Source`] with its [`CredentialRef`], the
-//!   [`Query`] with its [`ExecutionState`], the [`Artifact`] metadata, and the
+//!   [`Query`] with its [`ExecutionState`], the [`Artifact`] metadata with
+//!   its [`ArtifactProvenance`], the agent query ([`AgentQueryRequest`]) and
+//!   the [`Attribution`] the daemon records for it, and the
 //!   [`IdempotencyKey`] of mutating requests, the enrolled [`Device`]
 //!   with the bodies of enrolling, listing and revoking devices, and the
 //!   read operations on a discovered source: its schema
@@ -54,21 +56,23 @@ pub use event::{
     ServerMessage, Subscribe, Subscribed,
 };
 pub use message::{
-    Artifact, ArtifactColumn, ArtifactExecution, ArtifactSource, AttachResponse, Block,
-    CancelQueryResponse, CloseSessionResponse, ColumnConstraint, CreateSessionRequest,
+    AGENT_ATTRIBUTION, AgentQueryRequest, AgentQueryResponse, Artifact, ArtifactColumn,
+    ArtifactExecution, ArtifactProvenance, ArtifactSource, AttachResponse, Attribution, Block,
+    CancelQueryResponse, ClientLabel, CloseSessionResponse, ColumnConstraint, CreateSessionRequest,
     CreateSessionResponse, CreateSqlBlockRequest, CreateSqlBlockResponse, CreateWorkspaceRequest,
     CreateWorkspaceResponse, CredentialRef, DEFAULT_TERM_MATCHES, DeleteArtifactResponse,
     DetachResponse, Device, DiscoverSourceRequest, DiscoverSourceResponse, EnrollRequest,
     EnrollResponse, ExecuteBlockResponse, ExecutionState, GraphEndpoint, GraphRelationship,
     GraphTable, IdempotencyKey, InvalidIdempotencyKey, KnowledgeItem, ListDevicesResponse,
-    ListSessionsResponse, ListSourcesResponse, ListWorkspacesResponse, MAX_TERM_MATCHES, Query,
-    RegisterSourceRequest, RegisterSourceResponse, RemoveSourceResponse, RenameWorkspaceRequest,
-    RenameWorkspaceResponse, ResolveTermsRequest, ResolveTermsResponse, RevokeDeviceResponse,
-    SchemaColumn, SchemaTable, SemanticDimension, SemanticEntity, SemanticMeasure,
-    SemanticModelResponse, Session, SessionState, ShowArtifactResponse, ShowQueryResponse,
-    ShowSourceResponse, ShowWorkspaceResponse, Snapshot, Source, SourceCredential, SourceGraph,
-    SourceSchemaResponse, StatementRoute, TermMatch, TermTarget, ValidateStatementRequest,
-    ValidateStatementResponse, VerifiedKnowledgeResponse, Workspace,
+    ListSessionsResponse, ListSourcesResponse, ListWorkspacesResponse, MAX_TERM_MATCHES, Principal,
+    Query, REPORTED_BY_CLIENT, RegisterSourceRequest, RegisterSourceResponse, RemoveSourceResponse,
+    RenameWorkspaceRequest, RenameWorkspaceResponse, ReportedClient, ResolveTermsRequest,
+    ResolveTermsResponse, RevokeDeviceResponse, SchemaColumn, SchemaTable, SemanticDimension,
+    SemanticEntity, SemanticMeasure, SemanticModelResponse, Session, SessionState,
+    ShowArtifactResponse, ShowQueryResponse, ShowSourceResponse, ShowWorkspaceResponse, Snapshot,
+    Source, SourceCredential, SourceGraph, SourceSchemaResponse, StatementRoute, TermMatch,
+    TermTarget, ValidateStatementRequest, ValidateStatementResponse, VerifiedKnowledgeResponse,
+    Workspace,
 };
 pub use remote::{DeviceCredential, EnrollmentPayload, InvalidEnrollmentPayload};
 pub use version::{

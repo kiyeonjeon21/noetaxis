@@ -24,12 +24,13 @@
 use std::io;
 
 use noetaxis_protocol::{
-    self as protocol, ArtifactColumn, ArtifactExecution, ArtifactSource, DeleteArtifactResponse,
-    ErrorBody, ErrorCode, IdempotencyKey, ShowArtifactResponse,
+    self as protocol, ArtifactColumn, ArtifactExecution, ArtifactProvenance, ArtifactSource,
+    DeleteArtifactResponse, ErrorBody, ErrorCode, IdempotencyKey, ShowArtifactResponse,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
+use super::queries::protocol_attribution;
 use super::{Service, event_seq, fingerprint, internal, render, store_error};
 use crate::artifact::{ArtifactError, MAX_PAGE_ROWS};
 use crate::id::ArtifactId;
@@ -46,7 +47,7 @@ impl Service {
             let artifact = store.artifact(&id).map_err(store_error)?;
             let query = store.query(&artifact.query_id).map_err(store_error)?;
             Ok(ShowArtifactResponse {
-                artifact: protocol_artifact(&artifact, query.block_id.as_str())?,
+                artifact: protocol_artifact(&artifact, &query)?,
             })
         })
         .await
@@ -134,18 +135,28 @@ impl Service {
     }
 }
 
-/// The protocol form of a store artifact, whose query runs the SQL block
-/// `sql_block_id`, or [`ErrorCode::Internal`] when the JSON the store keeps
-/// for it is not of its shape.
+/// The protocol form of a store artifact produced by `query`, or
+/// [`ErrorCode::Internal`] when the JSON the store keeps for it is not of
+/// its shape.
+///
+/// Its provenance names the attribution the artifact keeps, if any, as its
+/// agent, and the session and the query from the records; an artifact
+/// recorded before the store kept attributions has none, and its agent is
+/// null.
 pub(super) fn protocol_artifact(
     record: &store::Artifact,
-    sql_block_id: &str,
+    query: &store::Query,
 ) -> Result<protocol::Artifact, ErrorBody> {
+    let agent = record
+        .attribution
+        .as_ref()
+        .map(|value| protocol_attribution(&format!("artifact {}", record.id), value))
+        .transpose()?;
     Ok(protocol::Artifact {
         id: record.id.as_str().to_owned(),
         workspace_id: record.workspace_id.as_str().to_owned(),
         query_id: record.query_id.as_str().to_owned(),
-        block_id: sql_block_id.to_owned(),
+        block_id: query.block_id.as_str().to_owned(),
         content_type: record.content_type.clone(),
         created_at: record.created_at,
         source: stored::<ArtifactSource>(record, "provenance", &record.provenance)?,
@@ -155,6 +166,12 @@ pub(super) fn protocol_artifact(
         truncated: record.truncated,
         execution: stored::<ArtifactExecution>(record, "execution", &record.execution)?,
         retention: record.retention.clone(),
+        provenance: Some(ArtifactProvenance {
+            agent,
+            session_id: query.session_id.as_str().to_owned(),
+            query_id: record.query_id.as_str().to_owned(),
+            origin_block_id: None,
+        }),
     })
 }
 

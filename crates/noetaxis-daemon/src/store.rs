@@ -35,7 +35,9 @@
 //! Every write makes one state change and records exactly one event, except
 //! completing a query, which makes three (the query completes, its artifact
 //! is recorded and its Table block is created) and records their three
-//! events with consecutive sequence numbers ([`Committed::events`]).
+//! events with consecutive sequence numbers ([`Committed::events`]), and
+//! queueing an agent query, which makes two (its SQL block is created and
+//! its query queued) and records their two events the same way.
 //! The sequence number is read and written inside the immediate transaction,
 //! which holds SQLite's write lock, so it rises by one per event of a
 //! workspace across threads and across processes, and each workspace has its
@@ -64,9 +66,10 @@
 //! recording a discovery run on it ([`Store::register_source_keyed`],
 //! [`Store::remove_source_keyed`],
 //! [`Store::record_source_discovery_keyed`]).
-//! So do creating an SQL block, queueing a query, cancelling it and
-//! deleting an artifact ([`Store::create_block_keyed`],
-//! [`Store::start_query_keyed`], [`Store::cancel_query_keyed`],
+//! So do creating an SQL block, queueing a query, queueing an agent query
+//! with its SQL block, cancelling a query and deleting an artifact
+//! ([`Store::create_block_keyed`], [`Store::start_query_keyed`],
+//! [`Store::queue_agent_query_keyed`], [`Store::cancel_query_keyed`],
 //! [`Store::delete_artifact_keyed`]).
 //! The store treats the fingerprint and the response as opaque text and
 //! compares fingerprints for equality only.
@@ -196,10 +199,10 @@ use serde_json::{Value, json};
 pub use devices::{Device, DeviceVerdict, EnrolledDevice, IssuedEnrollmentToken};
 pub use migrations::{MIGRATIONS, Migration, SCHEMA_VERSION};
 pub use records::{
-    Artifact, Block, BlockConfig, BlockLifecycle, BlockLimits, BlockType, Committed, Event,
-    EventKind, EventsAfter, ExecutionState, KeyedWrite, NewArtifact, NewSource, Query,
-    QueryCompletion, QueryError, Session, SessionState, Snapshot, Source, SourceDiscovery,
-    SourceKind, SqlBlock, TableBlock, TableColumn, Workspace,
+    AgentQuery, Artifact, Block, BlockConfig, BlockLifecycle, BlockLimits, BlockType, Committed,
+    Event, EventKind, EventsAfter, ExecutionState, KeyedWrite, NewAgentQuery, NewArtifact,
+    NewSource, Query, QueryCompletion, QueryError, Session, SessionState, Snapshot, Source,
+    SourceDiscovery, SourceKind, SqlBlock, TableBlock, TableColumn, Workspace,
 };
 pub(crate) use records::{engine_from_name, engine_name};
 
@@ -946,7 +949,7 @@ impl Store {
                 BlockLifecycle::Draft,
                 unix_millis(),
             )?;
-            let event = record_block_created(transaction, path, &block)?;
+            let event = record_block_created(transaction, path, &block, None)?;
             Ok(Committed::one(block, event))
         })
     }
@@ -1346,7 +1349,7 @@ impl Store {
         if found > i64::from(SCHEMA_VERSION) {
             return Err(newer_version(database, found));
         }
-        queries::list_artifacts(&transaction, database, None)
+        queries::list_recorded_artifacts(&transaction, database, found)
     }
 
     /// Sets, or clears with `None`, the [`BeforeCommit`] check every write
@@ -2118,11 +2121,13 @@ fn insert_block(
     })
 }
 
-/// Inserts the [`EventKind::BlockCreated`] event of the new `block`.
+/// Inserts the [`EventKind::BlockCreated`] event of the new `block`, with
+/// the `attribution` of the agent query it belongs to, if any.
 fn record_block_created(
     transaction: &Connection,
     path: &Path,
     block: &Block,
+    attribution: Option<&Value>,
 ) -> Result<Event, StoreError> {
     record_event(
         transaction,
@@ -2130,14 +2135,27 @@ fn record_block_created(
         &block.workspace_id,
         EventKind::BlockCreated,
         block.id.as_str(),
-        json!({
-            "session_id": block.session_id.as_str(),
-            "block_type": block.block_type().as_str(),
-            "lifecycle": block.lifecycle.as_str(),
-            "version": block.version,
-        }),
+        attributed(
+            json!({
+                "session_id": block.session_id.as_str(),
+                "block_type": block.block_type().as_str(),
+                "lifecycle": block.lifecycle.as_str(),
+                "version": block.version,
+            }),
+            attribution,
+        ),
         block.created_at,
     )
+}
+
+/// `payload` with the field `attribution` set to `attribution` when one is
+/// given, for an event of an agent query, and as it is otherwise, so the
+/// events of every other request do not have the field.
+fn attributed(mut payload: Value, attribution: Option<&Value>) -> Value {
+    if let (Some(attribution), Some(object)) = (attribution, payload.as_object_mut()) {
+        object.insert("attribution".to_owned(), attribution.clone());
+    }
+    payload
 }
 
 /// Every session of the workspace `workspace_id`, in the order they were

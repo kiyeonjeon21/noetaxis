@@ -1,10 +1,10 @@
 //! Opening the workspace store: every migration step applied and recorded
 //! on a fresh database, none on a reopen, the missing steps of an older
-//! database, a version 1, a version 2, a version 3 and a version 4 store
-//! with data migrated to the current version with their data intact, the
-//! table set, the shape of the sources, queries, artifacts and devices
-//! tables, the connection settings, the file modes, and the refusal of a
-//! newer or foreign database with its bytes unchanged.
+//! database, a version 1, a version 2, a version 3, a version 4 and a
+//! version 5 store with data migrated to the current version with their
+//! data intact, the table set, the shape of the sources, queries, artifacts
+//! and devices tables, the connection settings, the file modes, and the
+//! refusal of a newer or foreign database with its bytes unchanged.
 //!
 //! Older, newer and foreign databases are built by hand with `rusqlite`.
 //! Every path a test creates lives in its own directory under
@@ -160,9 +160,10 @@ fn an_older_database_is_migrated_forward() {
 }
 
 #[test]
-fn the_store_is_at_version_5_with_keys_sources_queries_and_device_secret_hashes_by_step() {
-    assert_eq!(SCHEMA_VERSION, 5);
-    assert_eq!(all_versions(), [1, 2, 3, 4, 5]);
+fn the_store_is_at_version_6_with_keys_sources_queries_device_secret_hashes_and_attributions_by_step()
+ {
+    assert_eq!(SCHEMA_VERSION, 6);
+    assert_eq!(all_versions(), [1, 2, 3, 4, 5, 6]);
     assert!(!MIGRATIONS[0].sql.contains("idempotency_keys"));
     assert!(MIGRATIONS[1].sql.contains("CREATE TABLE idempotency_keys"));
     assert!(!MIGRATIONS[1].sql.contains("sources"));
@@ -175,6 +176,17 @@ fn the_store_is_at_version_5_with_keys_sources_queries_and_device_secret_hashes_
         MIGRATIONS[4]
             .sql
             .contains("ALTER TABLE devices ADD COLUMN secret_hash")
+    );
+    assert!(!MIGRATIONS[4].sql.contains("attribution"));
+    assert!(
+        MIGRATIONS[5]
+            .sql
+            .contains("ALTER TABLE queries ADD COLUMN attribution")
+    );
+    assert!(
+        MIGRATIONS[5]
+            .sql
+            .contains("ALTER TABLE artifacts ADD COLUMN attribution")
     );
 }
 
@@ -806,7 +818,7 @@ fn a_version_4_store_with_data_is_migrated_to_version_5_with_its_data_intact() {
 
     let store = Store::open(&dir).unwrap();
     assert_eq!(versions(&store), all_versions());
-    assert_eq!(store.schema_version().unwrap(), 5);
+    assert_eq!(store.schema_version().unwrap(), i64::from(SCHEMA_VERSION));
     let applied = store.applied_migrations().unwrap();
     assert_eq!(
         applied[..4]
@@ -921,6 +933,107 @@ fn a_version_4_store_with_data_is_migrated_to_version_5_with_its_data_intact() {
 }
 
 #[test]
+fn a_version_5_store_with_data_is_migrated_to_version_6_and_its_queries_and_artifacts_have_no_attribution()
+ {
+    let dir = scratch("version-5-data");
+    let path = older_database(&dir, 5);
+    let workspace = WorkspaceId::mint().unwrap();
+    let session = SessionId::mint().unwrap();
+    let source = SourceId::mint().unwrap();
+    let sql_block = BlockId::mint().unwrap();
+    let table_block = BlockId::mint().unwrap();
+    let query = QueryId::mint().unwrap();
+    let artifact = ArtifactId::mint().unwrap();
+    let connection = Connection::open(&path).unwrap();
+    for (id, kind) in [
+        (workspace.as_str(), "ws"),
+        (session.as_str(), "ses"),
+        (source.as_str(), "src"),
+        (sql_block.as_str(), "blk"),
+        (table_block.as_str(), "blk"),
+        (query.as_str(), "qry"),
+        (artifact.as_str(), "art"),
+    ] {
+        connection
+            .execute(
+                "INSERT INTO minted_ids (id, kind, minted_at) VALUES (?1, ?2, 10)",
+                [id, kind],
+            )
+            .unwrap();
+    }
+    connection
+        .execute_batch(&format!(
+            "INSERT INTO workspaces (id, name, created_at, updated_at, last_seq) \
+             VALUES ('{workspace}', 'kept', 10, 10, 0);
+             INSERT INTO sessions (id, workspace_id, state, created_at, closed_at) \
+             VALUES ('{session}', '{workspace}', 'open', 11, NULL);
+             INSERT INTO sources (id, workspace_id, name, kind, location, credential, \
+             created_at, updated_at) VALUES ('{source}', '{workspace}', 'warehouse', 'sqlite', \
+             '/data/w.sqlite3', NULL, 12, 12);
+             INSERT INTO blocks (id, workspace_id, session_id, block_type, lifecycle, version, \
+             config, source_id, artifact_id, created_at, updated_at) \
+             VALUES ('{sql_block}', '{workspace}', '{session}', 'sql', 'completed', 4, \
+             '{{\"statement\":\"SELECT 1\",\"source_id\":\"{source}\"}}', '{source}', NULL, 13, 16);
+             INSERT INTO blocks (id, workspace_id, session_id, block_type, lifecycle, version, \
+             config, source_id, artifact_id, created_at, updated_at) \
+             VALUES ('{table_block}', '{workspace}', '{session}', 'table', 'completed', 1, \
+             '{{\"artifact_id\":\"{artifact}\",\"schema\":[],\"row_count\":1,\
+             \"artifact_available\":true}}', NULL, '{artifact}', 16, 16);
+             INSERT INTO queries (id, workspace_id, session_id, block_id, source_id, statement, \
+             route, max_rows, statement_timeout_ms, execution_state, error, artifact_id, \
+             table_block_id, created_at, started_at, finished_at, updated_at) \
+             VALUES ('{query}', '{workspace}', '{session}', '{sql_block}', '{source}', \
+             'SELECT 1', 'sqlite', NULL, NULL, 'completed', NULL, '{artifact}', '{table_block}', \
+             14, 15, 16, 16);
+             INSERT INTO artifacts (id, workspace_id, query_id, block_id, content_type, \
+             relative_path, schema, row_count, byte_size, batch_rows, truncated, retention, \
+             provenance, execution, created_at) \
+             VALUES ('{artifact}', '{workspace}', '{query}', '{table_block}', \
+             'application/vnd.apache.arrow.file', 'artifacts/{query}.arrow', '[]', 1, 512, \
+             '[1]', 0, 'keep_until_deleted', '{{}}', '{{}}', 16);"
+        ))
+        .unwrap();
+    drop(connection);
+
+    // The export reads a copy it does not migrate: a version 5 one has no
+    // attribution column, and its artifacts read with none.
+    let recorded = Store::recorded_artifacts(&path).unwrap();
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded[0].id, artifact);
+    assert_eq!(recorded[0].attribution, None);
+
+    let store = Store::open(&dir).unwrap();
+    assert_eq!(versions(&store), all_versions());
+    assert_eq!(store.schema_version().unwrap(), 6);
+    let applied = store.applied_migrations().unwrap();
+    assert_eq!(
+        applied[..5]
+            .iter()
+            .map(|step| step.applied_at)
+            .collect::<Vec<_>>(),
+        [1, 2, 3, 4, 5],
+        "the recorded steps are kept"
+    );
+    assert!(applied[5].applied_at > 6, "{:?}", applied[5]);
+
+    let kept = store.query(&query).unwrap();
+    assert_eq!(kept.state, ExecutionState::Completed);
+    assert_eq!(kept.artifact_id.as_ref(), Some(&artifact));
+    assert_eq!(kept.attribution, None);
+    let kept_artifact = store.artifact(&artifact).unwrap();
+    assert_eq!(kept_artifact.query_id, query);
+    assert_eq!(kept_artifact.byte_size, 512);
+    assert_eq!(kept_artifact.attribution, None);
+    let snapshot = store.snapshot(&workspace).unwrap();
+    assert_eq!(snapshot.queries[0].attribution, None);
+    assert_eq!(snapshot.artifacts[0].attribution, None);
+    assert_eq!(
+        Store::recorded_artifacts(&dir.join(DATABASE_FILE)).unwrap(),
+        [kept_artifact]
+    );
+}
+
+#[test]
 fn the_devices_table_keeps_a_secret_hash_and_never_the_secret() {
     let dir = scratch("devices-shape");
     drop(Store::open(&dir).unwrap());
@@ -1007,6 +1120,7 @@ fn the_queries_and_artifacts_tables_hold_what_their_records_need() {
             ("started_at", "INTEGER", false),
             ("finished_at", "INTEGER", false),
             ("updated_at", "INTEGER", true),
+            ("attribution", "TEXT", false),
         ])
     );
     assert_eq!(
@@ -1027,6 +1141,7 @@ fn the_queries_and_artifacts_tables_hold_what_their_records_need() {
             ("provenance", "TEXT", true),
             ("execution", "TEXT", true),
             ("created_at", "INTEGER", true),
+            ("attribution", "TEXT", false),
         ])
     );
     assert_eq!(
@@ -1129,6 +1244,41 @@ fn the_queries_and_artifacts_tables_hold_what_their_records_need() {
             "{state} {route:?} {error:?}"
         );
     }
+
+    // An attribution is a JSON object, kept as the query was queued with it.
+    let attributed = |attribution: &str| {
+        let id = QueryId::mint().unwrap();
+        connection.execute(
+            "INSERT INTO minted_ids (id, kind, minted_at) VALUES (?1, 'qry', 1)",
+            [id.as_str()],
+        )?;
+        connection
+            .execute(
+                "INSERT INTO queries (id, workspace_id, session_id, block_id, statement, \
+                 execution_state, created_at, updated_at, attribution) \
+                 VALUES (?1, ?2, ?3, ?4, 'SELECT 1', 'queued', 1, 1, ?5)",
+                rusqlite::params![
+                    id.as_str(),
+                    workspace.as_str(),
+                    session.as_str(),
+                    block.as_str(),
+                    attribution
+                ],
+            )
+            .map(|_| id)
+    };
+    let kept = attributed(r#"{"kind":"agent","principal":{"type":"local_owner"}}"#).unwrap();
+    for refused in ["not json", "[1]", r#""agent""#] {
+        assert!(attributed(refused).is_err(), "{refused}");
+    }
+    assert!(
+        connection
+            .execute(
+                "UPDATE queries SET attribution = '{}' WHERE id = ?1",
+                [kept.as_str()],
+            )
+            .is_err()
+    );
 }
 
 #[test]

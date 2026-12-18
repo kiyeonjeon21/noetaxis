@@ -9,7 +9,8 @@
 //! in [`knowledge`], reading the schema, the semantic model and the verified
 //! knowledge of a discovered source, resolving terms and validating a
 //! statement without running it, in [`queries`], creating SQL blocks,
-//! executing them and showing and cancelling their queries, in
+//! executing them, running agent queries and showing and cancelling their
+//! queries, in
 //! [`artifacts`], showing, paging and
 //! deleting the artifacts that completed queries keep, and, in [`devices`],
 //! enrolling, listing, revoking and authenticating the devices of the
@@ -713,22 +714,22 @@ pub fn protocol_event(event: &store::Event) -> protocol::Event {
 /// The protocol form of a store snapshot, or [`ErrorCode::Internal`] when
 /// the JSON the store keeps for an artifact is not of its shape.
 pub fn protocol_snapshot(snapshot: &store::Snapshot) -> Result<protocol::Snapshot, ErrorBody> {
-    let sql_blocks: HashMap<&str, &str> = snapshot
+    let queries: HashMap<&str, &store::Query> = snapshot
         .queries
         .iter()
-        .map(|query| (query.id.as_str(), query.block_id.as_str()))
+        .map(|query| (query.id.as_str(), query))
         .collect();
     let artifacts = snapshot
         .artifacts
         .iter()
         .map(|artifact| {
-            let sql_block = sql_blocks.get(artifact.query_id.as_str()).ok_or_else(|| {
+            let query = queries.get(artifact.query_id.as_str()).ok_or_else(|| {
                 internal(format!(
                     "artifact {} names query {}, which is not in its workspace",
                     artifact.id, artifact.query_id
                 ))
             })?;
-            artifacts::protocol_artifact(artifact, sql_block)
+            artifacts::protocol_artifact(artifact, query)
         })
         .collect::<Result<_, _>>()?;
     Ok(protocol::Snapshot {
@@ -745,7 +746,7 @@ pub fn protocol_snapshot(snapshot: &store::Snapshot) -> Result<protocol::Snapsho
             .queries
             .iter()
             .map(queries::protocol_query)
-            .collect(),
+            .collect::<Result<_, _>>()?,
         artifacts,
     })
 }

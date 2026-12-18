@@ -100,6 +100,11 @@ pub const VERIFIED_KNOWLEDGE_PATH: &str = "/v1/sources/{source_id}/knowledge";
 /// The SQL blocks of a session, `POST` creates one.
 pub const BLOCKS_PATH: &str = "/v1/sessions/{session_id}/blocks";
 
+/// The agent queries of a session, `POST` creates an SQL block, queues its
+/// query as an agent request under the daemon's query policy and answers
+/// both.
+pub const AGENT_QUERIES_PATH: &str = "/v1/sessions/{session_id}/agent-queries";
+
 /// Executing an SQL block, `POST`.
 pub const EXECUTE_BLOCK_PATH: &str = "/v1/blocks/{block_id}/execute";
 
@@ -240,6 +245,11 @@ pub fn blocks_path(session_id: &str) -> String {
     BLOCKS_PATH.replace("{session_id}", session_id)
 }
 
+/// [`AGENT_QUERIES_PATH`] for `session_id`.
+pub fn agent_queries_path(session_id: &str) -> String {
+    AGENT_QUERIES_PATH.replace("{session_id}", session_id)
+}
+
 /// [`EXECUTE_BLOCK_PATH`] for `block_id`.
 pub fn execute_block_path(block_id: &str) -> String {
     EXECUTE_BLOCK_PATH.replace("{block_id}", block_id)
@@ -305,6 +315,7 @@ mod tests {
             VALIDATE_STATEMENT_PATH,
             VERIFIED_KNOWLEDGE_PATH,
             BLOCKS_PATH,
+            AGENT_QUERIES_PATH,
             EXECUTE_BLOCK_PATH,
             QUERY_PATH,
             CANCEL_QUERY_PATH,
@@ -345,6 +356,10 @@ mod tests {
             "/v1/sources/src_c/knowledge"
         );
         assert_eq!(blocks_path("ses_b"), "/v1/sessions/ses_b/blocks");
+        assert_eq!(
+            agent_queries_path("ses_b"),
+            "/v1/sessions/ses_b/agent-queries"
+        );
         assert_eq!(execute_block_path("blk_d"), "/v1/blocks/blk_d/execute");
         assert_eq!(query_path("qry_e"), "/v1/queries/qry_e");
         assert_eq!(cancel_query_path("qry_e"), "/v1/queries/qry_e/cancel");

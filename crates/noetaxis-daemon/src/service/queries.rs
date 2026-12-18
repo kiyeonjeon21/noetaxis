@@ -70,6 +70,37 @@
 //! execution and removes any file it wrote, so a query has exactly one
 //! terminal state and a cancelled query keeps no artifact.
 //!
+//! # Agent queries
+//!
+//! An agent query request ([`Service::agent_query`]) is an SQL block and its
+//! execution in one: it creates an SQL block and queues its query in one
+//! keyed write, then runs the query with the same driver as an execute
+//! request; there is no other execution path.
+//! Every request of the operation is an agent request, whoever sends it, so
+//! no flag of the request can leave it out of the attribution or the
+//! policy.
+//!
+//! The request is checked as the creation of an SQL block is, and decided
+//! by the query policy ([`QueryPolicy::decide`]) before anything is
+//! written; see the `policy` module for what it allows and the limits it
+//! answers.
+//! The block takes the policy's statement timeout and no row limit, and
+//! the driver writes the artifact within the policy's caps, so a long
+//! result is kept up to the cap and completes with `truncated` true.
+//! A write or a text of several statements ends `failed` with `read_only`
+//! by the connector's check, as for every query, with no artifact and no
+//! Table block.
+//!
+//! The daemon records who asked: an attribution, the JSON form of the
+//! protocol's `Attribution`, with the principal the transport
+//! authenticated (the local owner or the enrolled device), the workspace
+//! and the session of the request, and the client label of the body marked
+//! as reported by the client.
+//! The store keeps it with the query, copies it to the artifact and puts it
+//! in the payload of every event of the query; the fingerprint of the
+//! request holds the principal, so a key one principal used is refused to
+//! another as reused.
+//!
 //! # Shutting down
 //!
 //! An execute request is admitted work ([`Service::admit`]): it is refused
@@ -103,9 +134,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use noetaxis_core::{QueryOptions, Schema};
 use noetaxis_protocol::{
-    self as protocol, ArtifactColumn, ArtifactExecution, ArtifactSource, CancelQueryResponse,
+    self as protocol, AGENT_ATTRIBUTION, AgentQueryRequest, AgentQueryResponse, ArtifactColumn,
+    ArtifactExecution, ArtifactSource, Attribution, CancelQueryResponse, ClientLabel,
     CreateSqlBlockRequest, CreateSqlBlockResponse, ErrorBody, ErrorCode, ExecuteBlockResponse,
-    IdempotencyKey, ShowQueryResponse,
+    IdempotencyKey, Principal, REPORTED_BY_CLIENT, ReportedClient, ShowQueryResponse,
 };
 use serde_json::{Value, json};
 use tokio::sync::watch;
@@ -121,11 +153,12 @@ use crate::artifact::{
 };
 use crate::execution::{Execution, ExecutionCancel, ExecutionHost, QueryRequest};
 use crate::id::{BlockId, QueryId};
+use crate::policy::QueryPolicy;
 use crate::secret::Resolver;
 use crate::store::{
     self, BlockConfig, BlockLimits, Committed, ExecutionState as QueryState, KeyedWrite,
-    NewArtifact, QueryError, SqlBlock, Store, StoreError, TableColumn, engine_from_name,
-    engine_name,
+    NewAgentQuery, NewArtifact, QueryError, SqlBlock, Store, StoreError, TableColumn,
+    engine_from_name, engine_name,
 };
 
 /// The retention policy of every artifact: it is kept until a delete
@@ -265,9 +298,7 @@ impl Service {
             max_rows,
             statement_timeout_ms,
         } = request;
-        if statement.trim().is_empty() {
-            return Err(invalid("the statement of an SQL block cannot be empty"));
-        }
+        check_statement(&statement)?;
         if max_rows == Some(0) {
             return Err(invalid("the row limit of an SQL block must be at least 1"));
         }
@@ -370,7 +401,8 @@ impl Service {
                 let written = store
                     .start_query_keyed(&id, Some(route), &key, &fingerprint, |committed| {
                         render(&ExecuteBlockResponse {
-                            query: protocol_query(&committed.record),
+                            query: protocol_query(&committed.record)
+                                .map_err(|refusal| refusal.message)?,
                             seq: event_seq(committed)?,
                         })
                     })
@@ -387,28 +419,146 @@ impl Service {
             Some((source, limits)),
         ) = (&written, started)
         {
-            let driver = Driver {
-                store: Arc::clone(&self.store),
-                signals: self.advanced.clone(),
-                secrets: self.sources.secrets(),
-                state_dir: self.sources.state_dir(),
-                execution: self.queries.execution.clone(),
-                artifacts: self.queries.artifacts.clone(),
-                caps: self.queries.caps,
-                quota: self.queries.quota,
-                live: Arc::clone(&self.queries.live),
-                phase: self.lifecycle.phase.subscribe(),
-                _admitted: admitted,
-            };
-            tracing::info!(
-                query_id = %record.id,
-                workspace_id = %record.workspace_id,
-                block_id = %record.block_id,
-                "query queued"
-            );
-            tokio::spawn(driver.run(record.clone(), source, limits));
+            self.drive(record.clone(), source, limits, self.queries.caps, admitted);
         }
         self.answer(&written)
+    }
+
+    /// Runs the agent query `request` of `principal` in the open session
+    /// `session_id` under the idempotency key `key`: decides it by the query
+    /// policy, commits its SQL block and its query, attributed, in the
+    /// `queued` state, answers both, and runs the query in a driver of its
+    /// own; see "Agent queries" in the module documentation.
+    pub async fn agent_query(
+        &self,
+        session_id: &str,
+        key: &IdempotencyKey,
+        request: AgentQueryRequest,
+        principal: Principal,
+    ) -> Result<AgentQueryResponse, ErrorBody> {
+        let session = parse_session_id(session_id)?;
+        let fingerprint = fingerprint(
+            "agent_query",
+            json!({
+                "session_id": session.as_str(),
+                "principal": super::to_value(&principal)?,
+                "body": super::to_value(&request)?,
+            }),
+        );
+        let key = key.as_str().to_owned();
+        let AgentQueryRequest {
+            statement,
+            source_id,
+            client,
+        } = request;
+        check_statement(&statement)?;
+        let client = client.map(reported_client).transpose()?;
+        let source = parse_source_id(&source_id)?;
+        // Taken before anything is written, so a query committed here has a
+        // driver the shutdown waits for.
+        let admitted = self.admit()?;
+        let daemon_caps = self.queries.caps;
+        let written = self
+            .blocking(move |store| {
+                if let Some(response) = store
+                    .keyed_response(&key, &fingerprint)
+                    .map_err(store_error)?
+                {
+                    return Ok((KeyedWrite::Replayed { response }, None));
+                }
+                let workspace_id = store.session(&session).map_err(store_error)?.workspace_id;
+                let registered = store.source(&source).map_err(store_error)?;
+                let allowed =
+                    QueryPolicy::DEFAULT.decide(&workspace_id, &registered, daemon_caps)?;
+                let attribution = super::to_value(&Attribution {
+                    kind: AGENT_ATTRIBUTION.to_owned(),
+                    principal,
+                    workspace_id: workspace_id.as_str().to_owned(),
+                    session_id: session.as_str().to_owned(),
+                    client,
+                })?;
+                let limits = BlockLimits {
+                    max_rows: None,
+                    max_batch_rows: None,
+                    statement_timeout_ms: Some(allowed.statement_timeout_ms),
+                };
+                let sql = SqlBlock {
+                    statement,
+                    source_id: Some(source),
+                    route: None,
+                    limits,
+                };
+                let route = engine_of(registered.kind);
+                let written = store
+                    .queue_agent_query_keyed(
+                        &session,
+                        NewAgentQuery {
+                            sql,
+                            route: Some(route),
+                            attribution,
+                        },
+                        &key,
+                        &fingerprint,
+                        |committed| {
+                            render(&AgentQueryResponse {
+                                block: block(&committed.record.block),
+                                query: protocol_query(&committed.record.query)
+                                    .map_err(|refusal| refusal.message)?,
+                                seq: event_seq(committed)?,
+                            })
+                        },
+                    )
+                    .map_err(store_error)?;
+                Ok((written, Some((registered, limits, allowed.caps))))
+            })
+            .await?;
+        let (written, started) = written;
+        if let (KeyedWrite::Applied { committed, .. }, Some((source, limits, caps))) =
+            (&written, started)
+        {
+            self.drive(
+                committed.record.query.clone(),
+                source,
+                limits,
+                caps,
+                admitted,
+            );
+        }
+        self.answer(&written)
+    }
+
+    /// Runs `query` of a block with `limits` on `source` in a driver of its
+    /// own, which writes its artifact within `caps` and holds `admitted`
+    /// until the query reached a terminal state.
+    fn drive(
+        &self,
+        query: store::Query,
+        source: store::Source,
+        limits: BlockLimits,
+        caps: Caps,
+        admitted: Admitted,
+    ) {
+        let driver = Driver {
+            store: Arc::clone(&self.store),
+            signals: self.advanced.clone(),
+            secrets: self.sources.secrets(),
+            state_dir: self.sources.state_dir(),
+            execution: self.queries.execution.clone(),
+            artifacts: self.queries.artifacts.clone(),
+            caps,
+            quota: self.queries.quota,
+            live: Arc::clone(&self.queries.live),
+            phase: self.lifecycle.phase.subscribe(),
+            _admitted: admitted,
+        };
+        tracing::info!(
+            query_id = %query.id,
+            workspace_id = %query.workspace_id,
+            block_id = %query.block_id,
+            agent = query.attribution.is_some(),
+            "query queued"
+        );
+        tokio::spawn(driver.run(query, source, limits));
     }
 
     /// The query `query_id` as it stands.
@@ -417,7 +567,7 @@ impl Service {
         self.blocking(move |store| {
             let query = store.query(&id).map_err(store_error)?;
             Ok(ShowQueryResponse {
-                query: protocol_query(&query),
+                query: protocol_query(&query)?,
             })
         })
         .await
@@ -439,7 +589,8 @@ impl Service {
                 store
                     .cancel_query_keyed(&cancelling, &key, &fingerprint, |committed| {
                         render(&CancelQueryResponse {
-                            query: protocol_query(&committed.record),
+                            query: protocol_query(&committed.record)
+                                .map_err(|refusal| refusal.message)?,
                             seq: committed.event.as_ref().map(|event| event.seq),
                         })
                     })
@@ -905,9 +1056,15 @@ fn schema_value(schema: &Schema) -> Value {
     serde_json::to_value(columns).unwrap_or(Value::Null)
 }
 
-/// The protocol form of a store query.
-pub(super) fn protocol_query(record: &store::Query) -> protocol::Query {
-    protocol::Query {
+/// The protocol form of a store query, or [`ErrorCode::Internal`] when the
+/// attribution the store keeps for it is not of its shape.
+pub(super) fn protocol_query(record: &store::Query) -> Result<protocol::Query, ErrorBody> {
+    let attribution = record
+        .attribution
+        .as_ref()
+        .map(|value| protocol_attribution(&format!("query {}", record.id), value))
+        .transpose()?;
+    Ok(protocol::Query {
         id: record.id.as_str().to_owned(),
         workspace_id: record.workspace_id.as_str().to_owned(),
         session_id: record.session_id.as_str().to_owned(),
@@ -935,7 +1092,46 @@ pub(super) fn protocol_query(record: &store::Query) -> protocol::Query {
         started_at: record.started_at,
         finished_at: record.finished_at,
         updated_at: record.updated_at,
+        attribution,
+    })
+}
+
+/// The protocol form of the attribution `value` the store keeps for `what`,
+/// or [`ErrorCode::Internal`] when it is not of its shape.
+pub(super) fn protocol_attribution(what: &str, value: &Value) -> Result<Attribution, ErrorBody> {
+    serde_json::from_value(value.clone()).map_err(|error| {
+        internal(format!(
+            "the attribution of {what} is not of its shape: {error}"
+        ))
+    })
+}
+
+/// Refuses an empty statement, of an SQL block or of an agent query.
+fn check_statement(statement: &str) -> Result<(), ErrorBody> {
+    if statement.trim().is_empty() {
+        return Err(invalid("the statement of an SQL block cannot be empty"));
     }
+    Ok(())
+}
+
+/// The client label `label` of an agent query as its attribution keeps it,
+/// marked as reported by the client, or the refusal of a label that is too
+/// long, has an empty name or holds a control character.
+fn reported_client(label: ClientLabel) -> Result<ReportedClient, ErrorBody> {
+    let fits =
+        |text: &str| text.len() <= ClientLabel::MAX_LEN && !text.chars().any(char::is_control);
+    if label.name.trim().is_empty() || !fits(&label.name) || !fits(&label.version) {
+        return Err(invalid(format!(
+            "the client label of an agent query is a name of 1 to {max} bytes and a version of \
+             at most {max} bytes, without control characters",
+            max = ClientLabel::MAX_LEN
+        )));
+    }
+    Ok(ReportedClient {
+        name: label.name,
+        version: label.version,
+        reported_by: REPORTED_BY_CLIENT.to_owned(),
+    })
 }
 
 /// The provenance of an artifact of `query` read from `source`: its ID,
@@ -1090,6 +1286,7 @@ mod tests {
             started_at: None,
             finished_at: None,
             updated_at: 1,
+            attribution: None,
         };
         let limits = BlockLimits {
             max_rows: Some(10),

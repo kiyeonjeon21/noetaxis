@@ -35,6 +35,8 @@
 //!   state directory, and the SQL blocks, queries and artifacts of a
 //!   workspace, each query run by a driver of its own on the execution host
 //!   to one terminal state and a completed result kept as an artifact file,
+//!   the agent queries, attributed to the principal the daemon
+//!   authenticated and run under the query policy,
 //!   and the enrolled devices of the remote listener with the revocation
 //!   watch that closes a revoked device's event streams; it knows no
 //!   transport.
@@ -43,6 +45,9 @@
 //!   daemon.
 //! - [`logging`]: the structured log of the foreground run, JSON lines on
 //!   stderr at a chosen level, and the redactor every line passes through.
+//! - [`policy`]: the query policy of agent requests, decided by the daemon
+//!   before an agent query is written: the sources it may read and the caps
+//!   and statement timeout it runs within.
 //! - [`secret`]: references to source credentials, the secret backends
 //!   (the macOS Keychain and owner-only files in the state directory) and
 //!   the resolver that reads a referenced secret and registers it with the
@@ -81,6 +86,7 @@ pub mod export;
 pub mod id;
 pub mod local_auth;
 pub mod logging;
+pub mod policy;
 pub mod secret;
 pub mod service;
 pub mod state_dir;

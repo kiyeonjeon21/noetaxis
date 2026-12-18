@@ -636,6 +636,33 @@ pub struct Query {
     pub finished_at: Option<i64>,
     /// When its state last changed, in Unix milliseconds.
     pub updated_at: i64,
+    /// Who asked for it, as the JSON object the service recorded, for a
+    /// query of an agent request; `None` for every other query and for every
+    /// query recorded before schema version 6.
+    /// It is set when the query is queued and never changed.
+    pub attribution: Option<Value>,
+}
+
+/// An agent query to queue: its SQL block, the engine its query is to run
+/// on when that is known, and its attribution, a JSON object.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewAgentQuery {
+    /// The SQL block to create.
+    pub sql: SqlBlock,
+    /// The engine its query is to run on, if one was chosen.
+    pub route: Option<Engine>,
+    /// Who asked for it, as the JSON object to keep with the query.
+    pub attribution: Value,
+}
+
+/// What queueing an agent query committed: its new SQL block, as it stands
+/// after the query was queued, and the query.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentQuery {
+    /// The new SQL block, in [`BlockLifecycle::Queued`].
+    pub block: Block,
+    /// The new query, in [`ExecutionState::Queued`], with its attribution.
+    pub query: Query,
 }
 
 /// The result of a query, kept as a file outside the database and recorded
@@ -672,6 +699,9 @@ pub struct Artifact {
     pub execution: Value,
     /// When it was recorded, in Unix milliseconds.
     pub created_at: i64,
+    /// The attribution of the query that produced it, copied from the query
+    /// when it was recorded; `None` when the query had none.
+    pub attribution: Option<Value>,
 }
 
 /// An artifact to record with the completion of its query: its file is
@@ -877,7 +907,8 @@ pub struct Event {
 /// events of its state changes.
 ///
 /// Every write records one event, except completing a query, which records
-/// three in one transaction, with consecutive sequence numbers.
+/// three in one transaction, and queueing an agent query, which records two,
+/// each with consecutive sequence numbers.
 /// `event` is the last of `events`, so its sequence number is the position
 /// of the whole write.
 /// Both are empty only when the write changed nothing, such as a rename to

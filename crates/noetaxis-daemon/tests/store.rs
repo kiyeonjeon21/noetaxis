@@ -20,6 +20,11 @@
 //! a completion recording its three events atomically, the artifact quota,
 //! artifact deletion freeing it, startup interruption of queued and running
 //! queries only, keyed replays, and the queries and artifacts of a snapshot.
+//! Agent queries: the SQL block and its queued query written in one keyed
+//! transaction with two attributed events, the attribution on every later
+//! event of the query and copied to its artifact, a replay and a reused key
+//! changing nothing, a failure before the commit leaving neither, and no
+//! attribution on the events of any other query.
 //! An SQL block follows its most recent query: an older query that ends in
 //! any terminal state after a newer one was queued leaves the block, its
 //! version and the lifecycle its event reports to the newer one, also when
@@ -41,10 +46,10 @@ use std::thread;
 use noetaxis_core::Engine;
 use noetaxis_daemon::id::{ArtifactId, BlockId, QueryId, SessionId, SourceId, WorkspaceId};
 use noetaxis_daemon::store::{
-    Artifact, Block, BlockConfig, BlockLifecycle, BlockLimits, BlockType, Committed, DATABASE_FILE,
-    Event, EventKind, EventsAfter, ExecutionState, KeyedWrite, NewArtifact, NewSource, Query,
-    QueryError, Session, SessionState, Snapshot, Source, SourceDiscovery, SourceKind, SqlBlock,
-    Store, StoreError, TableBlock, TableColumn, Workspace,
+    AgentQuery, Artifact, Block, BlockConfig, BlockLifecycle, BlockLimits, BlockType, Committed,
+    DATABASE_FILE, Event, EventKind, EventsAfter, ExecutionState, KeyedWrite, NewAgentQuery,
+    NewArtifact, NewSource, Query, QueryError, Session, SessionState, Snapshot, Source,
+    SourceDiscovery, SourceKind, SqlBlock, Store, StoreError, TableBlock, TableColumn, Workspace,
 };
 use rusqlite::Connection;
 use serde_json::json;
@@ -3308,4 +3313,290 @@ fn recovery_interrupts_two_unfinished_queries_of_one_block_and_leaves_it_to_the_
     assert_block_stands(&setup, &one.id, BlockLifecycle::Completed, one_version);
     assert_eq!(store.query(&completed.id).unwrap(), completed);
     assert!(store.interrupt_unfinished().unwrap().is_empty());
+}
+
+/// The response the tests store for a keyed agent query.
+fn render_agent_query(committed: &Committed<AgentQuery>) -> Result<String, String> {
+    Ok(json!({
+        "block_id": committed.record.block.id.as_str(),
+        "query_id": committed.record.query.id.as_str(),
+        "seq": committed.event.as_ref().map(|event| event.seq),
+    })
+    .to_string())
+}
+
+#[test]
+fn an_agent_query_is_written_with_its_block_in_one_keyed_transaction_and_attributed_throughout() {
+    let dir = scratch("agent-query");
+    let setup = query_setup(&dir);
+    let store = &setup.store;
+    let attribution = json!({
+        "kind": "agent",
+        "principal": {"type": "local_owner"},
+        "workspace_id": setup.workspace.id.as_str(),
+        "session_id": setup.session.id.as_str(),
+        "client": null,
+    });
+    let sql = || sql_on(&setup.source.id, "SELECT id FROM users");
+    let last_seq = store.workspace(&setup.workspace.id).unwrap().last_seq;
+
+    // A failure at the commit leaves neither the block nor the query.
+    let before = dump(&dir);
+    let ledger_before = ledger(&dir);
+    store
+        .set_before_commit(Some(Box::new(|_: &Connection| {
+            Err("injected failure".to_owned())
+        })))
+        .unwrap();
+    assert!(matches!(
+        store.queue_agent_query_keyed(
+            &setup.session.id,
+            NewAgentQuery {
+                sql: sql(),
+                route: Some(Engine::Sqlite),
+                attribution: attribution.clone(),
+            },
+            "key-agent",
+            "agent",
+            render_agent_query,
+        ),
+        Err(StoreError::RolledBack { .. })
+    ));
+    assert!(dump(&dir) == before, "a failed agent query left a change");
+    assert_eq!(ledger(&dir), ledger_before);
+    store.set_before_commit(None).unwrap();
+
+    let (committed, response) = applied(
+        store
+            .queue_agent_query_keyed(
+                &setup.session.id,
+                NewAgentQuery {
+                    sql: sql(),
+                    route: Some(Engine::Sqlite),
+                    attribution: attribution.clone(),
+                },
+                "key-agent",
+                "agent",
+                render_agent_query,
+            )
+            .unwrap(),
+    );
+    let AgentQuery { block, query } = &committed.record;
+    assert_eq!(seqs(&committed.events), [last_seq + 1, last_seq + 2]);
+    assert_eq!(committed.event.as_ref(), committed.events.last());
+    assert_eq!(
+        committed
+            .events
+            .iter()
+            .map(|event| (event.kind, event.subject_id.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            (EventKind::BlockCreated, block.id.as_str()),
+            (EventKind::QueryQueued, query.id.as_str()),
+        ]
+    );
+    assert_eq!(
+        committed.events[0].payload,
+        json!({
+            "session_id": setup.session.id.as_str(),
+            "block_type": "sql",
+            "lifecycle": "draft",
+            "version": 1,
+            "attribution": attribution,
+        })
+    );
+    assert_eq!(
+        committed.events[1].payload,
+        json!({
+            "block_id": block.id.as_str(),
+            "session_id": setup.session.id.as_str(),
+            "state": "queued",
+            "block_lifecycle": "queued",
+            "block_version": 2,
+            "attribution": attribution,
+        })
+    );
+    assert_eq!(
+        (block.lifecycle, block.version),
+        (BlockLifecycle::Queued, 2)
+    );
+    assert_eq!(store.block(&block.id).unwrap(), *block);
+    assert_eq!(query.block_id, block.id);
+    assert_eq!(query.state, ExecutionState::Queued);
+    assert_eq!(query.attribution.as_ref(), Some(&attribution));
+    assert_eq!(store.query(&query.id).unwrap(), *query);
+
+    // A replay answers the stored response and changes nothing; the key
+    // with another request is refused.
+    let after = dump(&dir);
+    assert_eq!(
+        replayed(
+            store
+                .queue_agent_query_keyed(
+                    &setup.session.id,
+                    NewAgentQuery {
+                        sql: sql(),
+                        route: Some(Engine::Sqlite),
+                        attribution: attribution.clone(),
+                    },
+                    "key-agent",
+                    "agent",
+                    render_agent_query,
+                )
+                .unwrap()
+        ),
+        response
+    );
+    assert!(matches!(
+        store.queue_agent_query_keyed(
+            &setup.session.id,
+            NewAgentQuery {
+                sql: sql(),
+                route: Some(Engine::Sqlite),
+                attribution: attribution.clone(),
+            },
+            "key-agent",
+            "another agent",
+            render_agent_query,
+        ),
+        Err(StoreError::IdempotencyKeyReused { .. })
+    ));
+    assert!(
+        dump(&dir) == after,
+        "a replay or a reused key left a change"
+    );
+
+    // Every later event of the query carries the attribution, and the
+    // artifact keeps a copy of it.
+    let running = store
+        .transition_query(&query.id, ExecutionState::Running, None)
+        .unwrap();
+    assert_eq!(running.event.unwrap().payload["attribution"], attribution);
+    let completed = store
+        .complete_query(&query.id, new_artifact(&query.id, 100), None)
+        .unwrap();
+    for event in &completed.events {
+        assert_eq!(event.payload["attribution"], attribution, "{event:?}");
+    }
+    assert_eq!(
+        completed.record.artifact.attribution.as_ref(),
+        Some(&attribution)
+    );
+    assert_eq!(
+        store
+            .artifact(&completed.record.artifact.id)
+            .unwrap()
+            .attribution
+            .as_ref(),
+        Some(&attribution)
+    );
+    let failed = applied(
+        store
+            .queue_agent_query_keyed(
+                &setup.session.id,
+                NewAgentQuery {
+                    sql: sql(),
+                    route: Some(Engine::Sqlite),
+                    attribution: attribution.clone(),
+                },
+                "key-agent-failed",
+                "agent failed",
+                render_agent_query,
+            )
+            .unwrap(),
+    )
+    .0
+    .record
+    .query;
+    let refused = store
+        .transition_query(
+            &failed.id,
+            ExecutionState::Failed,
+            Some(QueryError {
+                code: "read_only".to_owned(),
+                message: "the statement writes".to_owned(),
+            }),
+        )
+        .unwrap();
+    let payload = refused.event.unwrap().payload;
+    assert_eq!(payload["attribution"], attribution);
+    assert_eq!(payload["error_code"], "read_only");
+
+    // A query of a client's execute request has no attribution, and none of
+    // its events has the field.
+    let plain = query_in(store, &setup.block.id, ExecutionState::Completed);
+    assert_eq!(plain.attribution, None);
+    let plain_artifact = plain.artifact_id.unwrap();
+    assert_eq!(store.artifact(&plain_artifact).unwrap().attribution, None);
+    let attributed: Vec<String> = store
+        .events(&setup.workspace.id)
+        .unwrap()
+        .into_iter()
+        .filter(|event| event.payload.get("attribution").is_some())
+        .map(|event| event.subject_id)
+        .collect();
+    let agent_subjects: HashSet<String> = [
+        block.id.as_str(),
+        query.id.as_str(),
+        completed.record.artifact.id.as_str(),
+        completed.record.table_block.id.as_str(),
+        failed.block_id.as_str(),
+        failed.id.as_str(),
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    assert!(
+        attributed
+            .iter()
+            .all(|subject| agent_subjects.contains(subject)),
+        "{attributed:?}"
+    );
+    assert_eq!(attributed.len(), 9);
+}
+
+#[test]
+fn an_agent_query_needs_an_open_session_and_a_source_of_its_workspace() {
+    let dir = scratch("agent-query-refused");
+    let setup = query_setup(&dir);
+    let store = &setup.store;
+    let attribution = json!({"kind": "agent", "principal": {"type": "local_owner"}});
+    let other = store.create_workspace("other").unwrap().record;
+    let foreign = store
+        .register_source(&other.id, &new_source("foreign", SourceKind::Sqlite))
+        .unwrap()
+        .record;
+    let before = dump(&dir);
+    assert!(matches!(
+        store.queue_agent_query_keyed(
+            &setup.session.id,
+            NewAgentQuery {
+                sql: sql_on(&foreign.id, "SELECT 1"),
+                route: Some(Engine::Sqlite),
+                attribution: attribution.clone(),
+            },
+            "key-foreign",
+            "foreign",
+            render_agent_query,
+        ),
+        Err(StoreError::UnknownSource { id }) if id == foreign.id
+    ));
+    store.close_session(&setup.session.id).unwrap();
+    let closed = dump(&dir);
+    assert!(matches!(
+        store.queue_agent_query_keyed(
+            &setup.session.id,
+            NewAgentQuery {
+                sql: sql_on(&setup.source.id, "SELECT 1"),
+                route: Some(Engine::Sqlite),
+                attribution: attribution.clone(),
+            },
+            "key-closed",
+            "closed",
+            render_agent_query,
+        ),
+        Err(StoreError::SessionClosed { .. })
+    ));
+    assert!(dump(&dir) == closed, "a refused agent query left a change");
+    assert!(before != closed);
 }

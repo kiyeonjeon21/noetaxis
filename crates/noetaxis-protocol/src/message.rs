@@ -791,6 +791,113 @@ pub struct Query {
     pub finished_at: Option<i64>,
     /// When its state last changed.
     pub updated_at: i64,
+    /// Who asked for it, as the daemon recorded it, for a query of an agent
+    /// request ([`AgentQueryRequest`]); absent from every other query.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attribution: Option<Attribution>,
+}
+
+/// The principal the daemon authenticated for a request: who it is to the
+/// daemon, decided by the listener and the credential, never by the body.
+///
+/// A principal this crate does not know, sent by a newer daemon,
+/// deserializes to [`Principal::Unknown`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Principal {
+    /// The owner of the daemon's state directory: a client of the local
+    /// listener with the local token.
+    LocalOwner,
+    /// An enrolled device on the remote listener.
+    Device {
+        /// The device's `dev_` ID.
+        device_id: String,
+    },
+    /// A principal this crate does not know.
+    #[serde(other)]
+    Unknown,
+}
+
+/// The client label of an agent request: the name and version its client
+/// reports about itself, unverified.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClientLabel {
+    /// The client's name, 1 to [`ClientLabel::MAX_LEN`] bytes without a
+    /// control character.
+    pub name: String,
+    /// The client's version, at most [`ClientLabel::MAX_LEN`] bytes without
+    /// a control character.
+    pub version: String,
+}
+
+impl ClientLabel {
+    /// The longest name or version, in bytes.
+    pub const MAX_LEN: usize = 128;
+}
+
+/// The client label of an attribution, kept as the client reported it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReportedClient {
+    /// The name the client reported.
+    pub name: String,
+    /// The version the client reported.
+    pub version: String,
+    /// Who vouches for the label: always [`REPORTED_BY_CLIENT`], the client
+    /// itself, so no reader takes it for an identity.
+    pub reported_by: String,
+}
+
+/// The [`Attribution::kind`] of an agent request.
+pub const AGENT_ATTRIBUTION: &str = "agent";
+
+/// The [`ReportedClient::reported_by`] of a label the client reported.
+pub const REPORTED_BY_CLIENT: &str = "client";
+
+/// Who asked for a change, as the daemon recorded it.
+///
+/// The daemon builds it from what it knows of the request, never from what
+/// the request claims: the principal from the listener and the credential,
+/// the workspace and the session from the path; only the client label comes
+/// from the body, and it is marked as reported by the client.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Attribution {
+    /// What kind of request it was: [`AGENT_ATTRIBUTION`] in version 1.
+    pub kind: String,
+    /// The principal the daemon authenticated.
+    pub principal: Principal,
+    /// The workspace of the request.
+    pub workspace_id: String,
+    /// The session of the request.
+    pub session_id: String,
+    /// The client label the request reported; null when it reported none.
+    #[serde(default)]
+    pub client: Option<ReportedClient>,
+}
+
+/// The body of an agent query: one read-only statement on a source of the
+/// session's workspace, run as an agent request under the daemon's query
+/// policy.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentQueryRequest {
+    /// The statement, one read-only SQL statement, not empty.
+    pub statement: String,
+    /// The registered source of the session's workspace it reads.
+    pub source_id: String,
+    /// The label the client reports about itself; absent, none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client: Option<ClientLabel>,
+}
+
+/// The answer to an agent query: the SQL block it created and its query, in
+/// the `queued` state, both carrying the request's attribution.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentQueryResponse {
+    /// The new SQL block, in the `queued` lifecycle state.
+    pub block: Block,
+    /// The new query, in the `queued` state, with its attribution.
+    pub query: Query,
+    /// The sequence number of its `query.queued` event.
+    pub seq: u64,
 }
 
 /// The answer to executing an SQL block.
@@ -865,6 +972,25 @@ pub struct ArtifactExecution {
     pub byte_cap: u64,
 }
 
+/// Where an artifact came from: the agent that asked for it, if one did,
+/// and the session and query that produced it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArtifactProvenance {
+    /// The attribution of the agent request that produced it; null for an
+    /// artifact of any other query, and for one recorded before the daemon
+    /// recorded attributions.
+    #[serde(default)]
+    pub agent: Option<Attribution>,
+    /// The session of the query that produced it.
+    pub session_id: String,
+    /// The query that produced it.
+    pub query_id: String,
+    /// The block it was derived from; null in version 1, where every
+    /// artifact comes from a query.
+    #[serde(default)]
+    pub origin_block_id: Option<String>,
+}
+
 /// The metadata of an artifact: the kept result of a completed query.
 ///
 /// It never holds a result row; the rows are read by pages.
@@ -898,6 +1024,10 @@ pub struct Artifact {
     pub execution: ArtifactExecution,
     /// How long it is kept: `keep_until_deleted`, until a delete request.
     pub retention: String,
+    /// Where it came from; the daemon sends it with every artifact, and an
+    /// artifact from an earlier daemon, which did not, reads it as absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<ArtifactProvenance>,
 }
 
 /// The answer to showing an artifact.
@@ -1599,6 +1729,64 @@ mod tests {
             (None, None, None)
         );
         assert!(older.constraints.is_empty());
+    }
+
+    fn attribution(principal: Value) -> Value {
+        json!({
+            "kind": "agent",
+            "principal": principal,
+            "workspace_id": "ws_01jfz8m7r1n5c2h3k4p5q6r7s8",
+            "session_id": "ses_01jfz8m7r1n5c2h3k4p5q6r7s9",
+            "client": {"name": "claude-code", "version": "2.1.0", "reported_by": "client"},
+        })
+    }
+
+    #[test]
+    fn agent_query_bodies_attribution_and_provenance_round_trip_and_ignore_unknown_fields() {
+        let local = attribution(json!({"type": "local_owner"}));
+        let device =
+            attribution(json!({"type": "device", "device_id": "dev_01jfz8m7r1n5c2h3k4p5q6r7sf"}));
+        parses_ignoring_unknown_fields::<Attribution>(local.clone());
+        parses_ignoring_unknown_fields::<Attribution>(device.clone());
+        let mut unlabeled = local.clone();
+        unlabeled["client"] = Value::Null;
+        parses_ignoring_unknown_fields::<Attribution>(unlabeled);
+        parses_ignoring_unknown_fields::<AgentQueryRequest>(json!({
+            "statement": "SELECT 1",
+            "source_id": "src_01jfz8m7r1n5c2h3k4p5q6r7sb",
+            "client": {"name": "claude-code", "version": "2.1.0"},
+        }));
+        parses_ignoring_unknown_fields::<AgentQueryRequest>(json!({
+            "statement": "SELECT 1",
+            "source_id": "src_01jfz8m7r1n5c2h3k4p5q6r7sb",
+        }));
+        let mut attributed = query("queued");
+        attributed["attribution"] = device.clone();
+        parses_ignoring_unknown_fields::<Query>(attributed.clone());
+        parses_ignoring_unknown_fields::<AgentQueryResponse>(
+            json!({"block": block(), "query": attributed, "seq": 9}),
+        );
+        let mut provenanced = artifact();
+        provenanced["provenance"] = json!({
+            "agent": local,
+            "session_id": "ses_01jfz8m7r1n5c2h3k4p5q6r7s9",
+            "query_id": "qry_01jfz8m7r1n5c2h3k4p5q6r7sc",
+            "origin_block_id": null,
+        });
+        parses_ignoring_unknown_fields::<Artifact>(provenanced.clone());
+        provenanced["provenance"]["agent"] = Value::Null;
+        parses_ignoring_unknown_fields::<Artifact>(provenanced);
+
+        // A query or artifact without the new fields, as an earlier daemon
+        // sent them, reads them as absent.
+        let older: Query = serde_json::from_value(query("completed")).unwrap();
+        assert_eq!(older.attribution, None);
+        let older: Artifact = serde_json::from_value(artifact()).unwrap();
+        assert_eq!(older.provenance, None);
+        let principal: Principal =
+            serde_json::from_value(json!({"type": "agent_credential", "id": "x"})).unwrap();
+        assert_eq!(principal, Principal::Unknown);
+        assert_eq!((AGENT_ATTRIBUTION, REPORTED_BY_CLIENT), ("agent", "client"));
     }
 
     fn device(revoked_at: Option<i64>) -> Value {

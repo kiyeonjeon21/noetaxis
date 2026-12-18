@@ -18,6 +18,11 @@
 //! The source registration passes the connection's caller to the service,
 //! which refuses an `env` or `file` credential from a device
 //! ([`Caller`]).
+//! The agent query passes the principal the listener authenticated: the
+//! local owner on the local listener, and on the remote listener the device
+//! whose credential the request carried, from the
+//! [`AuthenticatedDevice`] the credential check put into the request; never
+//! anything the body says.
 //!
 //! [`Caller`]: crate::service::sources::Caller
 //!
@@ -36,17 +41,17 @@
 
 use axum::body::Bytes;
 use axum::extract::rejection::{BytesRejection, PathRejection};
-use axum::extract::{Path, RawQuery, State};
+use axum::extract::{Extension, Path, RawQuery, State};
 use axum::http::header::{CONTENT_TYPE, WWW_AUTHENTICATE};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use noetaxis_protocol::local::{
-    ARROW_STREAM_CONTENT_TYPE, ARTIFACT_PAGE_PATH, ARTIFACT_PATH, ATTACH_SESSION_PATH,
-    BEARER_SCHEME, BLOCKS_PATH, CANCEL_QUERY_PATH, CLOSE_SESSION_PATH, DEFAULT_PAGE_LIMIT,
-    DELETE_ARTIFACT_PATH, DETACH_SESSION_PATH, DISCOVER_SOURCE_PATH, EVENTS_PATH,
-    EXECUTE_BLOCK_PATH, IDEMPOTENCY_KEY_HEADER, NEGOTIATE_PATH, PAGE_LIMIT_PARAM,
+    AGENT_QUERIES_PATH, ARROW_STREAM_CONTENT_TYPE, ARTIFACT_PAGE_PATH, ARTIFACT_PATH,
+    ATTACH_SESSION_PATH, BEARER_SCHEME, BLOCKS_PATH, CANCEL_QUERY_PATH, CLOSE_SESSION_PATH,
+    DEFAULT_PAGE_LIMIT, DELETE_ARTIFACT_PATH, DETACH_SESSION_PATH, DISCOVER_SOURCE_PATH,
+    EVENTS_PATH, EXECUTE_BLOCK_PATH, IDEMPOTENCY_KEY_HEADER, NEGOTIATE_PATH, PAGE_LIMIT_PARAM,
     PAGE_OFFSET_PARAM, QUERY_PATH, REMOVE_SOURCE_PATH, RENAME_WORKSPACE_PATH, RESOLVE_TERMS_PATH,
     SEMANTIC_MODEL_PATH, SESSIONS_PATH, SNAPSHOT_PATH, SOURCE_PATH, SOURCE_SCHEMA_PATH,
     SOURCES_PATH, VALIDATE_STATEMENT_PATH, VERIFIED_KNOWLEDGE_PATH, WORKSPACE_PATH,
@@ -54,21 +59,23 @@ use noetaxis_protocol::local::{
 };
 use noetaxis_protocol::remote::{DEVICES_PATH, ENROLL_PATH, REVOKE_DEVICE_PATH};
 use noetaxis_protocol::{
-    AttachResponse, CancelQueryResponse, CloseSessionResponse, CreateSessionRequest,
-    CreateSessionResponse, CreateSqlBlockRequest, CreateSqlBlockResponse, CreateWorkspaceRequest,
-    CreateWorkspaceResponse, DeleteArtifactResponse, DetachResponse, DiscoverSourceRequest,
-    DiscoverSourceResponse, EnrollRequest, EnrollResponse, ErrorBody, ErrorCode,
-    ExecuteBlockResponse, IdempotencyKey, ListDevicesResponse, ListSessionsResponse,
-    ListSourcesResponse, ListWorkspacesResponse, NegotiateRequest, NegotiateResponse,
-    RegisterSourceRequest, RegisterSourceResponse, RemoveSourceResponse, RenameWorkspaceRequest,
-    RenameWorkspaceResponse, ResolveTermsRequest, ResolveTermsResponse, RevokeDeviceResponse,
-    SemanticModelResponse, ShowArtifactResponse, ShowQueryResponse, ShowSourceResponse,
-    ShowWorkspaceResponse, Snapshot, SourceSchemaResponse, ValidateStatementRequest,
-    ValidateStatementResponse, VerifiedKnowledgeResponse,
+    AgentQueryRequest, AgentQueryResponse, AttachResponse, CancelQueryResponse,
+    CloseSessionResponse, CreateSessionRequest, CreateSessionResponse, CreateSqlBlockRequest,
+    CreateSqlBlockResponse, CreateWorkspaceRequest, CreateWorkspaceResponse,
+    DeleteArtifactResponse, DetachResponse, DiscoverSourceRequest, DiscoverSourceResponse,
+    EnrollRequest, EnrollResponse, ErrorBody, ErrorCode, ExecuteBlockResponse, IdempotencyKey,
+    ListDevicesResponse, ListSessionsResponse, ListSourcesResponse, ListWorkspacesResponse,
+    NegotiateRequest, NegotiateResponse, Principal, RegisterSourceRequest, RegisterSourceResponse,
+    RemoveSourceResponse, RenameWorkspaceRequest, RenameWorkspaceResponse, ResolveTermsRequest,
+    ResolveTermsResponse, RevokeDeviceResponse, SemanticModelResponse, ShowArtifactResponse,
+    ShowQueryResponse, ShowSourceResponse, ShowWorkspaceResponse, Snapshot, SourceSchemaResponse,
+    ValidateStatementRequest, ValidateStatementResponse, VerifiedKnowledgeResponse,
 };
 use serde::de::DeserializeOwned;
 
 use super::Connection;
+use super::device::AuthenticatedDevice;
+use crate::service::sources::Caller;
 
 /// A refused request: its [`ErrorBody`], answered with the HTTP status of
 /// its code.
@@ -147,6 +154,7 @@ fn routes() -> Router<Connection> {
         .route(VALIDATE_STATEMENT_PATH, post(validate_statement))
         .route(VERIFIED_KNOWLEDGE_PATH, get(verified_knowledge))
         .route(BLOCKS_PATH, post(create_sql_block))
+        .route(AGENT_QUERIES_PATH, post(agent_query))
         .route(EXECUTE_BLOCK_PATH, post(execute_block))
         .route(QUERY_PATH, get(show_query))
         .route(CANCEL_QUERY_PATH, post(cancel_query))
@@ -405,6 +413,26 @@ async fn create_sql_block(
     ))
 }
 
+async fn agent_query(
+    State(connection): State<Connection>,
+    device: Option<Extension<AuthenticatedDevice>>,
+    id: Result<Path<String>, PathRejection>,
+    headers: HeaderMap,
+    body: Result<Bytes, BytesRejection>,
+) -> Reply<AgentQueryResponse> {
+    let _admitted = connection.service.admit()?;
+    let id = path_id(id)?;
+    let key = idempotency_key(&headers)?;
+    let request: AgentQueryRequest = parse_body(body)?;
+    let principal = principal(connection.caller, device)?;
+    Ok(Json(
+        connection
+            .service
+            .agent_query(&id, &key, request, principal)
+            .await?,
+    ))
+}
+
 async fn execute_block(
     State(connection): State<Connection>,
     id: Result<Path<String>, PathRejection>,
@@ -492,6 +520,25 @@ async fn revoke_device(
     let _admitted = connection.service.admit()?;
     let id = path_id(id)?;
     Ok(Json(connection.service.revoke_device(&id).await?))
+}
+
+/// The principal of a request of `caller`: the local owner on the local
+/// listener, and on the remote listener the device the request
+/// authenticated as, `device`.
+fn principal(
+    caller: Caller,
+    device: Option<Extension<AuthenticatedDevice>>,
+) -> Result<Principal, Refusal> {
+    match (caller, device) {
+        (Caller::Local, _) => Ok(Principal::LocalOwner),
+        (Caller::Device, Some(Extension(AuthenticatedDevice(device)))) => Ok(Principal::Device {
+            device_id: device.as_str().to_owned(),
+        }),
+        (Caller::Device, None) => Err(Refusal(ErrorBody::new(
+            ErrorCode::Internal,
+            "the request of the remote listener carries no authenticated device",
+        ))),
+    }
 }
 
 /// The `offset` and `limit` of a page request's query string, each a whole

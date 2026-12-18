@@ -31,6 +31,15 @@ use crate::version::ProtocolVersion;
 ///
 /// A type this crate does not know, sent by a newer daemon, deserializes to
 /// [`EventType::Unknown`] with its text kept.
+///
+/// The events of an agent query ([`AgentQueryRequest`]) carry one more
+/// payload field, `attribution`, the query's
+/// [`Attribution`](crate::message::Attribution): its SQL block's and its
+/// Table block's `block.created`, each of its `query.*` events and its
+/// `artifact.created`.
+/// No event of any other request has the field.
+///
+/// [`AgentQueryRequest`]: crate::message::AgentQueryRequest
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(from = "String", into = "String")]
 pub enum EventType {
