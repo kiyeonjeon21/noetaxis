@@ -201,7 +201,7 @@ No snapshot is stored anywhere yet, so the snapshot format can change freely unt
 
 ## Evidence
 
-Tests, in `crates/noetaxis-daemon/tests/`, run with `cargo test -p noetaxis-daemon --test terminal --test terminal_leaks`, each under `#[tokio::test(flavor = "multi_thread")]` with real `/bin/sh` children, every wait on a marker in the output or on the child's exit with the deadline of `tests/terminal_support/mod.rs`, never a fixed sleep:
+Tests, in `crates/noetaxis-daemon/tests/`, run with `cargo test -p noetaxis-daemon --test terminal --test terminal_leaks`, each on a multi-thread Tokio runtime with real `/bin/sh` children, every wait on a marker in the output or on the child's exit with the deadline of `tests/terminal_support/mod.rs`, never a fixed sleep:
 
 - Spawn and read: `spawn_and_read_the_childs_output` (`tests/terminal.rs`).
 - Write: `write_reaches_the_child_which_echoes_it`; the terminal's own echo prints `ping`, and only the child prints `got[ping]`.
@@ -212,16 +212,19 @@ Tests, in `crates/noetaxis-daemon/tests/`, run with `cargo test -p noetaxis-daem
 - Snapshot and restore: `snapshot_after_the_first_reader_left_restores_the_alternate_screen_cell_for_cell`; a program enters the alternate screen of a 10 by 40 PTY, draws four words, one bold and red, and parks the cursor; the first reader reads up to the program's last bytes and is dropped, then the snapshot is taken, and the screen restored from its bytes alone equals the live terminal and a screen the test writes from what the program draws, every cell, the alternate screen flag and the cursor at row 5, column 11 counted from 0.
 - Unfinished input: `snapshot_while_the_output_stops_inside_an_escape_sequence`; the output stops inside `ESC [ 3 ;`, and the snapshot still encodes and restores to the live screen.
   With `CONTINUATION_BYTES` set to 0 in a local mutation run that was reverted, this test failed with `Emulator(Snapshot(Encode(InvalidValue)))`.
-- No zombie and no descriptor: `no_zombie_and_no_descriptor_after_reap_shutdown_or_drop` (`tests/terminal_leaks.rs`), the only test of its binary, runs a child that exits and is reaped, a host shut down while its child runs and a host dropped while its child runs, in turn on one runtime, so the runtime's own descriptors are open for every count.
-  The count of `/dev/fd` entries is taken after a warm-up child and before the first PTY is opened, and after each case it is back to that count, and the child's process ID is gone, `kill(pid, 0)` failing with `ESRCH`, which a zombie would not.
-  In local mutation runs that were reverted, when the cases were still two tests, a leaked descriptor per spawn failed both and a child forgotten by the drop failed the second.
+- No zombie and no descriptor, one test per case in `tests/terminal_leaks.rs`: `no_zombie_and_no_descriptor_after_the_child_exited_and_was_reaped`, `no_zombie_and_no_descriptor_after_shutdown_while_the_child_ran` and `no_zombie_and_no_descriptor_after_drop_while_the_child_ran`.
+  They are plain `#[test]` functions: each first takes a process-wide `std::sync::Mutex`, only then builds its own multi-thread runtime, and drops that runtime before it releases the lock, so no other test's runtime opens or closes a descriptor while one test counts, and a failed case does not hide the others.
+  On its runtime, each test counts the `/dev/fd` entries after a warm-up child and before its PTY is opened, and after its case the count is back to that value and the child's process ID is gone, `kill(pid, 0)` failing with `ESRCH`, which a zombie would not.
+  In local mutation runs that were reverted, a leaked descriptor per spawn failed all three tests, and a drop that forgot the child (`std::mem::forget` of it in `PtyProcess::drop`) failed the drop test only.
 
 Runs:
 
 - macOS 26.7.1, Apple M5, Rust 1.100.1, 2026-12-18: the command above passed three times in a row, and six copies of each test binary at once, repeated 20 times, passed every time.
-- Native `linux/arm64` container `rust:1.100.1-bookworm`, kernel 7.0.14-linuxkit, `/bin/sh` being `dash`, 2026-12-18: libghostty-vt built from the vt-1.0.1 source tarball with the checked Zig 0.17.1, and the command passed three times in a row, 7 and 2 tests each time, before the two leak tests became one.
+  With the leak cases as three tests, the command passed three times in a row, 7 and 3 tests each time, and six copies of `tests/terminal_leaks.rs` at once passed 300 runs of 300, then 600 runs of 600 beside 14 busy processes.
+- Native `linux/arm64` container `rust:1.100.1-bookworm`, kernel 7.0.14-linuxkit, `/bin/sh` being `dash`, 2026-12-18: libghostty-vt built from the vt-1.0.1 source tarball with the checked Zig 0.17.1, and the command passed three times in a row, 7 and 2 tests each time, when the leak cases were two tests.
   This is supporting evidence; the Linux record is the CI run of "CI".
 - CI on `ubuntu-latest` (x86_64), pull request #36 at commit fe34ce1, run 50234795558, 2026-12-18: the `rust` job passed, with Zig 0.17.1 installed and checked, libghostty-vt built from source, and the `Test` step running `tests/terminal.rs` (7 tests) and `tests/terminal_leaks.rs` (1 test), all ok, beside the rest of the workspace.
+  That run predates the split of the leak cases into three tests; the CI record of the three tests is the run of the commit that contains them.
 
 Crate sources, relative to `~/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/` and read on 2026-12-18:
 

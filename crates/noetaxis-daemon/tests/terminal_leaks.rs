@@ -1,16 +1,18 @@
 //! No zombie and no leaked file descriptor once a PTY host is done with its
 //! child: after the child exited and was reaped, and after the host was shut
-//! down or dropped while the child still ran.
+//! down or dropped while the child still ran, each case a test of its own.
 //!
-//! This is a test binary of its own, with one test, so that nothing else in
-//! the process opens or closes descriptors while they are counted: every
-//! case runs in turn on the one runtime of that test, whose own descriptors
-//! (the driver's kqueue on macOS, epoll and eventfd on Linux) are open before
-//! the baseline is taken and stay open until the last count.
+//! This is a test binary of its own, so that no other test binary opens or
+//! closes descriptors in the process while they are counted.
+//! Its tests are plain `#[test]` functions that run through [`alone`]: each
+//! takes [`COUNTING`] first, and only then builds its own multi-thread
+//! runtime, counts and drops the runtime before it releases the lock, so no
+//! other test's runtime (the driver's kqueue on macOS, epoll and eventfd on
+//! Linux) opens or closes a descriptor while one test counts.
 //! The baseline is taken after one warm-up child was spawned, reaped and
-//! shut down, because tokio's process driver and its signal pipe open
-//! descriptors on the first child and keep them for the life of the process;
-//! the count must come back to it after each case.
+//! shut down on the test's runtime, because tokio's process driver and its
+//! signal pipe open descriptors on the first child; the count must come back
+//! to it after the case.
 //!
 //! A child's process ID is gone once `kill(pid, 0)` fails with `ESRCH`: the
 //! call succeeds on a zombie, so a defunct child counts as present.
@@ -20,15 +22,21 @@
 mod terminal_support;
 
 use std::fs;
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use noetaxis_daemon::terminal::TerminalHost;
 use noetaxis_daemon::terminal::pty::{Exit, Signal};
 use rustix::io::Errno;
 use rustix::process::{Pid, test_kill_process};
+use tokio::runtime::Builder;
 use tokio::time::{Instant, sleep};
 
 use terminal_support::{DEADLINE, SIZE, exit, read_until, sh};
+
+/// Held by each test from before its runtime is built until after it is
+/// dropped.
+static COUNTING: Mutex<()> = Mutex::new(());
 
 /// How long a test pauses between two checks of a condition it waits for.
 const POLL: Duration = Duration::from_millis(10);
@@ -122,12 +130,33 @@ async fn dropped_while_running(baseline: usize) {
     nothing_left(pid, baseline).await;
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn no_zombie_and_no_descriptor_after_reap_shutdown_or_drop() {
-    warm_up().await;
-    let baseline = descriptors();
+/// Runs `case` with the descriptor baseline, alone in the process: under
+/// [`COUNTING`], on a runtime of its own that is built after the lock is
+/// taken and dropped before it is released.
+/// A test that failed leaves the lock poisoned; the next one takes it
+/// anyway, since the runtime of the failed test is dropped by then.
+fn alone<Case: Future<Output = ()>>(case: impl FnOnce(usize) -> Case) {
+    let _counting = COUNTING.lock().unwrap_or_else(PoisonError::into_inner);
+    let runtime = Builder::new_multi_thread().enable_all().build().unwrap();
+    runtime.block_on(async {
+        warm_up().await;
+        let baseline = descriptors();
+        case(baseline).await;
+    });
+    drop(runtime);
+}
 
-    exited_and_reaped(baseline).await;
-    shut_down_while_running(baseline).await;
-    dropped_while_running(baseline).await;
+#[test]
+fn no_zombie_and_no_descriptor_after_the_child_exited_and_was_reaped() {
+    alone(exited_and_reaped);
+}
+
+#[test]
+fn no_zombie_and_no_descriptor_after_shutdown_while_the_child_ran() {
+    alone(shut_down_while_running);
+}
+
+#[test]
+fn no_zombie_and_no_descriptor_after_drop_while_the_child_ran() {
+    alone(dropped_while_running);
 }
