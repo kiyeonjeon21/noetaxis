@@ -914,6 +914,7 @@ async fn execute_query(
         statement,
         source_id: source.id,
         client: client_label,
+        agent_block_id: None,
     };
     let queued = client
         .agent_query(&binding.session_id, &key, &request)
@@ -1158,7 +1159,11 @@ async fn propose_semantic_correction(
             verdict,
             ..
         } => (source_id.clone(), relationship_key.clone(), *verdict),
-        ApprovalAction::Unknown => (request.source_id, request.relationship_key, request.verdict),
+        // The approval of a proposal is always a correction; any other
+        // action is reported with what the call proposed.
+        ApprovalAction::ClaudeCodeTool { .. } | ApprovalAction::Unknown => {
+            (request.source_id, request.relationship_key, request.verdict)
+        }
     };
     bound_fields(
         fields([

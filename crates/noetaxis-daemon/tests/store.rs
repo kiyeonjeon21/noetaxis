@@ -1311,9 +1311,14 @@ fn project_events(events: &[Event]) -> Projection {
             EventKind::ApprovalRequested
             | EventKind::ApprovalApproved
             | EventKind::ApprovalDenied => {}
-            // A terminal's end moves its block as the event says; a resize
-            // leaves it.
-            EventKind::TerminalExited | EventKind::TerminalInterrupted => {
+            // A terminal's end and an Agent block's turn move its block as
+            // the event says; a resize, a transcript item and a recorded
+            // session leave it.
+            EventKind::TerminalExited
+            | EventKind::TerminalInterrupted
+            | EventKind::AgentTurnStarted
+            | EventKind::AgentTurnEnded
+            | EventKind::AgentInterrupted => {
                 let block = projection
                     .blocks
                     .iter_mut()
@@ -1322,7 +1327,9 @@ fn project_events(events: &[Event]) -> Projection {
                 block.1 = BlockLifecycle::parse(&text("block_lifecycle")).unwrap();
                 block.2 = event.payload["block_version"].as_u64().unwrap();
             }
-            EventKind::TerminalResized => {}
+            EventKind::TerminalResized
+            | EventKind::AgentItemAppended
+            | EventKind::AgentSessionRecorded => {}
         }
     }
     projection

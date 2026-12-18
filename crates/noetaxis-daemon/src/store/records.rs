@@ -887,11 +887,29 @@ pub enum EventKind {
     TerminalInterrupted,
     /// A terminal took a new size; its payload has its `rows` and `cols`.
     TerminalResized,
+    /// An Agent block started a turn; its payload has the state it left as
+    /// `from`, its `state` and its block's `block_lifecycle` and
+    /// `block_version` after the transaction.
+    AgentTurnStarted,
+    /// An item was appended to an Agent block's transcript; its payload has
+    /// the `item` in its form on the wire.
+    AgentItemAppended,
+    /// The Claude Code session ID of an Agent block was recorded; its
+    /// payload has the `claude_code_session_id`.
+    AgentSessionRecorded,
+    /// An Agent block's turn ended; its payload has `from`, `state`,
+    /// `state_reason`, the turn's `result` or null, `block_lifecycle` and
+    /// `block_version`.
+    AgentTurnEnded,
+    /// A stop of the daemon ended an Agent block's turn; its payload has
+    /// `from`, `state`, `state_reason`, `block_lifecycle` and
+    /// `block_version`.
+    AgentInterrupted,
 }
 
 impl EventKind {
     /// Every kind, in declaration order.
-    pub const ALL: [Self; 24] = [
+    pub const ALL: [Self; 29] = [
         Self::WorkspaceCreated,
         Self::WorkspaceRenamed,
         Self::SessionCreated,
@@ -916,6 +934,11 @@ impl EventKind {
         Self::TerminalExited,
         Self::TerminalInterrupted,
         Self::TerminalResized,
+        Self::AgentTurnStarted,
+        Self::AgentItemAppended,
+        Self::AgentSessionRecorded,
+        Self::AgentTurnEnded,
+        Self::AgentInterrupted,
     ];
 
     /// The kind as the store writes it.
@@ -945,6 +968,11 @@ impl EventKind {
             Self::TerminalExited => "terminal.exited",
             Self::TerminalInterrupted => "terminal.interrupted",
             Self::TerminalResized => "terminal.resized",
+            Self::AgentTurnStarted => "agent.turn_started",
+            Self::AgentItemAppended => "agent.item_appended",
+            Self::AgentSessionRecorded => "agent.session_recorded",
+            Self::AgentTurnEnded => "agent.turn_ended",
+            Self::AgentInterrupted => "agent.interrupted",
         }
     }
 

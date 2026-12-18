@@ -1,8 +1,8 @@
 //! Events and the event stream of a workspace.
 //!
 //! Every committed state transition of a workspace, or of a session, block,
-//! source, query, artifact, approval or terminal in it, is one [`Event`] with
-//! the next number of the workspace's sequence.
+//! source, query, artifact, approval, terminal or Agent block in it, is one
+//! [`Event`] with the next number of the workspace's sequence.
 //! A terminal's output is never an event: it travels on the terminal's own
 //! output stream ([`crate::terminal`]).
 //! A client follows a workspace by opening its event stream, a WebSocket,
@@ -119,13 +119,34 @@ pub enum EventType {
     TerminalInterrupted,
     /// A terminal took a new size; the payload has its `rows` and `cols`.
     TerminalResized,
+    /// An Agent block started a turn for a message or a resume; the payload
+    /// has the state it left as `from`, its `state`, `running`, and its
+    /// block's new `block_lifecycle` and `block_version`.
+    AgentTurnStarted,
+    /// An item was appended to an Agent block's transcript; the payload has
+    /// the `item`, an [`AgentTranscriptItem`](crate::agent::AgentTranscriptItem).
+    AgentItemAppended,
+    /// The daemon recorded the Claude Code session ID of an Agent block from
+    /// Claude Code's output; the payload has the `claude_code_session_id`.
+    AgentSessionRecorded,
+    /// An Agent block's turn ended; the payload has the state it left as
+    /// `from`, its `state`, `idle` or `failed`, its `state_reason`, the
+    /// turn's `result`, an [`AgentTurnResult`](crate::agent::AgentTurnResult)
+    /// or null when it ended without one, and its block's new
+    /// `block_lifecycle` and `block_version`.
+    AgentTurnEnded,
+    /// A stop of the daemon ended an Agent block's turn; the payload has
+    /// `from`, its `state`, `interrupted`, its `state_reason`,
+    /// `daemon_shutdown` or `daemon_restart`, and its block's new
+    /// `block_lifecycle` and `block_version`.
+    AgentInterrupted,
     /// A type this crate does not know; a client skips the event.
     Unknown(String),
 }
 
 impl EventType {
     /// Every type this crate knows, in declaration order.
-    pub const KNOWN: [Self; 24] = [
+    pub const KNOWN: [Self; 29] = [
         Self::WorkspaceCreated,
         Self::WorkspaceRenamed,
         Self::SessionCreated,
@@ -150,6 +171,11 @@ impl EventType {
         Self::TerminalExited,
         Self::TerminalInterrupted,
         Self::TerminalResized,
+        Self::AgentTurnStarted,
+        Self::AgentItemAppended,
+        Self::AgentSessionRecorded,
+        Self::AgentTurnEnded,
+        Self::AgentInterrupted,
     ];
 
     /// The type as it is written on the wire, the same text the daemon's
@@ -180,6 +206,11 @@ impl EventType {
             Self::TerminalExited => "terminal.exited",
             Self::TerminalInterrupted => "terminal.interrupted",
             Self::TerminalResized => "terminal.resized",
+            Self::AgentTurnStarted => "agent.turn_started",
+            Self::AgentItemAppended => "agent.item_appended",
+            Self::AgentSessionRecorded => "agent.session_recorded",
+            Self::AgentTurnEnded => "agent.turn_ended",
+            Self::AgentInterrupted => "agent.interrupted",
             Self::Unknown(text) => text,
         }
     }
@@ -232,7 +263,7 @@ pub struct Event {
     #[serde(rename = "type")]
     pub event_type: EventType,
     /// The ID of the workspace, session, block, source, query, artifact,
-    /// approval or terminal the transition changed.
+    /// approval, terminal or Agent block the transition changed.
     pub subject_id: String,
     /// The details of the transition, a JSON object whose keys the type
     /// defines.
@@ -465,6 +496,11 @@ mod tests {
             "terminal.exited",
             "terminal.interrupted",
             "terminal.resized",
+            "agent.turn_started",
+            "agent.item_appended",
+            "agent.session_recorded",
+            "agent.turn_ended",
+            "agent.interrupted",
         ];
         assert_eq!(names.len(), EventType::KNOWN.len());
         for (event_type, name) in EventType::KNOWN.into_iter().zip(names) {
@@ -705,5 +741,55 @@ mod tests {
             DisconnectReason::UnknownTerminal.as_str(),
             ErrorCode::UnknownTerminal.as_str()
         );
+    }
+
+    #[test]
+    fn agent_events_carry_transcript_items_and_their_states_parse() {
+        use crate::agent::{
+            AgentState, AgentStateReason, AgentTranscriptEntry, AgentTranscriptItem,
+        };
+
+        let mut appended = event("agent.item_appended");
+        appended["subject_id"] = json!("blk_01jfz8m7r1n5c2h3k4p5q6r7sa");
+        appended["payload"] = json!({"item": {
+            "index": 3,
+            "recorded_at": 5,
+            "entry": {
+                "kind": "tool_call",
+                "tool_use_id": "toolu_01",
+                "tool": "mcp__noetaxis__execute_query",
+                "input": {"text": "{\"statement\":\"SELECT 1\"}", "truncated": false},
+            },
+        }});
+        let parsed: Event = serde_json::from_value(appended.clone()).unwrap();
+        assert_eq!(parsed.event_type, EventType::AgentItemAppended);
+        assert_eq!(serde_json::to_value(&parsed).unwrap(), appended);
+        let item: AgentTranscriptItem =
+            serde_json::from_value(parsed.payload["item"].clone()).unwrap();
+        assert_eq!(item.index, 3);
+        assert!(matches!(item.entry, AgentTranscriptEntry::ToolCall { .. }));
+
+        let mut interrupted = event("agent.interrupted");
+        interrupted["payload"] = json!({
+            "from": "running",
+            "state": "interrupted",
+            "state_reason": "daemon_restart",
+            "block_lifecycle": "interrupted",
+            "block_version": 4,
+        });
+        let parsed: Event = serde_json::from_value(interrupted).unwrap();
+        assert_eq!(parsed.event_type, EventType::AgentInterrupted);
+        let state: AgentState = serde_json::from_value(parsed.payload["state"].clone()).unwrap();
+        assert_eq!(state, AgentState::Interrupted);
+        let reason: AgentStateReason =
+            serde_json::from_value(parsed.payload["state_reason"].clone()).unwrap();
+        assert_eq!(reason, AgentStateReason::DaemonRestart);
+        for (name, event_type) in [
+            ("agent.turn_started", EventType::AgentTurnStarted),
+            ("agent.session_recorded", EventType::AgentSessionRecorded),
+            ("agent.turn_ended", EventType::AgentTurnEnded),
+        ] {
+            assert_eq!(EventType::parse(name), event_type);
+        }
     }
 }

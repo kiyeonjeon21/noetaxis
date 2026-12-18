@@ -32,6 +32,14 @@
 //!   ([`TerminalScreen`]) and output offset, the messages of the output
 //!   stream ([`TerminalClientMessage`], [`TerminalServerMessage`]), the
 //!   binary [`OutputFrame`] of output bytes, and the base64 of input bytes.
+//! - [`agent`]: Agent blocks, the [`AgentBlock`] record with its
+//!   [`AgentState`] and [`AgentStateReason`], the create
+//!   ([`CreateAgentBlockRequest`]), status, message and resume bodies, the
+//!   transcript page ([`AgentTranscriptResponse`]) of
+//!   [`AgentTranscriptItem`]s, the permission request Claude Code makes
+//!   through its MCP server ([`AgentPermissionRequest`]), the
+//!   [`BoundedText`] of every text from Claude Code and the caps that bound
+//!   it.
 //! - [`event`]: the [`Event`] envelope and the messages of the event stream.
 //! - [`local`]: the local transport's file names, headers, paths and content
 //!   types.
@@ -54,6 +62,7 @@
     )
 )]
 
+pub mod agent;
 pub mod error;
 pub mod event;
 pub mod local;
@@ -62,6 +71,17 @@ pub mod remote;
 pub mod terminal;
 pub mod version;
 
+pub use agent::{
+    AgentBlock, AgentPermissionOutcome, AgentPermissionRequest, AgentPermissionResponse,
+    AgentState, AgentStateReason, AgentTranscriptEntry, AgentTranscriptItem,
+    AgentTranscriptResponse, AgentTurnOutcome, AgentTurnResult, BoundedText,
+    CreateAgentBlockRequest, CreateAgentBlockResponse, DEFAULT_RESUME_MESSAGE,
+    DEFAULT_TRANSCRIPT_PAGE_ITEMS, InvalidLineReason, MAX_AGENT_EXCERPT_BYTES,
+    MAX_AGENT_LINE_BYTES, MAX_AGENT_MESSAGE_BYTES, MAX_AGENT_TOOL_INPUT_BYTES,
+    MAX_AGENT_TOOL_RESULT_BYTES, MAX_TRANSCRIPT_PAGE_ITEMS, ResumeAgentBlockRequest,
+    ResumeAgentBlockResponse, SendAgentMessageRequest, SendAgentMessageResponse,
+    ShowAgentBlockResponse, is_valid_agent_message,
+};
 pub use error::{ErrorBody, ErrorCode};
 pub use event::{
     ClientMessage, DisconnectReason, Event, EventFrame, EventType, ResnapshotRequired,

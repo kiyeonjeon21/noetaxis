@@ -461,7 +461,16 @@ impl Service {
             statement,
             source_id,
             client,
+            agent_block_id,
         } = request;
+        // Recording an Agent block as the origin needs the block checked
+        // against the session, so a query that names one is refused until
+        // the daemon checks it, rather than recorded without it.
+        if agent_block_id.is_some() {
+            return Err(invalid(
+                "this daemon does not record an Agent block as the origin of an agent query",
+            ));
+        }
         check_statement(&statement)?;
         let client = client
             .map(|label| reported_client(label, "an agent query"))

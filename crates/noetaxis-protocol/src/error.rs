@@ -127,6 +127,23 @@ pub enum ErrorCode {
     /// its memory is missing or cannot be decoded, such as one written by
     /// another release of the terminal emulator.
     TerminalScreenUnavailable,
+    /// No Agent block has the requested ID: no block has it, or its block is
+    /// not an Agent block.
+    UnknownAgentBlock,
+    /// The Agent block runs a turn, so it takes no message or resume until
+    /// the turn ends; nothing was written.
+    AgentBlockBusy,
+    /// The Agent block cannot be resumed: it is not `interrupted` or
+    /// `failed`, or Claude Code never reported a session to resume; nothing
+    /// was written.
+    AgentBlockNotResumable,
+    /// The Agent block runs no turn, so no tool call of it can ask for
+    /// permission.
+    AgentBlockNotRunning,
+    /// Claude Code could not be started for the Agent block's turn: the
+    /// daemon's configured executable cannot be found or run. Nothing was
+    /// recorded.
+    AgentSpawnFailed,
     /// The daemon failed.
     /// A mutating request may or may not have taken effect; a retry with the
     /// same idempotency key settles which.
@@ -137,7 +154,7 @@ pub enum ErrorCode {
 
 impl ErrorCode {
     /// Every code this crate knows, in declaration order.
-    pub const KNOWN: [Self; 40] = [
+    pub const KNOWN: [Self; 45] = [
         Self::Unauthenticated,
         Self::UnsupportedVersion,
         Self::InvalidRequest,
@@ -177,6 +194,11 @@ impl ErrorCode {
         Self::TerminalNotRunning,
         Self::TerminalSpawnFailed,
         Self::TerminalScreenUnavailable,
+        Self::UnknownAgentBlock,
+        Self::AgentBlockBusy,
+        Self::AgentBlockNotResumable,
+        Self::AgentBlockNotRunning,
+        Self::AgentSpawnFailed,
         Self::Internal,
     ];
 
@@ -222,6 +244,11 @@ impl ErrorCode {
             Self::TerminalNotRunning => "terminal_not_running",
             Self::TerminalSpawnFailed => "terminal_spawn_failed",
             Self::TerminalScreenUnavailable => "terminal_screen_unavailable",
+            Self::UnknownAgentBlock => "unknown_agent_block",
+            Self::AgentBlockBusy => "agent_block_busy",
+            Self::AgentBlockNotResumable => "agent_block_not_resumable",
+            Self::AgentBlockNotRunning => "agent_block_not_running",
+            Self::AgentSpawnFailed => "agent_spawn_failed",
             Self::Internal => "internal",
             Self::Unknown(code) => code,
         }
@@ -239,9 +266,12 @@ impl ErrorCode {
     ///
     /// `unauthenticated`, the three enrollment token codes and
     /// `device_revoked` are 401; `policy_denied` is 403; `unknown_device`,
-    /// `unknown_approval`, `unknown_relationship` and `unknown_terminal` are
-    /// 404; `approval_settled` and `terminal_not_running` are 409;
-    /// `terminal_spawn_failed` is 422; `terminal_screen_unavailable` is 500.
+    /// `unknown_approval`, `unknown_relationship`, `unknown_terminal` and
+    /// `unknown_agent_block` are 404; `approval_settled`,
+    /// `terminal_not_running`, `agent_block_busy`,
+    /// `agent_block_not_resumable` and `agent_block_not_running` are 409;
+    /// `terminal_spawn_failed` and `agent_spawn_failed` are 422;
+    /// `terminal_screen_unavailable` is 500.
     pub fn http_status(&self) -> u16 {
         match self {
             Self::Unauthenticated
@@ -264,13 +294,17 @@ impl ErrorCode {
             | Self::UnknownApproval
             | Self::UnknownRelationship
             | Self::UnknownTerminal
+            | Self::UnknownAgentBlock
             | Self::NotFound => 404,
             Self::IdempotencyKeyReused
             | Self::SessionClosed
             | Self::SourceNameTaken
             | Self::SourceNotDiscovered
             | Self::ApprovalSettled
-            | Self::TerminalNotRunning => 409,
+            | Self::TerminalNotRunning
+            | Self::AgentBlockBusy
+            | Self::AgentBlockNotResumable
+            | Self::AgentBlockNotRunning => 409,
             Self::ResnapshotRequired => 410,
             Self::SourceUnavailable
             | Self::SecretUnavailable
@@ -278,7 +312,8 @@ impl ErrorCode {
             | Self::RowLimit
             | Self::StatementTimeout
             | Self::QueryFailed
-            | Self::TerminalSpawnFailed => 422,
+            | Self::TerminalSpawnFailed
+            | Self::AgentSpawnFailed => 422,
             Self::DiscoveryFailed
             | Self::TerminalScreenUnavailable
             | Self::Internal
@@ -451,6 +486,11 @@ mod tests {
         assert_eq!(ErrorCode::TerminalNotRunning.http_status(), 409);
         assert_eq!(ErrorCode::TerminalSpawnFailed.http_status(), 422);
         assert_eq!(ErrorCode::TerminalScreenUnavailable.http_status(), 500);
+        assert_eq!(ErrorCode::UnknownAgentBlock.http_status(), 404);
+        assert_eq!(ErrorCode::AgentBlockBusy.http_status(), 409);
+        assert_eq!(ErrorCode::AgentBlockNotResumable.http_status(), 409);
+        assert_eq!(ErrorCode::AgentBlockNotRunning.http_status(), 409);
+        assert_eq!(ErrorCode::AgentSpawnFailed.http_status(), 422);
     }
 
     #[test]
@@ -556,6 +596,29 @@ mod tests {
         ] {
             assert!(ErrorCode::KNOWN.contains(&code));
             assert_ne!(code, ErrorCode::Internal);
+            assert_eq!(code.as_str(), name);
+            assert_eq!(ErrorCode::parse(name), code);
+            assert_eq!(
+                serde_json::from_str::<ErrorCode>(&format!("\"{name}\"")).unwrap(),
+                code
+            );
+        }
+    }
+
+    #[test]
+    fn agent_block_codes_have_their_wire_names_and_differ_from_internal() {
+        for (code, name) in [
+            (ErrorCode::UnknownAgentBlock, "unknown_agent_block"),
+            (ErrorCode::AgentBlockBusy, "agent_block_busy"),
+            (
+                ErrorCode::AgentBlockNotResumable,
+                "agent_block_not_resumable",
+            ),
+            (ErrorCode::AgentBlockNotRunning, "agent_block_not_running"),
+            (ErrorCode::AgentSpawnFailed, "agent_spawn_failed"),
+        ] {
+            assert!(ErrorCode::KNOWN.contains(&code));
+            assert_ne!(code.http_status(), ErrorCode::Internal.http_status());
             assert_eq!(code.as_str(), name);
             assert_eq!(ErrorCode::parse(name), code);
             assert_eq!(

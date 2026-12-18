@@ -17,23 +17,38 @@
 //!   [`terminal_client_messages`] and [`terminal_server_messages`] are
 //!   guarded by exhaustive matches without a wildcard arm;
 //! - the paths are the string of every `pub const <NAME>_PATH: &str = "...";`
-//!   declaration of `src/local.rs` and `src/remote.rs` ([`declared_paths`]).
+//!   declaration of `src/local.rs` and `src/remote.rs` ([`declared_paths`]);
+//! - the Agent block states, state reasons, turn outcomes, permission
+//!   outcomes and invalid line reasons are the `KNOWN` lists of
+//!   [`AgentState`], [`AgentStateReason`], [`AgentTurnOutcome`],
+//!   [`AgentPermissionOutcome`] and [`InvalidLineReason`];
+//! - the transcript entry kinds are the serde `kind` of one value of every
+//!   variant but `Unknown` of [`AgentTranscriptEntry`], whose list
+//!   [`transcript_entries`] is guarded by an exhaustive match without a
+//!   wildcard arm;
+//! - the caps of an Agent block are [`AGENT_CAPS`], each a constant of the
+//!   crate with its value.
 //!
 //! A spelling counts as named only as a whole backticked span or a whole JSON
 //! string ([`spellings`]), so `internal` cannot hide inside another word.
 //! A path also counts in a backticked span after an HTTP method and before a
 //! query string, such as `` `GET /v1/workspaces` `` or
 //! `` `/v1/artifacts/{artifact_id}/page?offset=N&limit=M` `` ([`names_path`]).
-//! A status or close code counts only in a table row whose cells hold the
-//! backticked code or reason and the number ([`has_row`]).
+//! A status or close code, and a cap's value, counts only in a table row whose
+//! cells hold the backticked code, reason or constant name and the number
+//! ([`has_row`]).
 
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use noetaxis_protocol::{
-    ClientMessage, DisconnectReason, ErrorBody, ErrorCode, Event, EventFrame, EventType, Follow,
-    Following, PROTOCOL_VERSION, ResnapshotRequired, ServerMessage, Subscribe, Subscribed,
+    AgentPermissionOutcome, AgentState, AgentStateReason, AgentTranscriptEntry, AgentTurnOutcome,
+    AgentTurnResult, BoundedText, ClientMessage, DEFAULT_TRANSCRIPT_PAGE_ITEMS, DisconnectReason,
+    ErrorBody, ErrorCode, Event, EventFrame, EventType, Follow, Following, InvalidLineReason,
+    MAX_AGENT_EXCERPT_BYTES, MAX_AGENT_LINE_BYTES, MAX_AGENT_MESSAGE_BYTES,
+    MAX_AGENT_TOOL_INPUT_BYTES, MAX_AGENT_TOOL_RESULT_BYTES, MAX_TRANSCRIPT_PAGE_ITEMS,
+    PROTOCOL_VERSION, Principal, ResnapshotRequired, ServerMessage, Subscribe, Subscribed,
     TerminalClientMessage, TerminalEnded, TerminalExitReason, TerminalExitStatus,
     TerminalResnapshotRequired, TerminalServerMessage, TerminalState, local, remote,
 };
@@ -136,7 +151,7 @@ fn names_path(spellings: &BTreeSet<String>, path: &str) -> bool {
 
 /// Whether a table row of `text` has a cell that is `name` in backticks and
 /// a cell that is `number`.
-fn has_row(text: &str, name: &str, number: u16) -> bool {
+fn has_row(text: &str, name: &str, number: u64) -> bool {
     let name = format!("`{name}`");
     let number = number.to_string();
     text.lines()
@@ -145,6 +160,128 @@ fn has_row(text: &str, name: &str, number: u16) -> bool {
             let cells: Vec<&str> = line.split('|').map(str::trim).collect();
             cells.contains(&name.as_str()) && cells.contains(&number.as_str())
         })
+}
+
+/// Every cap of an Agent block, by the name of its constant, with its value.
+const AGENT_CAPS: [(&str, u64); 7] = [
+    ("MAX_AGENT_MESSAGE_BYTES", MAX_AGENT_MESSAGE_BYTES as u64),
+    (
+        "MAX_AGENT_TOOL_INPUT_BYTES",
+        MAX_AGENT_TOOL_INPUT_BYTES as u64,
+    ),
+    (
+        "MAX_AGENT_TOOL_RESULT_BYTES",
+        MAX_AGENT_TOOL_RESULT_BYTES as u64,
+    ),
+    ("MAX_AGENT_EXCERPT_BYTES", MAX_AGENT_EXCERPT_BYTES as u64),
+    ("MAX_AGENT_LINE_BYTES", MAX_AGENT_LINE_BYTES as u64),
+    (
+        "DEFAULT_TRANSCRIPT_PAGE_ITEMS",
+        DEFAULT_TRANSCRIPT_PAGE_ITEMS,
+    ),
+    ("MAX_TRANSCRIPT_PAGE_ITEMS", MAX_TRANSCRIPT_PAGE_ITEMS),
+];
+
+/// One value of every [`AgentTranscriptEntry`] variant but `Unknown`; each
+/// passes [`listed_transcript_entry`].
+fn transcript_entries() -> Vec<AgentTranscriptEntry> {
+    let text = || BoundedText::new("x", 1);
+    vec![
+        AgentTranscriptEntry::UserMessage {
+            sender: Principal::LocalOwner,
+            text: text(),
+        },
+        AgentTranscriptEntry::AssistantMessage { text: text() },
+        AgentTranscriptEntry::ToolCall {
+            tool_use_id: "toolu_a".to_owned(),
+            tool: "Read".to_owned(),
+            input: text(),
+        },
+        AgentTranscriptEntry::ToolResult {
+            tool_use_id: "toolu_a".to_owned(),
+            is_error: false,
+            content: text(),
+        },
+        AgentTranscriptEntry::Progress { text: text() },
+        AgentTranscriptEntry::PermissionRequest {
+            tool_use_id: "toolu_a".to_owned(),
+            tool: "Read".to_owned(),
+            input: text(),
+            approval_id: None,
+        },
+        AgentTranscriptEntry::PermissionOutcome {
+            tool_use_id: "toolu_a".to_owned(),
+            outcome: AgentPermissionOutcome::Allow,
+            approval_id: None,
+            decided_by: None,
+        },
+        AgentTranscriptEntry::TurnResult(AgentTurnResult {
+            outcome: AgentTurnOutcome::Success,
+            text: text(),
+            duration_ms: None,
+        }),
+        AgentTranscriptEntry::InvalidLine {
+            reason: InvalidLineReason::NotJson,
+            excerpt: text(),
+        },
+    ]
+}
+
+/// Whether [`transcript_entries`] lists the variant of `entry`; `Unknown`
+/// has no wire `kind` of its own.
+/// The match has no wildcard arm, so a new variant does not compile until it
+/// is added here and a value of it to [`transcript_entries`].
+fn listed_transcript_entry(entry: &AgentTranscriptEntry) -> bool {
+    match entry {
+        AgentTranscriptEntry::UserMessage { .. }
+        | AgentTranscriptEntry::AssistantMessage { .. }
+        | AgentTranscriptEntry::ToolCall { .. }
+        | AgentTranscriptEntry::ToolResult { .. }
+        | AgentTranscriptEntry::Progress { .. }
+        | AgentTranscriptEntry::PermissionRequest { .. }
+        | AgentTranscriptEntry::PermissionOutcome { .. }
+        | AgentTranscriptEntry::TurnResult(_)
+        | AgentTranscriptEntry::InvalidLine { .. } => true,
+        AgentTranscriptEntry::Unknown => false,
+    }
+}
+
+/// The serde `kind` of every transcript entry, each of which a variant
+/// lists once.
+fn transcript_entry_kinds() -> Vec<String> {
+    let kinds: Vec<String> = transcript_entries()
+        .iter()
+        .map(|entry| {
+            assert!(listed_transcript_entry(entry), "{entry:?} is not listed");
+            match serde_json::to_value(entry).unwrap().get("kind") {
+                Some(Value::String(kind)) => kind.clone(),
+                other => panic!("a transcript entry has no string `kind`: {other:?}"),
+            }
+        })
+        .collect();
+    let distinct: BTreeSet<&String> = kinds.iter().collect();
+    assert_eq!(
+        distinct.len(),
+        kinds.len(),
+        "a transcript entry variant is listed twice: {kinds:?}"
+    );
+    kinds
+}
+
+/// Every Agent block state, state reason, turn outcome, permission outcome
+/// and invalid line reason, as its wire text.
+fn agent_wire_texts() -> Vec<String> {
+    let mut texts = Vec::new();
+    texts.extend(AgentState::KNOWN.iter().map(ToString::to_string));
+    texts.extend(AgentStateReason::KNOWN.iter().map(ToString::to_string));
+    texts.extend(AgentTurnOutcome::KNOWN.iter().map(ToString::to_string));
+    texts.extend(
+        AgentPermissionOutcome::KNOWN
+            .iter()
+            .map(ToString::to_string),
+    );
+    texts.extend(InvalidLineReason::KNOWN.iter().map(ToString::to_string));
+    texts
 }
 
 /// One value of every [`ClientMessage`] variant but `Unknown`; each passes
@@ -357,7 +494,7 @@ fn version_1_document_names_every_error_code_event_type_close_code_stream_messag
         let status = code.http_status();
         if !named.contains(code.as_str()) {
             missing.push(format!("error code `{code}`"));
-        } else if !has_row(&text, code.as_str(), status) {
+        } else if !has_row(&text, code.as_str(), u64::from(status)) {
             missing.push(format!(
                 "a table row of error code `{code}` with status {status}"
             ));
@@ -372,7 +509,7 @@ fn version_1_document_names_every_error_code_event_type_close_code_stream_messag
         let close_code = reason.close_code();
         if !named.contains(reason.as_str()) {
             missing.push(format!("close reason `{reason}`"));
-        } else if !has_row(&text, reason.as_str(), close_code) {
+        } else if !has_row(&text, reason.as_str(), u64::from(close_code)) {
             missing.push(format!(
                 "a table row of close reason `{reason}` with close code {close_code}"
             ));
@@ -386,6 +523,35 @@ fn version_1_document_names_every_error_code_event_type_close_code_stream_messag
     for (name, path) in version_1_paths() {
         if !names_path(&named, &path) {
             missing.push(format!("path `{path}` ({name})"));
+        }
+    }
+
+    assert!(
+        missing.is_empty(),
+        "docs/protocol/v1.md does not name:\n{}",
+        missing.join("\n")
+    );
+}
+
+#[test]
+fn version_1_document_names_every_agent_block_state_reason_outcome_entry_kind_and_cap() {
+    let text = read(&crate_root().join("../../docs/protocol/v1.md"));
+    let named = spellings(&text);
+    let mut missing = Vec::new();
+
+    for wire in agent_wire_texts() {
+        if !named.contains(&wire) {
+            missing.push(format!("Agent block value `{wire}`"));
+        }
+    }
+    for kind in transcript_entry_kinds() {
+        if !named.contains(&kind) {
+            missing.push(format!("transcript entry kind `{kind}`"));
+        }
+    }
+    for (name, value) in AGENT_CAPS {
+        if !has_row(&text, name, value) {
+            missing.push(format!("a table row of cap `{name}` with value {value}"));
         }
     }
 

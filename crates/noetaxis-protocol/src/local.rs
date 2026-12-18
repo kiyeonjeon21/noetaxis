@@ -14,11 +14,14 @@
 //! `{session_id}`, `{source_id}`, `{block_id}`, `{query_id}`,
 //! `{artifact_id}`, `{approval_id}` and `{terminal_id}`; the functions next
 //! to them fill them in.
+//! An Agent block is addressed by its `{block_id}`.
 //! A page of an artifact takes its rows by the query parameters
 //! [`PAGE_OFFSET_PARAM`] and [`PAGE_LIMIT_PARAM`] and answers
 //! [`ARROW_STREAM_CONTENT_TYPE`]; the approvals of a workspace are narrowed
-//! to the pending ones by [`APPROVAL_STATE_PARAM`], and a terminal's snapshot
-//! takes rows of history by [`TERMINAL_SCROLLBACK_PARAM`].
+//! to the pending ones by [`APPROVAL_STATE_PARAM`], a terminal's snapshot
+//! takes rows of history by [`TERMINAL_SCROLLBACK_PARAM`], and a page of an
+//! Agent block's transcript takes its items by [`TRANSCRIPT_AFTER_PARAM`] and
+//! [`TRANSCRIPT_LIMIT_PARAM`].
 
 /// The file in the state directory that holds the daemon's listening address,
 /// `host:port`, on one line.
@@ -119,6 +122,41 @@ pub const TERMINAL_SIGNAL_PATH: &str = "/v1/terminals/{terminal_id}/signal";
 /// [`MAX_SNAPSHOT_SCROLLBACK_ROWS`](crate::terminal::MAX_SNAPSHOT_SCROLLBACK_ROWS);
 /// absent, none.
 pub const TERMINAL_SCROLLBACK_PARAM: &str = "scrollback";
+
+/// The Agent blocks of a session, `POST` creates one with its first user
+/// message and starts its first turn.
+pub const AGENT_BLOCKS_PATH: &str = "/v1/sessions/{session_id}/agent-blocks";
+
+/// One Agent block, `GET` shows its status; its ID is its block's `blk_` ID.
+pub const AGENT_BLOCK_PATH: &str = "/v1/agent-blocks/{block_id}";
+
+/// Sending a user message to an Agent block, `POST`; it starts the block's
+/// next turn.
+pub const AGENT_MESSAGES_PATH: &str = "/v1/agent-blocks/{block_id}/messages";
+
+/// Resuming an interrupted or failed Agent block, `POST`.
+pub const AGENT_RESUME_PATH: &str = "/v1/agent-blocks/{block_id}/resume";
+
+/// A page of an Agent block's transcript, `GET` with the query parameters
+/// [`TRANSCRIPT_AFTER_PARAM`] and [`TRANSCRIPT_LIMIT_PARAM`].
+pub const AGENT_TRANSCRIPT_PATH: &str = "/v1/agent-blocks/{block_id}/transcript";
+
+/// The permission requests of an Agent block, `POST` asks whether Claude
+/// Code may use a tool; the MCP server the daemon gives the block sends it.
+pub const AGENT_PERMISSIONS_PATH: &str = "/v1/agent-blocks/{block_id}/permission-requests";
+
+/// The query parameter of [`AGENT_TRANSCRIPT_PATH`] that holds the index of
+/// the last item the client has, 0 for none; the page holds the items after
+/// it. Absent, it is 0.
+pub const TRANSCRIPT_AFTER_PARAM: &str = "after";
+
+/// The query parameter of [`AGENT_TRANSCRIPT_PATH`] that holds the most
+/// items of the page, at least 1; absent, it is
+/// [`DEFAULT_TRANSCRIPT_PAGE_ITEMS`](crate::agent::DEFAULT_TRANSCRIPT_PAGE_ITEMS),
+/// and above
+/// [`MAX_TRANSCRIPT_PAGE_ITEMS`](crate::agent::MAX_TRANSCRIPT_PAGE_ITEMS) it
+/// is lowered to it.
+pub const TRANSCRIPT_LIMIT_PARAM: &str = "limit";
 
 /// Closing a session, `POST`.
 pub const CLOSE_SESSION_PATH: &str = "/v1/sessions/{session_id}/close";
@@ -325,6 +363,45 @@ pub fn terminal_signal_path(terminal_id: &str) -> String {
     TERMINAL_SIGNAL_PATH.replace("{terminal_id}", terminal_id)
 }
 
+/// [`AGENT_BLOCKS_PATH`] for `session_id`.
+pub fn agent_blocks_path(session_id: &str) -> String {
+    AGENT_BLOCKS_PATH.replace("{session_id}", session_id)
+}
+
+/// [`AGENT_BLOCK_PATH`] for `block_id`.
+pub fn agent_block_path(block_id: &str) -> String {
+    AGENT_BLOCK_PATH.replace("{block_id}", block_id)
+}
+
+/// [`AGENT_MESSAGES_PATH`] for `block_id`.
+pub fn agent_messages_path(block_id: &str) -> String {
+    AGENT_MESSAGES_PATH.replace("{block_id}", block_id)
+}
+
+/// [`AGENT_RESUME_PATH`] for `block_id`.
+pub fn agent_resume_path(block_id: &str) -> String {
+    AGENT_RESUME_PATH.replace("{block_id}", block_id)
+}
+
+/// [`AGENT_TRANSCRIPT_PATH`] for `block_id`, without its query parameters.
+pub fn agent_transcript_path(block_id: &str) -> String {
+    AGENT_TRANSCRIPT_PATH.replace("{block_id}", block_id)
+}
+
+/// [`AGENT_TRANSCRIPT_PATH`] for `block_id` with the page of at most `limit`
+/// items after the index `after`.
+pub fn agent_transcript_uri(block_id: &str, after: u64, limit: u64) -> String {
+    format!(
+        "{}?{TRANSCRIPT_AFTER_PARAM}={after}&{TRANSCRIPT_LIMIT_PARAM}={limit}",
+        agent_transcript_path(block_id)
+    )
+}
+
+/// [`AGENT_PERMISSIONS_PATH`] for `block_id`.
+pub fn agent_permissions_path(block_id: &str) -> String {
+    AGENT_PERMISSIONS_PATH.replace("{block_id}", block_id)
+}
+
 /// [`CLOSE_SESSION_PATH`] for `session_id`.
 pub fn close_session_path(session_id: &str) -> String {
     CLOSE_SESSION_PATH.replace("{session_id}", session_id)
@@ -480,6 +557,12 @@ mod tests {
             TERMINAL_INPUT_PATH,
             TERMINAL_RESIZE_PATH,
             TERMINAL_SIGNAL_PATH,
+            AGENT_BLOCKS_PATH,
+            AGENT_BLOCK_PATH,
+            AGENT_MESSAGES_PATH,
+            AGENT_RESUME_PATH,
+            AGENT_TRANSCRIPT_PATH,
+            AGENT_PERMISSIONS_PATH,
         ] {
             assert!(template.starts_with(&format!("{V1_PREFIX}/")));
         }
@@ -561,6 +644,32 @@ mod tests {
         assert_eq!(terminal_input_path("blk_d"), "/v1/terminals/blk_d/input");
         assert_eq!(terminal_resize_path("blk_d"), "/v1/terminals/blk_d/resize");
         assert_eq!(terminal_signal_path("blk_d"), "/v1/terminals/blk_d/signal");
+        assert_eq!(
+            agent_blocks_path("ses_b"),
+            "/v1/sessions/ses_b/agent-blocks"
+        );
+        assert_eq!(agent_block_path("blk_h"), "/v1/agent-blocks/blk_h");
+        assert_eq!(
+            agent_messages_path("blk_h"),
+            "/v1/agent-blocks/blk_h/messages"
+        );
+        assert_eq!(agent_resume_path("blk_h"), "/v1/agent-blocks/blk_h/resume");
+        assert_eq!(
+            agent_transcript_path("blk_h"),
+            "/v1/agent-blocks/blk_h/transcript"
+        );
+        assert_eq!(
+            agent_transcript_uri("blk_h", 40, 100),
+            "/v1/agent-blocks/blk_h/transcript?after=40&limit=100"
+        );
+        assert_eq!(
+            agent_permissions_path("blk_h"),
+            "/v1/agent-blocks/blk_h/permission-requests"
+        );
+        assert_eq!(
+            (TRANSCRIPT_AFTER_PARAM, TRANSCRIPT_LIMIT_PARAM),
+            ("after", "limit")
+        );
     }
 
     #[test]

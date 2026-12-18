@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
 
+use crate::agent::BoundedText;
 use crate::error::{ErrorBody, ErrorCode};
 
 /// A workspace.
@@ -68,15 +69,17 @@ pub struct Block {
     pub workspace_id: String,
     /// The session it was created in.
     pub session_id: String,
-    /// Its type, fixed at creation: `sql`, `table` or `terminal`.
+    /// Its type, fixed at creation: `sql`, `table`, `terminal` or `agent`.
     #[serde(rename = "type")]
     pub block_type: String,
     /// Its configuration, a JSON object whose keys its type defines.
     pub config: Value,
     /// Its lifecycle state: `draft`, `queued`, `running`, `completed`,
-    /// `failed`, `cancelled` or `interrupted`, and for a `terminal` block
+    /// `failed`, `cancelled` or `interrupted`, for a `terminal` block
     /// its [`TerminalState`](crate::terminal::TerminalState), `running`,
-    /// `exited` or `interrupted`.
+    /// `exited` or `interrupted`, and for an `agent` block its
+    /// [`AgentState`](crate::agent::AgentState), `running`, `idle`, `failed`
+    /// or `interrupted`.
     pub lifecycle: String,
     /// Its version: 1 at creation, one more for every change.
     pub version: u64,
@@ -896,6 +899,12 @@ pub struct AgentQueryRequest {
     /// The label the client reports about itself; absent, none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client: Option<ClientLabel>,
+    /// The `blk_` ID of the Agent block of the session whose run-local MCP
+    /// server makes the query, which the daemon records as the
+    /// `origin_block_id` of the artifact's provenance; absent for a query
+    /// made outside any Agent block.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_block_id: Option<String>,
 }
 
 /// The answer to an agent query: the SQL block it created and its query, in
@@ -1030,8 +1039,9 @@ pub struct ArtifactProvenance {
     pub session_id: String,
     /// The query that produced it.
     pub query_id: String,
-    /// The block it was derived from; null in version 1, where every
-    /// artifact comes from a query.
+    /// The Agent block whose run-local MCP server made the agent query that
+    /// produced it; null for an artifact of a query made outside any Agent
+    /// block.
     #[serde(default)]
     pub origin_block_id: Option<String>,
 }
@@ -1101,7 +1111,7 @@ pub struct Snapshot {
     pub workspace: Workspace,
     /// Its sessions, open and closed.
     pub sessions: Vec<Session>,
-    /// Its blocks.
+    /// Its blocks, of every type, Agent blocks included.
     pub blocks: Vec<Block>,
     /// Its registered sources; absent from a snapshot of a daemon without
     /// sources, which reads as none.
@@ -1418,6 +1428,17 @@ pub enum ApprovalAction {
         #[serde(default)]
         reason: Option<String>,
     },
+    /// Let Claude Code, running in an Agent block, use a tool, which only an
+    /// approving decision allows.
+    ClaudeCodeTool {
+        /// The tool's name, as Claude Code asked for it.
+        tool: String,
+        /// The tool's input as JSON text, bounded by
+        /// [`MAX_AGENT_TOOL_INPUT_BYTES`](crate::agent::MAX_AGENT_TOOL_INPUT_BYTES).
+        input: BoundedText,
+        /// The `blk_` ID of the Agent block whose turn asks.
+        block_id: String,
+    },
     /// A kind this crate does not know.
     #[serde(other)]
     Unknown,
@@ -1459,8 +1480,9 @@ pub struct Approval {
     pub session_id: String,
     /// Who asked for it, as the daemon recorded it.
     pub requester: Attribution,
-    /// The block it belongs to; null when it belongs to none, as for every
-    /// semantic correction.
+    /// The block it belongs to: the Agent block of a Claude Code tool
+    /// permission; null when it belongs to none, as for every semantic
+    /// correction.
     #[serde(default)]
     pub block_id: Option<String>,
     /// What it asks to do.
@@ -1589,8 +1611,8 @@ pub struct ApprovalPolicy {
     /// How long an approval waits for a decision, in milliseconds, before
     /// its timeout denies it.
     pub timeout_ms: u64,
-    /// The Claude Code tools whose permission requests are allowed without
-    /// an approval; every other tool needs one.
+    /// The Claude Code tools whose permission requests from an Agent block
+    /// are allowed without an approval; every other tool needs one.
     #[serde(default)]
     pub claude_code_allowed_tools: Vec<String>,
 }
@@ -2119,6 +2141,11 @@ mod tests {
             "statement": "SELECT 1",
             "source_id": "src_01jfz8m7r1n5c2h3k4p5q6r7sb",
         }));
+        parses_ignoring_unknown_fields::<AgentQueryRequest>(json!({
+            "statement": "SELECT 1",
+            "source_id": "src_01jfz8m7r1n5c2h3k4p5q6r7sb",
+            "agent_block_id": "blk_01jfz8m7r1n5c2h3k4p5q6r7sa",
+        }));
         let mut attributed = query("queued");
         attributed["attribution"] = device.clone();
         parses_ignoring_unknown_fields::<Query>(attributed.clone());
@@ -2258,6 +2285,80 @@ mod tests {
         }));
         let older: ApprovalPolicy = serde_json::from_value(json!({"timeout_ms": 100})).unwrap();
         assert!(older.claude_code_allowed_tools.is_empty());
+    }
+
+    #[test]
+    fn a_claude_code_tool_approval_names_its_agent_block_and_bounds_its_input() {
+        let mut pending = approval("pending", Value::Null);
+        pending["block_id"] = json!("blk_01jfz8m7r1n5c2h3k4p5q6r7sa");
+        pending["action"] = json!({
+            "kind": "claude_code_tool",
+            "tool": "Bash",
+            "input": {"text": "{\"command\":\"ls\"}", "truncated": false},
+            "block_id": "blk_01jfz8m7r1n5c2h3k4p5q6r7sa",
+        });
+        parses_ignoring_unknown_fields::<Approval>(pending.clone());
+        let mut denied = pending.clone();
+        denied["state"] = json!("denied");
+        denied["decided_by"] = json!({"kind": "timeout"});
+        denied["decided_at"] = json!(300_010);
+        denied["action"]["input"] = json!({"text": "{\"command\":\"rm", "truncated": true});
+        parses_ignoring_unknown_fields::<Approval>(denied.clone());
+        let parsed: Approval = serde_json::from_value(denied).unwrap();
+        assert_eq!(
+            parsed.action,
+            ApprovalAction::ClaudeCodeTool {
+                tool: "Bash".to_owned(),
+                input: BoundedText {
+                    text: "{\"command\":\"rm".to_owned(),
+                    truncated: true,
+                },
+                block_id: "blk_01jfz8m7r1n5c2h3k4p5q6r7sa".to_owned(),
+            }
+        );
+        assert_eq!(
+            parsed.block_id.as_deref(),
+            Some("blk_01jfz8m7r1n5c2h3k4p5q6r7sa")
+        );
+
+        // A reader that knows only the semantic correction, as an earlier
+        // client, keeps the approval with an unknown action.
+        #[derive(Debug, Deserialize)]
+        #[serde(tag = "kind", rename_all = "snake_case")]
+        enum EarlierAction {
+            SemanticCorrection {},
+            #[serde(other)]
+            Unknown,
+        }
+        let earlier: EarlierAction = serde_json::from_value(pending["action"].clone()).unwrap();
+        assert!(matches!(earlier, EarlierAction::Unknown));
+        assert!(matches!(
+            serde_json::from_value::<EarlierAction>(
+                approval("pending", Value::Null)["action"].clone()
+            )
+            .unwrap(),
+            EarlierAction::SemanticCorrection {}
+        ));
+    }
+
+    #[test]
+    fn an_artifact_of_an_agent_block_query_names_the_block_in_its_provenance() {
+        let mut provenanced = artifact();
+        provenanced["provenance"] = json!({
+            "agent": attribution(json!({"type": "local_owner"})),
+            "session_id": "ses_01jfz8m7r1n5c2h3k4p5q6r7s9",
+            "query_id": "qry_01jfz8m7r1n5c2h3k4p5q6r7sc",
+            "origin_block_id": "blk_01jfz8m7r1n5c2h3k4p5q6r7sa",
+        });
+        parses_ignoring_unknown_fields::<Artifact>(provenanced.clone());
+        let parsed: Artifact = serde_json::from_value(provenanced).unwrap();
+        assert_eq!(
+            parsed
+                .provenance
+                .and_then(|provenance| provenance.origin_block_id)
+                .as_deref(),
+            Some("blk_01jfz8m7r1n5c2h3k4p5q6r7sa")
+        );
     }
 
     #[test]

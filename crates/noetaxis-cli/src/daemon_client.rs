@@ -55,6 +55,10 @@
 //! requester=<PRINCIPAL> requested=<MS> expires=<MS> decided=<MS|->
 //! decided_by=<local_owner|device:<DEVICE_ID>|timeout|->`, then `
 //! reason=<REASON>` when the agent gave one, last as it may hold spaces.
+//! An approval of a Claude Code tool permission has `action=claude_code_tool
+//! block=<BLOCK_ID> tool=<TOOL> input_truncated=<true|false>` in place of the
+//! correction's fields and ends with ` input=<INPUT>`, the tool's input as
+//! the daemon kept it.
 //! `approval approve` and `approval deny` send the decision without an
 //! idempotency key, as the protocol defines it: a decision is idempotent by
 //! its own rule, so a repeat of the same one prints `ok <ID> unchanged` and
@@ -306,7 +310,10 @@ enum DaemonCommand {
     /// decided=<MS|-> decided_by=<local_owner|device:DEVICE_ID|timeout|->`,
     /// times in Unix milliseconds and `-` for what a pending approval does
     /// not have yet, then ` reason=<REASON>` when the agent gave one, last
-    /// as it may hold spaces.
+    /// as it may hold spaces. A Claude Code tool permission of an Agent
+    /// block has `action=claude_code_tool block=<BLOCK_ID> tool=<TOOL>
+    /// input_truncated=<true|false>` instead of the correction's fields, and
+    /// ends with ` input=<INPUT>`.
     #[command(subcommand)]
     Approval(ApprovalCommand),
 
@@ -2549,6 +2556,11 @@ fn principal_name(principal: &Principal) -> String {
 /// ` reason=<REASON>` when the correction has one; the reason comes last, as
 /// it is free text the agent wrote and may hold spaces.
 ///
+/// A Claude Code tool permission is `action=claude_code_tool
+/// block=<BLOCK_ID> tool=<TOOL> input_truncated=<true|false>` in place of the
+/// correction's fields, and ends with ` input=<INPUT>`, last for the same
+/// reason as a correction's reason.
+///
 /// An action of a kind this client does not know is `action=unknown`
 /// without the fields of a correction, and a decider of such a kind
 /// `decided_by=unknown`.
@@ -2558,7 +2570,8 @@ fn approval_line(approval: &Approval) -> String {
         approval.id,
         escape(approval.state.as_str())
     );
-    let mut reason = None;
+    // The free text that ends the line, with its field name.
+    let mut last = None;
     match &approval.action {
         ApprovalAction::SemanticCorrection {
             source_id,
@@ -2571,7 +2584,20 @@ fn approval_line(approval: &Approval) -> String {
                 escape(source_id),
                 escape(relationship_key)
             ));
-            reason = given.as_deref();
+            last = given.as_deref().map(|given| ("reason", given));
+        }
+        ApprovalAction::ClaudeCodeTool {
+            tool,
+            input,
+            block_id,
+        } => {
+            line.push_str(&format!(
+                " action=claude_code_tool block={} tool={} input_truncated={}",
+                escape(block_id),
+                escape(tool),
+                input.truncated
+            ));
+            last = Some(("input", input.text.as_str()));
         }
         ApprovalAction::Unknown => line.push_str(" action=unknown"),
     }
@@ -2591,8 +2617,8 @@ fn approval_line(approval: &Approval) -> String {
             .decided_at
             .map_or_else(|| "-".to_owned(), |at| at.to_string())
     ));
-    if let Some(reason) = reason {
-        line.push_str(&format!(" reason={}", escape(reason)));
+    if let Some((field, text)) = last {
+        line.push_str(&format!(" {field}={}", escape(text)));
     }
     line
 }
@@ -2858,6 +2884,20 @@ mod tests {
                 "{line}"
             );
         }
+        let mut tool = approval("pending", serde_json::Value::Null);
+        tool["block_id"] = json!("blk_g");
+        tool["action"] = json!({
+            "kind": "claude_code_tool",
+            "tool": "Bash",
+            "input": {"text": "{\"command\":\"ls -la\"}", "truncated": false},
+            "block_id": "blk_g",
+        });
+        assert_eq!(
+            approval_line(&parsed_approval(tool)),
+            "approval apr_a state=pending action=claude_code_tool block=blk_g tool=Bash \
+             input_truncated=false requester=device:dev_a requested=10 expires=300010 \
+             decided=- decided_by=- input={\"command\":\"ls -la\"}"
+        );
         let mut other = approval("withdrawn", serde_json::Value::Null);
         other["action"] = json!({"kind": "terminal_input", "block_id": "blk_a"});
         assert_eq!(
