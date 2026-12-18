@@ -13,6 +13,7 @@
 )]
 
 mod curation;
+mod daemon_agent;
 mod daemon_client;
 mod daemon_remote;
 mod daemon_terminal;
@@ -488,9 +489,11 @@ enum Command {
     /// run, show and cancel queries, show, page through and delete
     /// artifacts, list, show, watch, approve and deny approvals, create,
     /// attach to, send input to, resize, signal and show terminal blocks and
-    /// print their screens, attach to a session, print a workspace snapshot
-    /// and follow its events, and enroll this machine as a device of a
-    /// daemon on another machine.
+    /// print their screens, create Agent blocks that run Claude Code, send
+    /// them messages, resume, show them and print or follow their
+    /// transcripts, attach to a session, print a workspace snapshot and
+    /// follow its events, and enroll this machine as a device of a daemon on
+    /// another machine.
     ///
     /// The daemon's address and local token are read from its state
     /// directory, the same one `noetaxisd` uses. With --device, every command

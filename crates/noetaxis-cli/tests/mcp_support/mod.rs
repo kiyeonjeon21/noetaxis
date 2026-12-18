@@ -23,7 +23,8 @@
 //! can include alone; see it.
 //! The fake Claude Code and the creation of an Agent block, for a server
 //! bound to an Agent block with `--agent-block`, are tests/mcp_support/agents.rs,
-//! which a test that needs them includes beside this module; see it.
+//! which a test that needs them includes beside this module, or without it
+//! as tests/daemon_agent.rs does; see it.
 //!
 //! Every test binary that includes this module uses all of it.
 

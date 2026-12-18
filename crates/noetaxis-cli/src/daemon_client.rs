@@ -73,6 +73,12 @@
 //! state=<STATE> exit=<code:N|signal:N|unknown|-> reason=<REASON|->
 //! output_offset=<N>` and a `terminal.resized` one with `
 //! size=<ROWS>x<COLS>`.
+//! The `agent` commands of Agent blocks live in [`crate::daemon_agent`]:
+//! `create`, `send` and `resume` print `ok <ID> seq=<N> state=<STATE>`, an
+//! Agent block is `agent <ID> state=<STATE> ...`, a transcript item `item
+//! <INDEX> <KIND> ...`, and an Agent block event line ends with the fields
+//! of [`daemon_agent::event_fields`], such as ` item=<INDEX> kind=<KIND>`
+//! for `agent.item_appended`.
 //! `artifact page` reads the page as raw bytes, decodes the Arrow IPC stream
 //! and prints its rows as `noetaxis query` does (crate::query).
 //! No line ever holds a password: a PostgreSQL URL is sent as given, and the
@@ -107,7 +113,12 @@ use noetaxis_protocol::local::{
     self, ADDRESS_FILE, ARROW_STREAM_CONTENT_TYPE, DEFAULT_PAGE_LIMIT, IDEMPOTENCY_KEY_HEADER,
     NEGOTIATE_PATH, TOKEN_FILE, WORKSPACES_PATH,
 };
-use noetaxis_protocol::{AgentPermissionRequest, AgentPermissionResponse, ShowAgentBlockResponse};
+use noetaxis_protocol::{
+    AgentPermissionRequest, AgentPermissionResponse, AgentTranscriptResponse,
+    CreateAgentBlockRequest, CreateAgentBlockResponse, ResumeAgentBlockRequest,
+    ResumeAgentBlockResponse, SendAgentMessageRequest, SendAgentMessageResponse,
+    ShowAgentBlockResponse,
+};
 use noetaxis_protocol::{
     AgentQueryRequest, AgentQueryResponse, Artifact, Attribution, CancelQueryResponse,
     CreateSqlBlockRequest, CreateSqlBlockResponse, DeleteArtifactResponse, ExecuteBlockResponse,
@@ -147,6 +158,7 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 
+use crate::daemon_agent::{self, AgentCommand};
 use crate::daemon_remote::{
     DEVICE_VAR, DaemonStream, DeviceFile, PendingDeviceFile, parse_address, tls_config,
 };
@@ -348,6 +360,33 @@ enum DaemonCommand {
     #[command(subcommand)]
     Terminal(TerminalCommand),
 
+    /// Creates Agent blocks, sends them messages, resumes them, shows them
+    /// and prints or follows their transcripts.
+    ///
+    /// An Agent block is a Claude Code session noetaxisd runs headless on
+    /// its own machine, in a session: each turn starts with a user message,
+    /// runs Claude Code to its result, and records its messages, tool calls
+    /// and results, permission requests and their outcomes and its result in
+    /// the block's transcript, which every client reads. Its ID is the blk_
+    /// ID of its block, which `snapshot` lists as `block <ID> agent
+    /// <running|idle|failed|interrupted> version=<V>`. A stop of the daemon
+    /// leaves a running block interrupted, and only `send` or `resume`
+    /// starts it again. A tool Claude Code asks to use waits for an approval
+    /// that `approval approve` or `approval deny` decides, unless the
+    /// workspace allows it.
+    ///
+    /// create, send and resume print `ok <ID> seq=<N> state=running`. An
+    /// Agent block is printed as one line, `agent <ID>
+    /// state=<running|idle|failed|interrupted>
+    /// reason=<turn_completed|process_failed|daemon_shutdown|daemon_restart|->
+    /// claude_code_session=<ID|-> transcript_len=<N> session=<SESSION_ID>
+    /// last_turn=<success|error|->`, then ` duration_ms=<N|->
+    /// truncated=<true|false> result=<TEXT>` when a turn ended with a
+    /// result, its text last as it may hold spaces. A transcript item is
+    /// `item <INDEX> <KIND>` and the fields of its kind, its text last.
+    #[command(subcommand)]
+    Agent(AgentCommand),
+
     /// Attaches to an open session, prints the snapshot of its workspace with
     /// the sequence number it reflects, and detaches.
     ///
@@ -388,7 +427,13 @@ enum DaemonCommand {
     /// terminal.interrupted, also names ` state=<exited|interrupted>
     /// exit=<code:N|signal:N|unknown|-> reason=<REASON|->
     /// output_offset=<N>`, and a terminal.resized event `
-    /// size=<ROWS>x<COLS>`; a terminal's output is never an event.
+    /// size=<ROWS>x<COLS>`; a terminal's output is never an event. An Agent
+    /// block event names ` from=<STATE> state=<STATE>` for
+    /// agent.turn_started, ` item=<INDEX> kind=<KIND>` for
+    /// agent.item_appended, ` claude_code_session=<ID>` for
+    /// agent.session_recorded, ` from=<STATE> state=<STATE> reason=<REASON>
+    /// last_turn=<OUTCOME|->` for agent.turn_ended and ` from=<STATE>
+    /// state=<STATE> reason=<REASON>` for agent.interrupted.
     /// Each sequence number is printed at most once: an event whose
     /// number is not greater than the last one printed is dropped. An event
     /// or a message of a type this client does not know is skipped with a
@@ -1004,6 +1049,9 @@ async fn execute(
         }
         DaemonCommand::Terminal(command) => {
             daemon_terminal::run(endpoint, &mut client, command, out).await?;
+        }
+        DaemonCommand::Agent(command) => {
+            daemon_agent::run(endpoint, &mut client, command, out).await?;
         }
         DaemonCommand::Attach { session_id } => {
             let attached: AttachResponse = client
@@ -1958,6 +2006,56 @@ impl Client {
         self.get(&local::agent_block_path(block_id)).await
     }
 
+    /// Creates an Agent block in the session `session_id` with the first
+    /// message of `request` and the idempotency key `key`: the daemon starts
+    /// its first turn.
+    pub(crate) async fn create_agent(
+        &mut self,
+        session_id: &str,
+        key: &IdempotencyKey,
+        request: &CreateAgentBlockRequest,
+    ) -> Result<CreateAgentBlockResponse, ClientError> {
+        self.post(&local::agent_blocks_path(session_id), key, Some(request))
+            .await
+    }
+
+    /// Sends the user message of `request` to the Agent block `block_id`
+    /// with the idempotency key `key`: the daemon starts a turn that resumes
+    /// its Claude Code session.
+    pub(crate) async fn send_agent_message(
+        &mut self,
+        block_id: &str,
+        key: &IdempotencyKey,
+        request: &SendAgentMessageRequest,
+    ) -> Result<SendAgentMessageResponse, ClientError> {
+        self.post(&local::agent_messages_path(block_id), key, Some(request))
+            .await
+    }
+
+    /// Resumes the interrupted or failed Agent block `block_id` with the
+    /// message of `request`, if any, and the idempotency key `key`.
+    pub(crate) async fn resume_agent(
+        &mut self,
+        block_id: &str,
+        key: &IdempotencyKey,
+        request: &ResumeAgentBlockRequest,
+    ) -> Result<ResumeAgentBlockResponse, ClientError> {
+        self.post(&local::agent_resume_path(block_id), key, Some(request))
+            .await
+    }
+
+    /// The page of at most `limit` items of the Agent block `block_id`'s
+    /// transcript after the index `after`.
+    pub(crate) async fn agent_transcript(
+        &mut self,
+        block_id: &str,
+        after: u64,
+        limit: u64,
+    ) -> Result<AgentTranscriptResponse, ClientError> {
+        self.get(&local::agent_transcript_uri(block_id, after, limit))
+            .await
+    }
+
     /// Asks, for Claude Code running in the Agent block `block_id`, whether
     /// it may use the tool of `request`, with the idempotency key `key`: the
     /// daemon answers allow or deny by the workspace's approval policy, or
@@ -2512,7 +2610,8 @@ fn relationship_line(relationship: &GraphRelationship) -> String {
 }
 
 /// `event <SEQ> <TYPE> <SUBJECT_ID>`, then the fields of a terminal event
-/// ([`daemon_terminal::event_fields`]), then ` agent=<PRINCIPAL> ...` when its
+/// ([`daemon_terminal::event_fields`]) or of an Agent block event
+/// ([`daemon_agent::event_fields`]), then ` agent=<PRINCIPAL> ...` when its
 /// payload carries the attribution of an agent request ([`attribution_fields`]),
 /// or ` agent=unknown` for an attribution this client cannot read.
 fn event_line(event: &Event) -> String {
@@ -2522,7 +2621,9 @@ fn event_line(event: &Event) -> String {
         escape(event.event_type.as_str()),
         event.subject_id
     );
-    if let Some(fields) = daemon_terminal::event_fields(event) {
+    if let Some(fields) =
+        daemon_terminal::event_fields(event).or_else(|| daemon_agent::event_fields(event))
+    {
         line.push(' ');
         line.push_str(&fields);
     }
@@ -2565,7 +2666,7 @@ fn attribution_fields(attribution: &Attribution) -> String {
 
 /// `local_owner`, `device:<DEVICE_ID>`, or `unknown` for a principal this
 /// client does not know.
-fn principal_name(principal: &Principal) -> String {
+pub(crate) fn principal_name(principal: &Principal) -> String {
     match principal {
         Principal::LocalOwner => "local_owner".to_owned(),
         Principal::Device { device_id } => format!("device:{}", escape(device_id)),
@@ -2624,26 +2725,33 @@ fn approval_line(approval: &Approval) -> String {
         }
         ApprovalAction::Unknown => line.push_str(" action=unknown"),
     }
-    let decided_by = match &approval.decided_by {
-        None => "-".to_owned(),
-        Some(ApprovalDecider::LocalOwner) => "local_owner".to_owned(),
-        Some(ApprovalDecider::Device { device_id }) => format!("device:{}", escape(device_id)),
-        Some(ApprovalDecider::Timeout) => "timeout".to_owned(),
-        Some(ApprovalDecider::Unknown) => "unknown".to_owned(),
-    };
     line.push_str(&format!(
-        " requester={} requested={} expires={} decided={} decided_by={decided_by}",
+        " requester={} requested={} expires={} decided={} decided_by={}",
         principal_name(&approval.requester.principal),
         approval.requested_at,
         approval.expires_at,
         approval
             .decided_at
-            .map_or_else(|| "-".to_owned(), |at| at.to_string())
+            .map_or_else(|| "-".to_owned(), |at| at.to_string()),
+        decider_name(approval.decided_by.as_ref())
     ));
     if let Some((field, text)) = last {
         line.push_str(&format!(" {field}={}", escape(text)));
     }
     line
+}
+
+/// `local_owner`, `device:<DEVICE_ID>` or `timeout` for the decider of an
+/// approval, `unknown` for a decider this client does not know, and `-` for
+/// none.
+pub(crate) fn decider_name(decider: Option<&ApprovalDecider>) -> String {
+    match decider {
+        None => "-".to_owned(),
+        Some(ApprovalDecider::LocalOwner) => "local_owner".to_owned(),
+        Some(ApprovalDecider::Device { device_id }) => format!("device:{}", escape(device_id)),
+        Some(ApprovalDecider::Timeout) => "timeout".to_owned(),
+        Some(ApprovalDecider::Unknown) => "unknown".to_owned(),
+    }
 }
 
 /// `text` with every backslash doubled and every control character escaped,
