@@ -296,6 +296,7 @@ fn the_help_lists_the_daemon_group_and_its_commands() {
         "block",
         "query",
         "artifact",
+        "approval",
         "attach",
         "snapshot",
         "follow",

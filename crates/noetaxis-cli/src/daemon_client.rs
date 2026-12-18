@@ -50,6 +50,18 @@
 //! `device:<DEVICE_ID>`, followed by ` client=<NAME>/<VERSION>` when the
 //! request reported a client label, last as it may hold spaces; the line of
 //! any other event is unchanged.
+//! An approval is `approval <ID> state=<STATE> action=semantic_correction
+//! source=<SOURCE_ID> key=<RELATIONSHIP_KEY> verdict=<VERDICT>
+//! requester=<PRINCIPAL> requested=<MS> expires=<MS> decided=<MS|->
+//! decided_by=<local_owner|device:<DEVICE_ID>|timeout|->`, then `
+//! reason=<REASON>` when the agent gave one, last as it may hold spaces.
+//! `approval approve` and `approval deny` send the decision without an
+//! idempotency key, as the protocol defines it: a decision is idempotent by
+//! its own rule, so a repeat of the same one prints `ok <ID> unchanged` and
+//! another one is refused with `approval_settled`; the daemon records the
+//! principal it authenticated as the decider.
+//! `approval watch` is `follow` printing only the approval events, each with
+//! the approval line of its payload.
 //! `artifact page` reads the page as raw bytes, decodes the Arrow IPC stream
 //! and prints its rows as `noetaxis query` does (crate::query).
 //! No line ever holds a password: a PostgreSQL URL is sent as given, and the
@@ -88,6 +100,10 @@ use noetaxis_protocol::{
     AgentQueryRequest, AgentQueryResponse, Artifact, Attribution, CancelQueryResponse,
     CreateSqlBlockRequest, CreateSqlBlockResponse, DeleteArtifactResponse, ExecuteBlockResponse,
     Principal, Query, ShowArtifactResponse, ShowQueryResponse,
+};
+use noetaxis_protocol::{
+    Approval, ApprovalAction, ApprovalDecider, ApprovalDecision, DecideApprovalRequest,
+    DecideApprovalResponse, EventType, ListApprovalsResponse, ShowApprovalResponse,
 };
 use noetaxis_protocol::{
     AttachResponse, ClientMessage, CloseSessionResponse, CreateSessionRequest,
@@ -259,6 +275,25 @@ enum DaemonCommand {
     /// of completed queries.
     #[command(subcommand)]
     Artifact(ArtifactCommand),
+
+    /// Lists, shows, watches and answers the approvals of a workspace.
+    ///
+    /// An approval is a request, such as an agent's proposed semantic
+    /// correction, that waits for a person's decision: it is pending until
+    /// the local owner or an enrolled device approves or denies it, or its
+    /// timeout denies it, and it is decided exactly once. Only an approving
+    /// decision makes the daemon do what it asks.
+    ///
+    /// Each approval is printed as one line, `approval <ID>
+    /// state=<pending|approved|denied> action=semantic_correction
+    /// source=<SOURCE_ID> key=<RELATIONSHIP_KEY> verdict=<accepted|rejected>
+    /// requester=<local_owner|device:DEVICE_ID> requested=<MS> expires=<MS>
+    /// decided=<MS|-> decided_by=<local_owner|device:DEVICE_ID|timeout|->`,
+    /// times in Unix milliseconds and `-` for what a pending approval does
+    /// not have yet, then ` reason=<REASON>` when the agent gave one, last
+    /// as it may hold spaces.
+    #[command(subcommand)]
+    Approval(ApprovalCommand),
 
     /// Attaches to an open session, prints the snapshot of its workspace with
     /// the sequence number it reflects, and detaches.
@@ -567,6 +602,69 @@ enum ArtifactCommand {
     },
 }
 
+#[derive(Debug, Subcommand)]
+enum ApprovalCommand {
+    /// Prints the approval line of every approval of a workspace, in the
+    /// order they were requested, settled ones included.
+    List {
+        /// The workspace ID.
+        workspace_id: String,
+        /// Lists only the pending approvals, the ones that wait for a
+        /// decision.
+        #[arg(long)]
+        pending: bool,
+    },
+    /// Prints the approval line of an approval.
+    Show {
+        /// The approval ID.
+        approval_id: String,
+    },
+    /// Approves a pending approval, so the daemon does what it asks, and
+    /// prints `ok <ID> seq=<N>` and its approval line.
+    ///
+    /// The daemon records this client as the decider: the local owner, or
+    /// the device of --device. Approving an approval already approved
+    /// changes nothing and prints `ok <ID> unchanged`, so a decision is safe
+    /// to send again and takes no idempotency key; one already denied, by a
+    /// person or by its timeout, is refused with the error
+    /// approval_settled.
+    Approve {
+        /// The approval ID.
+        approval_id: String,
+    },
+    /// Denies a pending approval, so the daemon does not do what it asks,
+    /// and prints `ok <ID> seq=<N>` and its approval line.
+    ///
+    /// The daemon records this client as the decider: the local owner, or
+    /// the device of --device. Denying an approval already denied changes
+    /// nothing and prints `ok <ID> unchanged`, so a decision is safe to send
+    /// again and takes no idempotency key; one already approved is refused
+    /// with the error approval_settled.
+    Deny {
+        /// The approval ID.
+        approval_id: String,
+    },
+    /// Follows the event stream of a workspace as `follow` does, but prints
+    /// only its approval events, until the daemon closes it.
+    ///
+    /// It prints `following <WORKSPACE_ID> after=<SEQ> latest_seq=<N>` once
+    /// subscribed, then for each approval.requested, approval.approved and
+    /// approval.denied event after the cursor its line `event <SEQ> <TYPE>
+    /// <APPROVAL_ID>` followed by the approval line of the approval as the
+    /// event left it; a denial by the timeout has decided_by=timeout. Every
+    /// other event is skipped silently. When the daemon closes the stream,
+    /// the error line names the last sequence number seen, to watch again
+    /// from with --after.
+    Watch {
+        /// The workspace ID.
+        workspace_id: String,
+        /// The sequence number of the last event already seen; the stream
+        /// starts after it. 0 replays every retained event.
+        #[arg(long, value_name = "SEQ", default_value_t = 0)]
+        after: u64,
+    },
+}
+
 /// The idempotency key of a mutating command.
 #[derive(Debug, Args)]
 struct KeyArg {
@@ -841,6 +939,9 @@ async fn execute(
         DaemonCommand::Block(command) => block_command(&mut client, command, out).await?,
         DaemonCommand::Query(command) => query_command(&mut client, command, out).await?,
         DaemonCommand::Artifact(command) => artifact_command(&mut client, command, out).await?,
+        DaemonCommand::Approval(command) => {
+            approval_command(endpoint, &mut client, command, out).await?;
+        }
         DaemonCommand::Attach { session_id } => {
             let attached: AttachResponse = client
                 .send(
@@ -871,7 +972,7 @@ async fn execute(
         DaemonCommand::Follow {
             workspace_id,
             after,
-        } => follow(endpoint, &workspace_id, after, out).await?,
+        } => follow(endpoint, &workspace_id, after, Shown::Every, out).await?,
     }
     Ok(())
 }
@@ -1038,6 +1139,43 @@ async fn artifact_command(
             writeln!(out, "{}", ok_line(&deleted.artifact_id, Some(deleted.seq)))?;
         }
     }
+    Ok(())
+}
+
+/// Runs the `approval` command `command` on `client`, or, for `watch`, on
+/// the event stream of the daemon of `endpoint`.
+async fn approval_command(
+    endpoint: &Endpoint,
+    client: &mut Client,
+    command: ApprovalCommand,
+    out: &mut impl Write,
+) -> Result<(), Failure> {
+    let (approval_id, decision) = match command {
+        ApprovalCommand::List {
+            workspace_id,
+            pending,
+        } => {
+            let list = client.list_approvals(&workspace_id, pending).await?;
+            for approval in &list.approvals {
+                writeln!(out, "{}", approval_line(approval))?;
+            }
+            return Ok(());
+        }
+        ApprovalCommand::Show { approval_id } => {
+            let shown = client.show_approval(&approval_id).await?;
+            writeln!(out, "{}", approval_line(&shown.approval))?;
+            return Ok(());
+        }
+        ApprovalCommand::Watch {
+            workspace_id,
+            after,
+        } => return follow(endpoint, &workspace_id, after, Shown::Approvals, out).await,
+        ApprovalCommand::Approve { approval_id } => (approval_id, ApprovalDecision::Approve),
+        ApprovalCommand::Deny { approval_id } => (approval_id, ApprovalDecision::Deny),
+    };
+    let decided = client.decide_approval(&approval_id, decision).await?;
+    writeln!(out, "{}", ok_line(&decided.approval.id, decided.seq))?;
+    writeln!(out, "{}", approval_line(&decided.approval))?;
     Ok(())
 }
 
@@ -1536,6 +1674,49 @@ impl Client {
         self.get(&local::query_path(query_id)).await
     }
 
+    /// Lists the approvals of the workspace `workspace_id`, only the pending
+    /// ones when `pending_only` is set.
+    pub(crate) async fn list_approvals(
+        &mut self,
+        workspace_id: &str,
+        pending_only: bool,
+    ) -> Result<ListApprovalsResponse, ClientError> {
+        let path = if pending_only {
+            local::pending_approvals_uri(workspace_id)
+        } else {
+            local::approvals_path(workspace_id)
+        };
+        self.get(&path).await
+    }
+
+    /// Shows the approval `approval_id`.
+    pub(crate) async fn show_approval(
+        &mut self,
+        approval_id: &str,
+    ) -> Result<ShowApprovalResponse, ClientError> {
+        self.get(&local::approval_path(approval_id)).await
+    }
+
+    /// Decides the approval `approval_id` with `decision`, recorded as the
+    /// decision of the principal the daemon authenticates for this
+    /// connection. A decision is idempotent by its own rule, a repeat
+    /// answering the approval as it stands, so it carries no idempotency
+    /// key.
+    pub(crate) async fn decide_approval(
+        &mut self,
+        approval_id: &str,
+        decision: ApprovalDecision,
+    ) -> Result<DecideApprovalResponse, ClientError> {
+        let body = to_json(&DecideApprovalRequest { decision })?;
+        self.send(
+            Method::POST,
+            &local::decide_approval_path(approval_id),
+            None,
+            Some(body),
+        )
+        .await
+    }
+
     /// Shows the metadata of the artifact `artifact_id`.
     pub(crate) async fn show_artifact(
         &mut self,
@@ -1657,12 +1838,23 @@ fn to_json<T: Serialize>(value: &T) -> Result<Vec<u8>, ClientError> {
         .map_err(|error| ClientError::Local(format!("cannot write the request body: {error}")))
 }
 
+/// Which events of the stream [`follow`] prints.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Shown {
+    /// Every event, as `follow` prints them.
+    Every,
+    /// The approval events only, each with the approval line of its
+    /// approval, as `approval watch` prints them.
+    Approvals,
+}
+
 /// Follows the event stream of `workspace_id` after `after` until the daemon
-/// closes it.
+/// closes it, printing the events `shown` selects.
 async fn follow(
     endpoint: &Endpoint,
     workspace_id: &str,
     after: u64,
+    shown: Shown,
     out: &mut impl Write,
 ) -> Result<(), Failure> {
     let scheme = if endpoint.tls.is_some() { "wss" } else { "ws" };
@@ -1723,7 +1915,14 @@ async fn follow(
         })?;
         match message {
             Message::Text(text) => {
-                handle_stream_message(text.as_str(), workspace_id, &mut cursor, out, &mut err)?;
+                handle_stream_message(
+                    text.as_str(),
+                    workspace_id,
+                    shown,
+                    &mut cursor,
+                    out,
+                    &mut err,
+                )?;
                 out.flush()?;
             }
             Message::Close(frame) => return Err(closed(frame.as_ref(), cursor.last()).into()),
@@ -1753,11 +1952,12 @@ fn closed(frame: Option<&CloseFrame>, last_seq: u64) -> ClientError {
 }
 
 /// Handles one text message of the event stream: prints the subscription and
-/// each event `cursor` admits on `out`, notes what it skips on `err`, and
-/// fails on a refusal.
+/// each event `cursor` admits that `shown` selects on `out`, notes what it
+/// skips on `err`, and fails on a refusal.
 fn handle_stream_message(
     text: &str,
     workspace_id: &str,
+    shown: Shown,
     cursor: &mut Cursor,
     out: &mut impl Write,
     err: &mut impl Write,
@@ -1774,7 +1974,10 @@ fn handle_stream_message(
             subscribed.after, subscribed.latest_seq
         )?,
         ServerMessage::Event(EventFrame { event }) => match cursor.admit(&event) {
-            Admission::Apply => writeln!(out, "{}", event_line(&event))?,
+            Admission::Apply => match shown {
+                Shown::Every => writeln!(out, "{}", event_line(&event))?,
+                Shown::Approvals => write_approval_event(out, err, &event)?,
+            },
             Admission::Duplicate => {}
             Admission::UnknownType => {
                 // A note that cannot be written loses nothing the stream needs.
@@ -1795,6 +1998,40 @@ fn handle_stream_message(
         }
     }
     Ok(())
+}
+
+/// For an approval event, its event line and the approval line of the
+/// approval in its payload; nothing for any other event.
+/// An approval event whose payload holds no approval this client can read
+/// prints its event line alone, with a `note:` line on `err`.
+fn write_approval_event(
+    out: &mut impl Write,
+    err: &mut impl Write,
+    event: &Event,
+) -> io::Result<()> {
+    if !matches!(
+        event.event_type,
+        EventType::ApprovalRequested | EventType::ApprovalApproved | EventType::ApprovalDenied
+    ) {
+        return Ok(());
+    }
+    writeln!(out, "{}", event_line(event))?;
+    match event
+        .payload
+        .get("approval")
+        .and_then(|approval| serde_json::from_value::<Approval>(approval.clone()).ok())
+    {
+        Some(approval) => writeln!(out, "{}", approval_line(&approval)),
+        None => {
+            // A note that cannot be written loses nothing the stream needs.
+            let _ = writeln!(
+                err,
+                "note: event {} holds no approval this client can read",
+                event.seq
+            );
+            Ok(())
+        }
+    }
 }
 
 /// What [`Cursor::admit`] decided for an event.
@@ -2103,13 +2340,9 @@ fn event_line(event: &Event) -> String {
 /// The principal is `local_owner`, `device:<DEVICE_ID>`, or `unknown` for a
 /// principal this client does not know.
 fn attribution_fields(attribution: &Attribution) -> String {
-    let principal = match &attribution.principal {
-        Principal::LocalOwner => "local_owner".to_owned(),
-        Principal::Device { device_id } => format!("device:{}", escape(device_id)),
-        Principal::Unknown => "unknown".to_owned(),
-    };
     let mut fields = format!(
-        "agent={principal} session={}",
+        "agent={} session={}",
+        principal_name(&attribution.principal),
         escape(&attribution.session_id)
     );
     if let Some(client) = &attribution.client {
@@ -2120,6 +2353,70 @@ fn attribution_fields(attribution: &Attribution) -> String {
         ));
     }
     fields
+}
+
+/// `local_owner`, `device:<DEVICE_ID>`, or `unknown` for a principal this
+/// client does not know.
+fn principal_name(principal: &Principal) -> String {
+    match principal {
+        Principal::LocalOwner => "local_owner".to_owned(),
+        Principal::Device { device_id } => format!("device:{}", escape(device_id)),
+        Principal::Unknown => "unknown".to_owned(),
+    }
+}
+
+/// `approval <ID> state=<STATE> action=semantic_correction source=<SOURCE_ID>
+/// key=<RELATIONSHIP_KEY> verdict=<VERDICT> requester=<PRINCIPAL>
+/// requested=<MS> expires=<MS> decided=<MS|-> decided_by=<DECIDER|->`, then
+/// ` reason=<REASON>` when the correction has one; the reason comes last, as
+/// it is free text the agent wrote and may hold spaces.
+///
+/// An action of a kind this client does not know is `action=unknown`
+/// without the fields of a correction, and a decider of such a kind
+/// `decided_by=unknown`.
+fn approval_line(approval: &Approval) -> String {
+    let mut line = format!(
+        "approval {} state={}",
+        approval.id,
+        escape(approval.state.as_str())
+    );
+    let mut reason = None;
+    match &approval.action {
+        ApprovalAction::SemanticCorrection {
+            source_id,
+            relationship_key,
+            verdict,
+            reason: given,
+        } => {
+            line.push_str(&format!(
+                " action=semantic_correction source={} key={} verdict={verdict}",
+                escape(source_id),
+                escape(relationship_key)
+            ));
+            reason = given.as_deref();
+        }
+        ApprovalAction::Unknown => line.push_str(" action=unknown"),
+    }
+    let decided_by = match &approval.decided_by {
+        None => "-".to_owned(),
+        Some(ApprovalDecider::LocalOwner) => "local_owner".to_owned(),
+        Some(ApprovalDecider::Device { device_id }) => format!("device:{}", escape(device_id)),
+        Some(ApprovalDecider::Timeout) => "timeout".to_owned(),
+        Some(ApprovalDecider::Unknown) => "unknown".to_owned(),
+    };
+    line.push_str(&format!(
+        " requester={} requested={} expires={} decided={} decided_by={decided_by}",
+        principal_name(&approval.requester.principal),
+        approval.requested_at,
+        approval.expires_at,
+        approval
+            .decided_at
+            .map_or_else(|| "-".to_owned(), |at| at.to_string())
+    ));
+    if let Some(reason) = reason {
+        line.push_str(&format!(" reason={}", escape(reason)));
+    }
+    line
 }
 
 /// `text` with every backslash doubled and every control character escaped,
@@ -2208,17 +2505,32 @@ mod tests {
         assert_eq!(cursor.admit(&event(3, "session.created")), Admission::Apply);
     }
 
-    /// Handles `frames` in order and returns stdout, stderr and the first
-    /// failure, if any.
+    /// Handles `frames` in order as `follow` does and returns stdout, stderr
+    /// and the first failure, if any.
     fn stream(frames: &[serde_json::Value], after: u64) -> (String, String, Option<String>) {
+        stream_shown(frames, after, Shown::Every)
+    }
+
+    /// Handles `frames` in order, printing the events `shown` selects, and
+    /// returns stdout, stderr and the first failure, if any.
+    fn stream_shown(
+        frames: &[serde_json::Value],
+        after: u64,
+        shown: Shown,
+    ) -> (String, String, Option<String>) {
         let mut cursor = Cursor::new(after);
         let mut out = Vec::new();
         let mut err = Vec::new();
         let mut failure = None;
         for frame in frames {
-            if let Err(error) =
-                handle_stream_message(&frame.to_string(), "ws_a", &mut cursor, &mut out, &mut err)
-            {
+            if let Err(error) = handle_stream_message(
+                &frame.to_string(),
+                "ws_a",
+                shown,
+                &mut cursor,
+                &mut out,
+                &mut err,
+            ) {
                 failure = Some(error.to_string());
                 break;
             }
@@ -2292,6 +2604,138 @@ mod tests {
         assert_eq!(
             failure.as_deref(),
             Some("unknown_workspace: no workspace\\nws_a")
+        );
+    }
+
+    fn approval(state: &str, decided_by: serde_json::Value) -> serde_json::Value {
+        let decided_at = if decided_by.is_null() {
+            serde_json::Value::Null
+        } else {
+            json!(20)
+        };
+        json!({
+            "id": "apr_a",
+            "workspace_id": "ws_a",
+            "session_id": "ses_a",
+            "requester": {
+                "kind": "agent",
+                "principal": {"type": "device", "device_id": "dev_a"},
+                "workspace_id": "ws_a",
+                "session_id": "ses_a",
+                "client": null,
+            },
+            "block_id": null,
+            "action": {
+                "kind": "semantic_correction",
+                "source_id": "src_a",
+                "relationship_key": "payments.user_id->users.id",
+                "verdict": "rejected",
+                "reason": null,
+            },
+            "state": state,
+            "decided_by": decided_by,
+            "requested_at": 10,
+            "expires_at": 300_010,
+            "decided_at": decided_at,
+        })
+    }
+
+    fn parsed_approval(value: serde_json::Value) -> Approval {
+        serde_json::from_value(value).unwrap()
+    }
+
+    #[test]
+    fn an_approval_prints_as_one_line_with_its_decider_and_its_reason_last_escaped() {
+        assert_eq!(
+            approval_line(&parsed_approval(approval(
+                "pending",
+                serde_json::Value::Null
+            ))),
+            "approval apr_a state=pending action=semantic_correction source=src_a \
+             key=payments.user_id->users.id verdict=rejected requester=device:dev_a \
+             requested=10 expires=300010 decided=- decided_by=-"
+        );
+        let mut by_owner = approval("approved", json!({"kind": "local_owner"}));
+        by_owner["action"]["verdict"] = json!("accepted");
+        by_owner["action"]["reason"] = json!("every user_id\nmatches a user");
+        by_owner["requester"]["principal"] = json!({"type": "local_owner"});
+        assert_eq!(
+            approval_line(&parsed_approval(by_owner)),
+            "approval apr_a state=approved action=semantic_correction source=src_a \
+             key=payments.user_id->users.id verdict=accepted requester=local_owner \
+             requested=10 expires=300010 decided=20 decided_by=local_owner \
+             reason=every user_id\\nmatches a user"
+        );
+        for (decider, shown) in [
+            (
+                json!({"kind": "device", "device_id": "dev_b"}),
+                "device:dev_b",
+            ),
+            (json!({"kind": "timeout"}), "timeout"),
+            (json!({"kind": "agent_credential"}), "unknown"),
+        ] {
+            let line = approval_line(&parsed_approval(approval("denied", decider)));
+            assert!(
+                line.ends_with(&format!("decided=20 decided_by={shown}")),
+                "{line}"
+            );
+        }
+        let mut other = approval("withdrawn", serde_json::Value::Null);
+        other["action"] = json!({"kind": "terminal_input", "block_id": "blk_a"});
+        assert_eq!(
+            approval_line(&parsed_approval(other)),
+            "approval apr_a state=withdrawn action=unknown requester=device:dev_a \
+             requested=10 expires=300010 decided=- decided_by=-"
+        );
+    }
+
+    #[test]
+    fn watching_prints_only_the_approval_events_each_with_its_approval_line() {
+        let approval_frame = |seq: u64, event_type: &str, approval: serde_json::Value| {
+            let mut frame = frame(seq, event_type);
+            frame["event"]["subject_id"] = json!("apr_a");
+            frame["event"]["payload"] = json!({ "approval": approval });
+            frame
+        };
+        let (out, err, failure) = stream_shown(
+            &[
+                json!({"type": "subscribed", "version": 1, "after": 0, "latest_seq": 2}),
+                frame(1, "session.created"),
+                approval_frame(
+                    2,
+                    "approval.requested",
+                    approval("pending", serde_json::Value::Null),
+                ),
+                frame(3, "block.archived"),
+                approval_frame(2, "approval.requested", json!({})),
+                frame(4, "approval.denied"),
+                approval_frame(
+                    5,
+                    "approval.denied",
+                    approval("denied", json!({"kind": "timeout"})),
+                ),
+            ],
+            0,
+            Shown::Approvals,
+        );
+        assert_eq!(failure, None);
+        assert_eq!(
+            out,
+            "following ws_a after=0 latest_seq=2\n\
+             event 2 approval.requested apr_a\n\
+             approval apr_a state=pending action=semantic_correction source=src_a \
+             key=payments.user_id->users.id verdict=rejected requester=device:dev_a \
+             requested=10 expires=300010 decided=- decided_by=-\n\
+             event 4 approval.denied ses_a\n\
+             event 5 approval.denied apr_a\n\
+             approval apr_a state=denied action=semantic_correction source=src_a \
+             key=payments.user_id->users.id verdict=rejected requester=device:dev_a \
+             requested=10 expires=300010 decided=20 decided_by=timeout\n"
+        );
+        assert_eq!(
+            err,
+            "note: skipped event 3 of unknown type block.archived\n\
+             note: event 4 holds no approval this client can read\n"
         );
     }
 
