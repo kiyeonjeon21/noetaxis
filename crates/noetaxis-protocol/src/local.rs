@@ -10,11 +10,13 @@
 //! the event stream, and calls the paths below.
 //!
 //! Path templates name their parameters in braces, `{workspace_id}`,
-//! `{session_id}`, `{source_id}`, `{block_id}`, `{query_id}` and
-//! `{artifact_id}`; the functions next to them fill them in.
+//! `{session_id}`, `{source_id}`, `{block_id}`, `{query_id}`,
+//! `{artifact_id}` and `{approval_id}`; the functions next to them fill them
+//! in.
 //! A page of an artifact takes its rows by the query parameters
 //! [`PAGE_OFFSET_PARAM`] and [`PAGE_LIMIT_PARAM`] and answers
-//! [`ARROW_STREAM_CONTENT_TYPE`].
+//! [`ARROW_STREAM_CONTENT_TYPE`]; the approvals of a workspace are narrowed
+//! to the pending ones by [`APPROVAL_STATE_PARAM`].
 
 /// The file in the state directory that holds the daemon's listening address,
 /// `host:port`, on one line.
@@ -61,6 +63,32 @@ pub const EVENTS_PATH: &str = "/v1/workspaces/{workspace_id}/events";
 /// The query policy of a workspace's agent queries, `GET` shows the policy
 /// in effect; no operation of the protocol changes it.
 pub const QUERY_POLICY_PATH: &str = "/v1/workspaces/{workspace_id}/query-policy";
+
+/// The approvals of a workspace, `GET` lists them, every one or, with the
+/// query parameter [`APPROVAL_STATE_PARAM`], the pending ones.
+pub const APPROVALS_PATH: &str = "/v1/workspaces/{workspace_id}/approvals";
+
+/// The approval policy of a workspace, `GET` shows the policy in effect; no
+/// operation of the protocol changes it.
+pub const APPROVAL_POLICY_PATH: &str = "/v1/workspaces/{workspace_id}/approval-policy";
+
+/// One approval, `GET` shows it.
+pub const APPROVAL_PATH: &str = "/v1/approvals/{approval_id}";
+
+/// Deciding an approval, `POST` with the decision; the decider is the
+/// principal the daemon authenticated.
+pub const DECIDE_APPROVAL_PATH: &str = "/v1/approvals/{approval_id}/decide";
+
+/// The semantic correction proposals of a session, `POST` proposes one and
+/// answers its approval, pending.
+pub const CORRECTION_PROPOSALS_PATH: &str = "/v1/sessions/{session_id}/correction-proposals";
+
+/// The query parameter of [`APPROVALS_PATH`] that narrows the list to the
+/// approvals in one state; its one value is [`PENDING_APPROVAL_STATE`].
+pub const APPROVAL_STATE_PARAM: &str = "state";
+
+/// The value of [`APPROVAL_STATE_PARAM`] that lists the pending approvals.
+pub const PENDING_APPROVAL_STATE: &str = "pending";
 
 /// Closing a session, `POST`.
 pub const CLOSE_SESSION_PATH: &str = "/v1/sessions/{session_id}/close";
@@ -189,6 +217,40 @@ pub fn query_policy_path(workspace_id: &str) -> String {
     QUERY_POLICY_PATH.replace("{workspace_id}", workspace_id)
 }
 
+/// [`APPROVALS_PATH`] for `workspace_id`, which lists every approval.
+pub fn approvals_path(workspace_id: &str) -> String {
+    APPROVALS_PATH.replace("{workspace_id}", workspace_id)
+}
+
+/// [`APPROVALS_PATH`] for `workspace_id` with the query parameter that lists
+/// the pending approvals only.
+pub fn pending_approvals_uri(workspace_id: &str) -> String {
+    format!(
+        "{}?{APPROVAL_STATE_PARAM}={PENDING_APPROVAL_STATE}",
+        approvals_path(workspace_id)
+    )
+}
+
+/// [`APPROVAL_POLICY_PATH`] for `workspace_id`.
+pub fn approval_policy_path(workspace_id: &str) -> String {
+    APPROVAL_POLICY_PATH.replace("{workspace_id}", workspace_id)
+}
+
+/// [`APPROVAL_PATH`] for `approval_id`.
+pub fn approval_path(approval_id: &str) -> String {
+    APPROVAL_PATH.replace("{approval_id}", approval_id)
+}
+
+/// [`DECIDE_APPROVAL_PATH`] for `approval_id`.
+pub fn decide_approval_path(approval_id: &str) -> String {
+    DECIDE_APPROVAL_PATH.replace("{approval_id}", approval_id)
+}
+
+/// [`CORRECTION_PROPOSALS_PATH`] for `session_id`.
+pub fn correction_proposals_path(session_id: &str) -> String {
+    CORRECTION_PROPOSALS_PATH.replace("{session_id}", session_id)
+}
+
 /// [`CLOSE_SESSION_PATH`] for `session_id`.
 pub fn close_session_path(session_id: &str) -> String {
     CLOSE_SESSION_PATH.replace("{session_id}", session_id)
@@ -312,6 +374,11 @@ mod tests {
             SNAPSHOT_PATH,
             EVENTS_PATH,
             QUERY_POLICY_PATH,
+            APPROVALS_PATH,
+            APPROVAL_POLICY_PATH,
+            APPROVAL_PATH,
+            DECIDE_APPROVAL_PATH,
+            CORRECTION_PROPOSALS_PATH,
             CLOSE_SESSION_PATH,
             ATTACH_SESSION_PATH,
             DETACH_SESSION_PATH,
@@ -384,6 +451,21 @@ mod tests {
             "/v1/artifacts/art_f/page?offset=16384&limit=100"
         );
         assert_eq!(delete_artifact_path("art_f"), "/v1/artifacts/art_f/delete");
+        assert_eq!(approvals_path("ws_a"), "/v1/workspaces/ws_a/approvals");
+        assert_eq!(
+            pending_approvals_uri("ws_a"),
+            "/v1/workspaces/ws_a/approvals?state=pending"
+        );
+        assert_eq!(
+            approval_policy_path("ws_a"),
+            "/v1/workspaces/ws_a/approval-policy"
+        );
+        assert_eq!(approval_path("apr_g"), "/v1/approvals/apr_g");
+        assert_eq!(decide_approval_path("apr_g"), "/v1/approvals/apr_g/decide");
+        assert_eq!(
+            correction_proposals_path("ses_b"),
+            "/v1/sessions/ses_b/correction-proposals"
+        );
     }
 
     #[test]

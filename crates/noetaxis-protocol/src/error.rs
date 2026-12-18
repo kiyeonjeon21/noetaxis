@@ -104,6 +104,14 @@ pub enum ErrorCode {
     /// A device credential with an unknown ID is refused as
     /// `unauthenticated` instead, so it does not tell which IDs exist.
     UnknownDevice,
+    /// No approval has the requested ID.
+    UnknownApproval,
+    /// The approval was already settled with the other decision, by a
+    /// person or by its timeout; nothing changed.
+    /// The same decision repeated is answered with the approval instead.
+    ApprovalSettled,
+    /// The source's graph holds no relationship with the requested key.
+    UnknownRelationship,
     /// The daemon failed.
     /// A mutating request may or may not have taken effect; a retry with the
     /// same idempotency key settles which.
@@ -114,7 +122,7 @@ pub enum ErrorCode {
 
 impl ErrorCode {
     /// Every code this crate knows, in declaration order.
-    pub const KNOWN: [Self; 33] = [
+    pub const KNOWN: [Self; 36] = [
         Self::Unauthenticated,
         Self::UnsupportedVersion,
         Self::InvalidRequest,
@@ -147,6 +155,9 @@ impl ErrorCode {
         Self::EnrollmentTokenExpired,
         Self::DeviceRevoked,
         Self::UnknownDevice,
+        Self::UnknownApproval,
+        Self::ApprovalSettled,
+        Self::UnknownRelationship,
         Self::Internal,
     ];
 
@@ -185,6 +196,9 @@ impl ErrorCode {
             Self::EnrollmentTokenExpired => "enrollment_token_expired",
             Self::DeviceRevoked => "device_revoked",
             Self::UnknownDevice => "unknown_device",
+            Self::UnknownApproval => "unknown_approval",
+            Self::ApprovalSettled => "approval_settled",
+            Self::UnknownRelationship => "unknown_relationship",
             Self::Internal => "internal",
             Self::Unknown(code) => code,
         }
@@ -201,8 +215,9 @@ impl ErrorCode {
     /// The HTTP status the daemon answers this code with.
     ///
     /// `unauthenticated`, the three enrollment token codes and
-    /// `device_revoked` are 401; `policy_denied` is 403; `unknown_device` is
-    /// 404.
+    /// `device_revoked` are 401; `policy_denied` is 403; `unknown_device`,
+    /// `unknown_approval` and `unknown_relationship` are 404;
+    /// `approval_settled` is 409.
     pub fn http_status(&self) -> u16 {
         match self {
             Self::Unauthenticated
@@ -222,11 +237,14 @@ impl ErrorCode {
             | Self::UnknownQuery
             | Self::UnknownArtifact
             | Self::UnknownDevice
+            | Self::UnknownApproval
+            | Self::UnknownRelationship
             | Self::NotFound => 404,
             Self::IdempotencyKeyReused
             | Self::SessionClosed
             | Self::SourceNameTaken
-            | Self::SourceNotDiscovered => 409,
+            | Self::SourceNotDiscovered
+            | Self::ApprovalSettled => 409,
             Self::ResnapshotRequired => 410,
             Self::SourceUnavailable
             | Self::SecretUnavailable
@@ -396,6 +414,9 @@ mod tests {
         assert_eq!(ErrorCode::EnrollmentTokenExpired.http_status(), 401);
         assert_eq!(ErrorCode::DeviceRevoked.http_status(), 401);
         assert_eq!(ErrorCode::UnknownDevice.http_status(), 404);
+        assert_eq!(ErrorCode::UnknownApproval.http_status(), 404);
+        assert_eq!(ErrorCode::ApprovalSettled.http_status(), 409);
+        assert_eq!(ErrorCode::UnknownRelationship.http_status(), 404);
     }
 
     #[test]
@@ -460,6 +481,24 @@ mod tests {
         ] {
             assert!(ErrorCode::KNOWN.contains(&code));
             assert_ne!(code, ErrorCode::Internal);
+            assert_ne!(code.http_status(), ErrorCode::Internal.http_status());
+            assert_eq!(code.as_str(), name);
+            assert_eq!(ErrorCode::parse(name), code);
+            assert_eq!(
+                serde_json::from_str::<ErrorCode>(&format!("\"{name}\"")).unwrap(),
+                code
+            );
+        }
+    }
+
+    #[test]
+    fn approval_codes_have_their_wire_names_and_differ_from_internal() {
+        for (code, name) in [
+            (ErrorCode::UnknownApproval, "unknown_approval"),
+            (ErrorCode::ApprovalSettled, "approval_settled"),
+            (ErrorCode::UnknownRelationship, "unknown_relationship"),
+        ] {
+            assert!(ErrorCode::KNOWN.contains(&code));
             assert_ne!(code.http_status(), ErrorCode::Internal.http_status());
             assert_eq!(code.as_str(), name);
             assert_eq!(ErrorCode::parse(name), code);

@@ -1,8 +1,8 @@
 //! Events and the event stream of a workspace.
 //!
 //! Every committed state transition of a workspace, or of a session, block,
-//! source, query or artifact in it, is one [`Event`] with the next number of
-//! the workspace's sequence.
+//! source, query, artifact or approval in it, is one [`Event`] with the next
+//! number of the workspace's sequence.
 //! A client follows a workspace by opening its event stream, a WebSocket,
 //! and sending [`ClientMessage::Subscribe`] with the versions it speaks and
 //! the sequence number it has seen; the daemon answers
@@ -93,13 +93,23 @@ pub enum EventType {
     /// `table_block_id` and new `table_block_version` of the table block
     /// that showed it.
     ArtifactDeleted,
+    /// An approval was requested; the payload has the `approval`, an
+    /// [`Approval`](crate::message::Approval) in the `pending` state.
+    ApprovalRequested,
+    /// An approval was approved; the payload has the `approval` as it is
+    /// after the decision, with its decider.
+    ApprovalApproved,
+    /// An approval was denied, by a person or by its timeout; the payload has
+    /// the `approval` as it is after the decision, whose `decided_by` has the
+    /// kind `timeout` for a timeout.
+    ApprovalDenied,
     /// A type this crate does not know; a client skips the event.
     Unknown(String),
 }
 
 impl EventType {
     /// Every type this crate knows, in declaration order.
-    pub const KNOWN: [Self; 18] = [
+    pub const KNOWN: [Self; 21] = [
         Self::WorkspaceCreated,
         Self::WorkspaceRenamed,
         Self::SessionCreated,
@@ -118,6 +128,9 @@ impl EventType {
         Self::QueryInterrupted,
         Self::ArtifactCreated,
         Self::ArtifactDeleted,
+        Self::ApprovalRequested,
+        Self::ApprovalApproved,
+        Self::ApprovalDenied,
     ];
 
     /// The type as it is written on the wire, the same text the daemon's
@@ -142,6 +155,9 @@ impl EventType {
             Self::QueryInterrupted => "query.interrupted",
             Self::ArtifactCreated => "artifact.created",
             Self::ArtifactDeleted => "artifact.deleted",
+            Self::ApprovalRequested => "approval.requested",
+            Self::ApprovalApproved => "approval.approved",
+            Self::ApprovalDenied => "approval.denied",
             Self::Unknown(text) => text,
         }
     }
@@ -193,8 +209,8 @@ pub struct Event {
     /// What the transition did.
     #[serde(rename = "type")]
     pub event_type: EventType,
-    /// The ID of the workspace, session, block, source, query or artifact the
-    /// transition changed.
+    /// The ID of the workspace, session, block, source, query, artifact or
+    /// approval the transition changed.
     pub subject_id: String,
     /// The details of the transition, a JSON object whose keys the type
     /// defines.
@@ -407,6 +423,9 @@ mod tests {
             "query.interrupted",
             "artifact.created",
             "artifact.deleted",
+            "approval.requested",
+            "approval.approved",
+            "approval.denied",
         ];
         assert_eq!(names.len(), EventType::KNOWN.len());
         for (event_type, name) in EventType::KNOWN.into_iter().zip(names) {
@@ -416,6 +435,47 @@ mod tests {
             assert_eq!(parsed.event_type, event_type);
             assert_eq!(serde_json::to_value(&parsed).unwrap(), event(name));
         }
+    }
+
+    #[test]
+    fn a_timeout_denial_is_an_approval_denied_event_whose_approval_names_the_timeout() {
+        use crate::message::{Approval, ApprovalDecider, ApprovalState};
+
+        let mut denied = event("approval.denied");
+        denied["subject_id"] = json!("apr_01jfz8m7r1n5c2h3k4p5q6r7sh");
+        denied["payload"] = json!({"approval": {
+            "id": "apr_01jfz8m7r1n5c2h3k4p5q6r7sh",
+            "workspace_id": "ws_01jfz8m7r1n5c2h3k4p5q6r7s8",
+            "session_id": "ses_01jfz8m7r1n5c2h3k4p5q6r7s9",
+            "requester": {
+                "kind": "agent",
+                "principal": {"type": "local_owner"},
+                "workspace_id": "ws_01jfz8m7r1n5c2h3k4p5q6r7s8",
+                "session_id": "ses_01jfz8m7r1n5c2h3k4p5q6r7s9",
+                "client": null,
+            },
+            "block_id": null,
+            "action": {
+                "kind": "semantic_correction",
+                "source_id": "src_01jfz8m7r1n5c2h3k4p5q6r7sb",
+                "relationship_key": "payments.user_id->users.id",
+                "verdict": "rejected",
+                "reason": null,
+            },
+            "state": "denied",
+            "decided_by": {"kind": "timeout"},
+            "requested_at": 10,
+            "expires_at": 310,
+            "decided_at": 310,
+        }});
+        let parsed: Event = serde_json::from_value(denied.clone()).unwrap();
+        assert_eq!(parsed.event_type, EventType::ApprovalDenied);
+        assert_eq!(serde_json::to_value(&parsed).unwrap(), denied);
+        let approval: Approval =
+            serde_json::from_value(parsed.payload["approval"].clone()).unwrap();
+        assert_eq!(approval.state, ApprovalState::Denied);
+        assert_eq!(approval.decided_by, Some(ApprovalDecider::Timeout));
+        assert_eq!(approval.decided_at, Some(approval.expires_at));
     }
 
     #[test]

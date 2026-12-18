@@ -2,8 +2,8 @@
 //! protocol.
 //!
 //! IDs are the daemon's opaque strings (`ws_...`, `ses_...`, `blk_...`,
-//! `src_...`, `qry_...`, `art_...`, `dev_...`), sent and compared as given; a
-//! client never builds or interprets one.
+//! `src_...`, `qry_...`, `art_...`, `dev_...`, `apr_...`), sent and compared
+//! as given; a client never builds or interprets one.
 //! Times are Unix milliseconds.
 //! Every mutating request carries an [`IdempotencyKey`] in the
 //! [`IDEMPOTENCY_KEY_HEADER`](crate::local::IDEMPOTENCY_KEY_HEADER) header,
@@ -1292,6 +1292,320 @@ pub struct RevokeDeviceResponse {
     pub device: Device,
 }
 
+/// Where an approval stands.
+///
+/// A state this crate does not know, sent by a newer daemon, deserializes to
+/// [`ApprovalState::Unknown`] with its text kept.
+/// An approval is created `pending` and moves exactly once, to `approved` or
+/// `denied`, and never leaves the state it moved to.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(from = "String", into = "String")]
+pub enum ApprovalState {
+    /// Waiting for a decision.
+    Pending,
+    /// Approved by a decision of the local owner or an enrolled device.
+    Approved,
+    /// Denied by a decision of the local owner or an enrolled device, or by
+    /// its timeout.
+    Denied,
+    /// A state this crate does not know.
+    Unknown(String),
+}
+
+impl ApprovalState {
+    /// Every state this crate knows, in declaration order.
+    pub const KNOWN: [Self; 3] = [Self::Pending, Self::Approved, Self::Denied];
+
+    /// The state as it is written on the wire and in the daemon's store.
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Pending => "pending",
+            Self::Approved => "approved",
+            Self::Denied => "denied",
+            Self::Unknown(text) => text,
+        }
+    }
+
+    /// The state written on the wire as `text`, or [`ApprovalState::Unknown`].
+    pub fn parse(text: &str) -> Self {
+        Self::KNOWN
+            .into_iter()
+            .find(|state| state.as_str() == text)
+            .unwrap_or_else(|| Self::Unknown(text.to_owned()))
+    }
+
+    /// Whether this crate knows the state.
+    pub fn is_known(&self) -> bool {
+        !matches!(self, Self::Unknown(_))
+    }
+
+    /// Whether the approval was decided: `approved` or `denied`.
+    pub fn is_settled(&self) -> bool {
+        matches!(self, Self::Approved | Self::Denied)
+    }
+}
+
+impl From<String> for ApprovalState {
+    fn from(text: String) -> Self {
+        Self::parse(&text)
+    }
+}
+
+impl From<ApprovalState> for String {
+    fn from(state: ApprovalState) -> Self {
+        match state {
+            ApprovalState::Unknown(text) => text,
+            known => known.as_str().to_owned(),
+        }
+    }
+}
+
+impl fmt::Display for ApprovalState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// The verdict a semantic correction proposes for a relationship of a
+/// source's graph.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CorrectionVerdict {
+    /// The relationship holds.
+    Accepted,
+    /// The relationship does not hold.
+    Rejected,
+}
+
+impl CorrectionVerdict {
+    /// The verdict as it is written on the wire.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Accepted => "accepted",
+            Self::Rejected => "rejected",
+        }
+    }
+}
+
+impl fmt::Display for CorrectionVerdict {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// What an approval asks to do, tagged by `kind`.
+///
+/// A kind this crate does not know, sent by a newer daemon, deserializes to
+/// [`ApprovalAction::Unknown`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ApprovalAction {
+    /// Record a verdict on a relationship of a source's graph, which only an
+    /// approving decision writes.
+    SemanticCorrection {
+        /// The `src_` ID of the discovered source whose graph holds the
+        /// relationship.
+        source_id: String,
+        /// The relationship's key, `from_table.from_column->to_table.to_column`,
+        /// as [`GraphRelationship::key`] gives it.
+        relationship_key: String,
+        /// The proposed verdict.
+        verdict: CorrectionVerdict,
+        /// Why the agent proposes it, for the person who decides; null when
+        /// it gave no reason.
+        #[serde(default)]
+        reason: Option<String>,
+    },
+    /// A kind this crate does not know.
+    #[serde(other)]
+    Unknown,
+}
+
+/// Who or what decided an approval, tagged by `kind`.
+///
+/// The daemon records the principal it authenticated for the decision, never
+/// anything the body says.
+/// A kind this crate does not know, sent by a newer daemon, deserializes to
+/// [`ApprovalDecider::Unknown`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ApprovalDecider {
+    /// The owner of the daemon's state directory, a client of the local
+    /// listener with the local token.
+    LocalOwner,
+    /// An enrolled device on the remote listener.
+    Device {
+        /// The device's `dev_` ID.
+        device_id: String,
+    },
+    /// The approval's timeout, which only ever denies.
+    Timeout,
+    /// A kind this crate does not know.
+    #[serde(other)]
+    Unknown,
+}
+
+/// A request that waits for a person's decision before the daemon does what
+/// it asks.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Approval {
+    /// Its `apr_` ID.
+    pub id: String,
+    /// The workspace it belongs to.
+    pub workspace_id: String,
+    /// The session it was requested in.
+    pub session_id: String,
+    /// Who asked for it, as the daemon recorded it.
+    pub requester: Attribution,
+    /// The block it belongs to; null when it belongs to none, as for every
+    /// semantic correction.
+    #[serde(default)]
+    pub block_id: Option<String>,
+    /// What it asks to do.
+    pub action: ApprovalAction,
+    /// Where it stands.
+    pub state: ApprovalState,
+    /// Who or what decided it; null while it is pending.
+    #[serde(default)]
+    pub decided_by: Option<ApprovalDecider>,
+    /// When it was requested.
+    pub requested_at: i64,
+    /// When its timeout denies it if no one decided it before.
+    pub expires_at: i64,
+    /// When it was decided; null while it is pending.
+    #[serde(default)]
+    pub decided_at: Option<i64>,
+}
+
+/// The longest reason of a semantic correction, in bytes.
+pub const MAX_CORRECTION_REASON_LEN: usize = 1024;
+
+/// The body of proposing a semantic correction: a verdict on one
+/// relationship of a discovered source's graph, which always waits for a
+/// decision.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProposeCorrectionRequest {
+    /// The discovered source of the session's workspace whose graph holds
+    /// the relationship.
+    pub source_id: String,
+    /// The relationship's key, as [`GraphRelationship::key`] gives it.
+    pub relationship_key: String,
+    /// The proposed verdict.
+    pub verdict: CorrectionVerdict,
+    /// Why the agent proposes it, at most [`MAX_CORRECTION_REASON_LEN`]
+    /// bytes without a control character; absent, none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// The label the client reports about itself; absent, none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client: Option<ClientLabel>,
+}
+
+/// The answer to proposing a semantic correction: its approval, pending.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProposeCorrectionResponse {
+    /// The new approval, in the `pending` state.
+    pub approval: Approval,
+    /// The sequence number of its `approval.requested` event.
+    pub seq: u64,
+}
+
+/// The answer to listing the approvals of a workspace.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListApprovalsResponse {
+    /// Its approvals, in the order they were requested.
+    pub approvals: Vec<Approval>,
+}
+
+/// The answer to showing an approval.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShowApprovalResponse {
+    /// The approval.
+    pub approval: Approval,
+}
+
+/// A decision on an approval.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalDecision {
+    /// Do what the approval asks.
+    Approve,
+    /// Do not.
+    Deny,
+}
+
+impl ApprovalDecision {
+    /// The decision as it is written on the wire.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Approve => "approve",
+            Self::Deny => "deny",
+        }
+    }
+
+    /// The state an approval moves to on this decision.
+    pub fn state(self) -> ApprovalState {
+        match self {
+            Self::Approve => ApprovalState::Approved,
+            Self::Deny => ApprovalState::Denied,
+        }
+    }
+}
+
+impl fmt::Display for ApprovalDecision {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// The body of deciding an approval.
+///
+/// It names the decision only: the decider is the principal the daemon
+/// authenticated for the request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DecideApprovalRequest {
+    /// The decision.
+    pub decision: ApprovalDecision,
+}
+
+/// The answer to deciding an approval.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DecideApprovalResponse {
+    /// The approval after the decision.
+    pub approval: Approval,
+    /// The sequence number of its `approval.approved` or `approval.denied`
+    /// event; null when the approval had already been settled with the same
+    /// decision and nothing changed.
+    #[serde(default)]
+    pub seq: Option<u64>,
+}
+
+/// The approval policy of a workspace: how long an approval waits for a
+/// decision, and the rules later kinds of request are decided by.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovalPolicy {
+    /// How long an approval waits for a decision, in milliseconds, before
+    /// its timeout denies it.
+    pub timeout_ms: u64,
+    /// The Claude Code tools whose permission requests are allowed without
+    /// an approval; every other tool needs one.
+    #[serde(default)]
+    pub claude_code_allowed_tools: Vec<String>,
+}
+
+/// The answer to showing a workspace's approval policy.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShowApprovalPolicyResponse {
+    /// The workspace.
+    pub workspace_id: String,
+    /// The policy in effect: the one an administrator set, or the daemon's
+    /// defaults when none was set.
+    pub policy: ApprovalPolicy,
+    /// Whether the policy is the daemon's defaults, as no administrator set
+    /// one for the workspace.
+    pub is_default: bool,
+}
+
 /// A client-chosen key that makes a mutating request safe to retry.
 ///
 /// It is 1 to [`IdempotencyKey::MAX_LEN`] printable ASCII characters
@@ -1860,6 +2174,152 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(older.allowed_source_ids, None);
+    }
+
+    fn approval(state: &str, decided_by: Value) -> Value {
+        let settled = !decided_by.is_null();
+        json!({
+            "id": "apr_01jfz8m7r1n5c2h3k4p5q6r7sh",
+            "workspace_id": "ws_01jfz8m7r1n5c2h3k4p5q6r7s8",
+            "session_id": "ses_01jfz8m7r1n5c2h3k4p5q6r7s9",
+            "requester": attribution(json!({"type": "local_owner"})),
+            "block_id": null,
+            "action": {
+                "kind": "semantic_correction",
+                "source_id": "src_01jfz8m7r1n5c2h3k4p5q6r7sb",
+                "relationship_key": "payments.user_id->users.id",
+                "verdict": "accepted",
+                "reason": "every payment's user_id matches a user",
+            },
+            "state": state,
+            "decided_by": decided_by,
+            "requested_at": 10,
+            "expires_at": 300_010,
+            "decided_at": if settled { json!(20) } else { Value::Null },
+        })
+    }
+
+    #[test]
+    fn approval_bodies_round_trip_and_ignore_unknown_fields() {
+        let pending = approval("pending", Value::Null);
+        let by_device = approval(
+            "approved",
+            json!({"kind": "device", "device_id": "dev_01jfz8m7r1n5c2h3k4p5q6r7sf"}),
+        );
+        let by_owner = approval("denied", json!({"kind": "local_owner"}));
+        let by_timeout = approval("denied", json!({"kind": "timeout"}));
+        for value in [&pending, &by_device, &by_owner, &by_timeout] {
+            parses_ignoring_unknown_fields::<Approval>(value.clone());
+        }
+        let mut without_reason = pending.clone();
+        without_reason["action"]["reason"] = Value::Null;
+        parses_ignoring_unknown_fields::<Approval>(without_reason);
+
+        parses_ignoring_unknown_fields::<ProposeCorrectionRequest>(json!({
+            "source_id": "src_01jfz8m7r1n5c2h3k4p5q6r7sb",
+            "relationship_key": "payments.user_id->users.id",
+            "verdict": "rejected",
+            "reason": "user_id is a free-text field",
+            "client": {"name": "claude-code", "version": "2.1.0"},
+        }));
+        parses_ignoring_unknown_fields::<ProposeCorrectionRequest>(json!({
+            "source_id": "src_01jfz8m7r1n5c2h3k4p5q6r7sb",
+            "relationship_key": "payments.user_id->users.id",
+            "verdict": "accepted",
+        }));
+        parses_ignoring_unknown_fields::<ProposeCorrectionResponse>(
+            json!({"approval": pending.clone(), "seq": 12}),
+        );
+        parses_ignoring_unknown_fields::<ListApprovalsResponse>(
+            json!({"approvals": [pending.clone(), by_timeout]}),
+        );
+        parses_ignoring_unknown_fields::<ListApprovalsResponse>(json!({"approvals": []}));
+        parses_ignoring_unknown_fields::<ShowApprovalResponse>(json!({"approval": pending}));
+        parses_ignoring_unknown_fields::<DecideApprovalRequest>(json!({"decision": "approve"}));
+        parses_ignoring_unknown_fields::<DecideApprovalRequest>(json!({"decision": "deny"}));
+        parses_ignoring_unknown_fields::<DecideApprovalResponse>(
+            json!({"approval": by_device.clone(), "seq": 13}),
+        );
+        parses_ignoring_unknown_fields::<DecideApprovalResponse>(
+            json!({"approval": by_device, "seq": null}),
+        );
+        let older: DecideApprovalResponse =
+            serde_json::from_value(json!({"approval": by_owner})).unwrap();
+        assert_eq!(older.seq, None);
+
+        let policy = json!({"timeout_ms": 300_000, "claude_code_allowed_tools": ["Read", "Grep"]});
+        parses_ignoring_unknown_fields::<ApprovalPolicy>(policy.clone());
+        parses_ignoring_unknown_fields::<ShowApprovalPolicyResponse>(json!({
+            "workspace_id": "ws_01jfz8m7r1n5c2h3k4p5q6r7s8",
+            "policy": policy,
+            "is_default": false,
+        }));
+        let older: ApprovalPolicy = serde_json::from_value(json!({"timeout_ms": 100})).unwrap();
+        assert!(older.claude_code_allowed_tools.is_empty());
+    }
+
+    #[test]
+    fn approval_kinds_this_crate_does_not_know_are_kept_as_unknown() {
+        let action: ApprovalAction =
+            serde_json::from_value(json!({"kind": "terminal_input", "block_id": "blk_x"})).unwrap();
+        assert_eq!(action, ApprovalAction::Unknown);
+        let decider: ApprovalDecider =
+            serde_json::from_value(json!({"kind": "agent_credential", "id": "x"})).unwrap();
+        assert_eq!(decider, ApprovalDecider::Unknown);
+        let state: ApprovalState = serde_json::from_value(json!("withdrawn")).unwrap();
+        assert_eq!(state, ApprovalState::Unknown("withdrawn".to_owned()));
+        assert!(!state.is_known() && !state.is_settled());
+        assert_eq!(serde_json::to_value(&state).unwrap(), json!("withdrawn"));
+        assert!(
+            serde_json::from_value::<DecideApprovalRequest>(json!({"decision": "maybe"})).is_err()
+        );
+        assert!(
+            serde_json::from_value::<ProposeCorrectionRequest>(json!({
+                "source_id": "src_x", "relationship_key": "a.b->c.d", "verdict": "unsure",
+            }))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn approval_states_decisions_and_verdicts_have_their_wire_names() {
+        let names = ["pending", "approved", "denied"];
+        assert_eq!(names.len(), ApprovalState::KNOWN.len());
+        for (state, name) in ApprovalState::KNOWN.into_iter().zip(names) {
+            assert_eq!(state.as_str(), name);
+            assert!(state.is_known());
+            assert_eq!(state.is_settled(), name != "pending");
+            assert_eq!(serde_json::to_value(&state).unwrap(), json!(name));
+            assert_eq!(
+                serde_json::from_value::<ApprovalState>(json!(name)).unwrap(),
+                state
+            );
+        }
+        for (decision, name, state) in [
+            (
+                ApprovalDecision::Approve,
+                "approve",
+                ApprovalState::Approved,
+            ),
+            (ApprovalDecision::Deny, "deny", ApprovalState::Denied),
+        ] {
+            assert_eq!(decision.as_str(), name);
+            assert_eq!(decision.to_string(), name);
+            assert_eq!(serde_json::to_value(decision).unwrap(), json!(name));
+            assert_eq!(decision.state(), state);
+        }
+        for (verdict, name) in [
+            (CorrectionVerdict::Accepted, "accepted"),
+            (CorrectionVerdict::Rejected, "rejected"),
+        ] {
+            assert_eq!(verdict.as_str(), name);
+            assert_eq!(serde_json::to_value(verdict).unwrap(), json!(name));
+            assert_eq!(
+                serde_json::from_value::<CorrectionVerdict>(json!(name)).unwrap(),
+                verdict
+            );
+        }
+        assert_eq!(MAX_CORRECTION_REASON_LEN, 1024);
     }
 
     fn device(revoked_at: Option<i64>) -> Value {
