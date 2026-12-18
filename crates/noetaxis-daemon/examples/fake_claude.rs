@@ -14,7 +14,8 @@
 //!   last turn plays the last one.
 //! - `<PATH>.invocations` gets one JSON line per start, appended before
 //!   anything else is done: `args` (the arguments after `argv[0]`), `env`
-//!   (the whole environment, as an object), `cwd`, and, when the arguments
+//!   (the whole environment, as an object), `cwd`, `pid` (its own process
+//!   ID), and, when the arguments
 //!   name one with `--mcp-config`, `mcp_config_path`, `mcp_config_mode` (its
 //!   mode bits) and `mcp_config` (its content as JSON, or null when it cannot
 //!   be read as JSON).
@@ -28,9 +29,12 @@
 //! - `steps`: an array of objects, each with one of `emit` (a JSON value,
 //!   written as one line), `raw` (a text, written as one line as it is),
 //!   `long_line` (a number of `x` bytes, written as one line), `sleep_ms`,
-//!   `stderr` (a text, written as one line on standard error) or `hang`
+//!   `stderr` (a text, written as one line on standard error), `hang`
 //!   (true: write a line of an unknown type every 100 ms until standard
-//!   output is closed, so the process ends once its reader is gone);
+//!   output is closed, so the process ends once its reader is gone) or
+//!   `wait` (a name: the same as `hang` until the file `<PATH>.<name>`
+//!   exists, which a test creates to tell the turn to go on, then the next
+//!   step);
 //! - `exit_code` (default 0): the status it exits with.
 //!
 //! A write to standard output that fails, as when the daemon is gone, ends
@@ -41,7 +45,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
-use std::process::ExitCode;
+use std::process::{self, ExitCode};
 use std::thread;
 use std::time::Duration;
 
@@ -102,7 +106,7 @@ fn main() -> ExitCode {
     }
 
     for step in turn["steps"].as_array().cloned().unwrap_or_default() {
-        if play(&step).is_err() {
+        if play(&step, file).is_err() {
             return ExitCode::SUCCESS;
         }
     }
@@ -124,6 +128,7 @@ fn record_start(path: &PathBuf, args: &[String]) -> io::Result<usize> {
         "args": args,
         "env": environment,
         "cwd": env::current_dir()?.to_string_lossy(),
+        "pid": process::id(),
     });
     if let Some(config) = args
         .iter()
@@ -151,8 +156,9 @@ fn append(path: &PathBuf, value: &Value) -> io::Result<()> {
     file.write_all(format!("{value}\n").as_bytes())
 }
 
-/// Plays one step; an error is a write that failed.
-fn play(step: &Value) -> io::Result<()> {
+/// Plays one step, whose files beside the fake `file` names by their
+/// suffix; an error is a write that failed.
+fn play(step: &Value, file: impl Fn(&str) -> PathBuf) -> io::Result<()> {
     if let Some(value) = step.get("emit") {
         return line(value.to_string().as_bytes());
     }
@@ -174,10 +180,23 @@ fn play(step: &Value) -> io::Result<()> {
     }
     if step.get("hang").and_then(Value::as_bool) == Some(true) {
         loop {
-            line(json!({"type": "fake_keepalive"}).to_string().as_bytes())?;
-            thread::sleep(Duration::from_millis(100));
+            keepalive()?;
         }
     }
+    if let Some(name) = step.get("wait").and_then(Value::as_str) {
+        let told = file(&format!(".{name}"));
+        while !told.exists() {
+            keepalive()?;
+        }
+    }
+    Ok(())
+}
+
+/// Writes a line of an unknown type, which fails once standard output is
+/// closed, and pauses 100 ms.
+fn keepalive() -> io::Result<()> {
+    line(json!({"type": "fake_keepalive"}).to_string().as_bytes())?;
+    thread::sleep(Duration::from_millis(100));
     Ok(())
 }
 

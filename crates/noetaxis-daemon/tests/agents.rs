@@ -747,6 +747,17 @@ fn a_late_client_finds_the_block_and_a_running_turn_takes_no_message() {
     // While a turn runs, a message and a resume are refused and start
     // nothing.
     message(&mut late, &block.id, "Wait for me.");
+    // The fake records its start before it writes its first line, so once
+    // that line's progress is recorded the start is in its record.
+    loop {
+        let event = events.next();
+        if event.subject_id == block.id
+            && event.event_type == EventType::AgentItemAppended
+            && event.payload["item"]["entry"]["kind"] == "progress"
+        {
+            break;
+        }
+    }
     let busy = message_with(&mut late, &block.id, "Me too.");
     assert_eq!(busy.error(409).code, ErrorCode::AgentBlockBusy);
     let busy = resume_with(&mut late, &block.id, &json!({"message": "Go."}));

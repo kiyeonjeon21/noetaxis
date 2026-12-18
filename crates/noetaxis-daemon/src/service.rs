@@ -202,6 +202,9 @@ pub struct ShutDown {
     pub cancelled: usize,
     /// How many terminals were live when it began, each of which it stops.
     pub terminals: usize,
+    /// How many Agent blocks ran a turn when it began, each of which it
+    /// stops.
+    pub agent_turns: usize,
     /// Whether every admitted work ended within [`SHUTDOWN_WORK_DEADLINE`].
     pub work_ended: bool,
     /// Whether every event stream wrote its close within
@@ -481,8 +484,10 @@ impl Service {
             moves
         });
         let cancelled = self.queries.stop_all();
-        // The owner of each live terminal watches the phase and stops it.
+        // The owner of each live terminal and the driver of each turn watch
+        // the phase and stop them.
         let terminals = self.live_terminals();
+        let agent_turns = self.live_agent_turns();
         let work_ended = Lifecycle::drained(&self.lifecycle.work, SHUTDOWN_WORK_DEADLINE).await;
         self.lifecycle.phase.send_replace(Phase::GoingAway);
         let streams_closed =
@@ -490,6 +495,7 @@ impl Service {
         ShutDown {
             cancelled,
             terminals,
+            agent_turns,
             work_ended,
             streams_closed,
         }

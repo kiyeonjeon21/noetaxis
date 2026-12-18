@@ -490,6 +490,7 @@ async fn a_shut_down_service_refuses_new_work_and_ends_its_streams_after_their_e
         ShutDown {
             cancelled: 0,
             terminals: 0,
+            agent_turns: 0,
             work_ended: true,
             streams_closed: true,
         }
@@ -560,6 +561,7 @@ async fn a_shut_down_service_interrupts_its_live_terminal_and_ends_its_output_go
         ShutDown {
             cancelled: 0,
             terminals: 1,
+            agent_turns: 0,
             work_ended: true,
             streams_closed: true,
         }

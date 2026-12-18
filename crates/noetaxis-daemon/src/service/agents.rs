@@ -89,17 +89,22 @@
 //!
 //! No Claude Code process outlives the daemon that runs it, and nothing
 //! starts one again but a client's message or resume.
+//! Each driver is counted live from its start to its end, and the
+//! shutdown's report gives how many were live when it began
+//! ([`ShutDown::agent_turns`](super::ShutDown::agent_turns)).
 //! When the daemon stops gracefully ([`Service::shut_down`]), the driver of
 //! each turn sees the phase move to `ShuttingDown`, kills the process with
 //! its process group, reaps it and records the block `interrupted` with the
 //! reason `daemon_shutdown` and one `agent.interrupted` event, before the
 //! shutdown's work deadline, since it holds an admission the shutdown waits
-//! for.
+//! for; a turn whose result was recorded already stays `idle`.
 //! When the daemon starts, before it listens, [`recover`] records each block
 //! still recorded `running`, which a daemon that was killed left,
 //! `interrupted` with the reason `daemon_restart` and one `agent.interrupted`
 //! event ([`Store::interrupt_running_agents`]), starts no process for it,
-//! and removes every MCP configuration file a killed daemon left.
+//! signals no process (no process ID is recorded), and removes every MCP
+//! configuration file a killed daemon left; an approval a permission
+//! request left pending is resumed with the others, after it.
 //! A killed daemon's Claude Code process reads the end of its standard input
 //! and its output's reader is gone, so it ends by itself.
 //!
@@ -112,6 +117,7 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use noetaxis_protocol::{
@@ -147,14 +153,42 @@ use crate::store::{
 /// turn's result or closed its output, before its driver kills it.
 pub const EXIT_GRACE: Duration = Duration::from_secs(10);
 
-/// The Agent blocks of the service: the executables they run and the state
-/// directory their working directories and MCP configurations live in.
+/// The Agent blocks of the service: the executables they run, the state
+/// directory their working directories and MCP configurations live in, and
+/// the turns whose driver runs.
 #[derive(Debug)]
 pub(super) struct Agents {
     executables: Executables,
     /// The state directory, absolute, since the process and its MCP server
     /// run in another working directory.
     state_dir: PathBuf,
+    live: LiveTurns,
+}
+
+/// How many drivers of turns run.
+#[derive(Debug, Clone, Default)]
+struct LiveTurns(Arc<AtomicUsize>);
+
+impl LiveTurns {
+    /// Counts one more driver until the answer is dropped.
+    fn enter(&self) -> LiveTurn {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        LiveTurn(Arc::clone(&self.0))
+    }
+
+    fn count(&self) -> usize {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+/// One driver of a turn, counted live until it is dropped.
+#[derive(Debug)]
+struct LiveTurn(Arc<AtomicUsize>);
+
+impl Drop for LiveTurn {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 impl Agents {
@@ -164,6 +198,7 @@ impl Agents {
         Self {
             executables: Executables::defaults(),
             state_dir: std::path::absolute(state_dir).unwrap_or_else(|_| state_dir.to_path_buf()),
+            live: LiveTurns::default(),
         }
     }
 
@@ -367,6 +402,12 @@ impl Service {
         self
     }
 
+    /// How many Agent blocks run a turn whose driver has not ended; see
+    /// "Stopping and restarting" in the module documentation.
+    pub(super) fn live_agent_turns(&self) -> usize {
+        self.agents.live.count()
+    }
+
     /// Creates an Agent block of `principal` in the open session
     /// `session_id` under the idempotency key `key` and starts its first
     /// turn; see "Starting a turn" in the module documentation.
@@ -558,6 +599,7 @@ impl Service {
             },
             message,
             _config: config,
+            _live: self.agents.live.enter(),
             _admitted: admitted,
         };
         tokio::spawn(driver.run());
@@ -617,6 +659,8 @@ struct Driver {
     message: String,
     /// Removed when the driver ends.
     _config: McpConfigFile,
+    /// Counts the driver live until it ends.
+    _live: LiveTurn,
     /// Held until the turn's end is recorded, so the shutdown waits for it.
     _admitted: Admitted,
 }

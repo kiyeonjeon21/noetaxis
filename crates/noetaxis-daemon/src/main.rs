@@ -911,6 +911,7 @@ fn run(state_dir: &Path, settings: &Settings) -> Result<(), Failure> {
         tracing::info!(
             cancelled = report.cancelled,
             terminals = report.terminals,
+            agent_turns = report.agent_turns,
             work_ended = report.work_ended,
             streams_closed = report.streams_closed,
             "service shut down"
