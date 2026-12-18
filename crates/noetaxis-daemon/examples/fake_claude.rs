@@ -12,6 +12,11 @@
 //! - `<PATH>.scenario`, which the test writes, is a JSON object with a
 //!   `turns` array; the n-th start plays the n-th turn, and a start past the
 //!   last turn plays the last one.
+//!   A start's number is the position of its line in `<PATH>.invocations`,
+//!   so starts are counted in the order they recorded themselves, which is
+//!   not always the order the daemon started them in: a test that needs a
+//!   turn played by a given block waits for the block before it to show its
+//!   start (its session recorded, say) before it starts the next.
 //! - `<PATH>.invocations` gets one JSON line per start, appended before
 //!   anything else is done: `args` (the arguments after `argv[0]`), `env`
 //!   (the whole environment, as an object), `cwd`, `pid` (its own process
@@ -367,7 +372,11 @@ impl McpClient {
     }
 }
 
-/// Records this start in `path` and answers its 1-based number.
+/// Records this start in `path` and answers its 1-based number: the
+/// position of its own record, so two starts that record at the same time
+/// still get a number each.
+/// Its record is the last one with its process ID, since no later start can
+/// have that ID while it runs.
 fn record_start(path: &PathBuf, args: &[String]) -> io::Result<usize> {
     let environment: Map<String, Value> = env::vars_os()
         .map(|(name, value)| {
@@ -400,7 +409,16 @@ fn record_start(path: &PathBuf, args: &[String]) -> io::Result<usize> {
             .unwrap_or(Value::Null);
     }
     append(path, &record)?;
-    Ok(fs::read_to_string(path)?.lines().count())
+    let pid = Value::from(process::id());
+    fs::read_to_string(path)?
+        .lines()
+        .enumerate()
+        .filter(|(_, line)| {
+            serde_json::from_str::<Value>(line).is_ok_and(|recorded| recorded["pid"] == pid)
+        })
+        .last()
+        .map(|(index, _)| index + 1)
+        .ok_or_else(|| io::Error::other("the start's own record is missing"))
 }
 
 /// Appends `value` to `path` as one line, in one write.
