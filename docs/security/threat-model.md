@@ -2,7 +2,7 @@
 
 This document lists what `noetaxisd` and its clients defend against at the end of the remote access milestone of Phase 4, how, and with which test, and what they leave open.
 It covers the eight threats of the list in [the master prompt](../master-prompt.md), section 21, "Threat modeling", that remote access raises: unauthorized device access, stolen device, credential theft, replay, remote command execution, artifact leakage, resource exhaustion and SQL policy bypass.
-The other three of that list, compromised agents, malicious database content and untrusted drivers, belong to later milestones; of those, the agent query milestone of Phase 5 covers only what its tests mitigate, in "Agent queries and prompt injection" at the end, and untrusted drivers are not covered here.
+The other three of that list, compromised agents, malicious database content and untrusted drivers, belong to later milestones; of those, the agent query and approval milestones of Phase 5 cover only what their tests mitigate, in "Agent queries and prompt injection" and "Approvals and correction proposals" at the end, and untrusted drivers are not covered here.
 [ADR 0019](../decisions/0019-local-transport-and-local-authentication.md) records the local transport and its token, [ADR 0025](../decisions/0025-remote-transport-and-device-authentication.md) the remote transport and device authentication, [ADR 0021](../decisions/0021-credentials-and-secret-storage.md) the source credentials, [ADR 0023](../decisions/0023-artifact-storage-and-portable-export.md) the artifacts and [ADR 0024](../decisions/0024-execution-states-recovery-and-shutdown.md) the execution of queries; [docs/protocol/v1.md](../protocol/v1.md) is the wire contract.
 
 ## Scope and assumptions
@@ -280,3 +280,40 @@ Not mitigated in this milestone:
 - The policy allows or denies whole sources: within an allowed source, a statement reads every table and view the source allows ("SQL policy bypass"), and those rows reach the agent's context.
 - What an agent does with the rows it reads, such as following instructions planted in them in its next tool call, is outside the daemon; each such call is decided again by the same policy.
 - The client label is not verified, and two agents of one principal are told apart only by it.
+
+## Approvals and correction proposals
+
+An agent connected over MCP, or the text it reads, tries to change the graph without a person's decision: by approving its own proposal, by passing as another decider, by turning a timeout, a restart or an error into an approval, by having a device that lost its access decide, or by lengthening the time a proposal waits.
+[ADR 0039](../decisions/0039-policy-and-approvals.md) records the approvals and their policy, and [ADR 0014](../decisions/0014-knowledge-status-and-revision-semantics.md) the one path that writes `approved` in a graph.
+
+Mitigation in the approval milestone of Phase 5:
+
+- A semantic correction always needs approval, under every configuration of the workspace's approval policy, and the decision reads only the policy, the kind of action and the principal, never the reason or any other text of the request.
+  A proposal writes a pending approval and its event and nothing to the graph.
+- Only an `approve` decision writes the verdict, through `GraphStore::decide`, the one path that writes `approved`; a denial never touches the graph, and the timeout only ever denies: the store refuses an approved approval whose decider is the timeout, and a shutdown leaves every pending approval pending.
+- The decider is the principal the listener authenticated, the local owner or the enrolled device, never a field of the body, and the graph records it with the approval as who decided.
+- `noetaxis mcp` offers a tool that proposes a correction and none that lists, shows, approves or denies an approval, so an agent confined to the MCP tools cannot settle its own proposal.
+- An approval settles once: the same decision again changes nothing and records no event, and the other one is refused with `approval_settled`.
+- A revoked device's decision is refused with `device_revoked` before any route runs, and the approval stays as it was.
+- A restart denies by their timeout the approvals whose deadline passed while no daemon ran and keeps the others pending until their original deadline; none is approved.
+- No protocol operation and no MCP tool writes the approval policy or the terminal input grant: only `noetaxisd workspace approvals` and `noetaxisd device grant-terminal-input` and `revoke-terminal-input` on the state directory change them, and a revoked device holds no grant.
+- Every request, decision and timeout is an event every attached client receives, with the requester and the decider in its approval, and no approval record or event holds a secret, a statement or a row.
+
+Tests:
+
+- `crates/noetaxis-daemon/tests/approvals.rs`: `a_proposal_creates_a_pending_approval_and_writes_nothing_to_the_graph`, `an_approved_proposal_is_decided_through_the_graph_store_with_the_decider_recorded`, `a_denied_proposal_leaves_the_graph_unchanged`, `repeating_the_same_decision_answers_the_same_record_and_adds_no_event`, `a_different_second_decision_is_refused_and_changes_nothing`, `an_unanswered_approval_is_denied_by_timeout_and_the_graph_is_unchanged`, `approval_events_reach_every_attached_client`, `no_secret_appears_in_an_approval_record_or_event` and `the_approval_policy_is_read_and_never_written_by_the_protocol`.
+- `crates/noetaxis-daemon/tests/approvals_remote.rs`: `a_device_decides_an_approval_and_is_recorded_as_the_decider` and `a_revoked_device_cannot_decide_and_the_approval_is_unchanged`.
+- `crates/noetaxis-daemon/tests/recovery.rs`: `approvals_and_their_events_survive_a_restart`; `crates/noetaxis-daemon/tests/store.rs`: `the_timeout_never_approves`; `crates/noetaxis-daemon/tests/store_migrations.rs`: `the_approvals_table_keeps_each_request_and_settles_it_once`.
+- `crates/noetaxis-daemon/tests/approval_policy.rs`: `terminal_input_from_a_device_follows_its_grant_and_its_revocation` and `corrections_need_approval_and_tools_follow_the_stored_allow_list`.
+- `crates/noetaxis-cli/tests/daemon_mcp_correction.rs`: `the_server_offers_no_tool_that_answers_an_approval`, `an_approved_correction_is_written_only_after_the_approval` and `an_unanswered_correction_is_denied_by_timeout`.
+- Unit tests: `service::approvals::tests::the_decider_is_the_authenticated_principal` and `policy::approvals::tests::a_semantic_correction_needs_approval_under_every_configuration` in `crates/noetaxis-daemon/src`.
+
+Not mitigated in this milestone:
+
+- An agent runtime that runs as the owner's user can read the local token and decide its own proposal outside the MCP server, with `noetaxis daemon approval approve` or the protocol; the daemon then records the local owner as the decider, as it would for the person.
+  What limits it now: the MCP server offers no answering tool, the decider is recorded, and every request and decision is an event every attached client sees.
+  Telling an agent apart from the person who owns the same token needs a separate agent identity, which is not built ([ADR 0032](../decisions/0032-mcp-agent-identity-and-attribution.md), [ADR 0034](../decisions/0034-agent-request-identification-and-attribution.md)).
+- An agent on an enrolled device holds that device's credential and can decide with it in the same way.
+- A process of the owner's user can change the approval settings or a grant with the administrative commands, or write the store directly.
+- Between the graph's decision and the store's transition, a crash leaves the verdict in the graph and the approval pending; a later `approve` finds the verdict and does not record it twice, but a later `deny` or timeout leaves the verdict in the graph beside a denied approval.
+- A person who approves without reading the proposal approves it; the reason is the agent's text and may try to persuade.

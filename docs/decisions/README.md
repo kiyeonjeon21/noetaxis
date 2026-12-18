@@ -43,6 +43,7 @@ Upstream facts in these records come from [technology-evaluation.md](../architec
 | [0036](0036-agent-query-operation-is-additive-to-protocol-version-1.md) | The agent query operation is additive to protocol version 1 | Accepted (2026-12-18) |
 | [0037](0037-query-policy-engine.md) | The query policy engine | Accepted (2026-12-18) |
 | [0038](0038-mcp-query-tools.md) | MCP query tools | Accepted (2026-12-18) |
+| [0039](0039-policy-and-approvals.md) | Policy and approvals | Accepted (2026-12-19) |
 
 A status names the records that amend a record and the records it amends, as its `Status:` line does.
 The notes of 2026-12-18 under the status of [0005](0005-sqlite-wal-persistence.md), [0006](0006-workspace-session-block-identity.md) and [0013](0013-data-context-graph-model-and-storage.md) say which Phase 4 records validated, completed or amended them.
@@ -85,3 +86,15 @@ Each decision the milestone that lets an agent run a query over MCP asks a recor
 | The protocol change, additive to version 1 | [0036](0036-agent-query-operation-is-additive-to-protocol-version-1.md) |
 | The policy engine, its first rules, its defaults, and denied or capped per limit | [0037](0037-query-policy-engine.md) |
 | The query tools, the idempotency key, the preview and page caps and the wait | [0038](0038-mcp-query-tools.md), extending [0033](0033-mcp-read-tools-and-output-bounds.md) |
+
+## Phase 5 approval decision topics
+
+Each decision the milestone that adds approvals and semantic correction proposals asks a record for, and the record that decides it:
+
+| Topic | Records |
+| --- | --- |
+| The policy outcomes allow, deny and needs approval, per-workspace rules and their safe defaults | [0039](0039-policy-and-approvals.md), beside [0037](0037-query-policy-engine.md) |
+| The approval entity, its transitions, idempotency and refusals, who decides, the deny-only timeout and restart | [0039](0039-policy-and-approvals.md) |
+| The correction proposal's path to the single decision path of the graph | [0039](0039-policy-and-approvals.md), through [0014](0014-knowledge-status-and-revision-semantics.md) and the order of [0022](0022-workspace-graph-location.md) |
+| The Claude Code allow list and the terminal input grant | [0039](0039-policy-and-approvals.md) |
+| The protocol change, additive to version 1 | [0039](0039-policy-and-approvals.md), following [0036](0036-agent-query-operation-is-additive-to-protocol-version-1.md) |

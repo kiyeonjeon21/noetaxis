@@ -1,7 +1,7 @@
 # Operator guide
 
 This guide runs the noetaxis daemon, `noetaxisd`, on one machine and works with it through the `noetaxis daemon` client, locally and from an enrolled device.
-It goes in the order an operator needs it: build, choose a state directory, start, work, enroll a device, point an agent at the MCP server, back up, stop and restart.
+It goes in the order an operator needs it: build, choose a state directory, start, work, enroll a device, point an agent at the MCP server, answer its approvals, back up, stop and restart.
 Each command below takes its subcommands and flags from the `--help` of its binary, and `noetaxisd --help`, `noetaxisd run --help` and `noetaxis daemon --help` say more than this guide does.
 IDs in angle brackets, such as `<WORKSPACE_ID>`, stand for the IDs your daemon prints.
 The wire protocol is specified in [the protocol specification](../protocol/v1.md), and what the daemon defends against is in [the threat model](../security/threat-model.md).
@@ -248,23 +248,47 @@ target/release/noetaxisd --state-dir <STATE_DIR> device revoke <DEVICE_ID>
 ```
 
 ```text
-device <DEVICE_ID> enrolled=<MS> revoked=- name=laptop
+device <DEVICE_ID> enrolled=<MS> revoked=- terminal_input=none name=laptop
 ok <DEVICE_ID>
 ```
 
 The times are Unix milliseconds, and `revoked=-` means the device may connect.
+`terminal_input=` shows whether the device holds the terminal input grant, `granted` or `none`; a revoked device always shows `none`.
+The name comes last, escaped, as it is the one free text of the line.
 A running daemon closes the revoked device's event streams, and its next request is refused:
 
 ```text
 error: device_revoked: device <DEVICE_ID> was revoked
 ```
 
+### The terminal input grant
+
+No device may write input to a terminal from another machine until an administrator grants it, and the local owner needs no grant.
+Grant it to a device, and revoke the grant, on the daemon's machine:
+
+```bash
+target/release/noetaxisd --state-dir <STATE_DIR> device grant-terminal-input <DEVICE_ID>
+target/release/noetaxisd --state-dir <STATE_DIR> device list
+target/release/noetaxisd --state-dir <STATE_DIR> device revoke-terminal-input <DEVICE_ID>
+```
+
+```text
+ok <DEVICE_ID>
+device <DEVICE_ID> enrolled=<MS> revoked=- terminal_input=granted name=laptop
+ok <DEVICE_ID>
+```
+
+Granting a device that holds the grant keeps its first grant and prints the same line, and revoking a grant the device does not hold changes nothing; an unknown device ID is an error with status 1.
+Revoking the device takes the grant with it.
+The commands work on the store, also while the daemon runs, and no request of the session protocol changes a grant.
+This milestone stores, shows and decides the grant; terminal blocks, which enforce it on real terminal input, come in a later milestone.
+
 [ADR 0025](../decisions/0025-remote-transport-and-device-authentication.md) records the remote transport and the device authentication.
 
 ## Point an agent at the MCP server
 
 `noetaxis mcp` is a Model Context Protocol server over stdio that an agent launches as a child process.
-It gives the agent read-only discovery tools over the sources of one workspace, through the running daemon; nothing it does runs a query or changes the workspace, and it records no event.
+It gives the agent read-only discovery tools over the sources of one workspace, through the running daemon, `execute_query`, which runs a read-only query as workspace state under the workspace's query policy, and `propose_semantic_correction`, which proposes a verdict on a relationship and waits for a person's decision ("Answer an agent's approvals" below).
 [docs/mcp/README.md](../mcp/README.md) documents its flags, results, caps and errors, and [docs/mcp/tools.md](../mcp/tools.md) each tool.
 
 The tools answer from what discovery recorded, so discover each source the agent should see, and create the session the server is bound to:
@@ -318,6 +342,90 @@ target/release/noetaxis mcp --state-dir <STATE_DIR> --workspace <WORKSPACE_ID> -
 
 Each tool call opens its own connection to the daemon, so after a restart of the daemon on the same state directory the next call succeeds without restarting the agent; a call made while the daemon is down is the tool error `daemon_unreachable`.
 The server's identity toward the daemon is that of the local token's owner or of the enrolled device, with the bound workspace and session, never the name the agent reports ([ADR 0032](../decisions/0032-mcp-agent-identity-and-attribution.md)); [ADR 0031](../decisions/0031-mcp-server-placement-and-transport.md) records why it serves stdio and not Streamable HTTP.
+
+## Answer an agent's approvals
+
+An agent's `propose_semantic_correction` proposes a verdict, `accepted` or `rejected`, on one relationship of a discovered source's graph.
+The daemon records it as a pending approval, writes nothing to the graph, and the agent's tool call waits for a person's decision.
+A semantic correction always needs an approval, under every setting.
+[ADR 0039](../decisions/0039-policy-and-approvals.md) records the approvals and the policy behind them.
+
+### The approval settings
+
+Each workspace has two approval settings: the timeout, how long an approval waits before its timeout denies it, 300000 ms (5 minutes) by default, from 100 ms to one day; and the Claude Code allow list, the Claude Code tools allowed without an approval, empty by default.
+Show, set and reset them on the daemon's machine, also while the daemon runs:
+
+```bash
+target/release/noetaxisd --state-dir <STATE_DIR> workspace approvals show <WORKSPACE_ID>
+target/release/noetaxisd --state-dir <STATE_DIR> workspace approvals set <WORKSPACE_ID> --timeout-ms 600000 --allow-tool Read --allow-tool Grep
+target/release/noetaxisd --state-dir <STATE_DIR> workspace approvals reset <WORKSPACE_ID>
+```
+
+```text
+approvals <WORKSPACE_ID> origin=default timeout_ms=300000 claude_code_tools=none
+approvals <WORKSPACE_ID> origin=workspace timeout_ms=600000 claude_code_tools=Read,Grep
+approvals <WORKSPACE_ID> origin=default timeout_ms=300000 claude_code_tools=none
+```
+
+`set` changes the settings its flags name and keeps the other one; the `--allow-tool` flags together replace the allow list, and `--no-allowed-tools` empties it.
+A value outside its bounds is refused with status 1 and changes nothing.
+The next proposal takes the new timeout without a restart, and an approval already pending keeps the deadline it was requested with.
+No request of the session protocol and no MCP tool changes the settings, so neither an agent nor an enrolled device can lengthen a wait or widen the allow list.
+The Claude Code adapter, which enforces the allow list, comes in a later milestone.
+
+### See what waits
+
+```bash
+target/release/noetaxis daemon --state-dir <STATE_DIR> approval list <WORKSPACE_ID> --pending
+target/release/noetaxis daemon --state-dir <STATE_DIR> approval show <APPROVAL_ID>
+```
+
+```text
+approval <APPROVAL_ID> state=pending action=semantic_correction source=<SOURCE_ID> key=<KEY> verdict=accepted requester=local_owner requested=<MS> expires=<MS> decided=- decided_by=- reason=<REASON>
+```
+
+Without `--pending`, `list` prints every approval of the workspace, settled ones included, in the order they were requested.
+`requester` is the principal the daemon authenticated for the agent's MCP server, `local_owner` or `device:<DEVICE_ID>`, and the agent's reason comes last, escaped.
+`approval watch <WORKSPACE_ID>` follows the workspace's events and prints each `approval.requested`, `approval.approved` and `approval.denied` event with its approval line, as it happens.
+
+### Approve or deny
+
+On the daemon's machine, as the local owner:
+
+```bash
+target/release/noetaxis daemon --state-dir <STATE_DIR> approval approve <APPROVAL_ID>
+```
+
+```text
+ok <APPROVAL_ID> seq=<N>
+approval <APPROVAL_ID> state=approved action=semantic_correction source=<SOURCE_ID> key=<KEY> verdict=accepted requester=local_owner requested=<MS> expires=<MS> decided=<MS> decided_by=local_owner reason=<REASON>
+```
+
+On an enrolled device, with its credential file:
+
+```bash
+target/release/noetaxis daemon --device <DEVICE_FILE> approval deny <APPROVAL_ID>
+```
+
+```text
+ok <APPROVAL_ID> seq=<N>
+approval <APPROVAL_ID> state=denied action=semantic_correction source=<SOURCE_ID> key=<KEY> verdict=accepted requester=local_owner requested=<MS> expires=<MS> decided=<MS> decided_by=device:<DEVICE_ID> reason=<REASON>
+```
+
+The daemon records as the decider the principal it authenticated for the decision, `local_owner` or `device:<DEVICE_ID>`, never anything the request says.
+An approval records the verdict in the source's graph, through the graph's one decision path, recorded by the decider and the approval, such as `local-owner via <APPROVAL_ID>` or `device:<DEVICE_ID> via <APPROVAL_ID>`; a denial changes nothing.
+The agent's waiting tool call answers within a fraction of a second of the decision.
+A decision is safe to send again and takes no idempotency key: the same decision on a settled approval prints `ok <APPROVAL_ID> unchanged`, and the other one is refused:
+
+```text
+error: approval_settled: approval <APPROVAL_ID> was already approved
+```
+
+An approval no one answers is denied by its timeout at its `expires` time, with `decided_by=timeout`, and the graph is unchanged; a timeout never approves.
+An approve whose relationship the graph no longer holds, or whose source was removed, is refused with `unknown_relationship` or `unknown_source`, and the approval stays pending until another decision or its timeout.
+A revoked device's decision is refused with `device_revoked`, and the approval stays as it was.
+No tool of `noetaxis mcp` lists, shows or answers an approval, so the agent cannot settle its own proposal through the server.
+An agent that runs as the same OS user as the daemon can still read the local token and run `noetaxis daemon approval approve` itself; [ADR 0039](../decisions/0039-policy-and-approvals.md) states this limit, and the decider and the events it records make such a decision visible to every client.
 
 ## Back up, export and restore
 
@@ -389,7 +497,7 @@ Send SIGTERM or SIGINT to `noetaxisd run`, such as Ctrl-C in its terminal:
 kill -TERM <PID>
 ```
 
-It stops gracefully and exits with status 0: it refuses new work with `shutting_down`, records every queued or running query as `interrupted`, sends each open event stream every committed event and closes it with the reason `going_away`, and removes its `listen-address`, `local-token` and `remote-address` files.
+It stops gracefully and exits with status 0: it refuses new work with `shutting_down`, records every queued or running query as `interrupted`, leaves every pending approval pending, neither approved nor denied, sends each open event stream every committed event and closes it with the reason `going_away`, and removes its `listen-address`, `local-token` and `remote-address` files.
 A client following the stream sees the close as one line that names where to resume:
 
 ```text
@@ -404,6 +512,7 @@ Start the daemon again on the same state directory, after a graceful stop or aft
 Before its readiness line it:
 
 - records every query left `queued` or `running` as `interrupted`, with one `query.interrupted` event each, and never runs it again;
+- denies, by its timeout, every pending approval whose `expires` time passed while no daemon ran, with `decided_by=timeout` and one `approval.denied` event each, and leaves the graph unchanged;
 - removes every file of its artifact storage that no artifact record points at.
 
 ```bash
@@ -415,7 +524,10 @@ query <QUERY_ID> interrupted block=<BLOCK_ID> source=<SOURCE_ID> engine=<ENGINE>
 ```
 
 To get a result of an interrupted query, run its block again, which creates a new query.
-Everything committed before the stop stays: the workspaces, sessions, blocks, sources and devices with the same IDs, the artifacts of completed queries with the same rows, the retained events with the same sequence numbers, and the idempotency keys, so a retried command still returns its first result.
+Every other pending approval stays pending and can be approved or denied until its original `expires` time, when its timeout denies it as before.
+An agent whose `propose_semantic_correction` call ended with `daemon_unreachable` while the daemon was down calls it again with the same idempotency key and arguments and waits for the same approval.
+No restart approves an approval: only an `approve` does.
+Everything committed before the stop stays: the workspaces, sessions, blocks, sources and devices with the same IDs, the settled approvals with their decision, decider and times, the artifacts of completed queries with the same rows, the retained events with the same sequence numbers, and the idempotency keys, so a retried command still returns its first result.
 The local token is new on every start, and each `noetaxis daemon` invocation reads `listen-address` and `local-token` again, so local clients need nothing more; a `follow` resumes with `--after` and the last sequence number it printed.
 That a committed change survives a host power loss is not verified, as [ADR 0017](../decisions/0017-workspace-store-and-state-directory.md) states.
 [ADR 0024](../decisions/0024-execution-states-recovery-and-shutdown.md) records the execution states, the recovery at startup and the graceful shutdown.

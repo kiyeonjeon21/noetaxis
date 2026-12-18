@@ -9,12 +9,15 @@
 # It builds once with `cargo test --workspace --no-run`, which also builds the sibling
 # noetaxisd binary the CLI tests drive, and lists the test executables from that build.
 # Each run then executes every test executable of noetaxis-daemon (its unit tests and
-# every file of crates/noetaxis-daemon/tests, discovery_reads.rs included) and every
-# `daemon_*` test file of noetaxis-cli, one after the other from the package directory,
-# as `cargo test -p` does, and RUNS runs go at the same time.
-# The `daemon_*` selection takes the MCP tests with no change here: daemon_mcp.rs,
-# daemon_mcp_remote.rs, daemon_mcp_docs.rs and daemon_mcp_marker.rs, each of which
-# starts a noetaxisd and launches the built `noetaxis mcp` as a child process.
+# every file of crates/noetaxis-daemon/tests, discovery_reads.rs, approvals.rs,
+# approvals_remote.rs and approval_policy.rs included) and every `daemon_*` test file
+# of noetaxis-cli, one after the other from the package directory, as `cargo test -p`
+# does, and RUNS runs go at the same time.
+# The `daemon_*` selection takes the MCP and approval tests with no change here:
+# daemon_mcp.rs, daemon_mcp_query.rs, daemon_mcp_remote.rs, daemon_mcp_correction.rs,
+# daemon_mcp_docs.rs and daemon_mcp_marker.rs, each of which starts a noetaxisd and
+# launches the built `noetaxis mcp` as a child process, and daemon_approval.rs, which
+# answers approvals with the built `noetaxis daemon`.
 # mcp_boundary.rs starts no daemon and is not selected.
 # The executables run directly rather than through RUNS `cargo test` commands:
 # `cargo test -p noetaxis-cli` resolves the features of its dependencies without the
