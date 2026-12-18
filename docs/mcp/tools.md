@@ -1,8 +1,10 @@
 # The tools of noetaxis mcp
 
-`noetaxis mcp` declares nine tools, in this order: `list_sources`, `describe_schema`, `describe_table`, `list_relationships`, `get_semantic_model`, `resolve_term`, `list_metrics`, `validate_sql` and `get_verified_knowledge`.
-Every one of them only reads, and each is declared read-only, non-destructive, idempotent and closed-world in its annotations.
-[README.md](README.md) describes how to launch the server, the result and its caps, and the error shape.
+`noetaxis mcp` declares eleven tools, in this order: `list_sources`, `describe_schema`, `describe_table`, `list_relationships`, `get_semantic_model`, `resolve_term`, `list_metrics`, `validate_sql`, `get_verified_knowledge`, `execute_query` and `inspect_artifact`.
+The first nine are discovery tools: they only read, run no query and record nothing.
+`execute_query` runs one read-only SQL statement as an agent query of the bound session, which the daemon records in the workspace; `inspect_artifact` reads the rows of its result by pages and records nothing.
+Every tool but `execute_query` is declared read-only in its annotations; every tool is declared non-destructive, idempotent and closed-world, `execute_query` because a repeated call with the same idempotency key records nothing more.
+[README.md](README.md) describes how to launch the server, the result and its caps, the query policy and the error shape.
 
 ## Rules every tool follows
 
@@ -15,7 +17,7 @@ The tools that read a source's graph answer its latest recorded discovery, and r
 Every successful result is one JSON object with its fields, one array of items and the boolean `truncated`.
 Two caps bound it, the same for every tool: at most 200 items by default (`--max-items`, from 1 to 200) and at most 65536 bytes of compact JSON text by default (`--max-bytes`, from 256 to 65536).
 The server keeps the longest prefix of the items that fits both caps, and `truncated` is true exactly when it dropped one.
-No tool returns rows in this milestone, so no tool has a rows cap.
+The items of the two query tools are rows, so a row is kept or dropped whole, and the items cap is also their rows cap; their pages hold at most 50 rows unless `inspect_artifact` is given another `limit`.
 
 ## The examples
 
@@ -27,6 +29,7 @@ The examples call a server bound to the workspace `ws_01jfz8m7r1n5c2h3k4p5q6r7s8
 They are the committed fixtures `crates/noetaxis-core/tests/fixtures/sample.db` and `fixtures/data`, and the test of these documents runs every example call against them.
 Each example call is the `params` of a `tools/call` request; an example result is the structured content of the answer, also its text content as compact JSON.
 An example says when the server was started with a lowered cap.
+The artifact `art_01jfz8m7r1n5c2h3k4p5q6r7sd` of the `inspect_artifact` example is the one the `execute_query` example created.
 
 ## `list_sources`
 
@@ -644,5 +647,171 @@ With `--max-items 3`, after `noetaxis graph accept 'OrderItems.sku->Products.sku
     }
   ],
   "truncated": true
+}
+```
+
+## `execute_query`
+
+Runs one read-only SQL statement on a source of the bound workspace as an agent query of the bound session, waits for it to end and answers its query, its artifact, its columns, its row count and a preview of its first rows.
+The daemon records it as any query of the session is recorded: an SQL block, its query, and, once it completes, its artifact and the Table block that shows it, each with an event every attached client receives.
+Each of these records and events carries the attribution the daemon recorded: the principal it authenticated, the local owner or the enrolled device of this server, the bound workspace and session, and the client name and version the agent reported in its MCP handshake, marked as reported by the client.
+The artifact's provenance names the same attribution, the session and the query.
+The statement runs through the daemon's execution path and the read-only check of the source's connector, under the workspace's query policy ([README.md](README.md), "Queries and the query policy").
+
+- A write, such as an `INSERT`, `UPDATE`, `DELETE`, `DROP` or `CREATE`, or several statements in one, fails with `read_only`: the query is recorded as failed, no artifact or Table block is kept, and the source is unchanged.
+- A result past the policy's rows or bytes is kept cut at the policy's limit, and the answer says `artifact_truncated: true`.
+- A statement that runs past the policy's timeout fails with `statement_timeout` and keeps nothing.
+- A source the policy does not allow is refused with `policy_denied` before anything is recorded.
+- A statement the source refuses fails with `query_failed`, and a source the daemon cannot open with `source_unavailable`.
+
+`idempotency_key` is the agent's: the server sends it to the daemon as the idempotency key of the request.
+A call with the same key and the same arguments, from the same principal and client, answers the same query and records nothing more, whether the first call completed or not; the same key with another statement or source is refused with `idempotency_key_reused`.
+The server waits up to 60 seconds for the query to end; a query that is still queued or running then is the tool error `query_still_running`, which names the query, and calling again with the same key and arguments waits for that same query again.
+
+<!-- schema: execute_query -->
+```json
+{
+  "type": "object",
+  "properties": {
+    "source_id": {
+      "type": "string",
+      "description": "The ID of a source of the bound workspace, as list_sources gives it, such as src_01jfz8m7r1n5c2h3k4p5q6r7sb."
+    },
+    "statement": {
+      "type": "string",
+      "minLength": 1,
+      "description": "One read-only SQL statement in the source's dialect, such as a SELECT."
+    },
+    "idempotency_key": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[!-~]+$",
+      "description": "A key the agent chooses for this query, 1 to 128 printable ASCII characters without a space, new for each new query. Calling again with the same key and arguments, such as after query_still_running, answers the same query."
+    }
+  },
+  "required": ["source_id", "statement", "idempotency_key"],
+  "additionalProperties": false
+}
+```
+
+Caps: the items are `rows`, the preview, at most 50 rows, and fewer when `--max-items` or `--max-bytes` cut them; the artifact keeps every row the query policy allows, which `inspect_artifact` reads.
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `query_id` | string | The query, `qry_...`. |
+| `sql_block_id` | string | The SQL block that holds the statement, `blk_...`. |
+| `artifact_id` | string | The artifact that keeps the result, `art_...`, for `inspect_artifact`. |
+| `table_block_id` | string | The Table block that shows the artifact, `blk_...`. |
+| `columns` | array | The result's columns in their order: `name` and `type`, the Arrow type the daemon reports, such as `Int64`, `Float64` or `Utf8`. |
+| `row_count` | integer | The rows the artifact keeps. |
+| `artifact_truncated` | boolean | Whether the query policy, or the daemon's own artifact caps, cut the result, so the artifact keeps fewer rows than the statement returned. |
+| `rows` | array | The first rows of the artifact, each an array with one value per column: `null`, a boolean, a number, a string, or an array for a list. A real that is not a number is the string `NaN`, `Infinity` or `-Infinity`; a decimal, a date, a time, a timestamp, an interval and a blob are strings, such as `"49.90"`, `"2026-03-01"`, `"2026-03-01T09:30:00.123456Z"`, `"P1DT2H"` or `"x'89500a'"`. |
+| `truncated` | boolean | Whether the preview holds fewer rows than the artifact. |
+
+<!-- example-call: execute_query -->
+```json
+{
+  "name": "execute_query",
+  "arguments": {
+    "source_id": "src_01jfz8v7c8d9e0f1g2h3j4k5m6",
+    "statement": "SELECT id, region, placed_at, total FROM Orders ORDER BY id",
+    "idempotency_key": "orders-by-id-1"
+  }
+}
+```
+
+With `--max-items 2`, the first two of the four rows:
+
+<!-- example-result: execute_query -->
+```json
+{
+  "query_id": "qry_01jfz8w4d5e6f7g8h9j0k1m2n3",
+  "sql_block_id": "blk_01jfz8w4d5e6f7g8h9j0k1m2n4",
+  "artifact_id": "art_01jfz8m7r1n5c2h3k4p5q6r7sd",
+  "table_block_id": "blk_01jfz8w4d5e6f7g8h9j0k1m2n5",
+  "columns": [
+    {"name": "id", "type": "Int64"},
+    {"name": "region", "type": "Utf8"},
+    {"name": "placed_at", "type": "Utf8"},
+    {"name": "total", "type": "Float64"}
+  ],
+  "row_count": 4,
+  "artifact_truncated": false,
+  "rows": [
+    [1, "EU", "2024-03-01 10:00:00", 48.95],
+    [2, "US", "2024-03-02 11:00:00", 12.0]
+  ],
+  "truncated": true
+}
+```
+
+## `inspect_artifact`
+
+Reads a page of the rows of an artifact of the bound workspace, such as the result of `execute_query`: the rows from `offset`, at most `limit` of them, with the artifact's columns, its row count and the offset of the next page.
+It reads the artifact the daemon keeps, through the protocol's artifact operations, and records nothing.
+An artifact of another workspace is refused with `unknown_artifact`, with the same message as an artifact no one has, and so is a deleted one.
+
+<!-- schema: inspect_artifact -->
+```json
+{
+  "type": "object",
+  "properties": {
+    "artifact_id": {
+      "type": "string",
+      "description": "The ID of an artifact of the bound workspace, as execute_query gives it, such as art_01jfz8m7r1n5c2h3k4p5q6r7sd."
+    },
+    "offset": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "The index of the first row of the page, from 0; 0 when absent."
+    },
+    "limit": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 200,
+      "description": "The most rows of the page, 50 when absent."
+    }
+  },
+  "required": ["artifact_id"],
+  "additionalProperties": false
+}
+```
+
+Caps: the items are `rows`, at most `limit` rows, and fewer when `--max-items` or `--max-bytes` cut them; the page continues at `next_offset` either way.
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `artifact_id` | string | The artifact. |
+| `columns` | array | Its columns in their order: `name` and `type`, as `execute_query` answers them. |
+| `row_count` | integer | The rows it keeps. |
+| `offset` | integer | The index of the page's first row. |
+| `rows` | array | The page's rows, each an array with one value per column, written as `execute_query` writes them; none for an offset at or past the end. |
+| `next_offset` | integer or null | The index of the first row after the page, to read on from; null when the page reaches the last row. |
+| `truncated` | boolean | Whether a cap cut the page, so it holds fewer rows than `limit` asked for and the artifact has from `offset`. |
+
+<!-- example-call: inspect_artifact -->
+```json
+{"name": "inspect_artifact", "arguments": {"artifact_id": "art_01jfz8m7r1n5c2h3k4p5q6r7sd", "offset": 2, "limit": 2}}
+```
+
+<!-- example-result: inspect_artifact -->
+```json
+{
+  "artifact_id": "art_01jfz8m7r1n5c2h3k4p5q6r7sd",
+  "columns": [
+    {"name": "id", "type": "Int64"},
+    {"name": "region", "type": "Utf8"},
+    {"name": "placed_at", "type": "Utf8"},
+    {"name": "total", "type": "Float64"}
+  ],
+  "row_count": 4,
+  "offset": 2,
+  "rows": [
+    [3, "EU", "2024-03-05 16:45:00", null],
+    [4, "APAC", "2024-04-01 07:30:00", 43.7]
+  ],
+  "next_offset": null,
+  "truncated": false
 }
 ```

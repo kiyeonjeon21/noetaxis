@@ -1,8 +1,18 @@
-//! The nine read tools of `noetaxis mcp` ([ADR 0033]): their declarations
-//! with their JSON Schema inputs, and what each call asks the daemon.
+//! The tools of `noetaxis mcp`: the nine read tools ([ADR 0033]) and the two
+//! query tools ([ADR 0038]), their declarations with their JSON Schema
+//! inputs, and what each call asks the daemon.
 //!
-//! Every tool reads only: it changes no workspace, session, source, block,
-//! query, artifact or graph, records no event and takes no idempotency key.
+//! The nine read tools read only: they change no workspace, session, source,
+//! block, query, artifact or graph, record no event and take no idempotency
+//! key.
+//! `execute_query` runs one read-only statement as an agent query of the
+//! bound session, with the idempotency key the agent gives, so the daemon
+//! records its SQL block, query, artifact and Table block, attributed to the
+//! principal it authenticated, under the workspace's query policy; it then
+//! waits, within [`QUERY_WAIT`], for the query's final state and answers a
+//! bounded preview of its rows.
+//! `inspect_artifact` reads a bounded page of an artifact of the bound
+//! workspace.
 //! Each call opens one protocol connection to the daemon through the CLI's
 //! client ([`crate::daemon_client`]) and asks only protocol operations of
 //! session protocol version 1 ([ADR 0030]); no tool opens a source or a graph
@@ -10,7 +20,8 @@
 //! Every tool that names a source first lists the bound workspace's sources
 //! and refuses a source that is not one of them with `unknown_source`, the
 //! same code and message whether no source has the ID or a source of another
-//! workspace has it.
+//! workspace has it; `inspect_artifact` refuses an artifact of another
+//! workspace with `unknown_artifact` the same way.
 //!
 //! | Tool | Arguments | Daemon operations | Items |
 //! | --- | --- | --- | --- |
@@ -23,26 +34,36 @@
 //! | `list_metrics` | `source_id`, `entity`? | list sources, semantic model | `metrics` |
 //! | `validate_sql` | `source_id`, `statements` | list sources, validate statement per statement | `results` |
 //! | `get_verified_knowledge` | `source_id` | list sources, verified knowledge | `items` |
+//! | `execute_query` | `source_id`, `statement`, `idempotency_key` | list sources, agent query, show query until final, show artifact, artifact page | `rows` |
+//! | `inspect_artifact` | `artifact_id`, `offset`?, `limit`? | show artifact, artifact page | `rows` |
 //!
-//! Each successful result is bounded by [`super::bounds`].
+//! Each successful result is bounded by [`super::bounds`]; rows are decoded
+//! by [`super::rows`].
 //!
 //! [ADR 0030]: ../../../../docs/decisions/0030-protocol-read-operations-for-discovery.md
 //! [ADR 0033]: ../../../../docs/decisions/0033-mcp-read-tools-and-output-bounds.md
+//! [ADR 0038]: ../../../../docs/decisions/0038-mcp-query-tools.md
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use noetaxis_protocol::{
-    ErrorCode, MAX_TERM_MATCHES, ResolveTermsRequest, SchemaTable, Source, ValidateStatementRequest,
+    AgentQueryRequest, Artifact, ClientLabel, ErrorCode, ExecutionState, IdempotencyKey,
+    MAX_TERM_MATCHES, Query, ResolveTermsRequest, SchemaTable, Source, ValidateStatementRequest,
 };
 use rmcp::model::{JsonObject, Tool, ToolAnnotations};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
+use tokio::time::Instant;
 
 use super::Binding;
-use super::bounds::{bound, bound_dropped};
-use super::error::{AMBIGUOUS_TABLE, ToolError, UNKNOWN_TABLE};
-use crate::daemon_client::Client;
+use super::bounds::{DEFAULT_MAX_ITEMS, bound, bound_dropped, bound_with};
+use super::error::{
+    AMBIGUOUS_TABLE, QUERY_NOT_COMPLETED, QUERY_STILL_RUNNING, ToolError, UNKNOWN_TABLE,
+};
+use super::rows;
+use crate::daemon_client::{Client, ClientError};
 
 /// Lists the sources of the bound workspace.
 const LIST_SOURCES: &str = "list_sources";
@@ -62,6 +83,28 @@ const LIST_METRICS: &str = "list_metrics";
 const VALIDATE_SQL: &str = "validate_sql";
 /// The verified knowledge of a discovered source.
 const GET_VERIFIED_KNOWLEDGE: &str = "get_verified_knowledge";
+/// Runs one read-only statement as an agent query and previews its result.
+const EXECUTE_QUERY: &str = "execute_query";
+/// Reads a page of the rows of an artifact.
+const INSPECT_ARTIFACT: &str = "inspect_artifact";
+
+/// The most rows of the preview `execute_query` answers, and of a page of
+/// `inspect_artifact` without `limit`; `--max-items` and `--max-bytes` can
+/// answer fewer.
+pub(crate) const PREVIEW_ROWS: u64 = 50;
+
+/// How long `execute_query` waits for its query's final state before it
+/// answers `query_still_running`; longer than the default statement timeout
+/// of the query policy, 30 seconds, so a query the default bounds reaches
+/// its final state first.
+pub(crate) const QUERY_WAIT: Duration = Duration::from_secs(60);
+
+/// The first pause between two reads of a waited query; each next pause is
+/// twice as long, up to [`MAX_POLL`].
+const FIRST_POLL: Duration = Duration::from_millis(10);
+
+/// The longest pause between two reads of a waited query.
+const MAX_POLL: Duration = Duration::from_millis(250);
 
 /// The declarations of every tool, in the order `tools/list` lists them.
 pub(crate) fn declared() -> Vec<Tool> {
@@ -81,6 +124,7 @@ pub(crate) fn declared() -> Vec<Tool> {
              these IDs as source_id.",
             json!({}),
             &[],
+            Effect::Reads,
         ),
         tool(
             DESCRIBE_SCHEMA,
@@ -90,6 +134,7 @@ pub(crate) fn declared() -> Vec<Tool> {
              with source_not_discovered.",
             json!({"source_id": source_id()}),
             &["source_id"],
+            Effect::Reads,
         ),
         tool(
             DESCRIBE_TABLE,
@@ -108,6 +153,7 @@ pub(crate) fn declared() -> Vec<Tool> {
                 }
             }),
             &["source_id", "table"],
+            Effect::Reads,
         ),
         tool(
             LIST_RELATIONSHIPS,
@@ -123,6 +169,7 @@ pub(crate) fn declared() -> Vec<Tool> {
                 }
             }),
             &["source_id"],
+            Effect::Reads,
         ),
         tool(
             GET_SEMANTIC_MODEL,
@@ -132,6 +179,7 @@ pub(crate) fn declared() -> Vec<Tool> {
              has one of.",
             json!({"source_id": source_id()}),
             &["source_id"],
+            Effect::Reads,
         ),
         tool(
             RESOLVE_TERM,
@@ -149,6 +197,7 @@ pub(crate) fn declared() -> Vec<Tool> {
                 }
             }),
             &["source_id", "term"],
+            Effect::Reads,
         ),
         tool(
             LIST_METRICS,
@@ -163,6 +212,7 @@ pub(crate) fn declared() -> Vec<Tool> {
                 }
             }),
             &["source_id"],
+            Effect::Reads,
         ),
         tool(
             VALIDATE_SQL,
@@ -182,6 +232,7 @@ pub(crate) fn declared() -> Vec<Tool> {
                 }
             }),
             &["source_id", "statements"],
+            Effect::Reads,
         ),
         tool(
             GET_VERIFIED_KNOWLEDGE,
@@ -192,11 +243,87 @@ pub(crate) fn declared() -> Vec<Tool> {
              Nothing inferred, observed or generated is in it.",
             json!({"source_id": source_id()}),
             &["source_id"],
+            Effect::Reads,
+        ),
+        tool(
+            EXECUTE_QUERY,
+            "Execute query",
+            "Runs one read-only SQL statement on a source of the bound workspace as an agent \
+             query of the bound session, and answers its query, its artifact, its columns, its \
+             row count and a preview of its first rows. The daemon records the SQL block, the \
+             query, the artifact and the Table block, attributed to this connection, and \
+             bounds the query by the workspace's query policy: a result past its rows or bytes \
+             is kept cut with artifact_truncated true, a statement past its timeout fails with \
+             statement_timeout, and a source it does not allow is refused with policy_denied. \
+             A write or several statements fail with read_only and change nothing. A call \
+             with the same idempotency_key and arguments answers the same query without \
+             running it again. Read more rows with inspect_artifact.",
+            json!({
+                "source_id": source_id(),
+                "statement": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "One read-only SQL statement in the source's dialect, such \
+                                    as a SELECT."
+                },
+                "idempotency_key": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": IdempotencyKey::MAX_LEN,
+                    "pattern": "^[!-~]+$",
+                    "description": "A key the agent chooses for this query, 1 to 128 printable \
+                                    ASCII characters without a space, new for each new query. \
+                                    Calling again with the same key and arguments, such as \
+                                    after query_still_running, answers the same query."
+                }
+            }),
+            &["source_id", "statement", "idempotency_key"],
+            Effect::Records,
+        ),
+        tool(
+            INSPECT_ARTIFACT,
+            "Inspect artifact",
+            "Reads a page of the rows of an artifact of the bound workspace, such as the \
+             result of execute_query: the rows from offset, at most limit of them, with the \
+             artifact's columns, its row count and the offset of the next page.",
+            json!({
+                "artifact_id": {
+                    "type": "string",
+                    "description": "The ID of an artifact of the bound workspace, as \
+                                    execute_query gives it, such as \
+                                    art_01jfz8m7r1n5c2h3k4p5q6r7sd."
+                },
+                "offset": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "The index of the first row of the page, from 0; 0 when \
+                                    absent."
+                },
+                "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": DEFAULT_MAX_ITEMS,
+                    "description": "The most rows of the page, 50 when absent."
+                }
+            }),
+            &["artifact_id"],
+            Effect::Reads,
         ),
     ]
 }
 
-/// A read-only tool named `name` with an object input schema of
+/// What calling a tool does, which its annotations declare.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Effect {
+    /// It only reads: it changes nothing, so a repeated call has no effect.
+    Reads,
+    /// It records new state of the workspace, once per idempotency key, so
+    /// a repeated call with the same arguments has no further effect; it
+    /// destroys nothing and changes no data source.
+    Records,
+}
+
+/// A tool named `name` that has `effect`, with an object input schema of
 /// `properties`, of which `required` are required and no other property is
 /// allowed.
 fn tool(
@@ -205,6 +332,7 @@ fn tool(
     description: &'static str,
     properties: Value,
     required: &[&str],
+    effect: Effect,
 ) -> Tool {
     let mut schema = JsonObject::new();
     schema.insert("type".to_owned(), json!("object"));
@@ -217,7 +345,7 @@ fn tool(
         .with_title(title)
         .with_annotations(
             ToolAnnotations::with_title(title)
-                .read_only(true)
+                .read_only(effect == Effect::Reads)
                 .destructive(false)
                 .idempotent(true)
                 .open_world(false),
@@ -225,11 +353,13 @@ fn tool(
 }
 
 /// Calls the tool `name` with `arguments` for `binding`, or `None` when no
-/// tool has that name.
+/// tool has that name; `client` is the label the MCP client reported in its
+/// handshake, which `execute_query` passes on as reported by the client.
 pub(crate) async fn call(
     binding: &Binding,
     name: &str,
     arguments: Option<JsonObject>,
+    client: Option<ClientLabel>,
 ) -> Option<Result<Value, ToolError>> {
     let result = match name {
         LIST_SOURCES => list_sources(binding, arguments).await,
@@ -241,6 +371,8 @@ pub(crate) async fn call(
         LIST_METRICS => list_metrics(binding, arguments).await,
         VALIDATE_SQL => validate_sql(binding, arguments).await,
         GET_VERIFIED_KNOWLEDGE => get_verified_knowledge(binding, arguments).await,
+        EXECUTE_QUERY => execute_query(binding, arguments, client).await,
+        INSPECT_ARTIFACT => inspect_artifact(binding, arguments).await,
         _ => return None,
     };
     Some(result)
@@ -297,6 +429,24 @@ struct MetricArguments {
 struct ValidateArguments {
     source_id: String,
     statements: Vec<String>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct QueryArguments {
+    source_id: String,
+    statement: String,
+    idempotency_key: String,
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PageArguments {
+    artifact_id: String,
+    #[serde(default)]
+    offset: Option<u64>,
+    #[serde(default)]
+    limit: Option<u64>,
 }
 
 /// `arguments` read as the arguments `T` of `tool`; absent arguments are an
@@ -645,6 +795,225 @@ async fn get_verified_knowledge(
     )
 }
 
+async fn execute_query(
+    binding: &Binding,
+    given: Option<JsonObject>,
+    client_label: Option<ClientLabel>,
+) -> Result<Value, ToolError> {
+    let QueryArguments {
+        source_id,
+        statement,
+        idempotency_key,
+    } = arguments(EXECUTE_QUERY, given)?;
+    let key = IdempotencyKey::new(idempotency_key).map_err(|_| {
+        ToolError::invalid_arguments(
+            EXECUTE_QUERY,
+            format!(
+                "idempotency_key must be 1 to {} printable ASCII characters without a space",
+                IdempotencyKey::MAX_LEN
+            ),
+        )
+    })?;
+    let (mut client, source) = source(binding, &source_id).await?;
+    let request = AgentQueryRequest {
+        statement,
+        source_id: source.id,
+        client: client_label,
+    };
+    let queued = client
+        .agent_query(&binding.session_id, &key, &request)
+        .await?;
+    let query = settle(&mut client, &queued.query.id, QUERY_WAIT).await?;
+    let artifact_id = query.artifact_id.clone().ok_or_else(|| {
+        ToolError::protocol(
+            ErrorCode::Internal,
+            format!("query {} completed without an artifact", query.id),
+        )
+    })?;
+    let artifact = client.show_artifact(&artifact_id).await?.artifact;
+    // The preview reads no more rows than the items cap could keep.
+    let preview = PREVIEW_ROWS.min(cap_rows(binding));
+    let page = client.artifact_page(&artifact.id, 0, preview).await?;
+    let rows = rows::decode(&artifact.id, page)?;
+    let dropped = u64::try_from(rows.len()).unwrap_or(u64::MAX) < artifact.row_count;
+    bound_dropped(
+        fields([
+            ("query_id", json!(query.id)),
+            ("sql_block_id", json!(query.block_id)),
+            ("artifact_id", json!(artifact.id)),
+            ("table_block_id", json!(query.table_block_id)),
+            ("columns", columns(&artifact)),
+            ("row_count", json!(artifact.row_count)),
+            ("artifact_truncated", json!(artifact.truncated)),
+        ]),
+        "rows",
+        rows,
+        dropped,
+        binding.caps,
+    )
+}
+
+/// The items cap of `binding` as a number of rows.
+fn cap_rows(binding: &Binding) -> u64 {
+    u64::try_from(binding.caps.max_items).unwrap_or(u64::MAX)
+}
+
+/// The columns of `artifact`, each its `name` and its Arrow `type`.
+fn columns(artifact: &Artifact) -> Value {
+    Value::Array(
+        artifact
+            .schema
+            .iter()
+            .map(|column| json!({"name": column.name, "type": column.data_type}))
+            .collect(),
+    )
+}
+
+/// What reads a query's current state, the daemon's client or, in the unit
+/// tests, a script of states.
+trait QueryReader {
+    /// The query `query_id` as it is now.
+    async fn read(&mut self, query_id: &str) -> Result<Query, ClientError>;
+}
+
+impl QueryReader for Client {
+    async fn read(&mut self, query_id: &str) -> Result<Query, ClientError> {
+        Ok(self.show_query(query_id).await?.query)
+    }
+}
+
+/// The query `query_id` once it is `completed`, read through `reader` until
+/// it leaves `queued` and `running` or until `wait` has passed.
+///
+/// A query that failed is the tool error of its error code, such as
+/// `read_only`, `statement_timeout`, `query_failed` or `quota_exceeded`; one
+/// that was cancelled or interrupted is `query_not_completed`; one still
+/// queued or running after `wait` is `query_still_running`, naming the query,
+/// which keeps running in the daemon.
+async fn settle(
+    reader: &mut impl QueryReader,
+    query_id: &str,
+    wait: Duration,
+) -> Result<Query, ToolError> {
+    let deadline = Instant::now() + wait;
+    let mut pause = FIRST_POLL;
+    loop {
+        let query = reader.read(query_id).await?;
+        match &query.state {
+            ExecutionState::Completed => return Ok(query),
+            ExecutionState::Failed => {
+                let (code, message) = query.error.map_or_else(
+                    || {
+                        (
+                            ErrorCode::QueryFailed.as_str().to_owned(),
+                            "the query failed".to_owned(),
+                        )
+                    },
+                    |error| (error.code.as_str().to_owned(), error.message),
+                );
+                return Err(ToolError::new(
+                    code,
+                    format!("query {query_id} failed: {message}"),
+                ));
+            }
+            ExecutionState::Queued | ExecutionState::Running => {}
+            ended @ (ExecutionState::Cancelled
+            | ExecutionState::Interrupted
+            | ExecutionState::Unknown(_)) => {
+                return Err(ToolError::new(
+                    QUERY_NOT_COMPLETED,
+                    format!("query {query_id} ended {} without a result", ended.as_str()),
+                ));
+            }
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(ToolError::new(
+                QUERY_STILL_RUNNING,
+                format!(
+                    "query {query_id} is still {} after {} seconds; it keeps running, and a call \
+                     with the same idempotency_key and arguments waits for it again",
+                    query.state.as_str(),
+                    wait.as_secs()
+                ),
+            ));
+        }
+        tokio::time::sleep(pause.min(deadline - now)).await;
+        pause = (pause * 2).min(MAX_POLL);
+    }
+}
+
+async fn inspect_artifact(
+    binding: &Binding,
+    given: Option<JsonObject>,
+) -> Result<Value, ToolError> {
+    let PageArguments {
+        artifact_id,
+        offset,
+        limit,
+    } = arguments(INSPECT_ARTIFACT, given)?;
+    let offset = offset.unwrap_or(0);
+    let limit = limit.unwrap_or(PREVIEW_ROWS);
+    if !(1..=DEFAULT_MAX_ITEMS).contains(&limit) {
+        return Err(ToolError::invalid_arguments(
+            INSPECT_ARTIFACT,
+            format!("limit must be from 1 to {DEFAULT_MAX_ITEMS}"),
+        ));
+    }
+    let mut client = binding.connect().await?;
+    let unknown = || {
+        ToolError::protocol(
+            ErrorCode::UnknownArtifact,
+            format!(
+                "no artifact of the workspace {} has the ID {artifact_id}",
+                binding.workspace_id
+            ),
+        )
+    };
+    // An artifact no one has and one of another workspace are refused alike.
+    let refused = |error: ClientError| match &error {
+        ClientError::Refused(body) if body.code == ErrorCode::UnknownArtifact => unknown(),
+        _ => ToolError::from(error),
+    };
+    let artifact = client
+        .show_artifact(&artifact_id)
+        .await
+        .map_err(refused)?
+        .artifact;
+    if artifact.workspace_id != binding.workspace_id {
+        return Err(unknown());
+    }
+    let wanted = limit.min(cap_rows(binding));
+    let page = client
+        .artifact_page(&artifact.id, offset, wanted)
+        .await
+        .map_err(refused)?;
+    let rows = rows::decode(&artifact.id, page)?;
+    let row_count = artifact.row_count;
+    // The caps cut the page when it holds fewer rows than were asked for and
+    // remain.
+    let asked = limit.min(row_count.saturating_sub(offset));
+    let dropped = u64::try_from(rows.len()).unwrap_or(u64::MAX) < asked;
+    let columns = columns(&artifact);
+    bound_with("rows", rows, dropped, binding.caps, |kept| {
+        let next = offset.saturating_add(u64::try_from(kept).unwrap_or(u64::MAX));
+        fields([
+            ("artifact_id", json!(artifact.id)),
+            ("columns", columns.clone()),
+            ("row_count", json!(row_count)),
+            ("offset", json!(offset)),
+            (
+                "next_offset",
+                if next < row_count {
+                    json!(next)
+                } else {
+                    Value::Null
+                },
+            ),
+        ])
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use noetaxis_protocol::SchemaColumn;
@@ -682,6 +1051,8 @@ mod tests {
                 "list_metrics",
                 "validate_sql",
                 "get_verified_knowledge",
+                "execute_query",
+                "inspect_artifact",
             ]
         );
         for tool in &tools {
@@ -711,10 +1082,146 @@ mod tests {
                     .as_deref()
                     .is_some_and(|text| !text.is_empty())
             );
+            // Every tool but execute_query only reads; none destroys
+            // anything, and a repeated call has no further effect.
             let annotations = tool.annotations.as_ref().unwrap();
-            assert_eq!(annotations.read_only_hint, Some(true), "{}", tool.name);
+            assert_eq!(
+                annotations.read_only_hint,
+                Some(tool.name != EXECUTE_QUERY),
+                "{}",
+                tool.name
+            );
             assert_eq!(annotations.destructive_hint, Some(false), "{}", tool.name);
+            assert_eq!(annotations.idempotent_hint, Some(true), "{}", tool.name);
         }
+        // The idempotency key takes what the protocol takes as a key.
+        let execute = tools
+            .iter()
+            .find(|tool| tool.name == EXECUTE_QUERY)
+            .unwrap();
+        let key = &execute.input_schema["properties"]["idempotency_key"];
+        assert_eq!(key["maxLength"], json!(IdempotencyKey::MAX_LEN));
+        assert_eq!(key["pattern"], json!("^[!-~]+$"));
+    }
+
+    #[test]
+    fn query_and_page_arguments_are_checked_before_anything_is_asked() {
+        let given = json!({"source_id": "src_x", "statement": "SELECT 1", "idempotency_key": "k"});
+        let parsed: QueryArguments = arguments(EXECUTE_QUERY, given.as_object().cloned()).unwrap();
+        assert_eq!(parsed.idempotency_key, "k");
+        let missing = arguments::<QueryArguments>(
+            EXECUTE_QUERY,
+            json!({"source_id": "src_x", "statement": "SELECT 1"})
+                .as_object()
+                .cloned(),
+        )
+        .unwrap_err();
+        assert!(missing.message().contains("idempotency_key"), "{missing:?}");
+        let negative = arguments::<PageArguments>(
+            INSPECT_ARTIFACT,
+            json!({"artifact_id": "art_x", "offset": -1})
+                .as_object()
+                .cloned(),
+        )
+        .unwrap_err();
+        assert_eq!(negative.code(), "invalid_arguments");
+        let page: PageArguments = arguments(
+            INSPECT_ARTIFACT,
+            json!({"artifact_id": "art_x"}).as_object().cloned(),
+        )
+        .unwrap();
+        assert_eq!((page.offset, page.limit), (None, None));
+    }
+
+    /// A reader that answers `states` in order, then the last one forever.
+    struct Script {
+        states: Vec<Query>,
+        reads: usize,
+    }
+
+    impl QueryReader for Script {
+        async fn read(&mut self, query_id: &str) -> Result<Query, ClientError> {
+            assert_eq!(query_id, "qry_a");
+            let index = self.reads.min(self.states.len() - 1);
+            self.reads += 1;
+            Ok(self.states[index].clone())
+        }
+    }
+
+    fn query(state: &str, error: Option<(&str, &str)>) -> Query {
+        serde_json::from_value(json!({
+            "id": "qry_a",
+            "workspace_id": "ws_a",
+            "session_id": "ses_a",
+            "block_id": "blk_a",
+            "source_id": "src_a",
+            "statement": "SELECT 1",
+            "state": state,
+            "error": error.map(|(code, message)| json!({"code": code, "message": message})),
+            "artifact_id": (state == "completed").then_some("art_a"),
+            "created_at": 1,
+            "updated_at": 2,
+        }))
+        .unwrap()
+    }
+
+    /// What `settle` answers for `states` within `wait`, and how many reads
+    /// it made.
+    fn settled(states: Vec<Query>, wait: Duration) -> (Result<Query, ToolError>, usize) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let mut script = Script { states, reads: 0 };
+        let result = runtime.block_on(settle(&mut script, "qry_a", wait));
+        (result, script.reads)
+    }
+
+    #[test]
+    fn a_query_is_waited_for_until_its_final_state_or_the_deadline() {
+        let (done, reads) = settled(
+            vec![
+                query("queued", None),
+                query("running", None),
+                query("running", None),
+                query("completed", None),
+            ],
+            QUERY_WAIT,
+        );
+        assert_eq!(done.unwrap().artifact_id.as_deref(), Some("art_a"));
+        assert_eq!(reads, 4);
+
+        // A failed query is the tool error of its own code.
+        let (failed, _) = settled(
+            vec![
+                query("running", None),
+                query("failed", Some(("read_only", "a write"))),
+            ],
+            QUERY_WAIT,
+        );
+        let failed = failed.unwrap_err();
+        assert_eq!(failed.code(), "read_only");
+        assert_eq!(failed.message(), "query qry_a failed: a write");
+        let (timeout, _) = settled(
+            vec![query("failed", Some(("statement_timeout", "too long")))],
+            QUERY_WAIT,
+        );
+        assert_eq!(timeout.unwrap_err().code(), "statement_timeout");
+        for state in ["cancelled", "interrupted", "paused"] {
+            let (ended, _) = settled(vec![query(state, None)], QUERY_WAIT);
+            let ended = ended.unwrap_err();
+            assert_eq!(ended.code(), QUERY_NOT_COMPLETED, "{state}");
+            assert!(ended.message().contains(state), "{ended:?}");
+        }
+
+        // A query still running at the deadline is named, so a retry with
+        // the same key finds it again.
+        let (running, reads) = settled(vec![query("running", None)], Duration::from_millis(60));
+        let running = running.unwrap_err();
+        assert_eq!(running.code(), QUERY_STILL_RUNNING);
+        assert!(running.message().contains("qry_a"), "{running:?}");
+        assert!(running.message().contains("idempotency_key"), "{running:?}");
+        assert!(reads >= 2, "{reads}");
     }
 
     #[test]

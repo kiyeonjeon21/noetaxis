@@ -2,8 +2,9 @@
 
 `noetaxis mcp` is a Model Context Protocol server over stdio.
 An external agent launches it as a child process and talks MCP to it on its stdin and stdout.
-It is bound to one workspace and one open session of a running `noetaxisd`, and it offers only read-only discovery tools over the data sources of that workspace.
-Nothing it does runs a query or changes a workspace, a session, a source, a block, a query, an artifact or a graph, and it records no event.
+It is bound to one workspace and one open session of a running `noetaxisd`, and it offers read-only discovery tools over the data sources of that workspace, a tool that runs one read-only query, and a tool that reads the query's result by pages.
+The discovery tools and `inspect_artifact` change nothing and record no event.
+`execute_query` runs one read-only statement as a query of the bound session, which the daemon records in the workspace, attributed to the agent, for every attached client to see; it never changes a data source, a source registration, a graph or the query policy.
 
 The server reaches the daemon only through the session protocol and the same client as `noetaxis daemon`, as a local client or as an enrolled device, so every tool call passes the daemon's authentication.
 It is part of the `noetaxis` binary and never depends on the daemon's crate.
@@ -13,6 +14,9 @@ It is part of the `noetaxis` binary and never depends on the daemon's crate.
 - [ADR 0031](../decisions/0031-mcp-server-placement-and-transport.md) records where the server lives and its stdio transport, and why it does not serve Streamable HTTP.
 - [ADR 0032](../decisions/0032-mcp-agent-identity-and-attribution.md) records the identity of an MCP connection.
 - [ADR 0033](../decisions/0033-mcp-read-tools-and-output-bounds.md) records the tool set, the output bounds and the error shape.
+- [ADR 0034](../decisions/0034-agent-request-identification-and-attribution.md) records how the daemon identifies and attributes an agent query.
+- [ADR 0037](../decisions/0037-query-policy-engine.md) records the query policy of agent queries, its limits and its defaults.
+- [ADR 0038](../decisions/0038-mcp-query-tools.md) records the two query tools, the idempotency key the agent gives, the preview and page caps, and the wait for a query's end.
 
 ## Launching
 
@@ -124,7 +128,7 @@ For an enrolled device, add `--device` and the credential file's path to `args`;
 
 A successful tool result is one JSON object.
 It is the result's structured content and, as the same compact JSON text, its one text content.
-It holds the fields that say what it answers, such as `source_id` and `revision`, one array of items, such as `tables` or `relationships`, and the boolean `truncated`, which every successful result carries.
+It holds the fields that say what it answers, such as `source_id` and `revision`, one array of items, such as `tables`, `relationships` or the `rows` of a query result, and the boolean `truncated`, which every successful result carries.
 
 ### Caps and `truncated`
 
@@ -141,8 +145,46 @@ It drops whole items from the end and never cuts inside an item, a string or a U
 `validate_sql` checks only the statements within the items cap, and its result is `truncated` when it was given more.
 A result whose fields alone, without any item, exceed the bytes cap is the tool error `result_too_large`.
 
-No tool returns rows in this milestone, so there is no rows cap.
-An agent that sees `truncated: true` narrows its question, for example with `describe_table` for one table, or with the `table` argument of `list_relationships`; no tool pages.
+The items of `execute_query` and `inspect_artifact` are rows, so a row is kept or dropped whole and the items cap is also their rows cap.
+`execute_query` answers a preview of at most 50 rows and never the whole result, and `inspect_artifact` a page of at most `limit` rows, 50 by default and 200 at most; the caps can answer fewer.
+An agent that sees `truncated: true` narrows its question, for example with `describe_table` for one table, or with the `table` argument of `list_relationships`, or, for rows, reads on with `inspect_artifact` from the `next_offset` it answered; no discovery tool pages.
+
+## Queries and the query policy
+
+`execute_query` sends one agent query to the daemon, the session protocol's `POST /v1/sessions/{session_id}/agent-queries`, with the statement, the source, the idempotency key the agent gave and the client label the agent reported in its MCP handshake.
+The daemon decides it under the workspace's query policy, records it, runs it through its execution path and the connector's read-only check, and keeps its result as an artifact; the server waits up to 60 seconds for the query to end and then reads the artifact's first page.
+The policy is enforced by the daemon for every agent query, whoever sends it, not by this server:
+
+| Limit | Default | Past it |
+| --- | --- | --- |
+| rows | 10000 | The artifact keeps the first rows, and `artifact_truncated` is true. |
+| bytes | 16777216 | The artifact keeps the rows that fit, and `artifact_truncated` is true. |
+| statement timeout | 30000 ms | The query fails with `statement_timeout` and keeps nothing. |
+| allowed sources | every source of the workspace | The query is refused with `policy_denied` before anything is recorded. |
+
+A write or several statements in one fail with `read_only` under any policy.
+An administrator sets the policy of a workspace on the daemon's machine, beside the running daemon, with `noetaxisd workspace policy set <WORKSPACE_ID>` and its flags `--max-rows`, `--max-result-bytes`, `--statement-timeout-ms`, `--allow-source` and `--allow-all-sources`; `noetaxisd workspace policy show` prints it and `reset` brings the defaults back.
+No tool and no request of the session protocol changes it, so an agent cannot loosen it, whatever its statements, its arguments or the rows it reads say.
+The text of a statement, of its comments and literals, of the client label and of the rows decides nothing: the same query with and without instructions in it has the same outcome and the same error code.
+
+A query the policy denies is a tool error like any other:
+
+<!-- example-error -->
+```json
+{
+  "error": {
+    "code": "policy_denied",
+    "message": "the query policy of workspace ws_01jfz8m7r1n5c2h3k4p5q6r7s8 does not allow source src_01jfz8v7c8d9e0f1g2h3j4k5m6"
+  }
+}
+```
+
+### Retrying
+
+The idempotency key is the agent's to choose, new for each new query.
+A call with the same key and the same arguments answers the same query and records nothing more: after a `query_still_running` error, after a lost answer or after the server restarted.
+The same key with another statement or source is refused with `idempotency_key_reused`, and so is a key another principal, such as another enrolled device, already used.
+A refused request, such as one the policy denied, keeps no key, so the same key can be used again once the policy allows it.
 
 ## Errors
 
@@ -165,6 +207,14 @@ No message holds a token, a device secret or a password.
 | Code | When |
 | --- | --- |
 | `unknown_source` | No source of the bound workspace has the ID: no source has it, or a source of another workspace has it, which is answered the same way. |
+| `unknown_artifact` | `inspect_artifact` found no artifact of the bound workspace with the ID: no artifact has it, it was deleted, or an artifact of another workspace has it, which is answered the same way. |
+| `policy_denied` | The workspace's query policy does not allow `execute_query` on the source; nothing was recorded. |
+| `read_only` | The statement of `execute_query` would write, or is several statements; the query failed and kept nothing, and the source is unchanged. |
+| `statement_timeout` | The statement of `execute_query` ran past the query policy's timeout; the query failed and kept nothing. |
+| `query_failed` | The source or its engine refused or failed the statement of `execute_query`, for example a syntax error. |
+| `quota_exceeded` | Keeping the result of `execute_query` would take the workspace past its storage quota; the query failed and kept nothing. |
+| `idempotency_key_reused` | The `idempotency_key` of `execute_query` was used before with other arguments, or by another principal. |
+| `session_closed` | The bound session was closed after the server started, so it takes no query. |
 | `source_not_discovered` | The source was never discovered, so the daemon has no graph of it to read. |
 | `source_unavailable` | The daemon cannot open the source, for example a file that is gone. |
 | `secret_unavailable` | The daemon cannot read the password the source's credential reference names. |
@@ -175,6 +225,9 @@ No message holds a token, a device secret or a password.
 | `unknown_table` | `describe_table` found no table of that name. |
 | `ambiguous_table` | `describe_table` found tables of that name in several schemas and no `schema` was given. |
 | `result_too_large` | The result's fields alone, without any item, exceed the bytes cap. |
+| `query_still_running` | The query of `execute_query` did not end within 60 seconds; it keeps running, and a call with the same key and arguments waits for it again. |
+| `query_not_completed` | The query of `execute_query` ended without a result: it was cancelled, or interrupted because the daemon stopped. |
+| `result_unreadable` | The rows of the artifact cannot be written as JSON, for example a column of a type the server does not know. |
 
 The daemon's other error codes of [session protocol version 1](../protocol/v1.md) keep their wire spelling as `code` when the daemon answers one.
 
@@ -190,7 +243,10 @@ A JSON-RPC error is left for what is not a call of a declared tool:
 ## Identity
 
 The identity of an MCP connection is the principal the daemon authenticates on each request, the local owner of the token or the enrolled device, together with the bound workspace and session.
-The client name the agent reports in the MCP handshake is a label only, and no tool of this milestone records anything to attribute.
+The client name the agent reports in the MCP handshake is a label only.
+`execute_query` is the one tool that records something, and the daemon attributes it: the SQL block, the query, every event of the query, the artifact and the Table block carry an attribution with the principal, `local_owner` or the device's `dev_` ID, the workspace and the session, and the reported label, marked as reported by the client.
+The server passes the label on only when the protocol takes it, a name of 1 to 128 bytes and a version of at most 128 bytes without a control character, and leaves it out otherwise.
+`noetaxis daemon follow` prints the attribution on the event lines of the query, and `noetaxis daemon artifact show` on the artifact's `agent` line, for a local client and an enrolled device alike.
 
 ## How these documents are checked
 
@@ -199,10 +255,10 @@ Each JSON block of these documents follows a marker comment that says what it is
 - `<!-- schema: TOOL -->`: the exact input schema the server declares for the tool `TOOL`;
 - `<!-- example-call: TOOL -->`: the `params` of a `tools/call` request, the tool's `name` and its `arguments`;
 - `<!-- example-result: TOOL -->`: the structured content of a successful result of that tool;
-- `<!-- example-error -->`: the structured content of a failed tool call;
+- `<!-- example-error -->`: the structured content of a failed tool call, of which there may be several;
 - `<!-- example-config -->`: an agent's MCP server configuration.
 
 The test `crates/noetaxis-cli/tests/daemon_mcp_docs.rs` starts a real `noetaxisd`, launches `noetaxis mcp` and takes the tools from the server's own `tools/list`.
 It fails when a declared tool has no documented schema or no example call, when an example names a tool the server does not declare, when a documented schema is not equal to the declared one, or when an example call's arguments do not validate against the declared schema.
-It also runs every example call against the committed fixtures and checks that the documented result has the fields of the real answer, and it checks the flags of the table above against `noetaxis mcp --help`.
+It also runs every example call, in order, against the committed fixtures and checks that the documented result has the fields of the real answer, the artifact of the `inspect_artifact` example being the one the `execute_query` example created; it checks the flags of the table above against `noetaxis mcp --help`, the error codes against real failures, the policy defaults against `noetaxisd workspace policy show`, and the documented policy denial against a real one.
 Run it alone with `cargo build --workspace` and then `cargo test --workspace --test daemon_mcp_docs`.

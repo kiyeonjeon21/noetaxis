@@ -15,7 +15,7 @@
 //!   whose arguments validate against the declared schema of `TOOL`;
 //! - `<!-- example-result: TOOL -->`: an object with a boolean `truncated`;
 //! - `<!-- example-error -->`: `{"error":{"code","message"}}` and nothing
-//!   else;
+//!   else, as often as the documents show one;
 //! - `<!-- example-config -->`: an `mcpServers` object whose servers run
 //!   `noetaxis mcp` with flags the README documents.
 //!
@@ -65,6 +65,10 @@ const DOC_ACTIVITY: &str = "src_01jfz8v2b3c4d5e6f7g8h9j0k1";
 
 /// The relationship docs/mcp/tools.md shows as approved.
 const APPROVED: &str = "OrderItems.sku->Products.sku";
+
+/// The ID docs/mcp/tools.md gives the artifact of its `execute_query`
+/// example, which its `inspect_artifact` example reads.
+const DOC_ARTIFACT: &str = "art_01jfz8m7r1n5c2h3k4p5q6r7sd";
 
 /// What a marked block of docs/mcp/ is.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -649,16 +653,18 @@ fn the_check_refuses_diverging_missing_and_undeclared_documentation() {
 }
 
 /// The arguments of the documented example call `call`, with the documented
-/// source IDs replaced by those of the fixture.
+/// source and artifact IDs replaced by those of the fixture.
 fn arguments(call: &Value, ids: &[(&str, &str)]) -> Value {
     let mut arguments = call["arguments"].clone();
-    if let Some(source_id) = arguments.get_mut("source_id") {
-        let documented = source_id.as_str().unwrap().to_owned();
-        let (_, real) = ids
-            .iter()
-            .find(|(doc, _)| *doc == documented)
-            .unwrap_or_else(|| panic!("{documented} is not a source of docs/mcp/tools.md"));
-        *source_id = json!(real);
+    for field in ["source_id", "artifact_id"] {
+        if let Some(id) = arguments.get_mut(field) {
+            let documented = id.as_str().unwrap().to_owned();
+            let (_, real) = ids
+                .iter()
+                .find(|(doc, _)| *doc == documented)
+                .unwrap_or_else(|| panic!("{documented} is not an ID of docs/mcp/tools.md"));
+            *id = json!(real);
+        }
     }
     arguments
 }
@@ -686,7 +692,7 @@ fn every_example_call_answers_a_result_with_the_documented_fields() {
         .output()
         .unwrap();
     assert_eq!(accepted.status.code(), Some(0), "{accepted:?}");
-    let ids = [(DOC_SHOP, shop.as_str()), (DOC_ACTIVITY, activity.as_str())];
+    let mut ids = vec![(DOC_SHOP, shop.clone()), (DOC_ACTIVITY, activity.clone())];
 
     let (blocks, problems) = blocks(&documents());
     assert_eq!(problems, Vec::<String>::new());
@@ -696,7 +702,17 @@ fn every_example_call_answers_a_result_with_the_documented_fields() {
     for block in &blocks {
         match &block.kind {
             Kind::Call(tool) => {
-                let answer = success(&mcp.call(tool, arguments(&block.value, &ids)));
+                let pairs: Vec<(&str, &str)> = ids
+                    .iter()
+                    .map(|(doc, real)| (*doc, real.as_str()))
+                    .collect();
+                let answer = success(&mcp.call(tool, arguments(&block.value, &pairs)));
+                // The artifact the documented query created is the one the
+                // documented page reads.
+                if tool == "execute_query" {
+                    let artifact = answer["artifact_id"].as_str().unwrap().to_owned();
+                    ids.push((DOC_ARTIFACT, artifact));
+                }
                 last_call = Some((tool.as_str(), answer));
             }
             Kind::Result(tool) => {
@@ -828,6 +844,7 @@ fn the_documented_flags_error_codes_and_json_rpc_errors_are_the_servers() {
             "{code} is not in the README's codes"
         );
     };
+    let query = |statement: &str, key: &str| json!({"source_id": shop, "statement": statement, "idempotency_key": key});
     for (tool, arguments, expected) in [
         (
             "describe_schema",
@@ -844,11 +861,74 @@ fn the_documented_flags_error_codes_and_json_rpc_errors_are_the_servers() {
             json!({"source_id": shop}),
             "invalid_arguments",
         ),
+        (
+            "inspect_artifact",
+            json!({"artifact_id": DOC_ARTIFACT}),
+            "unknown_artifact",
+        ),
+        (
+            "execute_query",
+            query("DELETE FROM Orders", "write"),
+            "read_only",
+        ),
+        (
+            "execute_query",
+            query("SELECT FROM WHERE", "broken"),
+            "query_failed",
+        ),
+        (
+            "execute_query",
+            query("SELECT 2", "write"),
+            "idempotency_key_reused",
+        ),
     ] {
         let (code, _) = failure(&mcp.call(tool, arguments));
         assert_eq!(code, expected);
         documented_code(&code);
     }
+
+    // The documented policy defaults are those `noetaxisd workspace policy
+    // show` prints, and a denial is the documented error.
+    let policy = |args: &[&str]| {
+        let mut command = vec!["workspace", "policy"];
+        command.extend(args);
+        command.push(&fixture.workspace_id);
+        let output = daemon.admin(&command);
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let shown = policy(&["show"]);
+    for (field, documented) in [
+        ("max_rows=10000", "| rows | 10000 |"),
+        ("max_result_bytes=16777216", "| bytes | 16777216 |"),
+        (
+            "statement_timeout_ms=30000",
+            "| statement timeout | 30000 ms |",
+        ),
+        (
+            "sources=all",
+            "| allowed sources | every source of the workspace |",
+        ),
+    ] {
+        assert!(shown.contains(field), "{shown}");
+        assert!(readme.contains(documented), "{documented}");
+    }
+    let activity = daemon.register(&fixture.workspace_id, "activity", "csv", &csv_dir());
+    policy(&["set", "--allow-source", &activity]);
+    let (code, message) = failure(&mcp.call("execute_query", query("SELECT 1", "denied")));
+    assert_eq!(code, "policy_denied");
+    documented_code(&code);
+    let documented_denial = blocks(&documents)
+        .0
+        .into_iter()
+        .find(|block| block.kind == Kind::Error && block.value["error"]["code"] == code)
+        .expect("no documented policy denial");
+    let documented_message = documented_denial.value["error"]["message"]
+        .as_str()
+        .unwrap()
+        .replace("ws_01jfz8m7r1n5c2h3k4p5q6r7s8", &fixture.workspace_id)
+        .replace(DOC_SHOP, &shop);
+    assert_eq!(message, documented_message);
 
     // A tool the server does not declare is the documented JSON-RPC error.
     match mcp.call_raw("drop_table", json!({})) {

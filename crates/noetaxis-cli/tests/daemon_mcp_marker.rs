@@ -43,7 +43,6 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 
 use mcp_support::{
     Daemon, Mcp, csv_dir, failure, mcp_output, noetaxisd, scratch, sqlite_file, success, text,
@@ -478,14 +477,7 @@ fn marker_reaches_no_mcp_surface(test: &str, log_level: Option<&str>) {
         snapshot[0].starts_with(&format!("snapshot {workspace_id} seq=")),
         "{snapshot:?}"
     );
-    let shown = Command::new(&binary)
-        .arg("--state-dir")
-        .arg(&daemon.state_dir)
-        .args(["workspace", "show", &workspace_id])
-        .env_remove("NOETAXIS_STATE_DIR")
-        .stdin(Stdio::null())
-        .output()
-        .unwrap();
+    let shown = daemon.admin(&["workspace", "show", &workspace_id]);
     assert_eq!(shown.status.code(), Some(0), "{shown:?}");
     let events = String::from_utf8(shown.stdout.clone()).unwrap();
     assert!(

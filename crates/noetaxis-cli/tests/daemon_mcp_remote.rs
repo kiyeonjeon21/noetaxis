@@ -10,6 +10,8 @@
 //! `NOETAXIS_STATE_DIR` nor `NOETAXIS_DEVICE` in its environment.
 //! A credential file pinned to another fingerprint and a revoked device get
 //! no data, only a refusal at startup or a tool error.
+//! A device's query is attributed to its device ID, which the local client
+//! and the device itself read on the artifact ([ADR 0038]).
 //!
 //! The sources are the committed fixtures, read in place: the core's SQLite
 //! fixture `shop` and the CSV files of fixtures/data `activity`.
@@ -19,6 +21,7 @@
 //!
 //! [ADR 0031]: ../../../docs/decisions/0031-mcp-server-placement-and-transport.md
 //! [ADR 0032]: ../../../docs/decisions/0032-mcp-agent-identity-and-attribution.md
+//! [ADR 0038]: ../../../docs/decisions/0038-mcp-query-tools.md
 
 mod mcp_support;
 
@@ -38,8 +41,9 @@ use serde_json::{Value, json};
 /// The tests' name in a skip notice.
 const SUITE: &str = "daemon MCP remote";
 
-/// The tools the server declares, in the order it lists them.
-const TOOLS: [&str; 9] = [
+/// The tools the server declares, in the order it lists them: the nine read
+/// tools, then the two query tools.
+const TOOLS: [&str; 11] = [
     "list_sources",
     "describe_schema",
     "describe_table",
@@ -49,7 +53,12 @@ const TOOLS: [&str; 9] = [
     "list_metrics",
     "validate_sql",
     "get_verified_knowledge",
+    "execute_query",
+    "inspect_artifact",
 ];
+
+/// A read of the SQLite fixture with four rows.
+const ORDERS: &str = "SELECT id, region FROM Orders ORDER BY id";
 
 /// The declared relationship of the SQLite fixture that the tests accept
 /// through the CLI's approval path.
@@ -75,7 +84,6 @@ struct Device {
 /// (CSV).
 struct Fixture {
     daemon: Daemon,
-    binary: PathBuf,
     workspace_id: String,
     session_id: String,
     shop_id: String,
@@ -115,7 +123,6 @@ impl Fixture {
         daemon.discover(&activity_id);
         Some(Self {
             daemon,
-            binary,
             workspace_id,
             session_id,
             shop_id,
@@ -128,14 +135,7 @@ impl Fixture {
     /// The stdout lines of the administrative command `noetaxisd <args>` on
     /// the daemon's store, which must succeed.
     fn admin(&self, args: &[&str]) -> Vec<String> {
-        let output = Command::new(&self.binary)
-            .arg("--state-dir")
-            .arg(&self.daemon.state_dir)
-            .args(args)
-            .env_remove("NOETAXIS_STATE_DIR")
-            .stdin(Stdio::null())
-            .output()
-            .unwrap();
+        let output = self.daemon.admin(args);
         assert_eq!(output.status.code(), Some(0), "{args:?}: {output:?}");
         String::from_utf8(output.stdout)
             .unwrap()
@@ -198,6 +198,27 @@ impl Fixture {
             "--session".into(),
             self.session_id.clone().into(),
         ]
+    }
+
+    /// The stdout lines of `noetaxis daemon --device <device> <args>`, the
+    /// device's own client over the remote listener, which must succeed.
+    fn device_client(&self, device: &Device, args: &[&str]) -> Vec<String> {
+        let output = Command::new(noetaxis())
+            .arg("daemon")
+            .arg("--device")
+            .arg(&device.path)
+            .args(args)
+            .env_remove("NOETAXIS_STATE_DIR")
+            .env_remove("NOETAXIS_DEVICE")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(0), "{args:?}: {output:?}");
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect()
     }
 
     /// One call of every read tool, in the order the server lists them, each
@@ -298,7 +319,7 @@ fn an_enrolled_device_answers_every_read_tool_as_a_local_client_over_the_remote_
     // the local token.
     let calls = fixture.calls();
     let names: Vec<&str> = calls.iter().map(|(name, _)| *name).collect();
-    assert_eq!(names, TOOLS);
+    assert_eq!(names, TOOLS[..9]);
     let local = Mcp::start(
         &fixture
             .daemon
@@ -415,6 +436,107 @@ fn an_enrolled_device_answers_every_read_tool_as_a_local_client_over_the_remote_
 }
 
 #[test]
+fn an_enrolled_device_executes_and_inspects_queries_attributed_to_its_device_id() {
+    let Some(fixture) = Fixture::start("queries") else {
+        return;
+    };
+    let device = fixture.enroll("agent");
+    let remote = Mcp::start(&fixture.device_args(&device.path));
+    let label = {
+        let client = rmcp::model::Implementation::from_build_env();
+        format!("{}/{}", client.name, client.version)
+    };
+
+    // The device runs a query and reads its artifact over the remote
+    // listener.
+    let query =
+        json!({"source_id": fixture.shop_id, "statement": ORDERS, "idempotency_key": "device"});
+    let executed = success(&remote.call("execute_query", query.clone()));
+    assert_eq!(executed["row_count"], 4);
+    assert_eq!(executed["truncated"], false);
+    let artifact = executed["artifact_id"].as_str().unwrap().to_owned();
+    let page = success(&remote.call(
+        "inspect_artifact",
+        json!({"artifact_id": artifact, "offset": 2}),
+    ));
+    assert_eq!(
+        page["rows"],
+        json!(executed["rows"].as_array().unwrap()[2..])
+    );
+    assert_eq!(page["next_offset"], Value::Null);
+
+    // The daemon attributed it to the device: the local client and the
+    // device itself read the device's ID on the artifact's provenance.
+    let attribution = format!(
+        "agent agent=device:{} session={} client={label}",
+        device.id, fixture.session_id
+    );
+    let provenance = format!(
+        "provenance session={} query={} origin_block=none",
+        fixture.session_id,
+        executed["query_id"].as_str().unwrap()
+    );
+    let local = fixture.daemon.client(&["artifact", "show", &artifact]);
+    assert_eq!(local.status.code(), Some(0), "{local:?}");
+    let local: Vec<String> = String::from_utf8(local.stdout)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    let remote_lines = fixture.device_client(&device, &["artifact", "show", &artifact]);
+    for lines in [&local, &remote_lines] {
+        assert!(lines.contains(&provenance), "{lines:?}");
+        assert!(lines.contains(&attribution), "{lines:?}");
+    }
+    assert_eq!(local, remote_lines);
+
+    // The key the device used is the device's: the local owner sending it
+    // is refused, and runs its own query under its own key, which the device
+    // reads too.
+    let local_mcp = Mcp::start(
+        &fixture
+            .daemon
+            .mcp_args(&fixture.workspace_id, &fixture.session_id),
+    );
+    let (code, message) = failure(&local_mcp.call("execute_query", query));
+    assert_eq!(code, "idempotency_key_reused", "{message}");
+    let owned = success(&local_mcp.call(
+        "execute_query",
+        json!({"source_id": fixture.activity_id, "statement": "SELECT * FROM users", "idempotency_key": "owner"}),
+    ));
+    assert_eq!(local_mcp.close().code(), Some(0));
+    let read = success(&remote.call(
+        "inspect_artifact",
+        json!({"artifact_id": owned["artifact_id"]}),
+    ));
+    assert_eq!(read["rows"], owned["rows"]);
+    let owner_lines = fixture.device_client(
+        &device,
+        &["artifact", "show", owned["artifact_id"].as_str().unwrap()],
+    );
+    assert!(
+        owner_lines.contains(&format!(
+            "agent agent=local_owner session={} client={label}",
+            fixture.session_id
+        )),
+        "{owner_lines:?}"
+    );
+
+    // No output shows the device secret, the enrollment token or the local
+    // token.
+    let token = fixture.daemon.token();
+    assert_eq!(remote.stderr(), "");
+    assert_no_credential("the server's stdout", &remote.stdout(), &device, &token);
+    assert_no_credential(
+        "the device's client",
+        &remote_lines.join("\n"),
+        &device,
+        &token,
+    );
+    assert_eq!(remote.close().code(), Some(0));
+}
+
+#[test]
 fn a_credential_pinned_to_another_fingerprint_or_a_revoked_device_gets_no_data() {
     let Some(fixture) = Fixture::start("refused") else {
         return;
@@ -445,7 +567,19 @@ fn a_credential_pinned_to_another_fingerprint_or_a_revoked_device_gets_no_data()
     // fingerprint answers every tool with a tool error and no data, and
     // answers again once the file is right.
     let mcp = Mcp::start(&fixture.device_args(&device.path));
-    let calls = fixture.calls();
+    // Every tool, the query tools included: a query the device ran, repeated
+    // with its key, and a page of its artifact.
+    let mut calls = fixture.calls();
+    let query =
+        json!({"source_id": fixture.shop_id, "statement": ORDERS, "idempotency_key": "refused"});
+    let executed = success(&mcp.call("execute_query", query.clone()));
+    calls.push(("execute_query", query));
+    calls.push((
+        "inspect_artifact",
+        json!({"artifact_id": executed["artifact_id"]}),
+    ));
+    let names: Vec<&str> = calls.iter().map(|(name, _)| *name).collect();
+    assert_eq!(names, TOOLS);
     for (name, arguments) in &calls {
         success(&mcp.call(name, arguments.clone()));
     }

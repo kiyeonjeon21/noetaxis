@@ -1,8 +1,9 @@
-//! The output bounds of every tool result ([ADR 0033]).
+//! The output bounds of every tool result ([ADR 0033], [ADR 0038]).
 //!
 //! A successful result is one JSON object: the fields that say what it
 //! answers, such as `source_id` and `revision`, one array of items, such as
-//! `tables` or `relationships`, and the boolean `truncated`.
+//! `tables`, `relationships` or the `rows` of a query result, and the
+//! boolean `truncated`.
 //! Two caps bound it, the same for every tool:
 //!
 //! - the items cap, [`Caps::max_items`]: at most that many items, the first
@@ -17,8 +18,11 @@
 //! `truncated` is true exactly when it dropped an item.
 //! A result whose fields alone, with no item, exceed the bytes cap is the
 //! tool error `result_too_large` rather than an answer.
+//! A row is one item, so a row is kept or dropped whole ([`bound_with`] for
+//! a page whose next offset depends on the rows it keeps).
 //!
 //! [ADR 0033]: ../../../../docs/decisions/0033-mcp-read-tools-and-output-bounds.md
+//! [ADR 0038]: ../../../../docs/decisions/0038-mcp-query-tools.md
 
 use serde_json::{Map, Value};
 
@@ -78,11 +82,25 @@ pub(crate) fn bound(
 /// [`bound`] for `items` that are already the first of a longer list when
 /// `dropped` is true, so the result is `truncated` whatever else fits.
 pub(crate) fn bound_dropped(
-    mut fields: Map<String, Value>,
+    fields: Map<String, Value>,
+    field: &str,
+    items: Vec<Value>,
+    dropped: bool,
+    caps: Caps,
+) -> Result<Value, ToolError> {
+    bound_with(field, items, dropped, caps, |_| fields.clone())
+}
+
+/// [`bound_dropped`] for a result some of whose fields depend on how many
+/// items it keeps, such as the offset of the next page: `fields_of(kept)`
+/// are the fields of the result that keeps the first `kept` items, and the
+/// longest prefix whose whole result fits is kept.
+pub(crate) fn bound_with(
     field: &str,
     mut items: Vec<Value>,
     dropped: bool,
     caps: Caps,
+    fields_of: impl Fn(usize) -> Map<String, Value>,
 ) -> Result<Value, ToolError> {
     let mut truncated = dropped;
     if items.len() > caps.max_items {
@@ -93,9 +111,13 @@ pub(crate) fn bound_dropped(
     // be; each kept item adds its own text, and a comma after the first, and
     // `false` is one byte longer than `true`. The fields must fit with
     // either, so that an answer with no item is never refused.
-    fields.insert(field.to_owned(), Value::Array(Vec::new()));
-    fields.insert(TRUNCATED.to_owned(), Value::Bool(true));
-    let skeleton = json_len(&Value::Object(fields.clone()))?;
+    let skeleton_of = |kept: usize| {
+        let mut fields = fields_of(kept);
+        fields.insert(field.to_owned(), Value::Array(Vec::new()));
+        fields.insert(TRUNCATED.to_owned(), Value::Bool(true));
+        json_len(&Value::Object(fields))
+    };
+    let skeleton = skeleton_of(0)?;
     if skeleton + 1 > caps.max_bytes {
         return Err(ToolError::new(
             RESULT_TOO_LARGE,
@@ -108,18 +130,19 @@ pub(crate) fn bound_dropped(
     }
     let sizes = items.iter().map(json_len).collect::<Result<Vec<_>, _>>()?;
     let all = items.len();
-    let size_of = |kept: usize, truncated: bool| {
+    let size_of = |kept: usize, truncated: bool| -> Result<usize, ToolError> {
         let items: usize = sizes[..kept].iter().sum();
-        skeleton + items + kept.saturating_sub(1) + usize::from(!truncated)
+        Ok(skeleton_of(kept)? + items + kept.saturating_sub(1) + usize::from(!truncated))
     };
     let mut kept = all;
-    while kept > 0 && size_of(kept, truncated || kept < all) > caps.max_bytes {
+    while kept > 0 && size_of(kept, truncated || kept < all)? > caps.max_bytes {
         kept -= 1;
     }
     if kept < all {
         truncated = true;
         items.truncate(kept);
     }
+    let mut fields = fields_of(kept);
     fields.insert(field.to_owned(), Value::Array(items));
     fields.insert(TRUNCATED.to_owned(), Value::Bool(truncated));
     let result = Value::Object(fields);
@@ -251,6 +274,49 @@ mod tests {
         let result = bound(fields(), "tables", huge, caps(10, MIN_MAX_BYTES)).unwrap();
         assert_eq!(result["tables"], json!([]));
         assert_eq!(result["truncated"], json!(true));
+    }
+
+    #[test]
+    fn fields_that_depend_on_the_kept_items_are_bounded_with_them_at_every_size() {
+        // Rows of text with multi-byte characters, and a next offset that is
+        // null when every row is kept and a number otherwise.
+        let rows: Vec<Value> = (0..9)
+            .map(|index| json!([index, format!("é😀 row {index}"), null]))
+            .collect();
+        let fields_of = |kept: usize| {
+            let mut fields = fields();
+            let next = if kept < 9 {
+                json!(1_000_000 + kept)
+            } else {
+                Value::Null
+            };
+            fields.insert("next_offset".to_owned(), next);
+            fields
+        };
+        let whole =
+            json_len(&bound_with("rows", rows.clone(), false, Caps::default(), fields_of).unwrap())
+                .unwrap();
+        for max_bytes in MIN_MAX_BYTES as usize..=whole + 2 {
+            let cap = caps(DEFAULT_MAX_ITEMS, max_bytes as u64);
+            let result = bound_with("rows", rows.clone(), false, cap, fields_of).unwrap();
+            let text = serde_json::to_string(&result).unwrap();
+            assert!(text.len() <= max_bytes, "{max_bytes}: {text}");
+            let kept = result["rows"].as_array().unwrap().len();
+            assert_eq!(result["rows"], Value::Array(rows[..kept].to_vec()));
+            assert_eq!(result["truncated"], json!(kept < rows.len()), "{max_bytes}");
+            assert_eq!(result["next_offset"], fields_of(kept)["next_offset"]);
+            // One more row, with its own next offset, would not have fit.
+            if kept < rows.len() {
+                let mut longer = fields_of(kept + 1);
+                longer.insert("rows".to_owned(), Value::Array(rows[..=kept].to_vec()));
+                longer.insert("truncated".to_owned(), json!(kept + 1 < rows.len()));
+                assert!(
+                    json_len(&Value::Object(longer)).unwrap() > max_bytes,
+                    "{max_bytes}: {kept} rows"
+                );
+            }
+            assert_eq!(serde_json::from_str::<Value>(&text).unwrap(), result);
+        }
     }
 
     #[test]

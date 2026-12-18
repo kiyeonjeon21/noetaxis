@@ -1,7 +1,8 @@
 //! `noetaxis mcp`: a Model Context Protocol server over stdio that an
 //! external agent launches, bound to one workspace and one session of a
 //! running `noetaxisd`, offering read-only discovery tools
-//! ([ADR 0031], [ADR 0032], [ADR 0033]).
+//! ([ADR 0031], [ADR 0032], [ADR 0033]), and the execution of read-only
+//! queries with the inspection of their results ([ADR 0038]).
 //!
 //! The server reaches the daemon only through `noetaxis-protocol` and the
 //! CLI's client ([`crate::daemon_client`]), as a local client with the state
@@ -30,20 +31,28 @@
 //! owner of the token or the enrolled device, together with the bound
 //! workspace and session; the client name the agent reports in the MCP
 //! handshake is only a label ([ADR 0032]).
+//! `execute_query` passes that label to the daemon, which records it in the
+//! query's attribution as reported by the client, beside the principal it
+//! authenticated itself ([ADR 0034]); a label the protocol would refuse, an
+//! empty name or one longer than 128 bytes or with a control character, is
+//! left out instead.
 //!
 //! [ADR 0027]: ../../../docs/decisions/0027-phase-5-crate-boundary.md
 //! [ADR 0031]: ../../../docs/decisions/0031-mcp-server-placement-and-transport.md
 //! [ADR 0032]: ../../../docs/decisions/0032-mcp-agent-identity-and-attribution.md
 //! [ADR 0033]: ../../../docs/decisions/0033-mcp-read-tools-and-output-bounds.md
+//! [ADR 0034]: ../../../docs/decisions/0034-agent-request-identification-and-attribution.md
+//! [ADR 0038]: ../../../docs/decisions/0038-mcp-query-tools.md
 
 mod bounds;
 mod error;
+mod rows;
 mod tools;
 
 use std::path::PathBuf;
 
 use clap::Args;
-use noetaxis_protocol::SessionState;
+use noetaxis_protocol::{ClientLabel, SessionState};
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, Implementation, ListToolsResult,
     PaginatedRequestParams, ServerCapabilities, ServerConfig,
@@ -155,10 +164,15 @@ impl ServerHandler for Server {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new("noetaxis", env!("CARGO_PKG_VERSION")))
             .with_instructions(format!(
-                "Read-only discovery tools over the data sources of the Noetaxis workspace {} \
-                 (session {}). Start with list_sources; every other tool takes a source_id \
-                 from it. Every result is bounded and says truncated: true when it was cut. \
-                 Nothing these tools do runs a query or changes anything.",
+                "Tools over the data sources of the Noetaxis workspace {} (session {}). Start \
+                 with list_sources; the tools that name a source take a source_id from it. \
+                 The discovery tools read only and run nothing. execute_query runs one \
+                 read-only SQL statement as a query of this session, recorded in the \
+                 workspace for every attached client and bounded by the workspace's query \
+                 policy, and answers a preview of its rows; inspect_artifact reads more of \
+                 them by pages. A write or several statements in one are refused, and no tool \
+                 changes a data source. Every result is bounded and says truncated: true when \
+                 it was cut.",
                 self.binding.workspace_id, self.binding.session_id
             ))
     }
@@ -174,9 +188,13 @@ impl ServerHandler for Server {
     async fn call_tool(
         &self,
         request: CallToolRequestParams,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
-        match tools::call(&self.binding, &request.name, request.arguments).await {
+        let client = context
+            .peer
+            .peer_info()
+            .and_then(|info| client_label(&info.client_info.name, &info.client_info.version));
+        match tools::call(&self.binding, &request.name, request.arguments, client).await {
             Some(Ok(value)) => Ok(CallToolResult::structured(value).into()),
             Some(Err(error)) => Ok(error.into_result().into()),
             None => Err(ErrorData::invalid_params(
@@ -185,6 +203,19 @@ impl ServerHandler for Server {
             )),
         }
     }
+}
+
+/// The client label of the name and version an MCP client reported in its
+/// handshake, or `None` when the protocol would refuse it: a name that is
+/// empty, or a name or version longer than [`ClientLabel::MAX_LEN`] bytes or
+/// with a control character.
+fn client_label(name: &str, version: &str) -> Option<ClientLabel> {
+    let fits =
+        |text: &str| text.len() <= ClientLabel::MAX_LEN && !text.chars().any(char::is_control);
+    (!name.is_empty() && fits(name) && fits(version)).then(|| ClientLabel {
+        name: name.to_owned(),
+        version: version.to_owned(),
+    })
 }
 
 /// Runs `noetaxis mcp` with `args` until stdin closes.
@@ -224,4 +255,33 @@ async fn serve(binding: Binding) -> Result<(), Failure> {
         .await
         .map_err(|error| ClientError::Local(format!("the MCP server failed: {error}")))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_reported_client_is_a_label_only_when_the_protocol_takes_it() {
+        assert_eq!(
+            client_label("claude-code", "2.1.0"),
+            Some(ClientLabel {
+                name: "claude-code".to_owned(),
+                version: "2.1.0".to_owned(),
+            })
+        );
+        assert!(client_label("agent", "").is_some());
+        assert!(client_label(&"n".repeat(ClientLabel::MAX_LEN), "1").is_some());
+        assert_eq!(client_label("", "1"), None);
+        assert_eq!(
+            client_label(&"n".repeat(ClientLabel::MAX_LEN + 1), "1"),
+            None
+        );
+        assert_eq!(
+            client_label("agent", &"9".repeat(ClientLabel::MAX_LEN + 1)),
+            None
+        );
+        assert_eq!(client_label("agent\nlocal_owner", "1"), None);
+        assert_eq!(client_label("agent", "1\r"), None);
+    }
 }

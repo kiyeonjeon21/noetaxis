@@ -41,7 +41,15 @@
 //! its engine, artifact, table block and error code when it has them, and an
 //! artifact in a snapshot is `artifact <ID> query=<QUERY_ID> rows=<N>
 //! bytes=<N> truncated=<BOOL>`; `artifact show` prints one line per metadata
-//! field and one `column <NAME> <TYPE>` line per schema column.
+//! field, its provenance as `provenance session=<SESSION_ID>
+//! query=<QUERY_ID> origin_block=<BLOCK_ID|none>` and `agent <ATTRIBUTION>`
+//! or `agent none`, and one `column <NAME> <TYPE>` line per schema column.
+//! An event whose payload carries the attribution of an agent request, and
+//! the `agent` line of an artifact, print it as `agent=<PRINCIPAL>
+//! session=<SESSION_ID>`, the principal being `local_owner` or
+//! `device:<DEVICE_ID>`, followed by ` client=<NAME>/<VERSION>` when the
+//! request reported a client label, last as it may hold spaces; the line of
+//! any other event is unchanged.
 //! `artifact page` reads the page as raw bytes, decodes the Arrow IPC stream
 //! and prints its rows as `noetaxis query` does (crate::query).
 //! No line ever holds a password: a PostgreSQL URL is sent as given, and the
@@ -77,8 +85,9 @@ use noetaxis_protocol::local::{
     NEGOTIATE_PATH, TOKEN_FILE, WORKSPACES_PATH,
 };
 use noetaxis_protocol::{
-    Artifact, CancelQueryResponse, CreateSqlBlockRequest, CreateSqlBlockResponse,
-    DeleteArtifactResponse, ExecuteBlockResponse, Query, ShowArtifactResponse, ShowQueryResponse,
+    AgentQueryRequest, AgentQueryResponse, Artifact, Attribution, CancelQueryResponse,
+    CreateSqlBlockRequest, CreateSqlBlockResponse, DeleteArtifactResponse, ExecuteBlockResponse,
+    Principal, Query, ShowArtifactResponse, ShowQueryResponse,
 };
 use noetaxis_protocol::{
     AttachResponse, ClientMessage, CloseSessionResponse, CreateSessionRequest,
@@ -283,7 +292,10 @@ enum DaemonCommand {
     /// It prints `following <WORKSPACE_ID> after=<SEQ> latest_seq=<N>` once
     /// subscribed, then `event <SEQ> <TYPE> <SUBJECT_ID>` for each event after
     /// the cursor: the retained ones up to N, then each new one as it
-    /// commits. Each sequence number is printed at most once: an event whose
+    /// commits. An event of an agent query also names the attribution the
+    /// daemon recorded, ` agent=<local_owner|device:DEVICE_ID>
+    /// session=<SESSION_ID>`, then ` client=<NAME>/<VERSION>` when the agent
+    /// reported a client label. Each sequence number is printed at most once: an event whose
     /// number is not greater than the last one printed is dropped. An event
     /// or a message of a type this client does not know is skipped with a
     /// `note:` line on stderr. A cursor outside the retained events is
@@ -514,8 +526,12 @@ enum ArtifactCommand {
     /// `byte_size <N>`, `truncated <true|false>`, `retention <POLICY>`,
     /// `execution started_at=<MS> finished_at=<MS> duration_ms=<N>
     /// max_rows=<N|none> statement_timeout_ms=<N|none> row_cap=<N>
-    /// byte_cap=<N>`, then `column <NAME> <TYPE>` for each column of its
-    /// Arrow schema, in order.
+    /// byte_cap=<N>`, `provenance session=<SESSION_ID> query=<QUERY_ID>
+    /// origin_block=<BLOCK_ID|none>`, `agent none` or, for the result of an
+    /// agent query, `agent agent=<local_owner|device:DEVICE_ID>
+    /// session=<SESSION_ID>` with ` client=<NAME>/<VERSION>` when the agent
+    /// reported a client label, then `column <NAME> <TYPE>` for each column
+    /// of its Arrow schema, in order.
     Show {
         /// The artifact ID.
         artifact_id: String,
@@ -981,7 +997,7 @@ async fn query_command(
             writeln!(out, "{}", ok_line(&executed.query.id, Some(executed.seq)))?;
         }
         QueryCommand::Show { query_id } => {
-            let shown: ShowQueryResponse = client.get(&local::query_path(&query_id)).await?;
+            let shown = client.show_query(&query_id).await?;
             writeln!(out, "{}", query_line(&shown.query))?;
         }
         QueryCommand::Cancel { query_id, key } => {
@@ -1003,8 +1019,7 @@ async fn artifact_command(
 ) -> Result<(), Failure> {
     match command {
         ArtifactCommand::Show { artifact_id } => {
-            let shown: ShowArtifactResponse =
-                client.get(&local::artifact_path(&artifact_id)).await?;
+            let shown = client.show_artifact(&artifact_id).await?;
             write_artifact(out, &shown.artifact)?;
         }
         ArtifactCommand::Page {
@@ -1012,9 +1027,7 @@ async fn artifact_command(
             offset,
             limit,
         } => {
-            let page = client
-                .get_arrow_stream(&local::artifact_page_uri(&artifact_id, offset, limit))
-                .await?;
+            let page = client.artifact_page(&artifact_id, offset, limit).await?;
             write_page(out, &artifact_id, page)?;
         }
         ArtifactCommand::Delete { artifact_id, key } => {
@@ -1501,6 +1514,48 @@ impl Client {
         self.get(&local::verified_knowledge_path(source_id)).await
     }
 
+    /// Runs `request` as an agent query in the session `session_id` with the
+    /// idempotency key `key`: the daemon creates its SQL block and queues its
+    /// query, attributed to the principal it authenticated, under the
+    /// workspace's query policy.
+    pub(crate) async fn agent_query(
+        &mut self,
+        session_id: &str,
+        key: &IdempotencyKey,
+        request: &AgentQueryRequest,
+    ) -> Result<AgentQueryResponse, ClientError> {
+        self.post(&local::agent_queries_path(session_id), key, Some(request))
+            .await
+    }
+
+    /// Shows the query `query_id`.
+    pub(crate) async fn show_query(
+        &mut self,
+        query_id: &str,
+    ) -> Result<ShowQueryResponse, ClientError> {
+        self.get(&local::query_path(query_id)).await
+    }
+
+    /// Shows the metadata of the artifact `artifact_id`.
+    pub(crate) async fn show_artifact(
+        &mut self,
+        artifact_id: &str,
+    ) -> Result<ShowArtifactResponse, ClientError> {
+        self.get(&local::artifact_path(artifact_id)).await
+    }
+
+    /// The raw bytes of the Arrow IPC stream of the page of the artifact
+    /// `artifact_id` with at most `limit` rows from `offset`.
+    pub(crate) async fn artifact_page(
+        &mut self,
+        artifact_id: &str,
+        offset: u64,
+        limit: u64,
+    ) -> Result<Bytes, ClientError> {
+        self.get_arrow_stream(&local::artifact_page_uri(artifact_id, offset, limit))
+            .await
+    }
+
     /// Sends `method path` and reads the answer as `T`, or the daemon's
     /// structured refusal.
     async fn send<T: DeserializeOwned>(
@@ -1828,7 +1883,8 @@ fn write_snapshot(out: &mut impl Write, snapshot: &Snapshot) -> io::Result<()> {
     Ok(())
 }
 
-/// The metadata lines of `artifact`, one per field, then a `column <NAME>
+/// The metadata lines of `artifact`, one per field, its `provenance` and
+/// `agent` lines when the daemon sent its provenance, then a `column <NAME>
 /// <TYPE>` line for each column of its schema.
 fn write_artifact(out: &mut impl Write, artifact: &Artifact) -> io::Result<()> {
     let execution = &artifact.execution;
@@ -1863,6 +1919,19 @@ fn write_artifact(out: &mut impl Write, artifact: &Artifact) -> io::Result<()> {
         execution.row_cap,
         execution.byte_cap
     )?;
+    if let Some(provenance) = &artifact.provenance {
+        writeln!(
+            out,
+            "provenance session={} query={} origin_block={}",
+            provenance.session_id,
+            provenance.query_id,
+            provenance.origin_block_id.as_deref().unwrap_or("none")
+        )?;
+        match &provenance.agent {
+            Some(attribution) => writeln!(out, "agent {}", attribution_fields(attribution))?,
+            None => writeln!(out, "agent none")?,
+        }
+    }
     for column in &artifact.schema {
         writeln!(
             out,
@@ -2002,14 +2071,55 @@ fn relationship_line(relationship: &GraphRelationship) -> String {
     line
 }
 
-/// `event <SEQ> <TYPE> <SUBJECT_ID>`.
+/// `event <SEQ> <TYPE> <SUBJECT_ID>`, then ` agent=<PRINCIPAL> ...` when its
+/// payload carries the attribution of an agent request ([`attribution_fields`]),
+/// or ` agent=unknown` for an attribution this client cannot read.
 fn event_line(event: &Event) -> String {
-    format!(
+    let mut line = format!(
         "event {} {} {}",
         event.seq,
         escape(event.event_type.as_str()),
         event.subject_id
-    )
+    );
+    if let Some(attribution) = event
+        .payload
+        .get("attribution")
+        .filter(|attribution| !attribution.is_null())
+    {
+        match serde_json::from_value::<Attribution>(attribution.clone()) {
+            Ok(attribution) => {
+                line.push(' ');
+                line.push_str(&attribution_fields(&attribution));
+            }
+            Err(_) => line.push_str(" agent=unknown"),
+        }
+    }
+    line
+}
+
+/// `agent=<PRINCIPAL> session=<SESSION_ID>`, then ` client=<NAME>/<VERSION>`
+/// when the request reported a client label; the label comes last, as it may
+/// hold spaces, and it is only what the client said of itself.
+/// The principal is `local_owner`, `device:<DEVICE_ID>`, or `unknown` for a
+/// principal this client does not know.
+fn attribution_fields(attribution: &Attribution) -> String {
+    let principal = match &attribution.principal {
+        Principal::LocalOwner => "local_owner".to_owned(),
+        Principal::Device { device_id } => format!("device:{}", escape(device_id)),
+        Principal::Unknown => "unknown".to_owned(),
+    };
+    let mut fields = format!(
+        "agent={principal} session={}",
+        escape(&attribution.session_id)
+    );
+    if let Some(client) = &attribution.client {
+        fields.push_str(&format!(
+            " client={}/{}",
+            escape(&client.name),
+            escape(&client.version)
+        ));
+    }
+    fields
 }
 
 /// `text` with every backslash doubled and every control character escaped,
@@ -2604,6 +2714,115 @@ mod tests {
              statement_timeout_ms=500 row_cap=2 byte_cap=1024\n\
              column id Int64\n\
              column two words Utf8\n"
+        );
+
+        // The provenance comes between the execution and the columns: none
+        // for an artifact of a client's query, the attribution for an
+        // agent's.
+        let mut of_client = artifact.clone();
+        of_client.provenance = Some(
+            serde_json::from_value(json!({
+                "agent": null,
+                "session_id": "ses_a",
+                "query_id": "qry_a",
+                "origin_block_id": null,
+            }))
+            .unwrap(),
+        );
+        let mut out = Vec::new();
+        write_artifact(&mut out, &of_client).unwrap();
+        let lines = String::from_utf8(out).unwrap();
+        let lines: Vec<&str> = lines.lines().collect();
+        assert_eq!(
+            lines[12..],
+            [
+                "provenance session=ses_a query=qry_a origin_block=none",
+                "agent none",
+                "column id Int64",
+                "column two words Utf8",
+            ]
+        );
+        let mut of_agent = of_client;
+        of_agent.provenance = Some(
+            serde_json::from_value(json!({
+                "agent": {
+                    "kind": "agent",
+                    "principal": {"type": "device", "device_id": "dev_a"},
+                    "workspace_id": "ws_a",
+                    "session_id": "ses_a",
+                    "client": {"name": "claude code", "version": "2.1.0", "reported_by": "client"},
+                },
+                "session_id": "ses_a",
+                "query_id": "qry_a",
+                "origin_block_id": "blk_o",
+            }))
+            .unwrap(),
+        );
+        let mut out = Vec::new();
+        write_artifact(&mut out, &of_agent).unwrap();
+        let lines = String::from_utf8(out).unwrap();
+        let lines: Vec<&str> = lines.lines().collect();
+        assert_eq!(
+            lines[12..14],
+            [
+                "provenance session=ses_a query=qry_a origin_block=blk_o",
+                "agent agent=device:dev_a session=ses_a client=claude code/2.1.0",
+            ]
+        );
+    }
+
+    #[test]
+    fn an_event_line_names_the_attribution_of_an_agent_event_and_no_other() {
+        let mut plain = event(7, "query.completed");
+        plain.payload = json!({"state": "completed", "row_count": 3});
+        assert_eq!(event_line(&plain), "event 7 query.completed ses_a");
+        let mut null = plain.clone();
+        null.payload["attribution"] = serde_json::Value::Null;
+        assert_eq!(event_line(&null), "event 7 query.completed ses_a");
+
+        let attribution = |principal: serde_json::Value, client: serde_json::Value| {
+            json!({
+                "kind": "agent",
+                "principal": principal,
+                "workspace_id": "ws_a",
+                "session_id": "ses_b",
+                "client": client,
+            })
+        };
+        let mut local = plain.clone();
+        local.payload["attribution"] = attribution(
+            json!({"type": "local_owner"}),
+            json!({"name": "rmcp", "version": "3.16.0", "reported_by": "client"}),
+        );
+        assert_eq!(
+            event_line(&local),
+            "event 7 query.completed ses_a agent=local_owner session=ses_b client=rmcp/3.16.0"
+        );
+        let mut device = plain.clone();
+        device.payload["attribution"] = attribution(
+            json!({"type": "device", "device_id": "dev_c"}),
+            serde_json::Value::Null,
+        );
+        assert_eq!(
+            event_line(&device),
+            "event 7 query.completed ses_a agent=device:dev_c session=ses_b"
+        );
+        // A label with a line break stays on one line, and a principal or an
+        // attribution this client does not know is still marked.
+        let mut tricky = plain.clone();
+        tricky.payload["attribution"] = attribution(
+            json!({"type": "agent_credential", "id": "x"}),
+            json!({"name": "a\nb", "version": "1", "reported_by": "client"}),
+        );
+        assert_eq!(
+            event_line(&tricky),
+            "event 7 query.completed ses_a agent=unknown session=ses_b client=a\\nb/1"
+        );
+        let mut unreadable = plain;
+        unreadable.payload["attribution"] = json!("agent");
+        assert_eq!(
+            event_line(&unreadable),
+            "event 7 query.completed ses_a agent=unknown"
         );
     }
 

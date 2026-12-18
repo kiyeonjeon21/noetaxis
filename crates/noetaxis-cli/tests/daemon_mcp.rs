@@ -1,7 +1,11 @@
 //! `noetaxis mcp` end to end: the built `noetaxis` binary as a stdio MCP
 //! server, driven by a scripted rmcp client over its stdin and stdout,
 //! against a real `noetaxisd run` over its loopback listener
-//! ([ADR 0031], [ADR 0032], [ADR 0033]).
+//! ([ADR 0031], [ADR 0032], [ADR 0033], [ADR 0038]).
+//!
+//! The query tools are checked here as members of the tool set, with every
+//! other tool; tests/daemon_mcp_query.rs checks what they record and how the
+//! query policy bounds them.
 //!
 //! The sources are the committed fixtures, read in place: the core's SQLite
 //! fixture `shop`, with three declared foreign keys and one inferred
@@ -13,6 +17,7 @@
 //! [ADR 0031]: ../../../docs/decisions/0031-mcp-server-placement-and-transport.md
 //! [ADR 0032]: ../../../docs/decisions/0032-mcp-agent-identity-and-attribution.md
 //! [ADR 0033]: ../../../docs/decisions/0033-mcp-read-tools-and-output-bounds.md
+//! [ADR 0038]: ../../../docs/decisions/0038-mcp-query-tools.md
 
 mod mcp_support;
 
@@ -31,8 +36,9 @@ use serde_json::{Value, json};
 /// The tests' name in a skip notice and their scratch group.
 const SUITE: &str = "daemon MCP";
 
-/// The tools the server declares, in the order it lists them.
-const TOOLS: [&str; 9] = [
+/// The tools the server declares, in the order it lists them: the nine read
+/// tools, then the two query tools.
+const TOOLS: [&str; 11] = [
     "list_sources",
     "describe_schema",
     "describe_table",
@@ -42,7 +48,15 @@ const TOOLS: [&str; 9] = [
     "list_metrics",
     "validate_sql",
     "get_verified_knowledge",
+    "execute_query",
+    "inspect_artifact",
 ];
+
+/// The one tool that records something: an agent query.
+const EXECUTE_QUERY: &str = "execute_query";
+
+/// A read of the SQLite fixture with four rows.
+const ORDERS: &str = "SELECT id, region, order_number FROM Orders ORDER BY id";
 
 /// The declared and inferred relationships of the SQLite fixture.
 const DECLARED: [&str; 3] = [
@@ -112,6 +126,16 @@ impl Fixture {
         assert_eq!(output.status.code(), Some(0), "{output:?}");
         String::from_utf8(output.stdout).unwrap()
     }
+
+    /// The query policy of `sales` as `noetaxisd workspace policy show`
+    /// prints it.
+    fn policy(&self) -> String {
+        let output = self
+            .daemon
+            .admin(&["workspace", "policy", "show", &self.workspace_id]);
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    }
 }
 
 /// The bytes of every file at or directly under each of `paths`.
@@ -175,6 +199,8 @@ fn the_server_completes_the_handshake_lists_nine_tools_and_answers_every_tool() 
     };
     let before = contents(&[sqlite_file(), csv_dir()]);
     let snapshot = fixture.snapshot();
+    let policy = fixture.policy();
+    assert!(policy.contains(" origin=default "), "{policy}");
     let mcp = fixture.mcp(&[]);
     let (name, version, tools_capability, revision) = mcp.server();
     assert_eq!(name, "noetaxis");
@@ -184,8 +210,9 @@ fn the_server_completes_the_handshake_lists_nine_tools_and_answers_every_tool() 
     // handshake, and the server agrees to it.
     assert_eq!(revision, "2025-11-25");
 
-    // Nine tools, each with an input schema that is a valid JSON Schema of
-    // an object that takes no other property.
+    // Eleven tools, each with an input schema that is a valid JSON Schema of
+    // an object that takes no other property; all but execute_query only
+    // read, and none destroys anything.
     let tools = mcp.tools();
     let names: Vec<&str> = tools.iter().map(|tool| tool.name.as_ref()).collect();
     assert_eq!(names, TOOLS);
@@ -204,7 +231,13 @@ fn the_server_completes_the_handshake_lists_nine_tools_and_answers_every_tool() 
             tool.name
         );
         let annotations = tool.annotations.as_ref().unwrap();
-        assert_eq!(annotations.read_only_hint, Some(true), "{}", tool.name);
+        assert_eq!(
+            annotations.read_only_hint,
+            Some(tool.name != EXECUTE_QUERY),
+            "{}",
+            tool.name
+        );
+        assert_eq!(annotations.destructive_hint, Some(false), "{}", tool.name);
     }
     let schema_of = |name: &str| {
         let tool = tools.iter().find(|tool| tool.name == name).unwrap();
@@ -404,13 +437,53 @@ fn the_server_completes_the_handshake_lists_nine_tools_and_answers_every_tool() 
     }
     assert!(!labels.contains(&INFERRED), "{labels:?}");
 
+    // The nine read tools changed nothing.
+    assert_eq!(fixture.snapshot(), snapshot);
+
+    // The query tools: a read-only query, its preview, and a page of its
+    // artifact with the same rows.
+    let executed = call(
+        "execute_query",
+        json!({"source_id": shop, "statement": ORDERS, "idempotency_key": "every-tool"}),
+    );
+    assert_eq!(executed["row_count"], 4);
+    assert_eq!(executed["artifact_truncated"], false);
+    assert_eq!(executed["rows"].as_array().unwrap().len(), 4);
+    assert_eq!(executed["rows"][0][0], 1);
+    assert_eq!(
+        strings(&executed["columns"], "name"),
+        ["id", "region", "order_number"]
+    );
+    let page = call(
+        "inspect_artifact",
+        json!({"artifact_id": executed["artifact_id"], "offset": 1, "limit": 2}),
+    );
+    assert_eq!(
+        page["rows"],
+        json!(executed["rows"].as_array().unwrap()[1..3])
+    );
+    assert_eq!(
+        (&page["offset"], &page["next_offset"]),
+        (&json!(1), &json!(3))
+    );
+
     // stdout held only MCP messages, nothing went to stderr, the server exits
-    // with status 0 once its stdin closes, and nothing changed.
+    // with status 0 once its stdin closes, the query is the only change of
+    // the workspace, and no source and no query policy changed.
     assert_only_mcp_messages(&mcp.stdout());
     assert_eq!(mcp.stderr(), "");
     assert_eq!(mcp.close().code(), Some(0));
-    assert_eq!(fixture.snapshot(), snapshot);
+    let changed = fixture.snapshot();
+    assert!(
+        changed.contains(&format!(
+            "artifact {} query={} rows=4 ",
+            executed["artifact_id"].as_str().unwrap(),
+            executed["query_id"].as_str().unwrap()
+        )),
+        "{changed}"
+    );
     assert_eq!(contents(&[sqlite_file(), csv_dir()]), before);
+    assert_eq!(fixture.policy(), policy);
 }
 
 #[test]
@@ -419,8 +492,14 @@ fn every_tool_is_cut_at_the_items_cap_and_at_the_bytes_cap_and_says_so() {
         return;
     };
     let shop = fixture.shop_id.as_str();
+    let whole = fixture.mcp(&[]);
+    // An artifact for inspect_artifact, from the same query execute_query
+    // repeats below with the same key.
+    let query = json!({"source_id": shop, "statement": ORDERS, "idempotency_key": "caps"});
+    let executed = success(&whole.call("execute_query", query.clone()));
+    let artifact = executed["artifact_id"].clone();
     // Every call answers at least two items under the default caps.
-    let calls: [(&str, Value, &str); 9] = [
+    let calls: [(&str, Value, &str); 11] = [
         ("list_sources", json!({}), "sources"),
         ("describe_schema", json!({"source_id": shop}), "tables"),
         (
@@ -450,11 +529,12 @@ fn every_tool_is_cut_at_the_items_cap_and_at_the_bytes_cap_and_says_so() {
             json!({"source_id": shop}),
             "items",
         ),
+        ("execute_query", query, "rows"),
+        ("inspect_artifact", json!({"artifact_id": artifact}), "rows"),
     ];
     let names: Vec<&str> = calls.iter().map(|(name, _, _)| *name).collect();
     assert_eq!(names, TOOLS);
 
-    let whole = fixture.mcp(&[]);
     let full: Vec<(Value, usize)> = calls
         .iter()
         .map(|(name, arguments, field)| {
@@ -671,11 +751,21 @@ fn daemon_errors_are_tool_errors_and_a_later_call_succeeds() {
     fs::copy(sqlite_file(), &copy).unwrap();
     let gone = daemon.register(&fixture.workspace_id, "gone", "sqlite", &copy);
     fs::remove_file(&copy).unwrap();
-    let (other_workspace, _) = daemon.workspace("other");
+    let (other_workspace, other_session) = daemon.workspace("other");
     let foreign = daemon.register(&other_workspace, "foreign", "csv", &csv_dir());
     daemon.discover(&foreign);
     let unknown = "src_01jfz8m7r1n5c2h3k4p5q6r7sb";
     let token = daemon.token();
+    // An artifact of the other workspace, from a server bound to it.
+    let other = Mcp::start(&daemon.mcp_args(&other_workspace, &other_session));
+    let foreign_artifact = success(&other.call(
+        "execute_query",
+        json!({"source_id": foreign, "statement": "SELECT * FROM users", "idempotency_key": "foreign"}),
+    ))["artifact_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(other.close().code(), Some(0));
 
     let mcp = fixture.mcp(&[]);
     let mut answers = Vec::new();
@@ -703,13 +793,28 @@ fn daemon_errors_are_tool_errors_and_a_later_call_succeeds() {
     // The source of another workspace is answered exactly as an unknown one.
     assert_eq!(foreign_message.replace(&foreign, unknown), unknown_message);
     for tool in &TOOLS[1..] {
-        let arguments = match *tool {
-            "describe_table" => json!({"source_id": foreign, "table": "users"}),
-            "resolve_term" => json!({"source_id": foreign, "term": "users"}),
-            "validate_sql" => json!({"source_id": foreign, "statements": ["SELECT 1"]}),
-            _ => json!({"source_id": foreign}),
+        let (arguments, code) = match *tool {
+            "describe_table" => (
+                json!({"source_id": foreign, "table": "users"}),
+                "unknown_source",
+            ),
+            "resolve_term" => (
+                json!({"source_id": foreign, "term": "users"}),
+                "unknown_source",
+            ),
+            "validate_sql" => (
+                json!({"source_id": foreign, "statements": ["SELECT 1"]}),
+                "unknown_source",
+            ),
+            "execute_query" => (
+                json!({"source_id": foreign, "statement": "SELECT 1", "idempotency_key": "x"}),
+                "unknown_source",
+            ),
+            // An artifact of another workspace is answered as an unknown one.
+            "inspect_artifact" => (json!({"artifact_id": foreign_artifact}), "unknown_artifact"),
+            _ => (json!({"source_id": foreign}), "unknown_source"),
         };
-        expect(tool, arguments, "unknown_source");
+        expect(tool, arguments, code);
     }
     expect(
         "describe_schema",
@@ -740,6 +845,22 @@ fn daemon_errors_are_tool_errors_and_a_later_call_succeeds() {
         "resolve_term",
         json!({"source_id": fixture.shop_id, "term": "orders", "limit": 0}),
         "invalid_request",
+    );
+    // A failed query is a tool error with the query's own code.
+    expect(
+        "execute_query",
+        json!({"source_id": fixture.shop_id, "statement": "DROP TABLE Orders", "idempotency_key": "drop"}),
+        "read_only",
+    );
+    expect(
+        "execute_query",
+        json!({"source_id": fixture.shop_id, "statement": "SELECT", "idempotency_key": "bad"}),
+        "query_failed",
+    );
+    expect(
+        "execute_query",
+        json!({"source_id": gone, "statement": "SELECT 1", "idempotency_key": "gone"}),
+        "source_unavailable",
     );
 
     // A tool the server does not declare stays a JSON-RPC error.

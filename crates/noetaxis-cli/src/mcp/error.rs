@@ -6,10 +6,12 @@
 //! `code` is stable: the wire code of the daemon's refusal when the daemon
 //! refused the request, such as `unknown_source`, `source_not_discovered`,
 //! `source_unavailable` or `policy_denied` for a request the workspace's
-//! query policy does not allow, the same protocol code for what the server refuses
-//! itself as the daemon would (`unknown_source` for a source of another
-//! workspace, `internal` for a bug), or one of this module's codes for a
-//! failure only the server has.
+//! query policy does not allow, the error code a failed query ended with,
+//! such as `read_only` or `statement_timeout` ([ADR 0038]), the same
+//! protocol code for what the server refuses itself as the daemon would
+//! (`unknown_source` for a source of another workspace, `unknown_artifact`
+//! for an artifact of another workspace, `internal` for a bug), or one of
+//! this module's codes for a failure only the server has.
 //! `message` is for a person and is never parsed; it holds what the daemon
 //! said or what went wrong reaching it, never a token, a device secret or a
 //! password: the daemon's messages hold no credential by the protocol's rule,
@@ -17,6 +19,7 @@
 //! secret content.
 //!
 //! [ADR 0033]: ../../../../docs/decisions/0033-mcp-read-tools-and-output-bounds.md
+//! [ADR 0038]: ../../../../docs/decisions/0038-mcp-query-tools.md
 
 use std::borrow::Cow;
 
@@ -44,6 +47,21 @@ pub(crate) const AMBIGUOUS_TABLE: &str = "ambiguous_table";
 
 /// Even the result without any item is larger than the byte cap.
 pub(crate) const RESULT_TOO_LARGE: &str = "result_too_large";
+
+/// The query `execute_query` asked for did not reach a final state within
+/// the server's wait; it keeps running in the daemon, and a call with the
+/// same idempotency key and arguments waits for the same query again.
+pub(crate) const QUERY_STILL_RUNNING: &str = "query_still_running";
+
+/// The query ended without a result and without an error code of its own:
+/// it was cancelled, or interrupted because the daemon stopped, or it is in
+/// a state this server does not know.
+pub(crate) const QUERY_NOT_COMPLETED: &str = "query_not_completed";
+
+/// The rows of an artifact cannot be written as JSON: the page is not a
+/// readable Arrow IPC stream, or a column has a type or a value the server
+/// cannot convert.
+pub(crate) const RESULT_UNREADABLE: &str = "result_unreadable";
 
 /// A failed tool call: a stable code and a message for a person.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -196,6 +214,9 @@ mod tests {
             UNKNOWN_TABLE,
             AMBIGUOUS_TABLE,
             RESULT_TOO_LARGE,
+            QUERY_STILL_RUNNING,
+            QUERY_NOT_COMPLETED,
+            RESULT_UNREADABLE,
         ];
         for (index, code) in own.iter().enumerate() {
             assert!(

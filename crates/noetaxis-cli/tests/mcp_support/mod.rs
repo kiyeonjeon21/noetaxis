@@ -146,6 +146,9 @@ fn wait_with_deadline(child: &mut Child, what: &str) -> ExitStatus {
 /// A `noetaxisd run` child, killed and waited for when dropped.
 pub struct Daemon {
     child: Child,
+    /// The `noetaxisd` binary it runs, which also runs its administrative
+    /// commands ([`Daemon::admin`]).
+    binary: PathBuf,
     /// Every byte of its stderr, its log, once it has exited; `None` once
     /// [`Daemon::stop`] took it.
     log: Option<Receiver<Vec<u8>>>,
@@ -206,6 +209,7 @@ impl Daemon {
         );
         Self {
             child,
+            binary: binary.to_path_buf(),
             log: Some(log),
             readiness,
             state_dir: state_dir.to_path_buf(),
@@ -233,6 +237,20 @@ impl Daemon {
             .unwrap()
             .trim_end()
             .to_owned()
+    }
+
+    /// The administrative command `noetaxisd --state-dir <STATE_DIR> <args>`
+    /// on the daemon's store, such as `workspace policy set` or `device
+    /// token`, run to its end beside the running daemon.
+    pub fn admin(&self, args: &[&str]) -> Output {
+        Command::new(&self.binary)
+            .arg("--state-dir")
+            .arg(&self.state_dir)
+            .args(args)
+            .env_remove("NOETAXIS_STATE_DIR")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
     }
 
     /// `noetaxis daemon --state-dir <STATE_DIR> <args>`, run to its end.

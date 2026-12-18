@@ -525,7 +525,19 @@ fn an_sql_block_runs_and_its_artifact_is_shown_paged_and_deleted() {
     );
     assert_eq!(field(&metadata[11], "max_rows"), Some("1000"));
     assert_eq!(field(&metadata[11], "statement_timeout_ms"), Some("60000"));
-    let columns: Vec<&str> = metadata[12..]
+    // A client's query is no agent's: the provenance names its session and
+    // query, and no agent.
+    assert_eq!(
+        metadata[12..14],
+        [
+            format!(
+                "provenance session={} query={query} origin_block=none",
+                desk.session_id
+            ),
+            "agent none".to_owned(),
+        ]
+    );
+    let columns: Vec<&str> = metadata[14..]
         .iter()
         .map(|line| {
             let mut words = line.strip_prefix("column ").unwrap().split(' ');
