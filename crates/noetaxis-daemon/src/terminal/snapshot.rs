@@ -84,11 +84,6 @@ impl Snapshot {
     }
 
     /// The encoded snapshot.
-    pub fn as_bytes(&self) -> &[u8] {
-        &self.bytes
-    }
-
-    /// The encoded snapshot, by value.
     pub fn into_bytes(self) -> Vec<u8> {
         self.bytes
     }

@@ -52,14 +52,7 @@ impl PtyCommand {
         }
     }
 
-    /// Adds one argument.
-    #[must_use]
-    pub fn arg(mut self, arg: impl Into<OsString>) -> Self {
-        self.args.push(arg.into());
-        self
-    }
-
-    /// Adds several arguments.
+    /// Adds arguments.
     #[must_use]
     pub fn args<I, S>(mut self, args: I) -> Self
     where
@@ -343,9 +336,7 @@ impl PtyProcess {
                 child.wait().await.map_err(PtyError::Wait)?
             }
         };
-        let exit = Exit::from_status(status)?;
-        self.exit = Some(exit);
-        Ok(exit)
+        Exit::from_status(status)
     }
 }
 
