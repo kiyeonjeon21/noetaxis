@@ -79,6 +79,24 @@ pub const REMOVE_SOURCE_PATH: &str = "/v1/sources/{source_id}/remove";
 /// Discovering a source, `POST`.
 pub const DISCOVER_SOURCE_PATH: &str = "/v1/sources/{source_id}/discover";
 
+/// The schema of a source's latest recorded discovery, `GET`.
+pub const SOURCE_SCHEMA_PATH: &str = "/v1/sources/{source_id}/schema";
+
+/// The semantic model of a source's latest recorded discovery, `GET`.
+pub const SEMANTIC_MODEL_PATH: &str = "/v1/sources/{source_id}/semantic-model";
+
+/// Resolving a term against a source's semantic model, `POST`; it reads
+/// only, so it takes no idempotency key.
+pub const RESOLVE_TERMS_PATH: &str = "/v1/sources/{source_id}/resolve-terms";
+
+/// Validating a statement against a source without running it, `POST`; it
+/// reads only, so it takes no idempotency key.
+pub const VALIDATE_STATEMENT_PATH: &str = "/v1/sources/{source_id}/validate";
+
+/// The verified knowledge of a source's graph, its declared and approved
+/// items, `GET`.
+pub const VERIFIED_KNOWLEDGE_PATH: &str = "/v1/sources/{source_id}/knowledge";
+
 /// The SQL blocks of a session, `POST` creates one.
 pub const BLOCKS_PATH: &str = "/v1/sessions/{session_id}/blocks";
 
@@ -192,6 +210,31 @@ pub fn discover_source_path(source_id: &str) -> String {
     DISCOVER_SOURCE_PATH.replace("{source_id}", source_id)
 }
 
+/// [`SOURCE_SCHEMA_PATH`] for `source_id`.
+pub fn source_schema_path(source_id: &str) -> String {
+    SOURCE_SCHEMA_PATH.replace("{source_id}", source_id)
+}
+
+/// [`SEMANTIC_MODEL_PATH`] for `source_id`.
+pub fn semantic_model_path(source_id: &str) -> String {
+    SEMANTIC_MODEL_PATH.replace("{source_id}", source_id)
+}
+
+/// [`RESOLVE_TERMS_PATH`] for `source_id`.
+pub fn resolve_terms_path(source_id: &str) -> String {
+    RESOLVE_TERMS_PATH.replace("{source_id}", source_id)
+}
+
+/// [`VALIDATE_STATEMENT_PATH`] for `source_id`.
+pub fn validate_statement_path(source_id: &str) -> String {
+    VALIDATE_STATEMENT_PATH.replace("{source_id}", source_id)
+}
+
+/// [`VERIFIED_KNOWLEDGE_PATH`] for `source_id`.
+pub fn verified_knowledge_path(source_id: &str) -> String {
+    VERIFIED_KNOWLEDGE_PATH.replace("{source_id}", source_id)
+}
+
 /// [`BLOCKS_PATH`] for `session_id`.
 pub fn blocks_path(session_id: &str) -> String {
     BLOCKS_PATH.replace("{session_id}", session_id)
@@ -256,6 +299,11 @@ mod tests {
             SOURCE_PATH,
             REMOVE_SOURCE_PATH,
             DISCOVER_SOURCE_PATH,
+            SOURCE_SCHEMA_PATH,
+            SEMANTIC_MODEL_PATH,
+            RESOLVE_TERMS_PATH,
+            VALIDATE_STATEMENT_PATH,
+            VERIFIED_KNOWLEDGE_PATH,
             BLOCKS_PATH,
             EXECUTE_BLOCK_PATH,
             QUERY_PATH,
@@ -279,6 +327,23 @@ mod tests {
         assert_eq!(source_path("src_c"), "/v1/sources/src_c");
         assert_eq!(remove_source_path("src_c"), "/v1/sources/src_c/remove");
         assert_eq!(discover_source_path("src_c"), "/v1/sources/src_c/discover");
+        assert_eq!(source_schema_path("src_c"), "/v1/sources/src_c/schema");
+        assert_eq!(
+            semantic_model_path("src_c"),
+            "/v1/sources/src_c/semantic-model"
+        );
+        assert_eq!(
+            resolve_terms_path("src_c"),
+            "/v1/sources/src_c/resolve-terms"
+        );
+        assert_eq!(
+            validate_statement_path("src_c"),
+            "/v1/sources/src_c/validate"
+        );
+        assert_eq!(
+            verified_knowledge_path("src_c"),
+            "/v1/sources/src_c/knowledge"
+        );
         assert_eq!(blocks_path("ses_b"), "/v1/sessions/ses_b/blocks");
         assert_eq!(execute_block_path("blk_d"), "/v1/blocks/blk_d/execute");
         assert_eq!(query_path("qry_e"), "/v1/queries/qry_e");

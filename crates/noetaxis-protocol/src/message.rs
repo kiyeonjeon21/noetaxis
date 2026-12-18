@@ -323,6 +323,289 @@ pub struct DiscoverSourceResponse {
     pub seq: u64,
 }
 
+/// A constraint a column of a source's schema carries, as discovery recorded
+/// it: a foreign key the source declares.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ColumnConstraint {
+    /// What it is: `foreign_key`.
+    #[serde(rename = "type")]
+    pub constraint_type: String,
+    /// The constraint's name in the source, when the source names it.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// The key column it refers to.
+    pub references: GraphEndpoint,
+}
+
+/// One column of a table of a source's schema.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SchemaColumn {
+    /// Its name.
+    pub name: String,
+    /// Its type as the source declares it, such as `INTEGER` or `text`; null
+    /// when the source declares none.
+    #[serde(default)]
+    pub declared_type: Option<String>,
+    /// Whether it may hold nulls; null when the metadata does not say.
+    #[serde(default)]
+    pub nullable: Option<bool>,
+    /// Its position in the table, from 0; null when the metadata does not
+    /// say.
+    #[serde(default)]
+    pub ordinal: Option<u64>,
+    /// The constraints recorded on it, in the order recorded.
+    #[serde(default)]
+    pub constraints: Vec<ColumnConstraint>,
+}
+
+/// One table of a source's schema, with its columns.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SchemaTable {
+    /// The schema it is in, `main` for a source without schemas.
+    pub schema: String,
+    /// Its name.
+    pub name: String,
+    /// How many rows profiling counted; null when it could not count them.
+    #[serde(default)]
+    pub row_count: Option<u64>,
+    /// Its columns, in the order recorded.
+    pub columns: Vec<SchemaColumn>,
+}
+
+/// The answer to reading the schema of a source: the tables and columns of
+/// its latest recorded discovery.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceSchemaResponse {
+    /// The source.
+    pub source_id: String,
+    /// The number of the recorded revision it reads.
+    pub revision: u64,
+    /// Its tables, in the order recorded.
+    pub tables: Vec<SchemaTable>,
+}
+
+/// A dimension of an entity of a semantic model: a column to group or
+/// filter by.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SemanticDimension {
+    /// Its name.
+    pub name: String,
+    /// The column it is derived from.
+    pub column: String,
+    /// `categorical` or `time`.
+    pub kind: String,
+    /// The rollup grain of a time dimension, `day`; null for a categorical
+    /// one.
+    #[serde(default)]
+    pub grain: Option<String>,
+    /// The values of a column with few distinct values; null otherwise.
+    #[serde(default)]
+    pub values: Option<Vec<String>>,
+    /// A description, set only by a glossary; null otherwise.
+    #[serde(default)]
+    pub description: Option<String>,
+    /// Other words for it, set only by a glossary.
+    #[serde(default)]
+    pub synonyms: Vec<String>,
+}
+
+/// A measure of an entity of a semantic model: a named aggregation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SemanticMeasure {
+    /// Its name.
+    pub name: String,
+    /// Its aggregation, `count` or `sum`.
+    pub agg: String,
+    /// The summed column; null for a count.
+    #[serde(default)]
+    pub column: Option<String>,
+    /// The table it is counted once per row of.
+    pub grain: String,
+    /// A description, set only by a glossary; null otherwise.
+    #[serde(default)]
+    pub description: Option<String>,
+    /// Other words for it, set only by a glossary.
+    #[serde(default)]
+    pub synonyms: Vec<String>,
+}
+
+/// An entity of a semantic model: one table, with its dimensions, measures
+/// and associations.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SemanticEntity {
+    /// Its name.
+    pub name: String,
+    /// The bare name of the table it describes.
+    pub table: String,
+    /// A description, set only by a glossary; null otherwise.
+    #[serde(default)]
+    pub description: Option<String>,
+    /// Other words for it.
+    #[serde(default)]
+    pub synonyms: Vec<String>,
+    /// Its dimensions.
+    pub dimensions: Vec<SemanticDimension>,
+    /// Its measures.
+    pub measures: Vec<SemanticMeasure>,
+    /// The entities it belongs to.
+    #[serde(default)]
+    pub belongs_to: Vec<String>,
+    /// The entities it has many of.
+    #[serde(default)]
+    pub has_many: Vec<String>,
+    /// The entities it has one of.
+    #[serde(default)]
+    pub has_one: Vec<String>,
+}
+
+/// The answer to reading the semantic model of a source, as its latest
+/// recorded discovery built it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SemanticModelResponse {
+    /// The source.
+    pub source_id: String,
+    /// The number of the recorded revision it reads.
+    pub revision: u64,
+    /// Its entities, in model order.
+    pub entities: Vec<SemanticEntity>,
+}
+
+/// The most matches a term resolution answers when its request has no
+/// `limit`.
+pub const DEFAULT_TERM_MATCHES: u64 = 5;
+
+/// The most matches a term resolution answers; a larger `limit` is read as
+/// this.
+pub const MAX_TERM_MATCHES: u64 = 50;
+
+/// The body of resolving a term against a source's semantic model.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolveTermsRequest {
+    /// The words to resolve, not empty.
+    pub query: String,
+    /// The most matches to answer, at least 1; absent,
+    /// [`DEFAULT_TERM_MATCHES`], and at most [`MAX_TERM_MATCHES`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u64>,
+}
+
+/// What a resolved term points at in the semantic model.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TermTarget {
+    /// The entity.
+    pub entity: String,
+    /// The bare name of the entity's table.
+    pub table: String,
+    /// The column of a dimension; null otherwise.
+    #[serde(default)]
+    pub column: Option<String>,
+    /// The measure; null otherwise.
+    #[serde(default)]
+    pub metric: Option<String>,
+}
+
+/// One term of the semantic model that matches a query.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TermMatch {
+    /// The matching term: an entity, dimension or measure name or a synonym.
+    pub term: String,
+    /// What the term is: `entity`, `synonym`, `dimension` or `measure`.
+    pub kind: String,
+    /// What it points at.
+    pub target: TermTarget,
+    /// How well it matches, above 0; a higher score matches better.
+    pub score: f64,
+}
+
+/// The answer to resolving a term.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ResolveTermsResponse {
+    /// The source.
+    pub source_id: String,
+    /// The number of the recorded revision whose model it searched.
+    pub revision: u64,
+    /// The matches, best first; empty when nothing matches.
+    pub matches: Vec<TermMatch>,
+}
+
+/// The body of validating a statement against a source.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ValidateStatementRequest {
+    /// The statement, not empty.
+    pub sql: String,
+}
+
+/// Where a statement would run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StatementRoute {
+    /// The engine, `sqlite`, `duckdb` or `postgres`.
+    pub engine: String,
+    /// The names of the sources it would read.
+    pub sources: Vec<String>,
+    /// Why that engine, as one sentence.
+    pub reason: String,
+}
+
+/// The answer to validating a statement: where it would run and whether the
+/// source's connector accepts it as one read-only statement.
+/// Nothing runs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ValidateStatementResponse {
+    /// The source.
+    pub source_id: String,
+    /// Where it would run.
+    pub route: StatementRoute,
+    /// Whether the connector accepts it as one read-only statement.
+    pub read_only: bool,
+    /// Why the connector refuses it: `read_only` for a write or several
+    /// statements, `query_failed` for a statement it cannot parse; null
+    /// when it accepts it.
+    #[serde(default)]
+    pub refusal: Option<ErrorBody>,
+}
+
+/// One item of a source's graph that is verified: declared by the source or
+/// approved by a user's decision.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KnowledgeItem {
+    /// Its graph node ID, such as `table:"shop"."main"."users"`.
+    pub id: String,
+    /// Its kind: `source`, `table`, `column`, `relationship`, `entity`,
+    /// `dimension`, `measure`, `glossary-term` or `observation`.
+    pub kind: String,
+    /// What it names, for a person: a relationship's key, a table's or a
+    /// column's qualified name, or a name.
+    pub label: String,
+    /// `declared` or `approved`.
+    pub status: String,
+    /// A relationship's confidence from 0 to 100; null otherwise.
+    #[serde(default)]
+    pub confidence: Option<u32>,
+    /// An approved item's decision, `accepted` or `rejected`; null for a
+    /// declared one.
+    #[serde(default)]
+    pub decision: Option<String>,
+    /// Who or what recorded the decision, such as `cli`; null for a
+    /// declared item.
+    #[serde(default)]
+    pub decided_by: Option<String>,
+    /// When the decision was recorded; null for a declared item.
+    #[serde(default)]
+    pub decided_at: Option<i64>,
+}
+
+/// The answer to reading the verified knowledge of a source.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerifiedKnowledgeResponse {
+    /// The source.
+    pub source_id: String,
+    /// The number of the recorded revision it reads.
+    pub revision: u64,
+    /// Every declared or approved item of the graph, in graph order; no
+    /// item of another status.
+    pub items: Vec<KnowledgeItem>,
+}
+
 /// The body of creating an SQL block in a session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CreateSqlBlockRequest {
@@ -1194,6 +1477,128 @@ mod tests {
             "artifact_id": "art_01jfz8m7r1n5c2h3k4p5q6r7sd",
             "seq": 12,
         }));
+    }
+
+    #[test]
+    fn discovery_read_bodies_round_trip_and_ignore_unknown_fields() {
+        let endpoint = json!({"schema": "main", "table": "users", "column": "id"});
+        parses_ignoring_unknown_fields::<SourceSchemaResponse>(json!({
+            "source_id": "src_01jfz8m7r1n5c2h3k4p5q6r7sb",
+            "revision": 2,
+            "tables": [{
+                "schema": "main",
+                "name": "payments",
+                "row_count": 4,
+                "columns": [
+                    {
+                        "name": "user_id",
+                        "declared_type": "INTEGER",
+                        "nullable": false,
+                        "ordinal": 1,
+                        "constraints": [
+                            {"type": "foreign_key", "name": "payments_user_fk", "references": endpoint},
+                        ],
+                    },
+                    {
+                        "name": "note",
+                        "declared_type": null,
+                        "nullable": null,
+                        "ordinal": null,
+                        "constraints": [],
+                    },
+                ],
+            }],
+        }));
+        parses_ignoring_unknown_fields::<SemanticModelResponse>(json!({
+            "source_id": "src_01jfz8m7r1n5c2h3k4p5q6r7sb",
+            "revision": 2,
+            "entities": [{
+                "name": "payment",
+                "table": "payments",
+                "description": null,
+                "synonyms": [],
+                "dimensions": [{
+                    "name": "paid_at",
+                    "column": "paid_at",
+                    "kind": "time",
+                    "grain": "day",
+                    "values": null,
+                    "description": null,
+                    "synonyms": [],
+                }],
+                "measures": [{
+                    "name": "sum_amount",
+                    "agg": "sum",
+                    "column": "amount",
+                    "grain": "payments",
+                    "description": "money received",
+                    "synonyms": ["revenue"],
+                }],
+                "belongs_to": ["user"],
+                "has_many": [],
+                "has_one": [],
+            }],
+        }));
+        parses_ignoring_unknown_fields::<ResolveTermsRequest>(
+            json!({"query": "revenue", "limit": 3}),
+        );
+        parses_ignoring_unknown_fields::<ResolveTermsRequest>(json!({"query": "revenue"}));
+        parses_ignoring_unknown_fields::<ResolveTermsResponse>(json!({
+            "source_id": "src_01jfz8m7r1n5c2h3k4p5q6r7sb",
+            "revision": 2,
+            "matches": [{
+                "term": "sum_amount",
+                "kind": "measure",
+                "target": {"entity": "payment", "table": "payments", "column": null, "metric": "sum_amount"},
+                "score": 0.01639344262295082,
+            }],
+        }));
+        parses_ignoring_unknown_fields::<ValidateStatementRequest>(json!({"sql": "SELECT 1"}));
+        let route = json!({"engine": "sqlite", "sources": ["shop"], "reason": "one SQLite source"});
+        parses_ignoring_unknown_fields::<ValidateStatementResponse>(json!({
+            "source_id": "src_01jfz8m7r1n5c2h3k4p5q6r7sb",
+            "route": route,
+            "read_only": true,
+            "refusal": null,
+        }));
+        parses_ignoring_unknown_fields::<ValidateStatementResponse>(json!({
+            "source_id": "src_01jfz8m7r1n5c2h3k4p5q6r7sb",
+            "route": route,
+            "read_only": false,
+            "refusal": {"code": "read_only", "message": "the statement writes"},
+        }));
+        parses_ignoring_unknown_fields::<VerifiedKnowledgeResponse>(json!({
+            "source_id": "src_01jfz8m7r1n5c2h3k4p5q6r7sb",
+            "revision": 2,
+            "items": [
+                {
+                    "id": "source:\"shop\"",
+                    "kind": "source",
+                    "label": "shop",
+                    "status": "declared",
+                    "confidence": null,
+                    "decision": null,
+                    "decided_by": null,
+                    "decided_at": null,
+                },
+                {
+                    "id": "relationship:x",
+                    "kind": "relationship",
+                    "label": "payments.user_id->users.id",
+                    "status": "approved",
+                    "confidence": 90,
+                    "decision": "accepted",
+                    "decided_by": "cli",
+                    "decided_at": 7,
+                },
+            ],
+        }));
+        let older: SchemaColumn = serde_json::from_value(json!({"name": "id"})).unwrap();
+        assert_eq!(
+            (older.declared_type, older.nullable, older.ordinal),
+            (None, None, None)
+        );
+        assert!(older.constraints.is_empty());
     }
 
     fn device(revoked_at: Option<i64>) -> Value {

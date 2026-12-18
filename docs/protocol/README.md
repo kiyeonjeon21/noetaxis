@@ -1,6 +1,6 @@
 # The noetaxis session protocol
 
-The session protocol is how a client talks to the noetaxis daemon, `noetaxisd`: it negotiates a version, lists, creates, renames and closes workspaces and sessions, attaches to a session, registers, lists, shows, discovers and removes the data sources of a workspace, creates SQL blocks and executes them, shows and cancels queries, shows, reads by pages and deletes the artifacts that hold their results, takes a snapshot of a workspace and follows the workspace's events.
+The session protocol is how a client talks to the noetaxis daemon, `noetaxisd`: it negotiates a version, lists, creates, renames and closes workspaces and sessions, attaches to a session, registers, lists, shows, discovers and removes the data sources of a workspace, reads the schema, the semantic model and the verified knowledge of a discovered source, resolves terms and validates a statement without running it, creates SQL blocks and executes them, shows and cancels queries, shows, reads by pages and deletes the artifacts that hold their results, takes a snapshot of a workspace and follows the workspace's events.
 The daemon serves it on its local listener and, when it is started with one, on its remote listener, over TLS only, to devices on other machines that enrolled with a single-use token; the daemon's owner lists and revokes those devices.
 The wire types live in the `noetaxis-protocol` crate (`crates/noetaxis-protocol`), which the daemon and every client share and which holds no daemon internals.
 The minimal client is the `noetaxis daemon` group of subcommands of the `noetaxis` binary.
@@ -46,5 +46,6 @@ The enrollment token and the device secret in the examples of "Devices" are made
 - [ADR 0023](../decisions/0023-artifact-storage-and-portable-export.md): how artifacts are kept, capped, paged, deleted and exported.
 - [ADR 0024](../decisions/0024-execution-states-recovery-and-shutdown.md): the execution states and their transitions, the recovery at startup and the graceful shutdown.
 - [ADR 0025](../decisions/0025-remote-transport-and-device-authentication.md): the remote transport over TLS with a pinned certificate fingerprint, device enrollment, device authentication and revocation.
+- [ADR 0030](../decisions/0030-protocol-read-operations-for-discovery.md): the read operations on a discovered source, its schema, semantic model, term resolution, statement validation and verified knowledge, and the `source_not_discovered` code, added to version 1 under the compatibility rules above.
 
 The [threat model](../security/threat-model.md) lists what the transports and the device authentication defend against in Phase 4, with the test that covers each mitigation, and what they do not.

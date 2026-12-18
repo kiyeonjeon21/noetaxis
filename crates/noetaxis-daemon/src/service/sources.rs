@@ -403,14 +403,14 @@ impl Registration {
 }
 
 /// A source as its connector opens it.
-struct Target {
+pub(super) struct Target {
     name: String,
     kind: SourceKind,
     location: String,
 }
 
 impl Target {
-    fn of(source: &store::Source) -> Self {
+    pub(super) fn of(source: &store::Source) -> Self {
         Self {
             name: source.name.clone(),
             kind: source.kind,
@@ -576,7 +576,7 @@ impl Target {
 
     /// Opens `configs` read-only on the engine the router picks and runs
     /// `work` on the connection; runs on a blocking thread.
-    fn with_connection<T>(
+    pub(super) fn with_connection<T>(
         &self,
         configs: Vec<SourceConfig>,
         work: impl FnOnce(&mut dyn Connection) -> Result<T, ErrorBody>,
@@ -734,7 +734,7 @@ fn discovery_failed(name: &str, cause: impl fmt::Display) -> ErrorBody {
 }
 
 /// Runs `work` on a blocking thread.
-async fn off_thread<T, F>(work: F) -> Result<T, ErrorBody>
+pub(super) async fn off_thread<T, F>(work: F) -> Result<T, ErrorBody>
 where
     T: Send + 'static,
     F: FnOnce() -> Result<T, ErrorBody> + Send + 'static,

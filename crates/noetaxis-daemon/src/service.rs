@@ -6,7 +6,9 @@
 //! closing sessions, snapshots, attach and detach, in [`stream`], the
 //! subscriptions of the event stream, in [`sources`], registering,
 //! listing, showing, removing and discovering the sources of a workspace,
-//! in [`queries`], creating SQL blocks, executing them and showing and
+//! in [`knowledge`], reading the schema, the semantic model and the verified
+//! knowledge of a discovered source, resolving terms and validating a
+//! statement without running it, in [`queries`], creating SQL blocks, executing them and showing and
 //! cancelling their queries, in [`artifacts`], showing, paging and
 //! deleting the artifacts that completed queries keep, and, in [`devices`],
 //! enrolling, listing, revoking and authenticating the devices of the
@@ -85,6 +87,7 @@
 
 pub mod artifacts;
 pub mod devices;
+pub mod knowledge;
 pub mod queries;
 pub mod sources;
 pub mod stream;

@@ -12,6 +12,9 @@
 //! remote listener the enrollment ([`local_router`], [`remote_router`]); the
 //! enrollment and the revoke take no idempotency key, as
 //! [`noetaxis_protocol::remote`] explains.
+//! The read operations on a discovered source (its schema, its semantic
+//! model, term resolution, statement validation and its verified knowledge)
+//! take no idempotency key and no admission, since they change nothing.
 //! The source registration passes the connection's caller to the service,
 //! which refuses an `env` or `file` credential from a device
 //! ([`Caller`]).
@@ -44,8 +47,10 @@ use noetaxis_protocol::local::{
     BEARER_SCHEME, BLOCKS_PATH, CANCEL_QUERY_PATH, CLOSE_SESSION_PATH, DEFAULT_PAGE_LIMIT,
     DELETE_ARTIFACT_PATH, DETACH_SESSION_PATH, DISCOVER_SOURCE_PATH, EVENTS_PATH,
     EXECUTE_BLOCK_PATH, IDEMPOTENCY_KEY_HEADER, NEGOTIATE_PATH, PAGE_LIMIT_PARAM,
-    PAGE_OFFSET_PARAM, QUERY_PATH, REMOVE_SOURCE_PATH, RENAME_WORKSPACE_PATH, SESSIONS_PATH,
-    SNAPSHOT_PATH, SOURCE_PATH, SOURCES_PATH, WORKSPACE_PATH, WORKSPACES_PATH,
+    PAGE_OFFSET_PARAM, QUERY_PATH, REMOVE_SOURCE_PATH, RENAME_WORKSPACE_PATH, RESOLVE_TERMS_PATH,
+    SEMANTIC_MODEL_PATH, SESSIONS_PATH, SNAPSHOT_PATH, SOURCE_PATH, SOURCE_SCHEMA_PATH,
+    SOURCES_PATH, VALIDATE_STATEMENT_PATH, VERIFIED_KNOWLEDGE_PATH, WORKSPACE_PATH,
+    WORKSPACES_PATH,
 };
 use noetaxis_protocol::remote::{DEVICES_PATH, ENROLL_PATH, REVOKE_DEVICE_PATH};
 use noetaxis_protocol::{
@@ -56,8 +61,10 @@ use noetaxis_protocol::{
     ExecuteBlockResponse, IdempotencyKey, ListDevicesResponse, ListSessionsResponse,
     ListSourcesResponse, ListWorkspacesResponse, NegotiateRequest, NegotiateResponse,
     RegisterSourceRequest, RegisterSourceResponse, RemoveSourceResponse, RenameWorkspaceRequest,
-    RenameWorkspaceResponse, RevokeDeviceResponse, ShowArtifactResponse, ShowQueryResponse,
-    ShowSourceResponse, ShowWorkspaceResponse, Snapshot,
+    RenameWorkspaceResponse, ResolveTermsRequest, ResolveTermsResponse, RevokeDeviceResponse,
+    SemanticModelResponse, ShowArtifactResponse, ShowQueryResponse, ShowSourceResponse,
+    ShowWorkspaceResponse, Snapshot, SourceSchemaResponse, ValidateStatementRequest,
+    ValidateStatementResponse, VerifiedKnowledgeResponse,
 };
 use serde::de::DeserializeOwned;
 
@@ -134,6 +141,11 @@ fn routes() -> Router<Connection> {
         .route(SOURCE_PATH, get(show_source))
         .route(REMOVE_SOURCE_PATH, post(remove_source))
         .route(DISCOVER_SOURCE_PATH, post(discover_source))
+        .route(SOURCE_SCHEMA_PATH, get(source_schema))
+        .route(SEMANTIC_MODEL_PATH, get(semantic_model))
+        .route(RESOLVE_TERMS_PATH, post(resolve_terms))
+        .route(VALIDATE_STATEMENT_PATH, post(validate_statement))
+        .route(VERIFIED_KNOWLEDGE_PATH, get(verified_knowledge))
         .route(BLOCKS_PATH, post(create_sql_block))
         .route(EXECUTE_BLOCK_PATH, post(execute_block))
         .route(QUERY_PATH, get(show_query))
@@ -327,6 +339,52 @@ async fn discover_source(
             .discover_source(&id, &key, request)
             .await?,
     ))
+}
+
+async fn source_schema(
+    State(connection): State<Connection>,
+    id: Result<Path<String>, PathRejection>,
+) -> Reply<SourceSchemaResponse> {
+    let id = path_id(id)?;
+    Ok(Json(connection.service.source_schema(&id).await?))
+}
+
+async fn semantic_model(
+    State(connection): State<Connection>,
+    id: Result<Path<String>, PathRejection>,
+) -> Reply<SemanticModelResponse> {
+    let id = path_id(id)?;
+    Ok(Json(connection.service.semantic_model(&id).await?))
+}
+
+async fn resolve_terms(
+    State(connection): State<Connection>,
+    id: Result<Path<String>, PathRejection>,
+    body: Result<Bytes, BytesRejection>,
+) -> Reply<ResolveTermsResponse> {
+    let id = path_id(id)?;
+    let request: ResolveTermsRequest = parse_body(body)?;
+    Ok(Json(connection.service.resolve_terms(&id, request).await?))
+}
+
+async fn validate_statement(
+    State(connection): State<Connection>,
+    id: Result<Path<String>, PathRejection>,
+    body: Result<Bytes, BytesRejection>,
+) -> Reply<ValidateStatementResponse> {
+    let id = path_id(id)?;
+    let request: ValidateStatementRequest = parse_body(body)?;
+    Ok(Json(
+        connection.service.validate_statement(&id, request).await?,
+    ))
+}
+
+async fn verified_knowledge(
+    State(connection): State<Connection>,
+    id: Result<Path<String>, PathRejection>,
+) -> Reply<VerifiedKnowledgeResponse> {
+    let id = path_id(id)?;
+    Ok(Json(connection.service.verified_knowledge(&id).await?))
 }
 
 async fn create_sql_block(

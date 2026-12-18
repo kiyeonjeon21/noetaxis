@@ -61,6 +61,10 @@ pub enum ErrorCode {
     /// Discovery of a reachable source failed, or its result could not be
     /// recorded.
     DiscoveryFailed,
+    /// The source has no recorded discovery yet, so there is no schema,
+    /// semantic model or knowledge of it to read; discovering it first
+    /// records one.
+    SourceNotDiscovered,
     /// No block has the requested ID.
     UnknownBlock,
     /// No query has the requested ID.
@@ -106,7 +110,7 @@ pub enum ErrorCode {
 
 impl ErrorCode {
     /// Every code this crate knows, in declaration order.
-    pub const KNOWN: [Self; 31] = [
+    pub const KNOWN: [Self; 32] = [
         Self::Unauthenticated,
         Self::UnsupportedVersion,
         Self::InvalidRequest,
@@ -123,6 +127,7 @@ impl ErrorCode {
         Self::SourceUnavailable,
         Self::SecretUnavailable,
         Self::DiscoveryFailed,
+        Self::SourceNotDiscovered,
         Self::UnknownBlock,
         Self::UnknownQuery,
         Self::UnknownArtifact,
@@ -159,6 +164,7 @@ impl ErrorCode {
             Self::SourceUnavailable => "source_unavailable",
             Self::SecretUnavailable => "secret_unavailable",
             Self::DiscoveryFailed => "discovery_failed",
+            Self::SourceNotDiscovered => "source_not_discovered",
             Self::UnknownBlock => "unknown_block",
             Self::UnknownQuery => "unknown_query",
             Self::UnknownArtifact => "unknown_artifact",
@@ -209,7 +215,10 @@ impl ErrorCode {
             | Self::UnknownArtifact
             | Self::UnknownDevice
             | Self::NotFound => 404,
-            Self::IdempotencyKeyReused | Self::SessionClosed | Self::SourceNameTaken => 409,
+            Self::IdempotencyKeyReused
+            | Self::SessionClosed
+            | Self::SourceNameTaken
+            | Self::SourceNotDiscovered => 409,
             Self::ResnapshotRequired => 410,
             Self::SourceUnavailable
             | Self::SecretUnavailable
@@ -363,6 +372,7 @@ mod tests {
         assert_eq!(ErrorCode::SourceUnavailable.http_status(), 422);
         assert_eq!(ErrorCode::SecretUnavailable.http_status(), 422);
         assert_eq!(ErrorCode::DiscoveryFailed.http_status(), 500);
+        assert_eq!(ErrorCode::SourceNotDiscovered.http_status(), 409);
         assert_eq!(ErrorCode::UnknownBlock.http_status(), 404);
         assert_eq!(ErrorCode::UnknownQuery.http_status(), 404);
         assert_eq!(ErrorCode::UnknownArtifact.http_status(), 404);
@@ -388,6 +398,7 @@ mod tests {
             (ErrorCode::SourceUnavailable, "source_unavailable"),
             (ErrorCode::SecretUnavailable, "secret_unavailable"),
             (ErrorCode::DiscoveryFailed, "discovery_failed"),
+            (ErrorCode::SourceNotDiscovered, "source_not_discovered"),
         ] {
             assert!(ErrorCode::KNOWN.contains(&code));
             assert_eq!(code.as_str(), name);
