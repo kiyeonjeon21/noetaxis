@@ -368,8 +368,13 @@ fn a_write_transaction_cut_off_by_sigkill_leaves_the_last_committed_state() {
         "the open transaction left a WAL of only {frames} bytes"
     );
 
+    // Its stdin stays open until it is reaped: `wait` would close it first,
+    // and the writer exits by itself at the end of its stdin, which could
+    // then end it before the SIGKILL does.
+    let stdin = writer.stdin.take();
     writer.kill().unwrap();
     let status = writer.wait().unwrap();
+    drop(stdin);
     assert_eq!(status.signal(), Some(SIGKILL), "{status}");
     // Nothing was cleaned up: the WAL still holds the frames.
     assert_eq!(wal_size(&dir), frames);
