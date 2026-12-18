@@ -104,7 +104,13 @@
 //! [`PtyProcess::spawn`] therefore holds [`SPAWNING`] from opening the PTY
 //! until its child is spawned, so no PTY of this module is ever without
 //! `FD_CLOEXEC` while another child of this module forks.
-//! A fork elsewhere in the process is not covered; the daemon has none.
+//! The daemon's only other children, the Claude Code processes of Agent
+//! blocks, are spawned under the same guard
+//! ([`AgentProcess::spawn`](crate::agent::process::AgentProcess::spawn)):
+//! on macOS the standard library also creates their pipes first and sets
+//! `FD_CLOEXEC` on them with a second call, so without it a terminal's
+//! child could keep a Claude Code process's pipe, and a Claude Code process
+//! a terminal's controlling side.
 
 use std::ffi::OsString;
 use std::io;
@@ -125,8 +131,9 @@ use tokio::sync::watch;
 use super::Size;
 
 /// Held by [`PtyProcess::spawn`] from opening a PTY until its child is
-/// spawned; see "Descriptors and fork" in the module documentation.
-static SPAWNING: Mutex<()> = Mutex::new(());
+/// spawned, and by every other spawn of the daemon; see "Descriptors and
+/// fork" in the module documentation.
+pub(crate) static SPAWNING: Mutex<()> = Mutex::new(());
 
 /// The program a [`PtyProcess`] runs, its arguments, its environment, its
 /// working directory and the size of its PTY.

@@ -34,6 +34,9 @@
 //! error as pipes, as the leader of a new process group, so the process
 //! and the processes it starts, such as its MCP servers, are stopped
 //! together.
+//! It is spawned under the guard the terminals' spawns hold, so neither a
+//! terminal's child nor the process keeps a descriptor of the other (see
+//! "Descriptors and fork" in [`crate::terminal::pty`]).
 //! The child is killed if its [`AgentProcess`] is dropped before it was
 //! reaped.
 //! [`AgentProcess::kill`] sends `SIGKILL` to the whole group while the
@@ -48,9 +51,12 @@ use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
+use std::sync::PoisonError;
 
 use rustix::process::{Pid, Signal, kill_process_group};
 use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
+
+use crate::terminal::pty::SPAWNING;
 
 /// The variables of the daemon's environment a Claude Code process gets,
 /// when the daemon has them; see "The environment" in the module
@@ -146,6 +152,12 @@ impl AgentProcess {
     ///
     /// It must be called within a Tokio runtime.
     pub fn spawn(launch: &Launch) -> Result<Self, SpawnError> {
+        // Under the guard of the terminals' spawns, so no descriptor of a
+        // terminal or of this process is without `FD_CLOEXEC` while the
+        // other forks; see "Descriptors and fork" in
+        // [`crate::terminal::pty`]. The guard protects no data, so a panic
+        // while another spawn held it leaves nothing inconsistent.
+        let _spawning = SPAWNING.lock().unwrap_or_else(PoisonError::into_inner);
         let child = Command::new(&launch.program)
             .args(&launch.args)
             .env_clear()
