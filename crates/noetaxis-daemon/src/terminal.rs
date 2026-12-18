@@ -75,6 +75,8 @@ pub enum TerminalError {
 pub struct TerminalHost {
     process: PtyProcess,
     emulator: Emulator,
+    /// The size the terminal and the PTY both have.
+    size: Size,
 }
 
 impl TerminalHost {
@@ -88,7 +90,11 @@ impl TerminalHost {
         let (process, reader) = PtyProcess::spawn(command)?;
         // A failure here drops `process`, which kills and reaps the child.
         let emulator = Emulator::start(size, reader).await?;
-        Ok(Self { process, emulator })
+        Ok(Self {
+            process,
+            emulator,
+            size,
+        })
     }
 
     /// The process ID the child has, or had once it was reaped.
@@ -112,12 +118,28 @@ impl TerminalHost {
         Ok(self.process.write(bytes).await?)
     }
 
+    /// The size the terminal and the PTY both have.
+    pub fn size(&self) -> Size {
+        self.size
+    }
+
     /// Resizes the terminal and then the PTY, which sends `SIGWINCH` to the
     /// child, so whatever the child draws for the new size lands on a
     /// terminal that already has it.
+    ///
+    /// If the PTY cannot be resized, the terminal is resized back, so both
+    /// keep the size they had, and the PTY's error is returned.
+    /// Should resizing the terminal back fail as well, the terminal's error
+    /// is returned instead, because the two sizes then differ; later output
+    /// is drawn on a terminal of the new size until a resize succeeds.
     pub async fn resize(&mut self, size: Size) -> Result<(), TerminalError> {
         self.emulator.resize(size).await?;
-        Ok(self.process.resize(size)?)
+        if let Err(error) = self.process.resize(size) {
+            self.emulator.resize(self.size).await?;
+            return Err(error.into());
+        }
+        self.size = size;
+        Ok(())
     }
 
     /// Sends `signal` to the child.
@@ -134,7 +156,9 @@ impl TerminalHost {
     /// Kills the child with `SIGKILL` unless it already ended, reaps it and
     /// closes the PTY, and returns how the child ended.
     pub async fn shutdown(self) -> Result<Exit, TerminalError> {
-        let Self { process, emulator } = self;
+        let Self {
+            process, emulator, ..
+        } = self;
         let exit = process.shutdown().await;
         emulator.shutdown().await;
         Ok(exit?)

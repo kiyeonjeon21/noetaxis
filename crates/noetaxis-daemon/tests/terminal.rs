@@ -56,12 +56,17 @@ async fn resize_sends_sigwinch_and_the_child_reports_the_new_size() {
     host.write(b"go\n").await.unwrap();
     read_until(&mut output, b"ready").await;
 
-    host.resize(Size {
+    let size = Size {
         rows: 30,
         cols: 100,
-    })
-    .await
-    .unwrap();
+    };
+    host.resize(size).await.unwrap();
+    assert_eq!(host.size(), size);
+    // `ready` shows that the shell printed it, not that it is already blocked
+    // in `read`: a `SIGWINCH` that comes before only marks the trap pending,
+    // and a pending trap runs once the next command, `read line`, returns.
+    // This line makes it return; the trap alone prints the marker.
+    host.write(b"\n").await.unwrap();
 
     read_until(&mut output, b"winch[30 100]").await;
     let screen = host.screen().await.unwrap();

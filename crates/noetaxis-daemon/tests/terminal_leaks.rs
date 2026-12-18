@@ -2,13 +2,15 @@
 //! child: after the child exited and was reaped, and after the host was shut
 //! down or dropped while the child still ran.
 //!
-//! This is a test binary of its own so that no other test opens or closes
-//! descriptors in the process while one is counted, and its two tests take
-//! [`SERIAL`] so they never run at once.
-//! A test counts the entries of `/dev/fd` after one warm-up child was
-//! spawned, reaped and shut down, because tokio's process driver and its
-//! signal pipe open descriptors on the first child and keep them for the
-//! life of the process; the count must come back to that baseline.
+//! This is a test binary of its own, with one test, so that nothing else in
+//! the process opens or closes descriptors while they are counted: every
+//! case runs in turn on the one runtime of that test, whose own descriptors
+//! (the driver's kqueue on macOS, epoll and eventfd on Linux) are open before
+//! the baseline is taken and stay open until the last count.
+//! The baseline is taken after one warm-up child was spawned, reaped and
+//! shut down, because tokio's process driver and its signal pipe open
+//! descriptors on the first child and keep them for the life of the process;
+//! the count must come back to it after each case.
 //!
 //! A child's process ID is gone once `kill(pid, 0)` fails with `ESRCH`: the
 //! call succeeds on a zombie, so a defunct child counts as present.
@@ -24,13 +26,9 @@ use noetaxis_daemon::terminal::TerminalHost;
 use noetaxis_daemon::terminal::pty::{Exit, Signal};
 use rustix::io::Errno;
 use rustix::process::{Pid, test_kill_process};
-use tokio::sync::Mutex;
 use tokio::time::{Instant, sleep};
 
 use terminal_support::{DEADLINE, SIZE, exit, read_until, sh};
-
-/// Held by each test for its whole run.
-static SERIAL: Mutex<()> = Mutex::const_new(());
 
 /// How long a test pauses between two checks of a condition it waits for.
 const POLL: Duration = Duration::from_millis(10);
@@ -88,12 +86,8 @@ async fn nothing_left(pid: u32, baseline: usize) {
     .await;
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn no_zombie_and_no_descriptor_after_the_child_exited_and_was_reaped() {
-    let _serial = SERIAL.lock().await;
-    warm_up().await;
-    let baseline = descriptors();
-
+/// A child that exits on its own and is reaped.
+async fn exited_and_reaped(baseline: usize) {
     let mut host = TerminalHost::spawn(sh("read go; printf 'done\\n'; exit 3", SIZE))
         .await
         .unwrap();
@@ -110,12 +104,8 @@ async fn no_zombie_and_no_descriptor_after_the_child_exited_and_was_reaped() {
     nothing_left(pid, baseline).await;
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn no_zombie_and_no_descriptor_after_shutdown_or_drop_while_the_child_ran() {
-    let _serial = SERIAL.lock().await;
-    warm_up().await;
-    let baseline = descriptors();
-
+/// A host shut down while its child runs.
+async fn shut_down_while_running(baseline: usize) {
     let (host, pid) = running().await;
     assert_eq!(
         host.shutdown().await.unwrap(),
@@ -123,8 +113,21 @@ async fn no_zombie_and_no_descriptor_after_shutdown_or_drop_while_the_child_ran(
     );
     assert!(!present(pid), "the child {pid} was reaped by the shutdown");
     nothing_left(pid, baseline).await;
+}
 
+/// A host dropped while its child runs.
+async fn dropped_while_running(baseline: usize) {
     let (host, pid) = running().await;
     drop(host);
     nothing_left(pid, baseline).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn no_zombie_and_no_descriptor_after_reap_shutdown_or_drop() {
+    warm_up().await;
+    let baseline = descriptors();
+
+    exited_and_reaped(baseline).await;
+    shut_down_while_running(baseline).await;
+    dropped_while_running(baseline).await;
 }

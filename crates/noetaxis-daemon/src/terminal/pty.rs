@@ -18,11 +18,24 @@
 //! without a runtime, tokio's `kill_on_drop` and its orphan queue are the
 //! last resort.
 //! The PTY's file descriptors close when both halves are dropped.
+//!
+//! # Descriptors and fork
+//!
+//! pty-process opens the PTY's controlling side without `O_CLOEXEC`, which
+//! is not portable, and sets `FD_CLOEXEC` with a second call
+//! (`pty-process-0.5.4/src/sys.rs`, lines 10 to 20).
+//! A child forked between the two calls would keep that descriptor after
+//! `exec`, and with it the other terminal's input and output.
+//! [`PtyProcess::spawn`] therefore holds [`SPAWNING`] from opening the PTY
+//! until its child is spawned, so no PTY of this module is ever without
+//! `FD_CLOEXEC` while another child of this module forks.
+//! A fork elsewhere in the process is not covered; the daemon has none.
 
 use std::ffi::OsString;
 use std::io;
 use std::os::unix::process::ExitStatusExt;
 use std::process::ExitStatus;
+use std::sync::{Mutex, PoisonError};
 
 use pty_process::{OwnedReadPty, OwnedWritePty};
 use rustix::process::{Pid, kill_process};
@@ -31,6 +44,10 @@ use tokio::process::Child;
 use tokio::runtime::Handle;
 
 use super::Size;
+
+/// Held by [`PtyProcess::spawn`] from opening a PTY until its child is
+/// spawned; see "Descriptors and fork" in the module documentation.
+static SPAWNING: Mutex<()> = Mutex::new(());
 
 /// The program a [`PtyProcess`] runs, its arguments and the size of its
 /// PTY.
@@ -236,6 +253,9 @@ impl PtyProcess {
             args,
             size,
         } = command;
+        // The guard protects no data, so a panic while another spawn held it
+        // leaves nothing inconsistent.
+        let spawning = SPAWNING.lock().unwrap_or_else(PoisonError::into_inner);
         let (pty, pts) = pty_process::open().map_err(PtyError::Open)?;
         pty.resize(pty_process::Size::new(size.rows, size.cols))
             .map_err(|source| PtyError::Resize {
@@ -251,6 +271,7 @@ impl PtyProcess {
                 program: program.to_string_lossy().into_owned(),
                 source,
             })?;
+        drop(spawning);
         // Dropping `child` on the error path kills it.
         let pid = child.id().ok_or(PtyError::NoPid)?;
         let (reader, writer) = pty.into_split();

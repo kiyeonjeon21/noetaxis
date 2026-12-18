@@ -79,6 +79,7 @@ The module `terminal` keeps the concerns of section 17 apart; the fourth, render
 - **PTY ownership and process management: `terminal::pty`.**
   `PtyProcess::spawn(PtyCommand)` opens the PTY, sets its size and spawns the child on it as a session leader, so the kernel sends the child `SIGWINCH` when the size changes.
   It keeps the write half and the child, and hands out the read half as a `PtyReader`.
+  pty-process opens the controlling side without `O_CLOEXEC` and sets `FD_CLOEXEC` with a second call (`pty-process-0.5.4/src/sys.rs`, lines 10 to 20), so a child forked in between would keep another terminal's descriptor after `exec`; `spawn` holds a process-wide lock from opening the PTY until the child is spawned, so no two spawns of the module overlap there.
   `write`, `resize`, `signal` (`SIGHUP`, `SIGINT`, `SIGTERM` or `SIGKILL`), `wait`, which awaits and reaps the child and returns `Exit::Code` or `Exit::Signal`, and `shutdown`, which sends `SIGKILL` to a child that has not ended and reaps it.
   A reaped child is never signaled again, because its process ID may belong to another process by then.
   Dropping a `PtyProcess` whose child was not reaped sends `SIGKILL` at once and hands the child to a task on the current runtime that reaps it; without a runtime, Tokio's `kill_on_drop` and its orphan queue are the last resort (`tokio-1.54.2/src/process/unix/reap.rs`, lines 117 to 129).
@@ -94,6 +95,7 @@ The module `terminal` keeps the concerns of section 17 apart; the fourth, render
 - **The host: `TerminalHost`.**
   It joins a `PtyProcess` and an `Emulator` of the same size.
   `resize` resizes the terminal first and the PTY second, so whatever the child draws for the new size lands on a terminal that already has it.
+  If the PTY cannot be resized, the terminal is resized back, so both keep the size they had; only if that fails too do the two sizes differ until a later resize succeeds.
   `shutdown` kills and reaps the child, then stops the read task, which closes the PTY.
 - **Terminal events.**
   libghostty-vt queues what the output asks of its host, such as the answer to a device attributes query, a bell or a new title.
@@ -171,6 +173,8 @@ A snapshot's format is opaque to this repository and unstable across releases, i
 - Terminal events are dropped, so a program that waits for the answer to a device attributes query waits until a later milestone writes the answers back.
 - A snapshot taken while more than 64 KiB of one escape sequence is unfinished fails until the sequence ends.
 - Windows is not supported: the module uses Unix PTYs, signals and exit statuses.
+- The spawn lock covers the module's own spawns only: a fork elsewhere in the process while a PTY is being opened could still inherit its controlling side. The daemon forks nowhere else today; code that adds a fork must take the same lock or open its descriptors with `O_CLOEXEC` in one call.
+  No test reproduces the race, whose window is two system calls; the lock is shown by reading the code.
 - Nothing is persisted: terminals, snapshots and output live in the daemon process, and no screen survives a restart.
 
 ## Reversibility
@@ -188,18 +192,20 @@ Tests, in `crates/noetaxis-daemon/tests/`, run with `cargo test -p noetaxis-daem
 - Spawn and read: `spawn_and_read_the_childs_output` (`tests/terminal.rs`).
 - Write: `write_reaches_the_child_which_echoes_it`; the terminal's own echo prints `ping`, and only the child prints `got[ping]`.
 - Resize: `resize_sends_sigwinch_and_the_child_reports_the_new_size`; the child's `WINCH` trap prints `winch[30 100]` from `stty size`, so both the signal and the new size come from the child, and the terminal reports 30 rows and 100 columns.
+  After the resize the test writes one empty line: a `SIGWINCH` that reaches the shell between its `ready` and its next `read` only marks the trap pending, and the trap then runs when that `read` returns; without the line, one run in a stress run of six copies under load timed out.
 - Signal: `signal_ends_the_child_with_a_signal_exit_status`; `SIGTERM` ends the child with `Exit::Signal`, and a second signal to the reaped child is refused.
 - Reap and exit code: `a_child_that_exits_on_its_own_is_reaped_with_its_exit_code`; `exit 7` gives `Exit::Code(7)`, again on a second `wait` and on `shutdown`.
 - Snapshot and restore: `snapshot_after_the_first_reader_left_restores_the_alternate_screen_cell_for_cell`; a program enters the alternate screen of a 10 by 40 PTY, draws four words, one bold and red, and parks the cursor; the first reader reads up to the program's last bytes and is dropped, then the snapshot is taken, and the screen restored from its bytes alone equals the live terminal and a screen the test writes from what the program draws, every cell, the alternate screen flag and the cursor at row 5, column 11 counted from 0.
 - Unfinished input: `snapshot_while_the_output_stops_inside_an_escape_sequence`; the output stops inside `ESC [ 3 ;`, and the snapshot still encodes and restores to the live screen.
   With `CONTINUATION_BYTES` set to 0 in a local mutation run that was reverted, this test failed with `Emulator(Snapshot(Encode(InvalidValue)))`.
-- No zombie and no descriptor: `no_zombie_and_no_descriptor_after_the_child_exited_and_was_reaped` and `no_zombie_and_no_descriptor_after_shutdown_or_drop_while_the_child_ran` (`tests/terminal_leaks.rs`); the count of `/dev/fd` entries is taken after a warm-up child and before the PTY is opened, and after reaping, shutting down and dropping it is back to that count, and the child's process ID is gone, `kill(pid, 0)` failing with `ESRCH`, which a zombie would not.
-  In local mutation runs that were reverted, a leaked descriptor per spawn failed both tests and a child forgotten by the drop failed the second.
+- No zombie and no descriptor: `no_zombie_and_no_descriptor_after_reap_shutdown_or_drop` (`tests/terminal_leaks.rs`), the only test of its binary, runs a child that exits and is reaped, a host shut down while its child runs and a host dropped while its child runs, in turn on one runtime, so the runtime's own descriptors are open for every count.
+  The count of `/dev/fd` entries is taken after a warm-up child and before the first PTY is opened, and after each case it is back to that count, and the child's process ID is gone, `kill(pid, 0)` failing with `ESRCH`, which a zombie would not.
+  In local mutation runs that were reverted, when the cases were still two tests, a leaked descriptor per spawn failed both and a child forgotten by the drop failed the second.
 
 Runs:
 
 - macOS 26.7.1, Apple M5, Rust 1.100.1, 2026-12-18: the command above passed three times in a row, and six copies of each test binary at once, repeated 20 times, passed every time.
-- Native `linux/arm64` container `rust:1.100.1-bookworm`, kernel 7.0.14-linuxkit, `/bin/sh` being `dash`, 2026-12-18: libghostty-vt built from the vt-1.0.1 source tarball with the checked Zig 0.17.1, and the command passed three times in a row, 7 and 2 tests each time.
+- Native `linux/arm64` container `rust:1.100.1-bookworm`, kernel 7.0.14-linuxkit, `/bin/sh` being `dash`, 2026-12-18: libghostty-vt built from the vt-1.0.1 source tarball with the checked Zig 0.17.1, and the command passed three times in a row, 7 and 2 tests each time, before the two leak tests became one.
   This is supporting evidence; the Linux record is the CI run of "CI".
 - CI on `ubuntu-latest`: not yet run; see "CI".
 
