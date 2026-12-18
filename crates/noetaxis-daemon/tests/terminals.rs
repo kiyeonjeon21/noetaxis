@@ -210,8 +210,13 @@ fn two_attached_clients_receive_identical_bytes() {
     let (mut two, _) = Output::local(&daemon, &terminal.id, 0);
     input(&mut desk.client, &terminal.id, b"go\n");
 
-    let first = one.read_until(b"done\r\n");
-    let second = two.read_until(b"done\r\n");
+    // Both clients read as the output comes, as attached clients do: one
+    // left unread through the burst would fill its queue and be told to
+    // take a new snapshot.
+    let (first, second) = thread::scope(|scope| {
+        let reading = scope.spawn(|| two.read_until(b"done\r\n"));
+        (one.read_until(b"done\r\n"), reading.join().unwrap())
+    });
     assert_eq!(first, second);
     assert_eq!(one.offset(), two.offset());
     assert_eq!(one.offset(), u64::try_from(first.len()).unwrap());
@@ -317,10 +322,16 @@ fn a_snapshot_taken_mid_output_and_the_stream_from_its_offset_end_at_the_termina
     }
     input(&mut desk.client, &terminal.id, b"more\n");
 
-    everything.extend(reference.read_until(b"end\r\n"));
     // Each read fails on a frame that does not start where the one before
     // ended, so a gap or a duplicate on either stream fails here.
-    let followed = follower.read_until(b"end\r\n");
+    // Both streams are read as the output comes, as attached clients do: one
+    // left unread through the second burst would fill its queue and be told
+    // to take a new snapshot.
+    let followed = thread::scope(|scope| {
+        let following = scope.spawn(|| follower.read_until(b"end\r\n"));
+        everything.extend(reference.read_until(b"end\r\n"));
+        following.join().unwrap()
+    });
     let start = usize::try_from(offset).unwrap();
     assert!(start < everything.len(), "the output went on after it");
     assert_eq!(followed, everything[start..]);
