@@ -5,6 +5,7 @@ Thanks for your interest in contributing to Noetaxis!
 ## Development setup
 
 You need [rustup](https://rustup.rs), which installs the Rust version pinned in `rust-toolchain.toml`, and a C++ compiler, which builds the embedded DuckDB.
+On Linux you also need Zig 0.17.1, which builds the daemon's terminal emulator library; the "Zig" section of [AGENTS.md](AGENTS.md#zig) says how to install it.
 
 ```bash
 git clone https://github.com/kiyeonjeon21/noetaxis.git

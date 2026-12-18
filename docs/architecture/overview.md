@@ -290,7 +290,7 @@ The Cargo workspace contains four crates, beside the TypeScript implementation: 
   It enables the core's `sqlite`, `duckdb`, `postgres` and `graph-store` features and has none of its own, and its commands are `schema`, `query`, `profile`, `discover`, `model`, `resolve`, `metric`, `eval engine`, `graph` with `show`, `accept`, `reject`, `import-datactx`, `export` and `import`, and `daemon`, the client of `noetaxisd`, which depends on `noetaxis-protocol` and never on `noetaxis-daemon`.
 - `crates/noetaxis-daemon`, the library and the `noetaxisd` binary ([ADR 0016](../decisions/0016-daemon-crate-boundary-and-process-model.md)).
   It enables the core's `sqlite`, `duckdb`, `postgres` and `graph-store` features, the same four as the CLI, `graph-store` for the graph file of each registered source ([ADR 0022](../decisions/0022-workspace-graph-location.md)), and has none of its own.
-  It holds the async runtime, the workspace store, the HTTP, WebSocket and TLS crates of its two listeners and the secret backends, which never reach the core.
+  It holds the async runtime, the workspace store, the HTTP, WebSocket and TLS crates of its two listeners, the secret backends, and the PTY host with its libghostty-vt terminal ([ADR 0027](../decisions/0027-phase-5-crate-boundary.md), [ADR 0028](../decisions/0028-pty-host-and-terminal-emulation.md)), which never reach the core.
 - `crates/noetaxis-protocol`, the wire types of the session protocol, which depend on no other crate of the workspace and on no runtime, transport, server or store crate.
 
 There are no placeholder crates.
@@ -304,7 +304,7 @@ The accepted decisions are indexed in [docs/decisions/README.md](../decisions/RE
 Future decisions, not made here:
 
 - The MCP SDK for the Rust MCP server.
-- Terminal integration for PTY sessions and the native clients.
+- Terminal integration for the native clients; the PTY host and its terminal emulation on the execution host are decided in [ADR 0028](../decisions/0028-pty-host-and-terminal-emulation.md).
 - Whether DataFusion is ever adopted as an execution backend.
 
 [technology-evaluation.md](technology-evaluation.md), "Implications for Phase 1 and 2", records the evidence each of these will start from.

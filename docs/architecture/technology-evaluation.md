@@ -1,7 +1,7 @@
 # Technology evaluation for the Noetaxis Rust core
 
 Status: research input for ADRs.
-All facts below were checked on 2026-12-15, except those of section 12, which were checked on 2026-12-17.
+All facts below were checked on 2026-12-15, except those of section 12, which were checked from 2026-12-17, and those of section 13, which were checked on 2026-12-18.
 Each section ends with a numbered source list, and every source entry carries its check date.
 Claims reference those sources as `[n]`.
 Where a fact could not be confirmed from a primary source, the text says "not verified".
@@ -901,6 +901,52 @@ Candidates the Phase 4 specification listed and Phase 4 does not use, beside tho
 Sources:
 
 12. `~/.cargo/registry/index/index.crates.io-1949cf8c6b5b557f/.cache/`, the entries of `tokio-macros`, `getrandom`, `rustls`, `tokio-rustls`, `rcgen` and `sha2` and of every other crate in the rows of this section, field `pubtime` of the locked version, the date crates.io published it (checked 2026-12-18)
+
+## 13. Phase 5: PTY host and terminal emulation (2026-12-18)
+
+The first Phase 5 milestone adds the module `terminal` of `noetaxis-daemon`, a PTY host and its libghostty-vt terminal; [ADR 0027](../decisions/0027-phase-5-crate-boundary.md) records where it lives, [ADR 0028](../decisions/0028-pty-host-and-terminal-emulation.md) how it works and why each crate below is used or rejected, and [ADR 0029](../decisions/0029-rust-version-1-96.md) the `rust-version` it raises.
+Decision 9 below, libghostty-vt only, stands: the emulator is libghostty-vt, and the two bindings below are two ways to reach it.
+
+| Candidate | Version | Released | License | MSRV | Used or rejected | Reason |
+| --- | --- | --- | --- | --- | --- | --- |
+| `ghostty-vt` (with `ghostty-vt-sys`) | 0.9.0+ghostty-vt.1.0.1 | 2026-11-14 [2] | Apache-2.0 [1] | 1.96 [1] | used, by the daemon only | Links the official libghostty-vt release vt-1.0.1, pinned with sha256 values: prebuilt on macOS with no Zig, built from the source tarball with Zig 0.17 on Linux; its `snapshot::encode` and `snapshot::Decoder` encode a terminal and rebuild a new one from the bytes alone. |
+| `libghostty-vt` (with `libghostty-vt-sys`) | 0.2.2 | 2026-09-28 [2] | MIT OR Apache-2.0 [1] | 1.90 [1] | rejected | Clones a Ghostty commit with git at build time and builds it with Zig on every platform; that commit refuses Zig 0.17.1 and Zig 0.15.2's build runner did not link on macOS 26.7.1; its safe API has no snapshot, serialize or decode function. |
+| `pty-process` (feature `async`) | 0.5.4 | 2026-10-19 [2] | MIT [1] | none published, edition 2024 [1] | used, by the daemon only | Opens a PTY, gives Tokio `AsyncRead` and `AsyncWrite` halves, resizes it, and spawns a `tokio::process::Child` as a session leader with the PTY as its controlling terminal, the `unsafe` `pre_exec` call staying inside the crate. |
+| `portable-pty` | 0.9.0 | 2025-02-11 [2] | MIT [1] | none published [1] | rejected | Its reader and writer are blocking `std::io::Read` and `Write` trait objects, so each PTY would hold a thread under Tokio; no release since 2025-02-11 (section 9). |
+| `rustix` (feature `process`) | 1.1.6 | 2026-10-27 [2] | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT [1] | 1.65 [1] | used for signals only | Its safe `kill_process` sends `SIGHUP`, `SIGINT` and `SIGTERM`, which Tokio's `Child` cannot; rejected for spawning, which would need the `unsafe` `pre_exec` in this repository to give the child its controlling terminal. |
+| `nix` | 0.32.0 | 2026-11-14 [2] | MIT [1] | 1.69 [1] | rejected | `forkpty` is an `unsafe fn`, and `openpty` leaves the same `pre_exec` step to the caller. It is in `Cargo.lock` only through `zip`, a build dependency of `ghostty-vt-sys`, and no code of this repository names it. |
+| `alacritty_terminal` | 0.26.0 | 2026-04-06 [2] | Apache-2.0 [1] | 1.85.0 [1] | not used: the recorded fallback only | A terminal emulator other than libghostty-vt, which decision 9 excludes; it is the emulator to propose to the user if libghostty-vt stops being usable, and no manifest of this repository depends on it. |
+| `vte` | 0.15.0 | 2025-02-02 [2] | Apache-2.0 OR MIT [1] | 1.62.1 [1] | rejected | A VT parser that "doesn't assign meaning to the parsed data and is thus not itself sufficient for writing a terminal emulator" (`vte-0.15.0/src/lib.rs`, lines 3 to 5): no screen, cursor or scrollback, and no snapshot. |
+
+`ghostty-vt` and `ghostty-vt-sys` publish `rust-version = "1.96"`, the highest MSRV of any package in `Cargo.lock`, so the workspace `rust-version` rises from 1.89 to 1.96 (ADR 0029).
+The libghostty-vt library itself is MIT (section 10); the Rust binding over it is Apache-2.0.
+The binding brings `dirs` 6.0.0 into the daemon's normal build, and with it `option-ext` 0.2.0, licensed MPL-2.0 [1], a file-level copyleft license like `uniffi`'s in section 9; it is used unmodified.
+Its build script, which runs on the build host only, brings `ureq` 3.6.0 (rustls on Linux, `native-tls` on macOS and Windows), `zip` 9.10.0, `tar`, `flate2` and `sha2` 0.10.9, and `ureq` brings `webpki-root-certs` 1.0.12, licensed CDLA-Permissive-2.0 [1].
+ADR 0029 lists the MSRV of every package this milestone adds to `Cargo.lock`; none is above 1.96.
+This changes two facts the Phase 4 audit above records for its date: `rustix` is now in the daemon's normal build, and `nix` is now in `Cargo.lock`, as a build dependency of a build dependency.
+
+### Verified in this repository (2026-12-18)
+
+Crate source paths are relative to `~/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/`.
+Test names are tests of `noetaxis-daemon`, run with `cargo test -p noetaxis-daemon --test terminal --test terminal_leaks`.
+
+- `ghostty-vt-sys` pins libghostty-vt vt-1.0.1, commit `108cacb17ed8990840cd14abfce43d8ed8503ca1`, with the sha256 of the source tarball, the Zig package tarball, the XCFramework and the Windows archives (`ghostty-vt-sys-0.9.0+ghostty-vt.1.0.1/GHOSTTY.lock`); it links the prebuilt library on macOS, iOS and Windows GNU and builds from source with `zig build --system` elsewhere (`README.md`, lines 13 to 27; `build.rs`, lines 1 to 33), and refuses any Zig but 0.17.x (`build.rs`, lines 968 and 1006 to 1014).
+  On macOS the default build linked the prebuilt library without Zig, and `GHOSTTY_VT_FROM_SOURCE=1` with Zig 0.17.1 built it from source; in a native `linux/arm64` container the source build succeeded and both test files passed.
+- `snapshot::encode` (`ghostty-vt-0.9.0+ghostty-vt.1.0.1/src/snapshot.rs`, line 37) and `Decoder::new` with `decode` (lines 147 and 208) encode a terminal and rebuild a new one from the bytes alone; `snapshot_after_the_first_reader_left_restores_the_alternate_screen_cell_for_cell` restores an alternate-screen program's screen, every cell and the cursor, from the bytes of a snapshot taken after its first reader was dropped.
+- Encoding a terminal stopped inside an escape sequence needs continuation tracking (`src/snapshot.rs`, lines 7 to 9; `Terminal::set_continuation_max_bytes`, `src/terminal.rs`, line 803); `snapshot_while_the_output_stops_inside_an_escape_sequence` shows it encodes and restores with tracking on.
+- Every handle of `ghostty-vt` is neither `Send` nor `Sync` (`src/lib.rs`, lines 27 to 29), so the daemon keeps each terminal on a thread of its own (`crates/noetaxis-daemon/src/terminal/emulator.rs`).
+- `libghostty-vt-sys` 0.2.2 clones Ghostty at build time (`libghostty-vt-sys-0.2.2/build.rs`, lines 6, 7 and 357 to 394) and runs `zig build` (line 144); its build failed here with Zig 0.17.1 ("Your Zig version v0.17.1 does not meet the required build version of v0.15.2") and with Zig 0.15.2 (undefined libc symbols when linking Zig's build runner), and `libghostty-vt-0.2.2/src/` has no snapshot function (`src/screen.rs`, line 193, `TrackedGridRef::snapshot`, converts a grid reference).
+- `pty-process` spawns the child as a session leader with its controlling terminal (`pty-process-0.5.4/src/command.rs`, lines 178 to 192; `src/sys.rs`, lines 149 to 155) and gives async halves that resize (`src/pty.rs`, lines 62, 231, 250 and 255); `spawn_and_read_the_childs_output`, `write_reaches_the_child_which_echoes_it` and `resize_sends_sigwinch_and_the_child_reports_the_new_size`, where the child's own `WINCH` trap reports the new size, exercise it.
+- `rustix::process::kill_process` is safe (`rustix-1.1.6/src/process/kill.rs`, line 16); `signal_ends_the_child_with_a_signal_exit_status` ends a child with `SIGTERM` through it and reads the signal from its exit status, and `a_child_that_exits_on_its_own_is_reaped_with_its_exit_code` reads an exit code.
+- `no_zombie_and_no_descriptor_after_the_child_exited_and_was_reaped` and `no_zombie_and_no_descriptor_after_shutdown_or_drop_while_the_child_ran` check that no process with the child's ID remains, running or defunct, and that the count of `/dev/fd` entries returns to its value from before the PTY was opened.
+- `portable-pty-0.9.0/src/lib.rs`, lines 97, 102 and 138: the blocking reader, writer and `wait`.
+- `nix-0.32.0/src/pty.rs`, lines 256 and 351: `openpty` and the `unsafe fn forkpty`.
+- `vte-0.15.0/src/lib.rs`, lines 1 to 8: a parser that is not by itself a terminal emulator.
+
+Sources:
+
+1. `~/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/{ghostty-vt-0.9.0+ghostty-vt.1.0.1,ghostty-vt-sys-0.9.0+ghostty-vt.1.0.1,libghostty-vt-0.2.2,libghostty-vt-sys-0.2.2,pty-process-0.5.4,portable-pty-0.9.0,rustix-1.1.6,nix-0.32.0,alacritty_terminal-0.26.0,vte-0.15.0}/Cargo.toml`, fields `license`, `rust-version` and `edition`, and `cargo metadata --format-version 1 --locked` for `option-ext` 0.2.0 and `webpki-root-certs` 1.0.12 (checked 2026-12-18)
+2. `~/.cargo/registry/index/index.crates.io-1949cf8c6b5b557f/.cache/`, the entry of each candidate, field `pubtime` of the version in the row (checked 2026-12-18)
 
 ## Arrow version compatibility
 

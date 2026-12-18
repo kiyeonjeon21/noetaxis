@@ -31,6 +31,9 @@ Upstream facts in these records come from [technology-evaluation.md](../architec
 | [0024](0024-execution-states-recovery-and-shutdown.md) | Execution states, recovery and shutdown | Accepted (2026-12-17), amends 0018 and 0020, amended in the remote access milestone (2026-12-17) |
 | [0025](0025-remote-transport-and-device-authentication.md) | Remote transport and device authentication | Accepted (2026-12-17) |
 | [0026](0026-retire-the-typescript-oracle.md) | Retire the TypeScript oracle | Accepted (2026-12-18) |
+| [0027](0027-phase-5-crate-boundary.md) | Phase 5 crate boundary | Accepted (2026-12-18) |
+| [0028](0028-pty-host-and-terminal-emulation.md) | PTY host and terminal emulation | Accepted (2026-12-18) |
+| [0029](0029-rust-version-1-96.md) | Workspace rust-version 1.96 | Accepted (2026-12-18) |
 
 A status names the records that amend a record and the records it amends, as its `Status:` line does.
 The notes of 2026-12-18 under the status of [0005](0005-sqlite-wal-persistence.md), [0006](0006-workspace-session-block-identity.md) and [0013](0013-data-context-graph-model-and-storage.md) say which Phase 4 records validated, completed or amended them.
