@@ -19,6 +19,8 @@ arrow-ipc.workspace = true
 axum.workspace = true
 clap.workspace = true
 getrandom.workspace = true
+# The terminal emulator of the PTY host and its snapshots.
+ghostty-vt.workspace = true
 hyper = { workspace = true, features = ["server", "http1"] }
 hyper-util = { workspace = true, features = ["tokio", "service"] }
 # The same core features as the CLI: the three connectors, and graph-store for
@@ -26,9 +28,13 @@ hyper-util = { workspace = true, features = ["tokio", "service"] }
 # once, with one SQLite and one DuckDB.
 noetaxis-core = { path = "../noetaxis-core", features = ["sqlite", "duckdb", "postgres", "graph-store"] }
 noetaxis-protocol = { path = "../noetaxis-protocol" }
+# The PTY and the child process of the PTY host.
+pty-process.workspace = true
 # The self-signed certificate and key of the remote listener.
 rcgen.workspace = true
 rusqlite.workspace = true
+# The signals the PTY host sends to its child.
+rustix.workspace = true
 # The certificate and private key types of the remote listener's identity.
 rustls.workspace = true
 serde.workspace = true
@@ -37,7 +43,8 @@ serde_json.workspace = true
 sha2.workspace = true
 subtle.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread", "sync", "macros", "signal"] }
+# io-util for reading and writing the PTY, process for the PTY host's child.
+tokio = { workspace = true, features = ["rt-multi-thread", "sync", "macros", "signal", "io-util", "process"] }
 # The TLS acceptor of the remote listener, over the same rustls.
 tokio-rustls.workspace = true
 tracing.workspace = true

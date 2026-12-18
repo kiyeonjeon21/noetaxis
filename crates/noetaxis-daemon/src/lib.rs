@@ -47,6 +47,11 @@
 //!   (the macOS Keychain and owner-only files in the state directory) and
 //!   the resolver that reads a referenced secret and registers it with the
 //!   redactor.
+//! - [`terminal`]: the PTY host, which runs a child process on a
+//!   pseudo-terminal, writes to it, resizes and signals it and reaps it, and
+//!   its terminal emulation, a libghostty-vt terminal on a thread of its own
+//!   that follows the child's output whether or not anyone reads it, with
+//!   snapshots restored from their bytes alone; not yet used by the service.
 //! - [`tls_identity`]: the self-signed certificate and private key of the
 //!   remote listener, created once in the state directory and read back on
 //!   every later start, and the certificate's fingerprint.
@@ -80,5 +85,6 @@ pub mod secret;
 pub mod service;
 pub mod state_dir;
 pub mod store;
+pub mod terminal;
 pub mod tls_identity;
 pub mod transport;
