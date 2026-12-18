@@ -1,8 +1,10 @@
 //! `noetaxis mcp`: a Model Context Protocol server over stdio that an
 //! external agent launches, bound to one workspace and one session of a
 //! running `noetaxisd`, offering read-only discovery tools
-//! ([ADR 0031], [ADR 0032], [ADR 0033]), and the execution of read-only
-//! queries with the inspection of their results ([ADR 0038]).
+//! ([ADR 0031], [ADR 0032], [ADR 0033]), the execution of read-only
+//! queries with the inspection of their results ([ADR 0038]), and the
+//! proposal of a semantic correction, which waits for a person's decision
+//! and which no tool of the server can decide.
 //!
 //! The server reaches the daemon only through `noetaxis-protocol` and the
 //! CLI's client ([`crate::daemon_client`]), as a local client with the state
@@ -31,11 +33,11 @@
 //! owner of the token or the enrolled device, together with the bound
 //! workspace and session; the client name the agent reports in the MCP
 //! handshake is only a label ([ADR 0032]).
-//! `execute_query` passes that label to the daemon, which records it in the
-//! query's attribution as reported by the client, beside the principal it
-//! authenticated itself ([ADR 0034]); a label the protocol would refuse, an
-//! empty name or one longer than 128 bytes or with a control character, is
-//! left out instead.
+//! `execute_query` and `propose_semantic_correction` pass that label to the
+//! daemon, which records it in the attribution of the query or the approval
+//! as reported by the client, beside the principal it authenticated itself
+//! ([ADR 0034]); a label the protocol would refuse, an empty name or one
+//! longer than 128 bytes or with a control character, is left out instead.
 //!
 //! [ADR 0027]: ../../../docs/decisions/0027-phase-5-crate-boundary.md
 //! [ADR 0031]: ../../../docs/decisions/0031-mcp-server-placement-and-transport.md
@@ -171,8 +173,11 @@ impl ServerHandler for Server {
                  workspace for every attached client and bounded by the workspace's query \
                  policy, and answers a preview of its rows; inspect_artifact reads more of \
                  them by pages. A write or several statements in one are refused, and no tool \
-                 changes a data source. Every result is bounded and says truncated: true when \
-                 it was cut.",
+                 changes a data source. propose_semantic_correction proposes a verdict on a \
+                 relationship from list_relationships and waits until a person approves or \
+                 denies it, or the workspace's approval timeout denies it; only an approval \
+                 records the verdict, and no tool of this server can decide. Every result is \
+                 bounded and says truncated: true when it was cut.",
                 self.binding.workspace_id, self.binding.session_id
             ))
     }

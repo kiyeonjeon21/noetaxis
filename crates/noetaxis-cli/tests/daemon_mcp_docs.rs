@@ -25,9 +25,10 @@
 //! arguments do not validate, with the `jsonschema` validator; a non-vacuity
 //! test feeds it diverging documents and expects each to be refused.
 //! Two more tests run the documents against the server: every example call
-//! answers a result with the fields of its documented result, and the
-//! documented flags, error codes and JSON-RPC error match what the server
-//! does.
+//! answers a result with the fields of its documented result, the documented
+//! correction proposal approved by a second client while it waits, and the
+//! documented flags, error codes, refusals and JSON-RPC error match what the
+//! server does.
 //!
 //! The sources are the committed fixtures, read in place: the core's SQLite
 //! fixture as `shop` and the CSV files of fixtures/data as `activity`, the two
@@ -43,10 +44,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fs;
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use mcp_support::{
-    Daemon, Mcp, csv_dir, failure, mcp_output, noetaxis, noetaxisd, repository, scratch,
+    DEADLINE, Daemon, Mcp, csv_dir, failure, mcp_output, noetaxis, noetaxisd, repository, scratch,
     sqlite_file, success,
 };
 use rmcp::model::Tool;
@@ -669,6 +672,48 @@ fn arguments(call: &Value, ids: &[(&str, &str)]) -> Value {
     arguments
 }
 
+/// A second client that approves the first pending approval of the
+/// workspace `workspace_id` of the daemon on `state_dir` as soon as it is
+/// listed, as a person would while the documented proposal waits; its
+/// thread answers the approval's ID.
+fn approve_when_pending(state_dir: PathBuf, workspace_id: String) -> JoinHandle<String> {
+    thread::spawn(move || {
+        let client = |args: &[&str]| {
+            let output = Command::new(noetaxis())
+                .arg("daemon")
+                .arg("--state-dir")
+                .arg(&state_dir)
+                .args(args)
+                .env_remove("NOETAXIS_STATE_DIR")
+                .env_remove("NOETAXIS_DEVICE")
+                .stdin(Stdio::null())
+                .output()
+                .unwrap();
+            assert_eq!(output.status.code(), Some(0), "{args:?}: {output:?}");
+            String::from_utf8(output.stdout).unwrap()
+        };
+        let start = Instant::now();
+        let approval_id = loop {
+            let listed = client(&["approval", "list", &workspace_id, "--pending"]);
+            if let Some(id) = listed
+                .lines()
+                .next()
+                .and_then(|line| line.strip_prefix("approval "))
+                .and_then(|rest| rest.split(' ').next())
+            {
+                break id.to_owned();
+            }
+            assert!(
+                start.elapsed() < DEADLINE,
+                "no pending approval within {DEADLINE:?}"
+            );
+            thread::sleep(Duration::from_millis(20));
+        };
+        client(&["approval", "approve", &approval_id]);
+        approval_id
+    })
+}
+
 /// The names of the fields of `object`.
 fn keys(object: &Map<String, Value>) -> BTreeSet<&str> {
     object.keys().map(String::as_str).collect()
@@ -706,7 +751,17 @@ fn every_example_call_answers_a_result_with_the_documented_fields() {
                     .iter()
                     .map(|(doc, real)| (*doc, real.as_str()))
                     .collect();
+                // The documented proposal waits for a person, whom a second
+                // client plays.
+                let person = (tool == "propose_semantic_correction").then(|| {
+                    approve_when_pending(daemon.state_dir.clone(), fixture.workspace_id.clone())
+                });
                 let answer = success(&mcp.call(tool, arguments(&block.value, &pairs)));
+                if let Some(person) = person {
+                    let approval_id = person.join().unwrap();
+                    assert_eq!(answer["approval_id"], approval_id.as_str());
+                    assert_eq!(answer["outcome"], "approved");
+                }
                 // The artifact the documented query created is the one the
                 // documented page reads.
                 if tool == "execute_query" {
@@ -881,6 +936,16 @@ fn the_documented_flags_error_codes_and_json_rpc_errors_are_the_servers() {
             query("SELECT 2", "write"),
             "idempotency_key_reused",
         ),
+        (
+            "propose_semantic_correction",
+            json!({
+                "source_id": shop,
+                "relationship_key": "Nope.id->Orders.id",
+                "verdict": "accepted",
+                "idempotency_key": "nope",
+            }),
+            "unknown_relationship",
+        ),
     ] {
         let (code, _) = failure(&mcp.call(tool, arguments));
         assert_eq!(code, expected);
@@ -915,20 +980,34 @@ fn the_documented_flags_error_codes_and_json_rpc_errors_are_the_servers() {
     }
     let activity = daemon.register(&fixture.workspace_id, "activity", "csv", &csv_dir());
     policy(&["set", "--allow-source", &activity]);
+    // The documented policy denial and refused proposal are real ones.
+    let documented_message = |code: &str| {
+        let documented = blocks(&documents)
+            .0
+            .into_iter()
+            .find(|block| block.kind == Kind::Error && block.value["error"]["code"] == code)
+            .unwrap_or_else(|| panic!("no documented {code}"));
+        documented.value["error"]["message"]
+            .as_str()
+            .unwrap()
+            .replace("ws_01jfz8m7r1n5c2h3k4p5q6r7s8", &fixture.workspace_id)
+            .replace(DOC_SHOP, &shop)
+    };
     let (code, message) = failure(&mcp.call("execute_query", query("SELECT 1", "denied")));
     assert_eq!(code, "policy_denied");
     documented_code(&code);
-    let documented_denial = blocks(&documents)
-        .0
-        .into_iter()
-        .find(|block| block.kind == Kind::Error && block.value["error"]["code"] == code)
-        .expect("no documented policy denial");
-    let documented_message = documented_denial.value["error"]["message"]
-        .as_str()
-        .unwrap()
-        .replace("ws_01jfz8m7r1n5c2h3k4p5q6r7s8", &fixture.workspace_id)
-        .replace(DOC_SHOP, &shop);
-    assert_eq!(message, documented_message);
+    assert_eq!(message, documented_message(&code));
+    let (code, message) = failure(&mcp.call(
+        "propose_semantic_correction",
+        json!({
+            "source_id": shop,
+            "relationship_key": "Nope.id->Orders.id",
+            "verdict": "accepted",
+            "idempotency_key": "documented",
+        }),
+    ));
+    assert_eq!(code, "unknown_relationship");
+    assert_eq!(message, documented_message(&code));
 
     // A tool the server does not declare is the documented JSON-RPC error.
     match mcp.call_raw("drop_table", json!({})) {

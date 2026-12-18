@@ -67,7 +67,7 @@ use serde_json::{Value, json};
 const SUITE: &str = "daemon MCP marker";
 
 /// The tools the server declares, in the order it lists them.
-const TOOLS: [&str; 11] = [
+const TOOLS: [&str; 12] = [
     "list_sources",
     "describe_schema",
     "describe_table",
@@ -79,6 +79,7 @@ const TOOLS: [&str; 11] = [
     "get_verified_knowledge",
     "execute_query",
     "inspect_artifact",
+    "propose_semantic_correction",
 ];
 
 /// The read of the query tools, on the fixture's ledger.
@@ -580,6 +581,12 @@ fn marker_reaches_no_mcp_surface(test: &str, log_level: Option<&str>) {
             "execute_query" => json!({
                 "source_id": UNKNOWN_SOURCE,
                 "statement": "SELECT 1",
+                "idempotency_key": "unknown-source",
+            }),
+            "propose_semantic_correction" => json!({
+                "source_id": UNKNOWN_SOURCE,
+                "relationship_key": "ledger.transfers.payer->ledger.accounts.id",
+                "verdict": "accepted",
                 "idempotency_key": "unknown-source",
             }),
             _ => json!({"source_id": UNKNOWN_SOURCE}),

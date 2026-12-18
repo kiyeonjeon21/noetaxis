@@ -2,9 +2,10 @@
 
 `noetaxis mcp` is a Model Context Protocol server over stdio.
 An external agent launches it as a child process and talks MCP to it on its stdin and stdout.
-It is bound to one workspace and one open session of a running `noetaxisd`, and it offers read-only discovery tools over the data sources of that workspace, a tool that runs one read-only query, and a tool that reads the query's result by pages.
+It is bound to one workspace and one open session of a running `noetaxisd`, and it offers read-only discovery tools over the data sources of that workspace, a tool that runs one read-only query, a tool that reads the query's result by pages, and a tool that proposes a correction of a source's graph for a person to approve.
 The discovery tools and `inspect_artifact` change nothing and record no event.
 `execute_query` runs one read-only statement as a query of the bound session, which the daemon records in the workspace, attributed to the agent, for every attached client to see; it never changes a data source, a source registration, a graph or the query policy.
+`propose_semantic_correction` records a pending approval and waits for a person's decision; only a person's approval changes the graph, and no tool answers an approval.
 
 The server reaches the daemon only through the session protocol and the same client as `noetaxis daemon`, as a local client or as an enrolled device, so every tool call passes the daemon's authentication.
 It is part of the `noetaxis` binary and never depends on the daemon's crate.
@@ -17,6 +18,7 @@ It is part of the `noetaxis` binary and never depends on the daemon's crate.
 - [ADR 0034](../decisions/0034-agent-request-identification-and-attribution.md) records how the daemon identifies and attributes an agent query.
 - [ADR 0037](../decisions/0037-query-policy-engine.md) records the query policy of agent queries, its limits and its defaults.
 - [ADR 0038](../decisions/0038-mcp-query-tools.md) records the two query tools, the idempotency key the agent gives, the preview and page caps, and the wait for a query's end.
+- [Session protocol version 1](../protocol/v1.md), "Approvals", specifies the correction proposal, the approval and its decision, and the approval timeout.
 
 ## Launching
 
@@ -129,6 +131,7 @@ For an enrolled device, add `--device` and the credential file's path to `args`;
 A successful tool result is one JSON object.
 It is the result's structured content and, as the same compact JSON text, its one text content.
 It holds the fields that say what it answers, such as `source_id` and `revision`, one array of items, such as `tables`, `relationships` or the `rows` of a query result, and the boolean `truncated`, which every successful result carries.
+The result of `propose_semantic_correction` answers one outcome and has no array of items, so its `truncated` is always false.
 
 ### Caps and `truncated`
 
@@ -186,6 +189,41 @@ A call with the same key and the same arguments answers the same query and recor
 The same key with another statement or source is refused with `idempotency_key_reused`, and so is a key another principal, such as another enrolled device, already used.
 A refused request, such as one the policy denied, keeps no key, so the same key can be used again once the policy allows it.
 
+## Proposals and approvals
+
+`propose_semantic_correction` proposes a verdict, `accepted` or `rejected`, on one relationship of a discovered source's graph, named by the key `list_relationships` gives.
+It sends one correction proposal to the daemon, the session protocol's `POST /v1/sessions/{session_id}/correction-proposals`, with the source, the key, the verdict, the agent's reason, the idempotency key the agent gave and the client label the agent reported in its MCP handshake.
+The daemon checks that the source is one of the workspace's, that it was discovered and that its graph holds the relationship, and records a pending approval attributed to the agent, with an `approval.requested` event every attached client receives.
+A semantic correction always needs a person's approval, under every setting of the workspace, and nothing is written to the graph while the approval is pending.
+
+The call then blocks until the approval is settled:
+
+- a person approves it, with `noetaxis daemon approval approve <APPROVAL_ID>` on the daemon's machine or with `--device` on an enrolled device, and the daemon records the verdict in the graph, with the person as the decider; the call answers `approved`;
+- a person denies it, with `noetaxis daemon approval deny <APPROVAL_ID>`, and nothing changes; the call answers `denied`;
+- no one decides within the workspace's approval timeout, which denies it and never approves, and nothing changes; the call answers `timed_out`.
+
+`noetaxis daemon approval list <WORKSPACE_ID> --pending` and `noetaxis daemon approval watch <WORKSPACE_ID>` show a person what waits, with the agent's reason.
+The timeout is 300000 ms (5 minutes) by default; an administrator sets it per workspace, from 100 ms to one day, with `noetaxisd workspace approvals set <WORKSPACE_ID> --timeout-ms <N>`, and `noetaxisd workspace approvals show` prints it.
+The server answers within a fraction of a second of the decision, as it reads the approval with pauses of at most 250 ms, and waits at most the approval's own timeout and 5 seconds more.
+
+The server offers no way to answer: no tool lists, shows, approves or denies an approval, and the proposal takes no decision, so the agent that proposed cannot settle its own proposal through the server.
+The decider is always the principal the daemon authenticated for the decision, the local owner or an enrolled device, never something a request says.
+
+An MCP client has its own timeout for a tool call, which may be shorter than the approval timeout; Claude Code, for example, reads it from the variable `MCP_TOOL_TIMEOUT`, in milliseconds.
+When the client stops waiting, the approval stays pending in the daemon, and a person can still decide it.
+Calling the tool again with the same `idempotency_key` and arguments reaches the same approval, records nothing more and waits for it again, or answers its outcome at once once it is settled; the same key with other arguments is refused with `idempotency_key_reused`.
+A refused proposal records no approval:
+
+<!-- example-error -->
+```json
+{
+  "error": {
+    "code": "unknown_relationship",
+    "message": "the graph of source src_01jfz8v7c8d9e0f1g2h3j4k5m6 holds no relationship with the key Nope.id->Orders.id"
+  }
+}
+```
+
 ## Errors
 
 Every failure of a declared tool is a tool result with `isError: true`, not a JSON-RPC error, so the agent sees the reason.
@@ -213,8 +251,9 @@ No message holds a token, a device secret or a password.
 | `statement_timeout` | The statement of `execute_query` ran past the query policy's timeout; the query failed and kept nothing. |
 | `query_failed` | The source or its engine refused or failed the statement of `execute_query`, for example a syntax error. |
 | `quota_exceeded` | Keeping the result of `execute_query` would take the workspace past its storage quota; the query failed and kept nothing. |
-| `idempotency_key_reused` | The `idempotency_key` of `execute_query` was used before with other arguments, or by another principal. |
-| `session_closed` | The bound session was closed after the server started, so it takes no query. |
+| `idempotency_key_reused` | The `idempotency_key` of `execute_query` or `propose_semantic_correction` was used before with other arguments, or by another principal. |
+| `session_closed` | The bound session was closed after the server started, so it takes no query and no proposal. |
+| `unknown_relationship` | The graph of the source of `propose_semantic_correction` holds no relationship with the key; nothing was recorded. |
 | `source_not_discovered` | The source was never discovered, so the daemon has no graph of it to read. |
 | `source_unavailable` | The daemon cannot open the source, for example a file that is gone. |
 | `secret_unavailable` | The daemon cannot read the password the source's credential reference names. |
@@ -227,6 +266,7 @@ No message holds a token, a device secret or a password.
 | `result_too_large` | The result's fields alone, without any item, exceed the bytes cap. |
 | `query_still_running` | The query of `execute_query` did not end within 60 seconds; it keeps running, and a call with the same key and arguments waits for it again. |
 | `query_not_completed` | The query of `execute_query` ended without a result: it was cancelled, or interrupted because the daemon stopped. |
+| `approval_still_pending` | The approval of `propose_semantic_correction` was still pending past the server's wait, the approval's own timeout and 5 seconds; it stays pending, and a call with the same key and arguments waits for it again. |
 | `result_unreadable` | The rows of the artifact cannot be written as JSON, for example a column of a type the server does not know. |
 
 The daemon's other error codes of [session protocol version 1](../protocol/v1.md) keep their wire spelling as `code` when the daemon answers one.
@@ -244,7 +284,7 @@ A JSON-RPC error is left for what is not a call of a declared tool:
 
 The identity of an MCP connection is the principal the daemon authenticates on each request, the local owner of the token or the enrolled device, together with the bound workspace and session.
 The client name the agent reports in the MCP handshake is a label only.
-`execute_query` is the one tool that records something, and the daemon attributes it: the SQL block, the query, every event of the query, the artifact and the Table block carry an attribution with the principal, `local_owner` or the device's `dev_` ID, the workspace and the session, and the reported label, marked as reported by the client.
+`execute_query` and `propose_semantic_correction` are the tools that record something, and the daemon attributes what they record: the SQL block, the query, every event of the query, the artifact and the Table block, and the approval of a proposal as its requester, carry an attribution with the principal, `local_owner` or the device's `dev_` ID, the workspace and the session, and the reported label, marked as reported by the client.
 The server passes the label on only when the protocol takes it, a name of 1 to 128 bytes and a version of at most 128 bytes without a control character, and leaves it out otherwise.
 `noetaxis daemon follow` prints the attribution on the event lines of the query, and `noetaxis daemon artifact show` on the artifact's `agent` line, for a local client and an enrolled device alike.
 
@@ -260,5 +300,5 @@ Each JSON block of these documents follows a marker comment that says what it is
 
 The test `crates/noetaxis-cli/tests/daemon_mcp_docs.rs` starts a real `noetaxisd`, launches `noetaxis mcp` and takes the tools from the server's own `tools/list`.
 It fails when a declared tool has no documented schema or no example call, when an example names a tool the server does not declare, when a documented schema is not equal to the declared one, or when an example call's arguments do not validate against the declared schema.
-It also runs every example call, in order, against the committed fixtures and checks that the documented result has the fields of the real answer, the artifact of the `inspect_artifact` example being the one the `execute_query` example created; it checks the flags of the table above against `noetaxis mcp --help`, the error codes against real failures, the policy defaults against `noetaxisd workspace policy show`, and the documented policy denial against a real one.
+It also runs every example call, in order, against the committed fixtures and checks that the documented result has the fields of the real answer, the artifact of the `inspect_artifact` example being the one the `execute_query` example created and the approval of the `propose_semantic_correction` example being approved by a second client while the call waits; it checks the flags of the table above against `noetaxis mcp --help`, the error codes against real failures, the policy defaults against `noetaxisd workspace policy show`, and the documented policy denial against a real one.
 Run it alone with `cargo build --workspace` and then `cargo test --workspace --test daemon_mcp_docs`.

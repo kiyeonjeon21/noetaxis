@@ -7,7 +7,8 @@
 //! refused the request, such as `unknown_source`, `source_not_discovered`,
 //! `source_unavailable` or `policy_denied` for a request the workspace's
 //! query policy does not allow, the error code a failed query ended with,
-//! such as `read_only` or `statement_timeout` ([ADR 0038]), the same
+//! such as `read_only` or `statement_timeout` ([ADR 0038]), the refusal of a
+//! correction proposal, such as `unknown_relationship`, the same
 //! protocol code for what the server refuses itself as the daemon would
 //! (`unknown_source` for a source of another workspace, `unknown_artifact`
 //! for an artifact of another workspace, `internal` for a bug), or one of
@@ -57,6 +58,13 @@ pub(crate) const QUERY_STILL_RUNNING: &str = "query_still_running";
 /// it was cancelled, or interrupted because the daemon stopped, or it is in
 /// a state this server does not know.
 pub(crate) const QUERY_NOT_COMPLETED: &str = "query_not_completed";
+
+/// The approval of a correction `propose_semantic_correction` proposed was
+/// still pending past the server's wait, which outlasts the approval's own
+/// timeout, so the daemon did not settle it in time; it stays pending in the
+/// daemon, and a call with the same idempotency key and arguments waits for
+/// the same approval again.
+pub(crate) const APPROVAL_STILL_PENDING: &str = "approval_still_pending";
 
 /// The rows of an artifact cannot be written as JSON: the page is not a
 /// readable Arrow IPC stream, or a column has a type or a value the server
@@ -170,6 +178,17 @@ mod tests {
             denied.message(),
             "the query policy of workspace ws_x does not allow source src_x"
         );
+        for code in [
+            ErrorCode::UnknownRelationship,
+            ErrorCode::ShuttingDown,
+            ErrorCode::SessionClosed,
+        ] {
+            let refused = ToolError::from(ClientError::Refused(ErrorBody::new(
+                code.clone(),
+                "refused",
+            )));
+            assert_eq!(refused.code(), code.as_str());
+        }
     }
 
     #[test]
@@ -216,6 +235,7 @@ mod tests {
             RESULT_TOO_LARGE,
             QUERY_STILL_RUNNING,
             QUERY_NOT_COMPLETED,
+            APPROVAL_STILL_PENDING,
             RESULT_UNREADABLE,
         ];
         for (index, code) in own.iter().enumerate() {

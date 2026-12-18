@@ -1,22 +1,38 @@
-//! The tools of `noetaxis mcp`: the read tools of discovery ([ADR 0033]) and
-//! the query tools ([ADR 0038]), their declarations with their JSON Schema
-//! inputs, and what each call asks the daemon.
+//! The tools of `noetaxis mcp`: the read tools of discovery ([ADR 0033]), the
+//! query tools ([ADR 0038]) and the correction proposal, their declarations
+//! with their JSON Schema inputs, and what each call asks the daemon.
 //! [`declared`] lists them in the order of the table below, the read tools
 //! first, and the unit tests check that order and every schema, so a test
 //! names the tool set without counting it.
 //!
-//! Every tool but `execute_query` only reads: it changes no workspace,
-//! session, source, block, query, artifact, graph or query policy, records no
-//! event and takes no idempotency key.
-//! `execute_query` is the one tool that records workspace state.
-//! It runs one read-only statement as an agent query of the bound session,
-//! with the idempotency key the agent gives, so the daemon records its SQL
-//! block, query, artifact and Table block, attributed to the principal it
-//! authenticated, under the workspace's query policy; it then waits, within
-//! [`QUERY_WAIT`], for the query's final state and answers a bounded preview
-//! of its rows.
+//! Every tool but `execute_query` and `propose_semantic_correction` only
+//! reads: it changes no workspace, session, source, block, query, artifact,
+//! approval, graph or query policy, records no event and takes no
+//! idempotency key.
+//! `execute_query` and `propose_semantic_correction` record workspace state,
+//! each with the idempotency key the agent gives.
+//! `execute_query` runs one read-only statement as an agent query of the
+//! bound session, so the daemon records its SQL block, query, artifact and
+//! Table block, attributed to the principal it authenticated, under the
+//! workspace's query policy; it then waits, within [`QUERY_WAIT`], for the
+//! query's final state and answers a bounded preview of its rows.
 //! `inspect_artifact` reads a bounded page of an artifact of the bound
 //! workspace.
+//!
+//! `propose_semantic_correction` proposes a verdict on one relationship of a
+//! source's graph as a correction proposal of the bound session: the daemon
+//! records a pending approval of it, attributed to the principal it
+//! authenticated, and writes nothing to the graph; only a person's approving
+//! decision, from `noetaxis daemon approval` as the local owner or an
+//! enrolled device, makes the daemon record the verdict through the graph's
+//! one decision path.
+//! The tool then waits for the approval to leave `pending`, reading it as
+//! [`settle`] reads a query, within the approval's own timeout and
+//! [`APPROVAL_WAIT_MARGIN`] ([`approval_wait`]), and answers its outcome,
+//! `approved`, `denied` or `timed_out`, as a result: a denial and the
+//! timeout, which only ever denies, are answers, not tool errors.
+//! No tool lists, shows or answers approvals, so an agent cannot settle its
+//! own proposal through this server.
 //! Each call opens one protocol connection to the daemon through the CLI's
 //! client ([`crate::daemon_client`]) and asks only protocol operations of
 //! session protocol version 1 ([ADR 0030]); no tool opens a source or a graph
@@ -40,6 +56,7 @@
 //! | `get_verified_knowledge` | `source_id` | list sources, verified knowledge | `items` |
 //! | `execute_query` | `source_id`, `statement`, `idempotency_key` | list sources, agent query, show query until final, show artifact, artifact page | `rows` |
 //! | `inspect_artifact` | `artifact_id`, `offset`?, `limit`? | show artifact, artifact page | `rows` |
+//! | `propose_semantic_correction` | `source_id`, `relationship_key`, `verdict`, `reason`?, `idempotency_key` | list sources, propose correction, show approval until settled | none |
 //!
 //! Each successful result is bounded by [`super::bounds`]; rows are decoded
 //! by [`super::rows`].
@@ -52,8 +69,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use noetaxis_protocol::{
-    AgentQueryRequest, Artifact, ClientLabel, ErrorCode, ExecutionState, IdempotencyKey,
-    MAX_TERM_MATCHES, Query, ResolveTermsRequest, SchemaTable, Source, ValidateStatementRequest,
+    AgentQueryRequest, Approval, ApprovalAction, ApprovalDecider, ApprovalState, Artifact,
+    ClientLabel, CorrectionVerdict, ErrorCode, ExecutionState, IdempotencyKey,
+    MAX_CORRECTION_REASON_LEN, MAX_TERM_MATCHES, ProposeCorrectionRequest, Query,
+    ResolveTermsRequest, SchemaTable, Source, ValidateStatementRequest,
 };
 use rmcp::model::{JsonObject, Tool, ToolAnnotations};
 use serde::Serialize;
@@ -62,9 +81,10 @@ use serde_json::{Map, Value, json};
 use tokio::time::Instant;
 
 use super::Binding;
-use super::bounds::{DEFAULT_MAX_ITEMS, bound, bound_dropped, bound_with};
+use super::bounds::{DEFAULT_MAX_ITEMS, bound, bound_dropped, bound_fields, bound_with};
 use super::error::{
-    AMBIGUOUS_TABLE, QUERY_NOT_COMPLETED, QUERY_STILL_RUNNING, ToolError, UNKNOWN_TABLE,
+    AMBIGUOUS_TABLE, APPROVAL_STILL_PENDING, QUERY_NOT_COMPLETED, QUERY_STILL_RUNNING, ToolError,
+    UNKNOWN_TABLE,
 };
 use super::rows;
 use crate::daemon_client::{Client, ClientError};
@@ -91,6 +111,8 @@ const GET_VERIFIED_KNOWLEDGE: &str = "get_verified_knowledge";
 const EXECUTE_QUERY: &str = "execute_query";
 /// Reads a page of the rows of an artifact.
 const INSPECT_ARTIFACT: &str = "inspect_artifact";
+/// Proposes a verdict on a relationship and waits for a person's decision.
+const PROPOSE_SEMANTIC_CORRECTION: &str = "propose_semantic_correction";
 
 /// The most rows of the preview `execute_query` answers, and of a page of
 /// `inspect_artifact` without `limit`; `--max-items` and `--max-bytes` can
@@ -109,6 +131,11 @@ const FIRST_POLL: Duration = Duration::from_millis(10);
 
 /// The longest pause between two reads of a waited query.
 const MAX_POLL: Duration = Duration::from_millis(250);
+
+/// How much longer than an approval's own timeout
+/// `propose_semantic_correction` waits for it, for the daemon's timeout to
+/// deny it and for the read that sees the denial.
+pub(crate) const APPROVAL_WAIT_MARGIN: Duration = Duration::from_secs(5);
 
 /// The declarations of every tool, in the order `tools/list` lists them.
 pub(crate) fn declared() -> Vec<Tool> {
@@ -313,6 +340,63 @@ pub(crate) fn declared() -> Vec<Tool> {
             &["artifact_id"],
             Effect::Reads,
         ),
+        tool(
+            PROPOSE_SEMANTIC_CORRECTION,
+            "Propose semantic correction",
+            "Proposes a verdict on one relationship of a source's graph, accepted when it holds \
+             or rejected when it does not, and waits for a person to decide. The daemon records \
+             the proposal as a pending approval of the bound session, attributed to this \
+             connection, and changes nothing in the graph; a person approves or denies it with \
+             noetaxis daemon approval, on the daemon's machine or an enrolled device, and no \
+             tool of this server can. Only an approval makes the daemon record the verdict, so \
+             that get_verified_knowledge shows the relationship approved with it. The call \
+             answers the outcome: approved, denied, or timed_out when no one decided within \
+             the workspace's approval timeout, which denies. A denial changes nothing. A call \
+             with the same idempotency_key and arguments reaches the same approval and waits \
+             for it again.",
+            json!({
+                "source_id": source_id(),
+                "relationship_key": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "The relationship's key as list_relationships gives it, \
+                                    such as Shipments.order_id->Orders.id."
+                },
+                "verdict": {
+                    "type": "string",
+                    "enum": [
+                        CorrectionVerdict::Accepted.as_str(),
+                        CorrectionVerdict::Rejected.as_str()
+                    ],
+                    "description": "accepted when the relationship holds, rejected when it \
+                                    does not."
+                },
+                "reason": {
+                    "type": "string",
+                    "maxLength": MAX_CORRECTION_REASON_LEN,
+                    "description": "Why the verdict holds, for the person who decides: at most \
+                                    1024 bytes without a control character."
+                },
+                "idempotency_key": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": IdempotencyKey::MAX_LEN,
+                    "pattern": "^[!-~]+$",
+                    "description": "A key the agent chooses for this proposal, 1 to 128 \
+                                    printable ASCII characters without a space, new for each \
+                                    new proposal. Calling again with the same key and \
+                                    arguments, such as after the MCP client stopped waiting, \
+                                    reaches the same approval."
+                }
+            }),
+            &[
+                "source_id",
+                "relationship_key",
+                "verdict",
+                "idempotency_key",
+            ],
+            Effect::Records,
+        ),
     ]
 }
 
@@ -358,7 +442,8 @@ fn tool(
 
 /// Calls the tool `name` with `arguments` for `binding`, or `None` when no
 /// tool has that name; `client` is the label the MCP client reported in its
-/// handshake, which `execute_query` passes on as reported by the client.
+/// handshake, which `execute_query` and `propose_semantic_correction` pass
+/// on as reported by the client.
 pub(crate) async fn call(
     binding: &Binding,
     name: &str,
@@ -377,6 +462,9 @@ pub(crate) async fn call(
         GET_VERIFIED_KNOWLEDGE => get_verified_knowledge(binding, arguments).await,
         EXECUTE_QUERY => execute_query(binding, arguments, client).await,
         INSPECT_ARTIFACT => inspect_artifact(binding, arguments).await,
+        PROPOSE_SEMANTIC_CORRECTION => {
+            propose_semantic_correction(binding, arguments, client).await
+        }
         _ => return None,
     };
     Some(result)
@@ -440,6 +528,17 @@ struct ValidateArguments {
 struct QueryArguments {
     source_id: String,
     statement: String,
+    idempotency_key: String,
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CorrectionArguments {
+    source_id: String,
+    relationship_key: String,
+    verdict: CorrectionVerdict,
+    #[serde(default)]
+    reason: Option<String>,
     idempotency_key: String,
 }
 
@@ -809,15 +908,7 @@ async fn execute_query(
         statement,
         idempotency_key,
     } = arguments(EXECUTE_QUERY, given)?;
-    let key = IdempotencyKey::new(idempotency_key).map_err(|_| {
-        ToolError::invalid_arguments(
-            EXECUTE_QUERY,
-            format!(
-                "idempotency_key must be 1 to {} printable ASCII characters without a space",
-                IdempotencyKey::MAX_LEN
-            ),
-        )
-    })?;
+    let key = agent_key(EXECUTE_QUERY, idempotency_key)?;
     let (mut client, source) = source(binding, &source_id).await?;
     let request = AgentQueryRequest {
         statement,
@@ -855,6 +946,20 @@ async fn execute_query(
         dropped,
         binding.caps,
     )
+}
+
+/// The idempotency key `given` to `tool`, refused with `invalid_arguments`
+/// unless the protocol takes it as a key.
+fn agent_key(tool: &str, given: String) -> Result<IdempotencyKey, ToolError> {
+    IdempotencyKey::new(given).map_err(|_| {
+        ToolError::invalid_arguments(
+            tool,
+            format!(
+                "idempotency_key must be 1 to {} printable ASCII characters without a space",
+                IdempotencyKey::MAX_LEN
+            ),
+        )
+    })
 }
 
 /// The items cap of `binding` as a number of rows.
@@ -1018,6 +1123,135 @@ async fn inspect_artifact(
     })
 }
 
+async fn propose_semantic_correction(
+    binding: &Binding,
+    given: Option<JsonObject>,
+    client_label: Option<ClientLabel>,
+) -> Result<Value, ToolError> {
+    let CorrectionArguments {
+        source_id,
+        relationship_key,
+        verdict,
+        reason,
+        idempotency_key,
+    } = arguments(PROPOSE_SEMANTIC_CORRECTION, given)?;
+    let key = agent_key(PROPOSE_SEMANTIC_CORRECTION, idempotency_key)?;
+    let (mut client, source) = source(binding, &source_id).await?;
+    let request = ProposeCorrectionRequest {
+        source_id: source.id,
+        relationship_key,
+        verdict,
+        reason,
+        client: client_label,
+    };
+    let proposed = client
+        .propose_correction(&binding.session_id, &key, &request)
+        .await?;
+    // A repeated call is answered with the approval as it was first
+    // proposed, so it is read again until it is settled either way.
+    let wait = approval_wait(&proposed.approval);
+    let approval = decision(&mut client, &proposed.approval.id, wait).await?;
+    let (source_id, relationship_key, verdict) = match &approval.action {
+        ApprovalAction::SemanticCorrection {
+            source_id,
+            relationship_key,
+            verdict,
+            ..
+        } => (source_id.clone(), relationship_key.clone(), *verdict),
+        ApprovalAction::Unknown => (request.source_id, request.relationship_key, request.verdict),
+    };
+    bound_fields(
+        fields([
+            ("approval_id", json!(approval.id)),
+            ("outcome", json!(outcome(&approval))),
+            ("decided_by", json!(approval.decided_by)),
+            ("source_id", json!(source_id)),
+            ("relationship_key", json!(relationship_key)),
+            ("verdict", json!(verdict)),
+        ]),
+        binding.caps,
+    )
+}
+
+/// How long `propose_semantic_correction` waits for `approval` to settle:
+/// its own timeout, from `requested_at` to `expires_at` on the daemon's
+/// clock, and [`APPROVAL_WAIT_MARGIN`].
+/// The wait starts when the server has read the approval pending, at or
+/// after it was requested, so it never ends before the daemon's timeout
+/// denies the approval, whatever the server's own clock says.
+fn approval_wait(approval: &Approval) -> Duration {
+    let timeout = approval.expires_at.saturating_sub(approval.requested_at);
+    Duration::from_millis(u64::try_from(timeout).unwrap_or(0)) + APPROVAL_WAIT_MARGIN
+}
+
+/// The outcome of the settled `approval`: `approved`, `timed_out` for one
+/// its timeout denied, or `denied` for one a person denied.
+fn outcome(approval: &Approval) -> &'static str {
+    match (&approval.state, &approval.decided_by) {
+        (ApprovalState::Approved, _) => "approved",
+        (_, Some(ApprovalDecider::Timeout)) => "timed_out",
+        _ => "denied",
+    }
+}
+
+/// What reads an approval's current state, the daemon's client or, in the
+/// unit tests, a script of states.
+trait ApprovalReader {
+    /// The approval `approval_id` as it is now.
+    async fn read(&mut self, approval_id: &str) -> Result<Approval, ClientError>;
+}
+
+impl ApprovalReader for Client {
+    async fn read(&mut self, approval_id: &str) -> Result<Approval, ClientError> {
+        Ok(self.show_approval(approval_id).await?.approval)
+    }
+}
+
+/// The approval `approval_id` once it is `approved` or `denied`, read
+/// through `reader` until it leaves `pending` or until `wait` has passed,
+/// with the pauses of [`settle`].
+///
+/// A read that fails is the tool error of its failure, `daemon_unreachable`
+/// for a lost connection, so the call never waits on a daemon that is gone;
+/// an approval in a state this server does not know is `internal`; one still
+/// pending after `wait` is `approval_still_pending`, naming the approval,
+/// which stays pending in the daemon.
+async fn decision(
+    reader: &mut impl ApprovalReader,
+    approval_id: &str,
+    wait: Duration,
+) -> Result<Approval, ToolError> {
+    let deadline = Instant::now() + wait;
+    let mut pause = FIRST_POLL;
+    loop {
+        let approval = reader.read(approval_id).await?;
+        match &approval.state {
+            ApprovalState::Approved | ApprovalState::Denied => return Ok(approval),
+            ApprovalState::Pending => {}
+            ApprovalState::Unknown(state) => {
+                return Err(ToolError::protocol(
+                    ErrorCode::Internal,
+                    format!("approval {approval_id} is {state}, a state this server does not know"),
+                ));
+            }
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(ToolError::new(
+                APPROVAL_STILL_PENDING,
+                format!(
+                    "approval {approval_id} is still pending after {} seconds; it stays pending \
+                     until a person decides it or its timeout denies it, and a call with the \
+                     same idempotency_key and arguments waits for it again",
+                    wait.as_secs()
+                ),
+            ));
+        }
+        tokio::time::sleep(pause.min(deadline - now)).await;
+        pause = (pause * 2).min(MAX_POLL);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use noetaxis_protocol::SchemaColumn;
@@ -1057,6 +1291,7 @@ mod tests {
                 "get_verified_knowledge",
                 "execute_query",
                 "inspect_artifact",
+                "propose_semantic_correction",
             ]
         );
         for tool in &tools {
@@ -1086,26 +1321,232 @@ mod tests {
                     .as_deref()
                     .is_some_and(|text| !text.is_empty())
             );
-            // Every tool but execute_query only reads; none destroys
-            // anything, and a repeated call has no further effect.
+            // Every tool but execute_query and propose_semantic_correction
+            // only reads; none destroys anything, and a repeated call has no
+            // further effect.
+            let records =
+                [EXECUTE_QUERY, PROPOSE_SEMANTIC_CORRECTION].contains(&tool.name.as_ref());
             let annotations = tool.annotations.as_ref().unwrap();
-            assert_eq!(
-                annotations.read_only_hint,
-                Some(tool.name != EXECUTE_QUERY),
-                "{}",
-                tool.name
-            );
+            assert_eq!(annotations.read_only_hint, Some(!records), "{}", tool.name);
             assert_eq!(annotations.destructive_hint, Some(false), "{}", tool.name);
             assert_eq!(annotations.idempotent_hint, Some(true), "{}", tool.name);
+            // The tools that record take the agent's idempotency key, which
+            // is what the protocol takes as a key.
+            let key = &tool.input_schema["properties"]["idempotency_key"];
+            if records {
+                assert_eq!(key["maxLength"], json!(IdempotencyKey::MAX_LEN));
+                assert_eq!(key["pattern"], json!("^[!-~]+$"));
+            } else {
+                assert_eq!(key, &Value::Null, "{}", tool.name);
+            }
         }
-        // The idempotency key takes what the protocol takes as a key.
-        let execute = tools
+        // The proposal names one of the protocol's verdicts, a reason within
+        // the protocol's bound, and no decision.
+        let propose = tools
             .iter()
-            .find(|tool| tool.name == EXECUTE_QUERY)
+            .find(|tool| tool.name == PROPOSE_SEMANTIC_CORRECTION)
             .unwrap();
-        let key = &execute.input_schema["properties"]["idempotency_key"];
-        assert_eq!(key["maxLength"], json!(IdempotencyKey::MAX_LEN));
-        assert_eq!(key["pattern"], json!("^[!-~]+$"));
+        let properties = &propose.input_schema["properties"];
+        assert_eq!(
+            properties["verdict"]["enum"],
+            json!(["accepted", "rejected"])
+        );
+        assert_eq!(
+            properties["reason"]["maxLength"],
+            json!(MAX_CORRECTION_REASON_LEN)
+        );
+        assert_eq!(properties["decision"], Value::Null);
+        // No tool answers an approval.
+        for tool in &tools {
+            for word in ["approve", "deny", "decide", "answer"] {
+                assert!(!tool.name.contains(word), "{}", tool.name);
+            }
+        }
+    }
+
+    #[test]
+    fn correction_arguments_are_checked_before_anything_is_asked() {
+        let given = json!({
+            "source_id": "src_x",
+            "relationship_key": "a.b->c.d",
+            "verdict": "rejected",
+            "idempotency_key": "k",
+        });
+        let parsed: CorrectionArguments =
+            arguments(PROPOSE_SEMANTIC_CORRECTION, given.as_object().cloned()).unwrap();
+        assert_eq!(parsed.verdict, CorrectionVerdict::Rejected);
+        assert_eq!(parsed.reason, None);
+        let mut unsure = given.clone();
+        unsure["verdict"] = json!("unsure");
+        let refused = arguments::<CorrectionArguments>(
+            PROPOSE_SEMANTIC_CORRECTION,
+            unsure.as_object().cloned(),
+        )
+        .unwrap_err();
+        assert_eq!(refused.code(), "invalid_arguments");
+        let mut deciding = given.clone();
+        deciding["decision"] = json!("approve");
+        let refused = arguments::<CorrectionArguments>(
+            PROPOSE_SEMANTIC_CORRECTION,
+            deciding.as_object().cloned(),
+        )
+        .unwrap_err();
+        assert!(refused.message().contains("decision"), "{refused:?}");
+        let mut keyless = given;
+        keyless.as_object_mut().unwrap().remove("idempotency_key");
+        let refused = arguments::<CorrectionArguments>(
+            PROPOSE_SEMANTIC_CORRECTION,
+            keyless.as_object().cloned(),
+        )
+        .unwrap_err();
+        assert!(refused.message().contains("idempotency_key"), "{refused:?}");
+        let spaced = agent_key(PROPOSE_SEMANTIC_CORRECTION, "a key".to_owned()).unwrap_err();
+        assert_eq!(spaced.code(), "invalid_arguments");
+        assert!(
+            spaced.message().contains(PROPOSE_SEMANTIC_CORRECTION),
+            "{spaced:?}"
+        );
+    }
+
+    /// A reader that answers `states` in order, then the last one forever;
+    /// an error ends every read once the states run out when `fails`.
+    struct Approvals {
+        states: Vec<Approval>,
+        fails: bool,
+        reads: usize,
+    }
+
+    impl ApprovalReader for Approvals {
+        async fn read(&mut self, approval_id: &str) -> Result<Approval, ClientError> {
+            assert_eq!(approval_id, "apr_a");
+            if self.fails && self.reads >= self.states.len() {
+                self.reads += 1;
+                return Err(ClientError::Local(
+                    "cannot talk to the daemon at 127.0.0.1:9: connection refused".to_owned(),
+                ));
+            }
+            let index = self.reads.min(self.states.len() - 1);
+            self.reads += 1;
+            Ok(self.states[index].clone())
+        }
+    }
+
+    fn approval(state: &str, decided_by: Value) -> Approval {
+        serde_json::from_value(json!({
+            "id": "apr_a",
+            "workspace_id": "ws_a",
+            "session_id": "ses_a",
+            "requester": {
+                "kind": "agent",
+                "principal": {"type": "local_owner"},
+                "workspace_id": "ws_a",
+                "session_id": "ses_a",
+                "client": null,
+            },
+            "block_id": null,
+            "action": {
+                "kind": "semantic_correction",
+                "source_id": "src_a",
+                "relationship_key": "a.b->c.d",
+                "verdict": "accepted",
+                "reason": null,
+            },
+            "state": state,
+            "decided_by": decided_by,
+            "requested_at": 1_000,
+            "expires_at": 301_000,
+            "decided_at": (state != "pending").then_some(2_000),
+        }))
+        .unwrap()
+    }
+
+    /// What `decision` answers for `states` within `wait`, failing once they
+    /// run out when `fails`, and how many reads it made.
+    fn decided(
+        states: Vec<Approval>,
+        fails: bool,
+        wait: Duration,
+    ) -> (Result<Approval, ToolError>, usize) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let mut reader = Approvals {
+            states,
+            fails,
+            reads: 0,
+        };
+        let result = runtime.block_on(decision(&mut reader, "apr_a", wait));
+        (result, reader.reads)
+    }
+
+    #[test]
+    fn an_approval_is_waited_for_until_it_is_settled_or_the_wait_ends() {
+        let pending = || approval("pending", Value::Null);
+        let wait = Duration::from_secs(60);
+
+        let (approved, reads) = decided(
+            vec![
+                pending(),
+                pending(),
+                approval("approved", json!({"kind": "local_owner"})),
+            ],
+            false,
+            wait,
+        );
+        let approved = approved.unwrap();
+        assert_eq!(outcome(&approved), "approved");
+        assert_eq!(approved.decided_by, Some(ApprovalDecider::LocalOwner));
+        assert_eq!(reads, 3);
+
+        let device = json!({"kind": "device", "device_id": "dev_a"});
+        let (denied, _) = decided(vec![pending(), approval("denied", device)], false, wait);
+        let denied = denied.unwrap();
+        assert_eq!(outcome(&denied), "denied");
+        assert_eq!(
+            denied.decided_by,
+            Some(ApprovalDecider::Device {
+                device_id: "dev_a".to_owned()
+            })
+        );
+
+        let (timed_out, _) = decided(
+            vec![pending(), approval("denied", json!({"kind": "timeout"}))],
+            false,
+            wait,
+        );
+        assert_eq!(outcome(&timed_out.unwrap()), "timed_out");
+
+        // A lost daemon ends the wait at once with daemon_unreachable.
+        let (lost, reads) = decided(vec![pending()], true, wait);
+        assert_eq!(lost.unwrap_err().code(), "daemon_unreachable");
+        assert_eq!(reads, 2);
+
+        // A state this server does not know is not taken for a decision.
+        let (unknown, _) = decided(vec![approval("withdrawn", Value::Null)], false, wait);
+        assert_eq!(unknown.unwrap_err().code(), "internal");
+
+        // An approval still pending past the wait is named, so a retry with
+        // the same key finds it again.
+        let (still, reads) = decided(vec![pending()], false, Duration::from_millis(60));
+        let still = still.unwrap_err();
+        assert_eq!(still.code(), APPROVAL_STILL_PENDING);
+        assert!(still.message().contains("apr_a"), "{still:?}");
+        assert!(still.message().contains("idempotency_key"), "{still:?}");
+        assert!(reads >= 2, "{reads}");
+    }
+
+    #[test]
+    fn the_wait_outlasts_the_approvals_own_timeout() {
+        // 300000 ms from requested_at to expires_at.
+        let pending = approval("pending", Value::Null);
+        assert_eq!(
+            approval_wait(&pending),
+            Duration::from_millis(300_000) + APPROVAL_WAIT_MARGIN
+        );
+        let mut odd = pending;
+        odd.expires_at = odd.requested_at - 1;
+        assert_eq!(approval_wait(&odd), APPROVAL_WAIT_MARGIN);
     }
 
     #[test]

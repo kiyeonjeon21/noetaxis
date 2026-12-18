@@ -42,8 +42,9 @@ use serde_json::{Value, json};
 const SUITE: &str = "daemon MCP remote";
 
 /// The tools the server declares, in the order it lists them: the nine read
-/// tools, then the two query tools.
-const TOOLS: [&str; 11] = [
+/// tools, then the two query tools, then the correction proposal, which
+/// tests/daemon_mcp_correction.rs checks with a device's decision.
+const TOOLS: [&str; 12] = [
     "list_sources",
     "describe_schema",
     "describe_table",
@@ -55,6 +56,7 @@ const TOOLS: [&str; 11] = [
     "get_verified_knowledge",
     "execute_query",
     "inspect_artifact",
+    "propose_semantic_correction",
 ];
 
 /// A read of the SQLite fixture with four rows.
@@ -579,10 +581,23 @@ fn a_credential_pinned_to_another_fingerprint_or_a_revoked_device_gets_no_data()
         json!({"artifact_id": executed["artifact_id"]}),
     ));
     let names: Vec<&str> = calls.iter().map(|(name, _)| *name).collect();
-    assert_eq!(names, TOOLS);
+    assert_eq!(names, TOOLS[..11]);
     for (name, arguments) in &calls {
         success(&mcp.call(name, arguments.clone()));
     }
+    // The correction proposal too, which would wait for a person's decision
+    // if it were let through, so it is called only to be refused.
+    calls.push((
+        "propose_semantic_correction",
+        json!({
+            "source_id": fixture.shop_id,
+            "relationship_key": ACCEPTED,
+            "verdict": "accepted",
+            "idempotency_key": "refused",
+        }),
+    ));
+    let names: Vec<&str> = calls.iter().map(|(name, _)| *name).collect();
+    assert_eq!(names, TOOLS);
     fs::write(&device.path, &pinned_elsewhere).unwrap();
     for (name, arguments) in &calls {
         let (code, message) = failure(&mcp.call(name, arguments.clone()));

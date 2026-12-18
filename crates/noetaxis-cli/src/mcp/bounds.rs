@@ -20,6 +20,10 @@
 //! tool error `result_too_large` rather than an answer.
 //! A row is one item, so a row is kept or dropped whole ([`bound_with`] for
 //! a page whose next offset depends on the rows it keeps).
+//! A result that answers one thing rather than a list, the outcome of
+//! `propose_semantic_correction`, has no array of items: [`bound_fields`]
+//! answers its fields with `truncated` false, as nothing can be dropped, or
+//! `result_too_large` when they alone exceed the bytes cap.
 //!
 //! [ADR 0033]: ../../../../docs/decisions/0033-mcp-read-tools-and-output-bounds.md
 //! [ADR 0038]: ../../../../docs/decisions/0038-mcp-query-tools.md
@@ -152,6 +156,24 @@ pub(crate) fn bound_with(
             "the bounded result is {size} bytes, more than the bytes cap of {} bytes",
             caps.max_bytes
         )));
+    }
+    Ok(result)
+}
+
+/// The result of `fields` alone, without an array of items, and `truncated`
+/// false; `result_too_large` when its text exceeds the bytes cap of `caps`.
+pub(crate) fn bound_fields(mut fields: Map<String, Value>, caps: Caps) -> Result<Value, ToolError> {
+    fields.insert(TRUNCATED.to_owned(), Value::Bool(false));
+    let result = Value::Object(fields);
+    let size = json_len(&result)?;
+    if size > caps.max_bytes {
+        return Err(ToolError::new(
+            RESULT_TOO_LARGE,
+            format!(
+                "the result is {size} bytes, more than the bytes cap of {} bytes",
+                caps.max_bytes
+            ),
+        ));
     }
     Ok(result)
 }
@@ -317,6 +339,24 @@ mod tests {
             }
             assert_eq!(serde_json::from_str::<Value>(&text).unwrap(), result);
         }
+    }
+
+    #[test]
+    fn a_result_without_items_is_whole_or_result_too_large() {
+        let result = bound_fields(fields(), Caps::default()).unwrap();
+        assert_eq!(
+            result,
+            json!({"source_id": "src_x", "revision": 3, "truncated": false})
+        );
+        let size = json_len(&result).unwrap();
+        let exact = bound_fields(fields(), caps(1, size as u64)).unwrap();
+        assert_eq!(exact, result);
+        let error = bound_fields(fields(), caps(1, size as u64 - 1)).unwrap_err();
+        assert_eq!(error.code(), RESULT_TOO_LARGE);
+        assert!(
+            error.message().contains(&format!("{size} bytes")),
+            "{error:?}"
+        );
     }
 
     #[test]

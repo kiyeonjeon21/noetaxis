@@ -103,7 +103,8 @@ use noetaxis_protocol::{
 };
 use noetaxis_protocol::{
     Approval, ApprovalAction, ApprovalDecider, ApprovalDecision, DecideApprovalRequest,
-    DecideApprovalResponse, EventType, ListApprovalsResponse, ShowApprovalResponse,
+    DecideApprovalResponse, EventType, ListApprovalsResponse, ProposeCorrectionRequest,
+    ProposeCorrectionResponse, ShowApprovalResponse,
 };
 use noetaxis_protocol::{
     AttachResponse, ClientMessage, CloseSessionResponse, CreateSessionRequest,
@@ -1672,6 +1673,24 @@ impl Client {
         query_id: &str,
     ) -> Result<ShowQueryResponse, ClientError> {
         self.get(&local::query_path(query_id)).await
+    }
+
+    /// Proposes the semantic correction `request` in the session
+    /// `session_id` with the idempotency key `key`: the daemon records a
+    /// pending approval of it, attributed to the principal it authenticated,
+    /// and writes nothing to the graph until a person approves it.
+    pub(crate) async fn propose_correction(
+        &mut self,
+        session_id: &str,
+        key: &IdempotencyKey,
+        request: &ProposeCorrectionRequest,
+    ) -> Result<ProposeCorrectionResponse, ClientError> {
+        self.post(
+            &local::correction_proposals_path(session_id),
+            key,
+            Some(request),
+        )
+        .await
     }
 
     /// Lists the approvals of the workspace `workspace_id`, only the pending

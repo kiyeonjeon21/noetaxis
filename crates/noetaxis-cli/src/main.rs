@@ -497,8 +497,9 @@ enum Command {
     /// Every failure is one error line on stderr, starting with the protocol
     /// error code when the daemon refused the request, and exit status 1.
     Daemon(daemon_client::DaemonArgs),
-    /// Serve discovery and agent query tools of a running noetaxisd to an
-    /// agent over the Model Context Protocol on stdin and stdout.
+    /// Serve discovery, agent query and correction proposal tools of a
+    /// running noetaxisd to an agent over the Model Context Protocol on stdin
+    /// and stdout.
     ///
     /// An agent launches it as a stdio MCP server, bound to one workspace and
     /// one open session: --workspace <WORKSPACE_ID> --session <SESSION_ID>.
@@ -515,7 +516,12 @@ enum Command {
     /// execute_query runs one read-only statement as workspace state: the
     /// daemon records an SQL block, a query, an artifact, a Table block and
     /// their events in the bound session, attributed to the agent, under
-    /// the workspace's query policy, and never writes to a source. Each
+    /// the workspace's query policy, and never writes to a source.
+    /// propose_semantic_correction proposes a verdict on a relationship of
+    /// a source's graph and waits for a person to approve or deny it with
+    /// `noetaxis daemon approval`, or for the workspace's approval timeout,
+    /// which denies; only an approval records the verdict in the graph, and
+    /// no tool of the server approves or denies anything. Each
     /// result is a JSON object with truncated true when --max-items or
     /// --max-bytes cut it, and execute_query also answers
     /// artifact_truncated true when the artifact itself was cut at its rows

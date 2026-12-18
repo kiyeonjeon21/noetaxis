@@ -1,9 +1,10 @@
 # The tools of noetaxis mcp
 
-`noetaxis mcp` declares eleven tools, in this order: `list_sources`, `describe_schema`, `describe_table`, `list_relationships`, `get_semantic_model`, `resolve_term`, `list_metrics`, `validate_sql`, `get_verified_knowledge`, `execute_query` and `inspect_artifact`.
+`noetaxis mcp` declares twelve tools, in this order: `list_sources`, `describe_schema`, `describe_table`, `list_relationships`, `get_semantic_model`, `resolve_term`, `list_metrics`, `validate_sql`, `get_verified_knowledge`, `execute_query`, `inspect_artifact` and `propose_semantic_correction`.
 The first nine are discovery tools: they only read, run no query and record nothing.
 `execute_query` runs one read-only SQL statement as an agent query of the bound session, which the daemon records in the workspace; `inspect_artifact` reads the rows of its result by pages and records nothing.
-Every tool but `execute_query` is declared read-only in its annotations; every tool is declared non-destructive, idempotent and closed-world, `execute_query` because a repeated call with the same idempotency key records nothing more.
+`propose_semantic_correction` proposes a verdict on a relationship, which the daemon records as a pending approval, and waits for a person's decision; no tool lists, shows, approves or denies an approval.
+Every tool but `execute_query` and `propose_semantic_correction` is declared read-only in its annotations; every tool is declared non-destructive, idempotent and closed-world, those two because a repeated call with the same idempotency key records nothing more.
 [README.md](README.md) describes how to launch the server, the result and its caps, the query policy and the error shape.
 
 ## Rules every tool follows
@@ -14,7 +15,7 @@ Every tool but `list_sources` takes a `source_id`, the ID of a source of the bou
 It first lists the bound workspace's sources and refuses any other ID with `unknown_source`, with the same message whether no source has the ID or a source of another workspace has it.
 The tools that read a source's graph answer its latest recorded discovery, and refuse a source that was never discovered with `source_not_discovered`; `validate_sql` needs no discovery.
 
-Every successful result is one JSON object with its fields, one array of items and the boolean `truncated`.
+Every successful result is one JSON object with its fields, one array of items and the boolean `truncated`; the result of `propose_semantic_correction` answers one outcome and has no array of items.
 Two caps bound it, the same for every tool: at most 200 items by default (`--max-items`, from 1 to 200) and at most 65536 bytes of compact JSON text by default (`--max-bytes`, from 256 to 65536).
 The server keeps the longest prefix of the items that fits both caps, and `truncated` is true exactly when it dropped one.
 The items of the two query tools are rows, so a row is kept or dropped whole, and the items cap is also their rows cap; their pages hold at most 50 rows unless `inspect_artifact` is given another `limit`.
@@ -575,7 +576,7 @@ Only the statements within the items cap are checked, and the result is `truncat
 The verified knowledge of a source's graph: only the items the source declares and those a user decided on, each labeled with its status, `declared` or `approved`.
 An approved item carries its latest decision, `accepted` or `rejected`, who recorded it and when, so a rejected relationship is known not to hold.
 Nothing `inferred`, `observed` or `generated` is in it.
-Status `approved` comes only from a decision on the graph, through `noetaxis graph accept` or `noetaxis graph reject` or an import of decisions; no tool writes it.
+Status `approved` comes only from a decision on the graph, through `noetaxis graph accept` or `noetaxis graph reject`, an import of decisions, or a person's approval of a correction `propose_semantic_correction` proposed, which the daemon records with the person as the decider; no tool writes it.
 A source that was never discovered is refused with `source_not_discovered`.
 
 <!-- schema: get_verified_knowledge -->
@@ -812,6 +813,109 @@ Caps: the items are `rows`, at most `limit` rows, and fewer when `--max-items` o
     [4, "APAC", "2024-04-01 07:30:00", 43.7]
   ],
   "next_offset": null,
+  "truncated": false
+}
+```
+
+## `propose_semantic_correction`
+
+Proposes a verdict on one relationship of a source's graph, `accepted` when the relationship holds or `rejected` when it does not, and waits for a person to decide.
+The relationship is named by its key, as `list_relationships` gives it.
+The daemon records the proposal as a pending approval of the bound session, attributed as `execute_query` is: the principal it authenticated, the bound workspace and session, and the client label the agent reported, marked as reported by the client.
+It changes nothing in the graph: the relationship keeps its status, and `get_verified_knowledge` holds no decision for it while the approval is pending.
+
+A person decides with `noetaxis daemon approval approve` or `deny`, on the daemon's machine as the local owner or on an enrolled device; no tool of this server lists, shows or decides an approval, so an agent cannot settle its own proposal.
+Only an approval makes the daemon record the verdict, through the graph's one decision path, with the person as the decider: the relationship's status becomes `approved`, and `get_verified_knowledge` shows it with the proposed `decision` and `decided_by` naming the decider and the approval, such as `local-owner via apr_...` or `device:dev_... via apr_...`.
+A denial changes nothing, and neither does the workspace's approval timeout, which only ever denies: 300000 ms by default, set by an administrator with `noetaxisd workspace approvals set <WORKSPACE_ID> --timeout-ms <N>`.
+
+The call answers once the approval is settled, with its outcome:
+
+- `approved`: a person approved it, and the graph holds the verdict;
+- `denied`: a person denied it, and the graph is unchanged;
+- `timed_out`: no one decided within the approval timeout, which denied it, and the graph is unchanged.
+
+A denial and a timeout are answers, not tool errors.
+The server reads the approval with pauses from 10 ms to 250 ms, so the call answers within a fraction of a second of the decision, and waits at most the approval's own timeout and 5 seconds more; an approval still pending then, which only a daemon that did not run its timeout leaves, is the tool error `approval_still_pending`.
+
+`idempotency_key` is the agent's, as for `execute_query`: a call with the same key and the same arguments, from the same principal and client, reaches the same approval, records nothing more and waits for it again, or answers its outcome at once once it is settled; the same key with other arguments is refused with `idempotency_key_reused`.
+A refused proposal records nothing and is a tool error: `unknown_source` for a source that is not one of the bound workspace's, `source_not_discovered` for a source never discovered, `unknown_relationship` for a key that names no relationship of the source's latest discovery, `invalid_request` for a reason the daemon does not take, `session_closed` for a closed bound session and `shutting_down` while the daemon stops.
+A daemon lost while the call waits is `daemon_unreachable`, and the approval stays as the daemon left it.
+
+<!-- schema: propose_semantic_correction -->
+```json
+{
+  "type": "object",
+  "properties": {
+    "source_id": {
+      "type": "string",
+      "description": "The ID of a source of the bound workspace, as list_sources gives it, such as src_01jfz8m7r1n5c2h3k4p5q6r7sb."
+    },
+    "relationship_key": {
+      "type": "string",
+      "minLength": 1,
+      "description": "The relationship's key as list_relationships gives it, such as Shipments.order_id->Orders.id."
+    },
+    "verdict": {
+      "type": "string",
+      "enum": ["accepted", "rejected"],
+      "description": "accepted when the relationship holds, rejected when it does not."
+    },
+    "reason": {
+      "type": "string",
+      "maxLength": 1024,
+      "description": "Why the verdict holds, for the person who decides: at most 1024 bytes without a control character."
+    },
+    "idempotency_key": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[!-~]+$",
+      "description": "A key the agent chooses for this proposal, 1 to 128 printable ASCII characters without a space, new for each new proposal. Calling again with the same key and arguments, such as after the MCP client stopped waiting, reaches the same approval."
+    }
+  },
+  "required": ["source_id", "relationship_key", "verdict", "idempotency_key"],
+  "additionalProperties": false
+}
+```
+
+Caps: the result answers one outcome and has no items, so the items cap does not apply; its compact JSON text is far below the lowest bytes cap, 256 bytes, for a relationship key of a usual length, and a result past the bytes cap is `result_too_large`.
+The `reason` is at most 1024 bytes, which the daemon checks, and it is shown to the person who decides, not answered.
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `approval_id` | string | The approval, `apr_...`, which `noetaxis daemon approval show` prints. |
+| `outcome` | string | `approved`, `denied` or `timed_out`. |
+| `decided_by` | object | Who or what decided, by `kind`: `local_owner`; `device`, with the `device_id` of the enrolled device; or `timeout`. |
+| `source_id` | string | The source whose graph holds the relationship. |
+| `relationship_key` | string | The relationship's key. |
+| `verdict` | string | The proposed verdict, `accepted` or `rejected`, which the graph holds only after `approved`. |
+| `truncated` | boolean | Always false: nothing of the result can be dropped. |
+
+<!-- example-call: propose_semantic_correction -->
+```json
+{
+  "name": "propose_semantic_correction",
+  "arguments": {
+    "source_id": "src_01jfz8v7c8d9e0f1g2h3j4k5m6",
+    "relationship_key": "Shipments.order_id->Orders.id",
+    "verdict": "accepted",
+    "reason": "every Shipments.order_id value matches an Orders.id value",
+    "idempotency_key": "shipments-orders-1"
+  }
+}
+```
+
+After the local owner ran `noetaxis daemon approval approve apr_01jfz8x1a2b3c4d5e6f7g8h9j0` while the call waited:
+
+<!-- example-result: propose_semantic_correction -->
+```json
+{
+  "approval_id": "apr_01jfz8x1a2b3c4d5e6f7g8h9j0",
+  "outcome": "approved",
+  "decided_by": {"kind": "local_owner"},
+  "source_id": "src_01jfz8v7c8d9e0f1g2h3j4k5m6",
+  "relationship_key": "Shipments.order_id->Orders.id",
+  "verdict": "accepted",
   "truncated": false
 }
 ```

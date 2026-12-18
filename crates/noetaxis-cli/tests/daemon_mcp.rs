@@ -37,8 +37,8 @@ use serde_json::{Value, json};
 const SUITE: &str = "daemon MCP";
 
 /// The tools the server declares, in the order it lists them: the nine read
-/// tools, then the two query tools.
-const TOOLS: [&str; 11] = [
+/// tools, then the two query tools, then the correction proposal.
+const TOOLS: [&str; 12] = [
     "list_sources",
     "describe_schema",
     "describe_table",
@@ -50,10 +50,16 @@ const TOOLS: [&str; 11] = [
     "get_verified_knowledge",
     "execute_query",
     "inspect_artifact",
+    "propose_semantic_correction",
 ];
 
-/// The one tool that records something: an agent query.
-const EXECUTE_QUERY: &str = "execute_query";
+/// The tools that record something: an agent query and a correction
+/// proposal.
+const RECORDING: [&str; 2] = ["execute_query", "propose_semantic_correction"];
+
+/// The tool that waits for a person's decision, which tests/daemon_mcp_correction.rs
+/// checks; the tests here call it only where it is refused before it waits.
+const PROPOSE: &str = "propose_semantic_correction";
 
 /// A read of the SQLite fixture with four rows.
 const ORDERS: &str = "SELECT id, region, order_number FROM Orders ORDER BY id";
@@ -210,9 +216,9 @@ fn the_server_completes_the_handshake_lists_its_tools_and_answers_every_tool() {
     // handshake, and the server agrees to it.
     assert_eq!(revision, "2025-11-25");
 
-    // Eleven tools, each with an input schema that is a valid JSON Schema of
-    // an object that takes no other property; all but execute_query only
-    // read, and none destroys anything.
+    // Twelve tools, each with an input schema that is a valid JSON Schema of
+    // an object that takes no other property; all but execute_query and
+    // propose_semantic_correction only read, and none destroys anything.
     let tools = mcp.tools();
     let names: Vec<&str> = tools.iter().map(|tool| tool.name.as_ref()).collect();
     assert_eq!(names, TOOLS);
@@ -233,7 +239,7 @@ fn the_server_completes_the_handshake_lists_its_tools_and_answers_every_tool() {
         let annotations = tool.annotations.as_ref().unwrap();
         assert_eq!(
             annotations.read_only_hint,
-            Some(tool.name != EXECUTE_QUERY),
+            Some(!RECORDING.contains(&tool.name.as_ref())),
             "{}",
             tool.name
         );
@@ -532,8 +538,11 @@ fn every_tool_is_cut_at_the_items_cap_and_at_the_bytes_cap_and_says_so() {
         ("execute_query", query, "rows"),
         ("inspect_artifact", json!({"artifact_id": artifact}), "rows"),
     ];
+    // Every tool but the correction proposal, whose result has no items to
+    // cut.
     let names: Vec<&str> = calls.iter().map(|(name, _, _)| *name).collect();
-    assert_eq!(names, TOOLS);
+    assert_eq!(names, TOOLS[..TOOLS.len() - 1]);
+    assert_eq!(TOOLS[TOOLS.len() - 1], PROPOSE);
 
     let full: Vec<(Value, usize)> = calls
         .iter()
@@ -812,6 +821,16 @@ fn daemon_errors_are_tool_errors_and_a_later_call_succeeds() {
             ),
             // An artifact of another workspace is answered as an unknown one.
             "inspect_artifact" => (json!({"artifact_id": foreign_artifact}), "unknown_artifact"),
+            // Refused before anything is proposed, so nothing waits.
+            PROPOSE => (
+                json!({
+                    "source_id": foreign,
+                    "relationship_key": "payments.user_id->users.id",
+                    "verdict": "accepted",
+                    "idempotency_key": "foreign",
+                }),
+                "unknown_source",
+            ),
             _ => (json!({"source_id": foreign}), "unknown_source"),
         };
         expect(tool, arguments, code);
@@ -824,6 +843,16 @@ fn daemon_errors_are_tool_errors_and_a_later_call_succeeds() {
     expect(
         "list_relationships",
         json!({"source_id": pending}),
+        "source_not_discovered",
+    );
+    expect(
+        PROPOSE,
+        json!({
+            "source_id": pending,
+            "relationship_key": INFERRED,
+            "verdict": "accepted",
+            "idempotency_key": "pending",
+        }),
         "source_not_discovered",
     );
     expect(
