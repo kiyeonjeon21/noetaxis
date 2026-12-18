@@ -3,10 +3,11 @@
 //! runtime: spawn and read, a write the child acts on, a resize the child
 //! itself reports from its `SIGWINCH` trap with the new size, a signal that
 //! ends the child, a resize and a signal that do not wait for a write the
-//! child leaves unread, which ends with the child, the exit code of a child that ends on its own, a snapshot
-//! of an alternate-screen program, taken after its first reader left, that
-//! restores to the same screen cell for cell, and a snapshot taken while the
-//! output stops inside an escape sequence.
+//! child leaves unread, which ends with the child, the exit code of a child
+//! that ends on its own, a snapshot of an alternate-screen program, taken
+//! after its first reader left, that restores to the same screen cell for
+//! cell, and a snapshot taken while the output stops inside an escape
+//! sequence.
 //! Then the output offsets and the replay: a snapshot taken mid-output and
 //! the output followed from its offset holding every later byte exactly
 //! once, an offset older than the replay ring refused with the drop

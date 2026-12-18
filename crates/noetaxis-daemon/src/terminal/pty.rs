@@ -441,11 +441,6 @@ impl PtyWriter {
         writer.write_all(bytes).await.map_err(write_error)?;
         writer.flush().await.map_err(write_error)
     }
-
-    /// Sets the PTY's size at once, whatever write waits.
-    fn resize(&self, size: Size) -> Result<(), PtyError> {
-        set_size(&self.controlling, size)
-    }
 }
 
 /// The error of a write of the PTY that failed with `error`.
@@ -562,7 +557,7 @@ impl PtyProcess {
     /// foreground process group, without waiting for a write (see "Size" in
     /// the module documentation).
     pub fn resize(&self, size: Size) -> Result<(), PtyError> {
-        self.writer.resize(size)
+        set_size(&self.writer.controlling, size)
     }
 
     /// Sends `signal` to the child, unless it was reaped.
