@@ -1,0 +1,185 @@
+{
+  "generatedAt": 1797516250741,
+  "relationships": [
+    {
+      "from": {
+        "table": "inv",
+        "column": "acct_id"
+      },
+      "to": {
+        "table": "acct",
+        "column": "id"
+      },
+      "confidence": 100,
+      "cardinality": "many-to-one",
+      "signals": {
+        "valueOverlap": 1,
+        "nameSimilarity": 1,
+        "typeMatch": 1,
+        "cardinalityShape": 1
+      }
+    },
+    {
+      "from": {
+        "table": "inv_line",
+        "column": "inv_id"
+      },
+      "to": {
+        "table": "inv",
+        "column": "id"
+      },
+      "confidence": 100,
+      "cardinality": "many-to-one",
+      "signals": {
+        "valueOverlap": 1,
+        "nameSimilarity": 1,
+        "typeMatch": 1,
+        "cardinalityShape": 1
+      }
+    },
+    {
+      "from": {
+        "table": "cust_master",
+        "column": "plan_cd"
+      },
+      "to": {
+        "table": "plan_ref",
+        "column": "plan_cd"
+      },
+      "confidence": 100,
+      "cardinality": "many-to-one",
+      "signals": {
+        "valueOverlap": 1,
+        "nameSimilarity": 1,
+        "typeMatch": 1,
+        "cardinalityShape": 1
+      }
+    },
+    {
+      "from": {
+        "table": "inv_line",
+        "column": "sku"
+      },
+      "to": {
+        "table": "prod",
+        "column": "sku"
+      },
+      "confidence": 100,
+      "cardinality": "many-to-one",
+      "signals": {
+        "valueOverlap": 1,
+        "nameSimilarity": 1,
+        "typeMatch": 1,
+        "cardinalityShape": 1
+      }
+    },
+    {
+      "from": {
+        "table": "acct",
+        "column": "region_cd"
+      },
+      "to": {
+        "table": "region",
+        "column": "region_cd"
+      },
+      "confidence": 100,
+      "cardinality": "many-to-one",
+      "signals": {
+        "valueOverlap": 1,
+        "nameSimilarity": 1,
+        "typeMatch": 1,
+        "cardinalityShape": 1
+      }
+    },
+    {
+      "from": {
+        "table": "inv_staging",
+        "column": "acct_id"
+      },
+      "to": {
+        "table": "acct",
+        "column": "id"
+      },
+      "confidence": 98,
+      "cardinality": "one-to-one",
+      "signals": {
+        "valueOverlap": 1,
+        "nameSimilarity": 1,
+        "typeMatch": 1,
+        "cardinalityShape": 0.8
+      }
+    },
+    {
+      "from": {
+        "table": "pay",
+        "column": "inv_id"
+      },
+      "to": {
+        "table": "inv",
+        "column": "id"
+      },
+      "confidence": 98,
+      "cardinality": "one-to-one",
+      "signals": {
+        "valueOverlap": 1,
+        "nameSimilarity": 1,
+        "typeMatch": 1,
+        "cardinalityShape": 0.8
+      }
+    },
+    {
+      "from": {
+        "table": "prod",
+        "column": "cat_id"
+      },
+      "to": {
+        "table": "prod_cat",
+        "column": "id"
+      },
+      "confidence": 92,
+      "cardinality": "many-to-one",
+      "signals": {
+        "valueOverlap": 1,
+        "nameSimilarity": 0.6666666666666666,
+        "typeMatch": 1,
+        "cardinalityShape": 1
+      }
+    },
+    {
+      "from": {
+        "table": "tkt",
+        "column": "cust_id"
+      },
+      "to": {
+        "table": "cust_master",
+        "column": "id"
+      },
+      "confidence": 92,
+      "cardinality": "many-to-one",
+      "signals": {
+        "valueOverlap": 1,
+        "nameSimilarity": 0.6666666666666666,
+        "typeMatch": 1,
+        "cardinalityShape": 1
+      }
+    },
+    {
+      "from": {
+        "table": "acct",
+        "column": "cust_id"
+      },
+      "to": {
+        "table": "cust_master",
+        "column": "id"
+      },
+      "confidence": 92,
+      "cardinality": "many-to-one",
+      "signals": {
+        "valueOverlap": 1,
+        "nameSimilarity": 0.6666666666666666,
+        "typeMatch": 1,
+        "cardinalityShape": 1
+      }
+    }
+  ]
+}

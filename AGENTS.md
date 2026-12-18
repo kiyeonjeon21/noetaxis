@@ -5,17 +5,15 @@
 This repository is **Noetaxis** (renamed from QueryPad on 2026-12-15): a Rust-powered, local-first, agent-native data workspace with persistent sessions that macOS, iOS and iPadOS clients reattach to.
 The vision is `docs/master-prompt.md`; the plan and its status are `ROADMAP.md`.
 
-There are two implementations side by side.
-The TypeScript one under `src/`, still named QueryPad, is the full-featured product: discovery, the semantic model, curation, the agent, MCP and the evals.
-The Rust workspace under `crates/` holds Phases 1 to 4.
+The Rust workspace under `crates/` is the only implementation on `main`, and it holds Phases 1 to 4.
 Phases 1 and 2 give it core types, an engine-agnostic execution router, one read-only SQLite connector, a contained DuckDB connector for local data files and DuckDB database files, a read-only PostgreSQL connector, and a `noetaxis` CLI with `schema` and `query` over SQLite databases, DuckDB database files, CSV, Parquet and JSON files and PostgreSQL databases, with `query --route` and five limit flags; see [Rust workspace](#rust-workspace).
 Phase 3, merged into `main` in pull request #32, adds to it: the core holds an engine-agnostic intelligence engine that ports the oracle's column profiling, relationship discovery, semantic model, verdicts and glossary curation, term catalog and lexical term resolution, metric compiler and engine evaluation grading, and the CLI prints its results with `profile`, `discover`, `model`, `resolve` and `metric` and grades it with `eval engine`.
 Profiling and discovery run natively on SQLite, DuckDB and PostgreSQL, each in its own SQL dialect, within a row budget that marks every statistic exact, sampled or estimated; they report what they cannot read as observations, and report the foreign keys a source declares apart from the relationships they infer.
 `noetaxis discover --graph <FILE>` also records each run into a versioned Data Context Graph, a SQLite file of typed nodes and edges with an explicit status, and `noetaxis graph accept` and `graph reject` record a user's decision on one of its relationships ([ADR 0013](docs/decisions/0013-data-context-graph-model-and-storage.md), [ADR 0014](docs/decisions/0014-knowledge-status-and-revision-semantics.md)).
 `noetaxis graph import-datactx` imports a `.datactx` folder that the oracle's `inspect` wrote into a graph file, with its verdicts as decisions and its glossary as generated terms, and `graph export` and `graph import` carry a graph out of its file and back as one portable, versioned JSON document ([ADR 0015](docs/decisions/0015-datactx-import-and-portable-graph-export.md), [docs/graph-export-format.md](docs/graph-export-format.md)).
 The Rust engine evaluation passes 18/18 cases on `evals/dataset` and 25/25 on `evals/dataset-hard`, as recorded with its commit and date in [docs/migration/engine-eval.md](docs/migration/engine-eval.md).
-A parity check compares the Rust CLI with the TypeScript oracle on the CSV fixtures and on the two evaluation datasets, `evals/dataset` and `evals/dataset-hard`, the semantic model included; see [Verification](#verification).
-An end-to-end acceptance test runs the whole Phase 3 scenario on `evals/dataset-hard` with the built binary and the oracle's `inspect`, and a PostgreSQL test checks that no password reaches a graph file or its export; see [Verification](#verification).
+Parity tests compare the Rust CLI with the captured output of the retired TypeScript implementation on the CSV fixtures and on the two evaluation datasets, `evals/dataset` and `evals/dataset-hard`, the semantic model included; see [Verification](#verification).
+An end-to-end acceptance test runs the whole Phase 3 scenario on `evals/dataset-hard` with the built binary and a captured `.datactx` folder, and a PostgreSQL test checks that no password reaches a graph file or its export; see [Verification](#verification).
 Phase 4 is delivered in [pull request #34](https://github.com/kiyeonjeon21/noetaxis/pull/34).
 It adds the daemon crate `noetaxis-daemon` with the binary `noetaxisd`, the persistent execution host, and session protocol version 1 with its crate `noetaxis-protocol`, specified in [docs/protocol/](docs/protocol/README.md).
 `noetaxisd` keeps workspaces, sessions, sources, SQL blocks, queries, Arrow IPC result artifacts and a sequenced event log in a SQLite store in its state directory, runs and cancels queries on the core's router and connectors, records every unfinished query `interrupted` when it starts again, stops gracefully on SIGTERM or SIGINT, and backs up, exports and restores its state directory.
@@ -24,15 +22,17 @@ The CLI's `noetaxis daemon` group is its minimal client; see [`crates/noetaxis-c
 `crates/noetaxis-cli/tests/daemon_slice.rs` runs steps 1 to 8 and 11 to 18 of the vertical slice of master prompt section 28 with two clients, and steps 9 and 10, an agent over MCP, are Phase 5.
 [docs/guides/operator.md](docs/guides/operator.md) is the operator guide: start the daemon, work with a workspace, enroll a device, back up, export and restore, and stop it.
 [docs/security/threat-model.md](docs/security/threat-model.md) is the threat model of remote access, and [docs/performance/phase-4-baseline.md](docs/performance/phase-4-baseline.md) the performance baseline taken with `scripts/perf-baseline.sh`; [Verification](#verification) says when to measure it again.
-The TypeScript implementation is the **reference implementation and migration oracle** for the Rust core:
+### The retired TypeScript implementation
 
-- Do not change its observable behavior, its artifact formats or its eval inputs to make Rust parity easier.
-  Parity is measured against it, so a moved oracle measures nothing.
-  Fix real defects in it as before, and say so.
-- Its runtime identifiers stay `querypad` until the Rust CLI replaces them: the `querypad` bin and npm package name, `QUERYPAD_AI_PROVIDER`, the MCP server name, the `# QueryPad semantic model` header and the `.datactx/` directory.
-- The Rust workspace sits beside it and never calls it at run time; it is measured against it, not linked.
-- `docs/history/querypad-roadmap.md` holds the measured history of the TypeScript implementation.
-  Its numbers are previously reported, not current: re-run them before citing them as current.
+The TypeScript implementation, named QueryPad, was the reference implementation and migration oracle of the Rust core until [ADR 0026](docs/decisions/0026-retire-the-typescript-oracle.md) retired it.
+Its last source is at the tag [`querypad-final`](https://github.com/kiyeonjeon21/noetaxis/tree/querypad-final).
+
+- "The oracle" in this file, in the documents and in code comments means that implementation at that tag, and a path such as `src/core/discovery/signals.ts` or `test/glossary.test.ts` is a path at that tag.
+- Its captured output in `crates/noetaxis-cli/tests/fixtures/querypad-final/` is frozen: never edit or regenerate it.
+  When Rust output changes on purpose, change the test's expectation or its recorded differences, and say why.
+- Its agent loop, MCP server, embeddings, `enrich`, `explain`, OKF export and MySQL support are not ported yet; read them at the tag before building their Rust counterparts.
+- `docs/history/querypad-roadmap.md` holds its measured history.
+  The numbers there are previously reported, not current.
 
 ## Rust workspace
 
@@ -283,11 +283,11 @@ For the remote transport of that group it depends on `rustls`, `tokio-rustls`, `
   `metric` writes the SQL on one line followed by one newline, a read-only query that `noetaxis query` runs on the same sources; a refusal, such as a fan-out, an ambiguous join, a table not joinable in one hop or an unknown metric or dimension, writes nothing on stdout and the compiler's reason as one `error:` line on stderr.
   The three exit with the statuses of `profile` and `discover`: 0 on success or an output closed early, 1 on an error, a curation file that cannot be read or parsed included, and for `metric` also on a refusal, 2 on a usage error, 3 for `--max-rows` and 4 for `--statement-timeout-ms`; on any error stdout is empty and stderr holds one `error:` line.
   Their long help lists the output form and these statuses.
-- `noetaxis eval engine [--dataset <DIR>] [--cases-file <FILE>] [--glossary <FILE>]` grades what the engine derives from a dataset directory against a case file, as the oracle's `npm run eval:engine` does, with the same defaults, `evals/dataset` and `evals/cases/engine.json`, and no glossary by default; it also takes the five limit flags and `--row-budget`.
+- `noetaxis eval engine [--dataset <DIR>] [--cases-file <FILE>] [--glossary <FILE>]` grades what the engine derives from a dataset directory against a case file, as the oracle's engine suite did, with the same defaults, `evals/dataset` and `evals/cases/engine.json`, and no glossary by default; it also takes the five limit flags and `--row-budget`.
   The case file is a JSON array of case objects, each with a string `id` and `kind` and the oracle's camelCase fields, unknown fields such as `describe` ignored; it and the glossary are read and parsed before anything else is opened, and a file that cannot be read or parsed is one `error: <file>: ...` line, never an empty suite.
   The dataset's top-level `.csv`, `.parquet` and `.json` files, in any case, are read in one embedded DuckDB session in ascending file-name order, compared as bytes, not in the order the file system lists them, and prepared as `model` prepares them without `--verdicts`; no cached artifact is read and nothing is written, no report file included.
   The report is one line per case in case order, `<id>`, a tab, `pass`, `fail` or `error`, a tab and the first line of the detail; then each detail of several lines in full; then an empty line and the oracle's summary line, `engine: <passed>/<total> passed (<percent>%)`, followed by `, <n> failed` and `, <n> errored` when they are not zero.
-  It exits 0 only when every case passed, and 1 after the whole report when a case failed or could not be graded, as the oracle's `runEval` does; it also exits 1 with one `error:` line and nothing on stdout when an input cannot be read or parsed, the dataset directory holds no data file or a statement fails, and 2, 3 and 4 as `profile` does.
+  It exits 0 only when every case passed, and 1 after the whole report when a case failed or could not be graded, as the oracle's `runEval` did; it also exits 1 with one `error:` line and nothing on stdout when an input cannot be read or parsed, the dataset directory holds no data file or a statement fails, and 2, 3 and 4 as `profile` does.
   Its long help lists the output form and these statuses.
 - Every command that opens a source accepts a `postgres://` or `postgresql://` URL, with the password in the URL or, so it never has to be on the command line, in `PGPASSWORD`; no output or message ever holds it.
   The Postgres connector is built with `PostgresConnector::from_url` from the URL exactly as given, named by its detected name.
@@ -714,14 +714,15 @@ The CLI's `tests/graph_import.rs`, described under [`crates/noetaxis-cli`](#crat
 The first of these runs the credential test of the graph artifacts, `graph_artifacts_of_a_postgres_source_never_hold_the_password` in `crates/noetaxis-cli/tests/postgres.rs`, described under [`crates/noetaxis-cli`](#cratesnoetaxis-cli); like every PostgreSQL test, it fails instead of skipping when `CI` is set without `NOETAXIS_TEST_POSTGRES_URL`.
 The first two run the daemon's `tests/sources_postgres.rs`, the inline password and marker tests that [ADR 0021](docs/decisions/0021-credentials-and-secret-storage.md), "Evidence", names among them, and `tests/queries_postgres.rs`, the PostgreSQL query, cancel, marker and export tests that [ADR 0023](docs/decisions/0023-artifact-storage-and-portable-export.md) and [ADR 0024](docs/decisions/0024-execution-states-recovery-and-shutdown.md) name, under the same rule.
 
-`.github/workflows/ci.yml` has four jobs, each with its own timeout.
+`rust-toolchain.toml` pins the Rust version that local commands and CI use.
+To move to a new one, change it there, run every command above and fix what its clippy reports, in a change of its own.
+
+`.github/workflows/ci.yml` has two jobs, each with its own timeout.
 The `rust` job runs the commands above except the two duckdb-only ones and `cargo test -p noetaxis-daemon`, after one more step that enables TLS on its PostgreSQL service container; its workspace `Test` step, `cargo test --workspace` with both fixture variables set, runs the credential test, the Rust engine evaluation of `crates/noetaxis-cli/tests/eval.rs` and every other CLI test, `tests/daemon_client.rs`, `tests/daemon_source.rs`, `tests/daemon_query.rs`, `tests/daemon_remote.rs` and the vertical slice `tests/daemon_slice.rs` against the `noetaxisd` the same step builds included; the slice runs against the job's PostgreSQL service and fails instead of skipping without it or the sibling binary.
 Its workspace `Lint` and `Test` steps also lint the daemon and the protocol crate and run every test of both, the store, WAL, `noetaxisd` process, protocol, event stream, source registry (`tests/sources.rs`), logging (`tests/logging.rs`), file secret backend (`tests/secret_file.rs`), query, artifact, recovery, shutdown and export (`tests/queries.rs`, `tests/artifacts.rs`, `tests/artifact_files.rs`, `tests/recovery.rs`, `tests/shutdown.rs`, `tests/export.rs`), device and remote listener (`tests/store_devices.rs`, `tests/devices_admin.rs`, `tests/remote.rs`, `tests/remote_revocation.rs`, `tests/remote_secrets.rs`), the state directory containment tests among them, threat model (`tests/threat_model.rs`), capability matrix (`tests/capability_matrix.rs`), performance record (`tests/performance_record.rs`) and cross-device (`tests/cross_device.rs`) tests and the protocol document examples and completeness check included, and the daemon's PostgreSQL tests, `tests/postgres.rs`, `tests/sources_postgres.rs` and `tests/queries_postgres.rs`, against the service container; the daemon enables the same core features as the CLI, so `cargo test -p noetaxis-daemon` would build the same core and run the same tests again, and the daemon and the protocol crate add no job and no step, and no DuckDB compile ([ADR 0016](docs/decisions/0016-daemon-crate-boundary-and-process-model.md), "CI"; [ADR 0022](docs/decisions/0022-workspace-graph-location.md)).
 The Keychain test is not run in CI, whose hosts are Linux; the secret backend of every daemon the tests start is the file backend.
 The `rust-duckdb-only` job runs the two duckdb-only commands, in parallel with the `rust` job.
-The `parity` job runs `npm ci` and `cargo build -p noetaxis-cli` once, then the parity check, the `.datactx` import check and the end-to-end acceptance test below, each with `node` on that binary.
-The `verify` job runs the Node checks of the oracle: `npm run check:version`, `npm run lint`, `npm run typecheck`, `npm run build`, `npm run test:cli`, `npm run eval:engine` and `npm run eval:engine:hard`.
-Each job that builds the CLI or the `duckdb` feature compiles DuckDB from C++ once: both Rust jobs set `CARGO_BUILD_TARGET`, so that their test steps reuse the DuckDB C++ build of their lint steps, and the `parity` job has one cargo invocation ("Build time" in [ADR 0007](docs/decisions/0007-embedded-duckdb.md)).
+Each job compiles DuckDB from C++ once: both set `CARGO_BUILD_TARGET`, so that their test steps reuse the DuckDB C++ build of their lint steps ("Build time" in [ADR 0007](docs/decisions/0007-embedded-duckdb.md)).
 `crates/noetaxis-core/tests/duckdb_metric.rs`, which needs the `duckdb` feature, prepares the CSV files of `evals/dataset` with the intelligence engine, compiles metrics with a many-to-one join and with filters, runs each SQL string through the DuckDB connector's `execute`, and checks the rows against values it computes from the CSV text itself; it runs in `cargo test --workspace` and in the duckdb-only test command.
 The Rust engine evaluation runs in `cargo test --workspace` through `crates/noetaxis-cli/tests/eval.rs`; to see its report, build the CLI and run it on both datasets:
 
@@ -731,140 +732,43 @@ target/debug/noetaxis eval engine
 target/debug/noetaxis eval engine --dataset evals/dataset-hard --cases-file evals/cases/engine-hard.json --glossary evals/glossary-hard.json
 ```
 
-Each must end with `engine: 18/18 passed (100.0%)` and `engine: 25/25 passed (100.0%)` and exit 0, as `npm run eval:engine` and `npm run eval:engine:hard` do for the oracle.
+Each must end with `engine: 18/18 passed (100.0%)` and `engine: 25/25 passed (100.0%)` and exit 0.
 CI does not run these two report commands as steps of their own: the tests `the_engine_suite_passes_every_case_on_the_evaluation_dataset` and `the_hard_engine_suite_passes_every_case_with_its_glossary` in `crates/noetaxis-cli/tests/eval.rs` assert the same two results in the workspace `Test` step.
 After any change under `crates/` that can change a result, measure both again and update [docs/migration/engine-eval.md](docs/migration/engine-eval.md), which records the counts with the commit measured and the date.
 
-Run the parity check after any change under `crates/` that can change what `noetaxis schema`, `noetaxis query`, `noetaxis profile`, `noetaxis discover` or `noetaxis model` prints for a data file, the intelligence engine included:
+Three test files of `crates/noetaxis-cli/tests/` compare the built `noetaxis` with output captured from the oracle; they run offline in `cargo test --workspace`, and on their own with:
 
 ```sh
-cargo build -p noetaxis-cli && node --import tsx --test test/parity/rust-parity.test.ts
+cargo test -p noetaxis-cli --test querypad_parity --test querypad_import --test querypad_acceptance
 ```
 
-It compares what the built `target/debug/noetaxis` reports with what the oracle code in `src/` reports for the same files, live, after the intended differences recorded in the file, which its output lists with their reasons:
+- `querypad_parity.rs` compares `schema`, `query`, `profile`, `discover` and `model` on the data files of `fixtures/data`, `evals/dataset` and `evals/dataset-hard` with the oracle's tables, rows, column profiles, relationships and semantic model.
+  Every tolerated difference is an entry of its registry with a reason; each comparison names the entries it must hit, so an entry cannot go stale.
+  Add an entry only when the difference is deliberate.
+- `querypad_import.rs` imports the captured `.datactx` folders with `graph import-datactx` and checks the relationships, entities, provenance, verdicts as decisions and glossary terms that `graph show` and `graph export` give, and that no import changes the folder.
+- `querypad_acceptance.rs` follows the whole Phase 3 scenario on `evals/dataset-hard`: profile, discover into a graph, accept and reject, discover again, compare with the import of the captured folder that holds the same two decisions, and round-trip both graphs through `graph export` and `graph import` with the same bytes.
 
-- on `fixtures/data/users.csv`, `payments.csv` and `events.csv`, the tables, columns, column types and query results of `schema` and `query`;
-- on every data file of `fixtures/data`, `evals/dataset` and `evals/dataset-hard`, each dataset in its own oracle database, the output of `profile` against the oracle's `loadFolder` and `profileTable` (tables, row counts, column counts and every column statistic) and the output of `discover` against its `discoverRelationships` and `relationshipKey` (the relationship keys and, per key, its endpoints, confidence, cardinality and four signals);
-- on the same three datasets, the output of `model` against the oracle's `buildSemanticModel` over the oracle's loaded table names, profiles and relationships: entity names and tables in order, synonyms, every dimension (name, column, kind, grain, values), every measure (name, agg, column, grain) and `belongsTo`, `hasMany` and `hasOne`.
+`crates/noetaxis-cli/tests/fixtures/querypad-final/README.md` says what each captured file is and how it was made.
 
-The Rust commands get a dataset's files in the order of the oracle's loaded tables, so both sides break ties alike.
-The keys `profile` and `discover` print beyond the oracle's shape are checked to hold what every one of these datasets must give, then removed before the comparison: every exactness `exact`, every `sampleSize` `null`, empty `observations`, every relationship of kind `inferred` with the provenance `inference`, and one `observedAt` per run.
-It runs offline and needs no PostgreSQL server, but it needs the Node dependencies, so run `npm ci` first.
-It sits outside `test/*.test.ts`, so `npm run test:cli` does not run it; the `parity` job in `.github/workflows/ci.yml` runs it after `npm ci` and `cargo build -p noetaxis-cli`.
-An intended difference is added to `INTENDED_DIFFERENCES` with its reason, and to the parity row of [`docs/capability-matrix.md`](docs/capability-matrix.md), only when the difference is deliberate; never change the oracle to make the check pass.
+## The `.datactx` format
 
-Run the `.datactx` import check after any change under `crates/` that can change what `noetaxis graph import-datactx`, `graph show` or `graph export` prints:
-
-```sh
-cargo build -p noetaxis-cli && node --import tsx --test test/parity/datactx-import.test.ts
-```
-
-For each of `fixtures/data`, `evals/dataset` and `evals/dataset-hard`, it copies the dataset's top-level data files into a new directory under the system's temporary directory, runs the oracle's own `inspect` on the copy as a child process (`node --import tsx src/adapters/cli/index.ts inspect <copy>`), and imports the `.datactx` folder it wrote with the built `target/debug/noetaxis graph import-datactx` into a new graph file.
-Every expectation is read at test time from the JSON files the oracle just wrote, never from committed values:
-
-- `graph show` lists exactly the relationships of relationships.json, the same keys and, per key, the same from and to table and column, confidence and cardinality, each `inferred` with no decision, and the entities of semantic-model.json with their name, table and associations, in order;
-- in the `graph export` document, every table, column, relationship, entity, dimension and measure node of the revision carries `importedFrom` with the name of the file it came from and that file's `generatedAt`;
-- on a second copy of `evals/dataset-hard`, with a verdicts.json written before `inspect` that accepts one key and rejects another, both picked at test time from the oracle's relationships, and the committed `evals/glossary-hard.json` copied unchanged as glossary.json, both keys are `approved` with the matching decision recorded by `import:verdicts.json`, the rejected one although relationships.json no longer lists it, every other relationship stays `inferred`, and the 12 entries are `generated` glossary terms with `source` `finance-glossary.md` and `importedFrom` naming glossary.json;
-- a `term-embeddings.json` of arbitrary content, which the import never opens, changes neither the export nor `graph show`;
-- the listing and bytes of every copy, data files and `.datactx` alike, are the same before and after each import.
-
-It writes nothing under the repository, removes its temporary directories at the end, and never skips: a missing binary or a failing oracle run fails it.
-It needs the Node dependencies, so run `npm ci` first; like the parity check, it sits outside `test/*.test.ts`, and the `parity` job in `.github/workflows/ci.yml` runs it after the parity check, on the binary the same job built.
-
-Run the end-to-end acceptance test after any change under `crates/` that can change what `noetaxis profile`, `discover --graph` or a `graph` command prints or records:
-
-```sh
-cargo build -p noetaxis-cli && node --import tsx --test test/parity/acceptance.test.ts
-```
-
-`test/parity/acceptance.test.ts` follows the whole Phase 3 scenario on the data files of `evals/dataset-hard`, spawning the built `target/debug/noetaxis` for every step, with every graph file in a new directory under the system's temporary directory:
-
-- `profile` lists one table per data file, named by its file stem;
-- `discover --graph` records at least two relationships into a new graph file, and of the keys it printed, the first in sorted order is accepted with `graph accept` and the last rejected with `graph reject`;
-- a second `discover --graph` raises the revision `graph show` prints, both decided relationships stay `approved` with the decisions `accepted` and `rejected`, and every other relationship is neither approved nor decided;
-- the oracle's own `inspect`, run as a child process on a temporary copy of the data files whose `.datactx` holds a verdicts.json with the same two decisions, writes a folder that `graph import-datactx` imports into a new graph file with the same relationship keys, and the same `status` and `decision` per key, as the discovered graph;
-- `graph export` of the discovered graph and of the imported graph, each read with `graph import` into a new graph file, exports the same bytes and prints the same `graph show` bytes as the graph it came from;
-- the listing and bytes of `evals/dataset-hard` are the same before and after, with no `.datactx` folder made in it.
-
-No key or relationship is committed in the test: each is read from the binary's output or from the files the oracle just wrote.
-It writes nothing under the repository, removes its temporary directory at the end, and never skips: a missing binary or a failing oracle run fails it.
-It needs the Node dependencies, so run `npm ci` first; it sits outside `test/*.test.ts`, and the `parity` job in `.github/workflows/ci.yml` runs it after the `.datactx` import check, on the binary the same job built.
-
-## TypeScript layout: core / engine / adapters
-
-- `src/core/` - pure logic with **zero npm dependencies** (discovery, agent loop, sql utils, formatters, types).
-  Keep it that way: no Node built-ins beyond types, no fetch, no fs.
-- `src/engine/` - `QueryRunner` implementations. `engine/duckdb` binds native `@duckdb/node-api` for files; `engine/attach` attaches external Postgres/MySQL/SQLite read-only and exposes their tables as pushdown views.
-  Anything that reaches an external database must stay `READ_ONLY` and must never let a credential into a log line or an artifact (`redactConnectionString`).
-- `src/ai/` - provider-agnostic LLM completion (Anthropic / OpenAI, BYOK). Credentials come from env via `adapters/cli/ai-env.ts`.
-- `src/embed/` - embedding interface; `@huggingface/transformers` is an **optionalDependency**, loaded only via dynamic import.
-- `src/adapters/` - thin, replaceable surfaces: `adapters/cli` and `adapters/mcp` (stdio MCP server).
-  Surfaces depend on core/engine, never the reverse.
-  `adapters/cli/source.ts` resolves a folder or a `--db` connection into one `Source`, so commands never branch on where the tables came from.
-  `core/agent/toolkit.ts` is the **single** definition of the read-only agent tools; the `ask` loop and the MCP server both consume it. Add a tool there, not in a surface.
-  `core/agent/loop.ts` runs a self-critique **verification pass** before finalizing (projection/ranking/safety); it is on by default for `ask` (`--no-verify` off) and lives in our loop, not the toolkit, so MCP clients drive their own. `eval:agent --no-verify` measures the pre-verification baseline - keep it as the control when tuning the checklist.
-  The MCP SDK is a devDependency on purpose - tsup bundles it (`noExternal`) so the shipped CLI carries none of its HTTP-transport deps. Keep `dependencies` at one entry.
-
-The tsconfig has `lib: ["ES2022"]` with **no DOM** on purpose - browser APIs in
-core/engine are a type error, not a code-review catch.
-
-## Artifacts contract
-
-- `inspect` writes `.datactx/` (schema.json, relationships.json,
-  semantic-model.yaml/.json, inspect-summary.md; optionally term-embeddings.json).
-- There are **two curation layers**, both inputs that every surface must honor and re-runs must preserve:
-  - `.datactx/verdicts.json` - which joins are real (reject/override inferred joins).
-  - `.datactx/glossary.json` - what things mean (descriptions + synonyms from `enrich`).
-    `prepareDataset` re-applies it over the freshly derived model, the same way verdicts are
-    re-applied over freshly inferred relationships. A glossary entry may name a column that
-    became a **measure** rather than a dimension (numeric columns always do), and measure/dimension
-    synonyms are indexed by `buildTermCatalog` - that chain is the only route from a business word
-    like "revenue" to an opaque column like `amt_c`, so do not break a link in it.
+`.datactx/` is the artifact folder that the oracle's `inspect` wrote; Noetaxis reads it with `graph import-datactx` and never writes one.
+[docs/migration/datactx-format.md](docs/migration/datactx-format.md) specifies it, and existing folders must stay importable.
+Its two curation files keep their meaning everywhere: `verdicts.json` says which joins are real, and `glossary.json` what things mean.
+A glossary entry may name a column that became a measure rather than a dimension, as numeric columns always do, and the term catalog indexes the synonyms of both: that chain is the only route from a business word such as "revenue" to an opaque column such as `amt_c`, so do not break a link in it.
 
 ## Evals
 
 - `evals/dataset/` is a committed trap dataset; `evals/cases/*.json` are the graded cases.
   Both are inputs - never regenerate them to make a run pass.
-- `npm run eval:engine` is deterministic and gates CI. `npm run eval:agent` costs tokens and is manual.
-  The Rust port of the engine suite, `noetaxis eval engine`, grades the same case files with the same rules; see [Verification](#verification).
+- `noetaxis eval engine` is deterministic, and `crates/noetaxis-cli/tests/eval.rs` gates CI with it; see [Verification](#verification).
+- `evals/cases/agent.json` and `agent-hard.json` are the cases of the agent evaluation, which has no Rust counterpart until Phase 5.
 - A failing case is either a real defect or a wrong case. **Do not tune the engine to turn a case green** -
   fix the defect or fix the case, and say which.
-- Agent grading is value-based (`src/evals/grade.ts`): column names and row order are ignored unless
-  the case sets `orderSensitive`. Add behavioral expectations (`mustUseTool`, `maxSteps`) when the
-  *route* to the answer matters, not just the number.
-- Tool **subsetting** belongs in `createDataToolkit` (`only`), not in a surface - same rule as adding
-  a tool. A surface that built its own tool list would be a second place that knows tool names.
+- The rules that kept the agent evaluation and its grounding A/B comparison valid, value-based grading, a control arm with a mechanically translated prompt, identical budgets in both arms, and no number quoted without its configuration, are in the "Evals" section of `AGENTS.md` at the tag [`querypad-final`](https://github.com/kiyeonjeon21/noetaxis/tree/querypad-final); carry them over when Phase 5 ports that suite.
 
-### The grounding A/B (`eval agent --ab`, `src/evals/arms.ts`)
+## Release
 
-`grounded` vs `raw-sql` measures the product's central claim, so its integrity rules are strict:
-
-- **`grounded` is the zero-override arm** - no `tools`, no `systemPrompt`, so it runs the shipped
-  path. A test asserts it is identical to a plain `runAgentSuite()`; keep it that way or "we measured
-  what ships" stops being true.
-- **The control's prompt is a mechanical translation of `AGENT_SYSTEM_PROMPT`.** Licensed edits: name
-  the read-only statements it inspects with (it has no `describe_table`), and drop the "ground your
-  SQL in the relationships below" line. No dataset knowledge, no added strategy hints, and keep
-  "All tools are read-only" - that is mechanics parity, and dropping it would break the safety case
-  for a reason unrelated to the hypothesis.
-- **A/B grading is accuracy-only for both arms** (`behavioral: false`). Leaving the case file's
-  assertions on would grade the grounded arm on correctness *and* efficiency while grading the
-  control on correctness alone - a strictly harder rubric for the arm under test. Behavioral
-  assertions stay live in the single-arm `eval:agent` regression run, which is where they belong.
-- **Identical `maxSteps`, `verify`, model and temperature in both arms.** A run is invalid - not a
-  result - if either arm hit the turn budget (`budgetExhausted`) or if the control failed a
-  `baseline` control case. Read those validity checks before reading the score.
-- **Never quote an A/B number without its `config` block.** Reports carry the arm, repeat, verify,
-  behavioral, maxSteps, tools and the exact system prompt for exactly this reason.
-- `--repeat` with the strict all-runs-must-pass rule estimates p^N, not p, so the A/B headline is the
-  **run-level** pass rate (`runsPassed`/`runsTotal`). With 12 cases the paired per-case table is the
-  real evidence; an aggregate delta under roughly 15 points is underpowered, and saying so is the
-  honest report.
-
-## Release and verification
-
-- Keep `package.json`, `package-lock.json`, and the latest `CHANGELOG.md` release version in sync.
-- Run `npm run check` after code/config changes (version metadata + lint + typecheck + build).
-- Run `npm run test:cli` when discovery/CLI logic changes (unit + spawn-based e2e).
-- Do not commit demo video artifacts or `.datactx/` inspection output.
-- `npm publish` stays deferred and `private: true` stays: the npm package is the legacy TypeScript CLI, and how Noetaxis is distributed is decided in `ROADMAP.md`.
+- `CHANGELOG.md` tracks the releases of the retired QueryPad CLI and is never edited by hand.
+- Noetaxis is not published anywhere yet; how it is distributed is decided in `ROADMAP.md`.
+- Do not commit demo video artifacts or `.datactx/` folders.

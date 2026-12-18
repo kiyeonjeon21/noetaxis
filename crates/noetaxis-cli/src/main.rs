@@ -591,7 +591,7 @@ enum GraphAction {
         #[command(flatten)]
         graph: GraphFile,
     },
-    /// Import a .datactx folder that the TypeScript oracle's inspect wrote
+    /// Import a .datactx folder that `querypad inspect` wrote
     /// into a graph file, as one new revision with its decisions and glossary
     /// terms.
     ///

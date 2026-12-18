@@ -14,47 +14,6 @@ permissions:
   contents: read
 
 jobs:
-  verify:
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v6
-
-      - name: Setup Node
-        uses: actions/setup-node@v6
-        with:
-          node-version: 24
-          cache: npm
-
-      - name: Install dependencies
-        run: npm ci
-
-      - name: Check version metadata
-        run: npm run check:version
-
-      - name: Lint
-        run: npm run lint
-
-      - name: Typecheck
-        run: npm run typecheck
-
-      - name: Build
-        run: npm run build
-
-      - name: Run CLI tests (unit + e2e)
-        run: npm run test:cli
-
-      # Deterministic engine evals only - the agent suite costs tokens and is run manually.
-      - name: Run engine evals
-        run: npm run eval:engine
-
-      # The hard dataset's engine suite is equally deterministic, and it also guards the
-      # glossary -> term-resolution chain that the agent A/B depends on.
-      - name: Run engine evals (hard dataset)
-        run: npm run eval:engine:hard
-
   rust:
     runs-on: ubuntu-latest
     # The workspace Lint and Test steps compile DuckDB from C++ source (the CLI enables
@@ -116,12 +75,12 @@ jobs:
       - name: Enable TLS on the PostgreSQL service
         run: bash scripts/postgres-fixture.sh enable-tls "${{ job.services.postgres.id }}"
 
-      # The workspace needs rust-version 1.89 and edition 2024; the current stable
-      # toolchain satisfies both, with rustfmt and clippy for the checks below.
+      # Without a name, rustup installs the version and components of
+      # rust-toolchain.toml, which every cargo command below then uses.
       - name: Setup Rust
         run: |
-          rustup toolchain install stable --profile minimal --component rustfmt,clippy
-          rustup default stable
+          rustup toolchain install
+          rustc --version
 
       - name: Format
         run: cargo fmt --check
@@ -188,6 +147,12 @@ jobs:
       # clients, one local and one enrolled device over TLS. The slice needs the
       # PostgreSQL service with both fixture variables and the sibling noetaxisd, and
       # with CI set it fails instead of skipping when either is missing.
+      # It also runs the comparison with the retired TypeScript implementation, on its
+      # output captured at the tag querypad-final: schema, query, profile, discover
+      # and model on fixtures/data, evals/dataset and evals/dataset-hard, the import
+      # of the .datactx folders it wrote, and the end-to-end acceptance scenario
+      # (the CLI's tests/querypad_parity.rs, querypad_import.rs and
+      # querypad_acceptance.rs).
       - name: Lint
         run: cargo clippy --all-targets -- -D warnings
 
@@ -271,69 +236,11 @@ jobs:
       # The same toolchain setup as the rust job.
       - name: Setup Rust
         run: |
-          rustup toolchain install stable --profile minimal --component rustfmt,clippy
-          rustup default stable
+          rustup toolchain install
+          rustc --version
 
       - name: Lint core with only the duckdb feature
         run: cargo clippy -p noetaxis-core --no-default-features --features duckdb --all-targets -- -D warnings
 
       - name: Test core with only the duckdb feature
         run: cargo test -p noetaxis-core --no-default-features --features duckdb
-
-  # The Rust noetaxis binary against the TypeScript oracle: schema and query on the
-  # CSV fixtures, and profile, discover and the semantic model of model on
-  # fixtures/data, evals/dataset and evals/dataset-hard
-  # (test/parity/rust-parity.test.ts); and graph import-datactx on the .datactx
-  # folders the oracle's inspect writes for temporary copies of those three
-  # datasets, with verdicts and the committed glossary on evals/dataset-hard
-  # (test/parity/datactx-import.test.ts); and the end-to-end acceptance test on
-  # evals/dataset-hard (test/parity/acceptance.test.ts): profile, discover into a
-  # graph, accept and reject, re-run discover, import the .datactx folder the
-  # oracle's inspect writes for a temporary copy with the same verdicts, and
-  # export and import the graph into an empty one. All three need both
-  # toolchains, which neither the verify job (Node only) nor the rust job (Rust
-  # only) has, so they run in a job of their own, on the one binary that the
-  # "Build the Rust CLI" step, the only cargo invocation of the job, compiles:
-  # each test step only runs node on that binary, so the job still compiles
-  # DuckDB once. No test skips: a missing binary or a failing oracle run fails it.
-  # It needs no PostgreSQL service: the tests read local CSV files only.
-  parity:
-    runs-on: ubuntu-latest
-    # Building the CLI compiles DuckDB from C++ source once, with no cache, and
-    # aws-lc-sys from C, since the CLI also enables the postgres feature; see "Build
-    # time" in docs/decisions/0007-embedded-duckdb.md and
-    # docs/decisions/0009-postgresql-connector.md. On the first run on pull request #31
-    # the build step took 12 min 8 s and the whole job about 13 minutes, so the limit
-    # is set for the DuckDB build, with the same margin as the rust job.
-    timeout-minutes: 30
-
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v6
-
-      - name: Setup Node
-        uses: actions/setup-node@v6
-        with:
-          node-version: 24
-          cache: npm
-
-      - name: Install dependencies
-        run: npm ci
-
-      # The same toolchain setup as the rust job.
-      - name: Setup Rust
-        run: |
-          rustup toolchain install stable --profile minimal --component rustfmt,clippy
-          rustup default stable
-
-      - name: Build the Rust CLI
-        run: cargo build -p noetaxis-cli
-
-      - name: Run the parity check
-        run: node --import tsx --test test/parity/rust-parity.test.ts
-
-      - name: Run the .datactx import check
-        run: node --import tsx --test test/parity/datactx-import.test.ts
-
-      - name: Run the end-to-end acceptance test
-        run: node --import tsx --test test/parity/acceptance.test.ts

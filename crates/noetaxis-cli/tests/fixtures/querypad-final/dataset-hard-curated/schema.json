@@ -1,0 +1,936 @@
+{
+  "generatedAt": 1797516251471,
+  "tables": [
+    {
+      "tableName": "acct",
+      "rowCount": 16,
+      "columnCount": 4,
+      "generatedAt": 1797516251471,
+      "columns": [
+        {
+          "name": "id",
+          "type": "BIGINT",
+          "kind": "numeric",
+          "nullCount": 0,
+          "nullPercent": 0,
+          "distinctCount": 16,
+          "min": 1,
+          "max": 16,
+          "avg": 8.5,
+          "topValues": []
+        },
+        {
+          "name": "cust_id",
+          "type": "BIGINT",
+          "kind": "numeric",
+          "nullCount": 0,
+          "nullPercent": 0,
+          "distinctCount": 13,
+          "min": 1,
+          "max": 14,
+          "avg": 7,
+          "topValues": []
+        },
+        {
+          "name": "region_cd",
+          "type": "VARCHAR",
+          "kind": "text",
+          "nullCount": 0,
+          "nullPercent": 0,
+          "distinctCount": 4,
+          "min": null,
+          "max": null,
+          "avg": null,
+          "topValues": [
+            {
+              "value": "NA-W",
+              "count": 5
+            },
+            {
+              "value": "EU",
+              "count": 4
+            },
+            {
+              "value": "NA-E",
+              "count": 4
+            },
+            {
+              "value": "APAC",
+              "count": 3
+            }
+          ]
+        },
+        {
+          "name": "is_active",
+          "type": "BOOLEAN",
+          "kind": "boolean",
+          "nullCount": 0,
+          "nullPercent": 0,
+          "distinctCount": 2,
+          "min": null,
+          "max": null,
+          "avg": null,
+          "topValues": [
+            {
+              "value": "true",
+              "count": 13
+            },
+            {
+              "value": "false",
+              "count": 3
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "tableName": "cust_master",
+      "rowCount": 14,
+      "columnCount": 5,
+      "generatedAt": 1797516251471,
+      "columns": [
+        {
+          "name": "id",
+          "type": "BIGINT",
+          "kind": "numeric",
+          "nullCount": 0,
+          "nullPercent": 0,
+          "distinctCount": 14,
+          "min": 1,
+          "max": 14,
+          "avg": 7.5,
+          "topValues": []
+        },
+        {
+          "name": "nm",
+          "type": "VARCHAR",
+          "kind": "text",
+          "nullCount": 0,
+          "nullPercent": 0,
+          "distinctCount": 14,
+          "min": null,
+          "max": null,
+          "avg": null,
+          "topValues": [
+            {
+              "value": "Acme Corp",
+              "count": 1
+            },
+            {
+              "value": "Bluth Company",
+              "count": 1
+            },
+            {
+              "value": "Cyberdyne",
+              "count": 1
+            },
+            {
+              "value": "Dunder Mifflin",
+              "count": 1
+            },
+            {
+              "value": "Globex",
+              "count": 1
+            }
+          ]
+        },
+        {
+          "name": "plan_cd",
+          "type": "VARCHAR",
+          "kind": "text",
+          "nullCount": 0,
+          "nullPercent": 0,
+          "distinctCount": 3,
+          "min": null,
+          "max": null,
+          "avg": null,
+          "topValues": [
+            {
+              "value": "PRO",
+              "count": 5
+            },
+            {
+              "value": "STR",
+              "count": 5
+            },
+            {
+              "value": "ENT",
+              "count": 4
+            }
+          ]
+        },
+        {
+          "name": "is_active",
+          "type": "BOOLEAN",
+          "kind": "boolean",
+          "nullCount": 0,
+          "nullPercent": 0,
+          "distinctCount": 2,
+          "min": null,
+          "max": null,
+          "avg": null,
+          "topValues": [
+            {
+              "value": "true",
+              "count": 10
+            },
+            {
+              "value": "false",
+              "count": 4
+            }
+          ]
+        },
+        {
+          "name": "signed_on",
+          "type": "DATE",
+          "kind": "date",
+          "nullCount": 0,
+          "nullPercent": 0,
+          "distinctCount": 14,
+          "min": "2025-01-10",
+          "max": "2025-05-20",
+          "avg": null,
+          "topValues": []
+        }
+      ]
+    },
+    {
+      "tableName": "inv",
+      "rowCount": 20,
+      "columnCount": 6,
+      "generatedAt": 1797516251471,
+      "columns": [
+        {
+          "name": "id",
+          "type": "BIGINT",
+          "kind": "numeric",
+          "nullCount": 0,
+          "nullPercent": 0,
+          "distinctCount": 20,
+          "min": 1,
+          "max": 20,
+          "avg": 10.5,
+          "topValues": []
+        },
+        {
+          "name": "acct_id",
+          "type": "BIGINT",
+          "kind": "numeric",
+          "nullCount": 0,
+          "nullPercent": 0,
+          "distinctCount": 16,
+          "min": 1,
+          "max": 16,
+          "avg": 7.45,
+          "topValues": []
+        },
+        {
+          "name": "net_amt",
+          "type": "DOUBLE",
+          "kind": "numeric",
+          "nullCount": 0,
+          "nullPercent": 0,
+          "distinctCount": 12,
+          "min": 0,
+          "max": 1702.5,
+          "avg": 563.775,
+          "topValues": []
+        },
+        {
+          "name": "amt_txt",
+          "type": "VARCHAR",
+          "kind": "text",
+          "nullCount": 0,
+          "nullPercent": 0,
+          "distinctCount": 13,
+          "min": null,
+          "max": null,
+          "avg": null,
+          "topValues": [
+            {
+              "value": "187.50 USD",
+              "count": 3
+            },
+            {
+              "value": "1425.00 USD",
+              "count": 2
+            },
+            {
+              "value": "277.50 USD",
+              "count": 2
+            },
+            {
+              "value": "372.50 USD",
+              "count": 2
+            },
+            {
+              "value": "54.00 USD",
+              "count": 2
+            }
+          ]
+        },
+        {
+          "name": "status",
+          "type": "VARCHAR",
+          "kind": "text",
+          "nullCount": 0,
+          "nullPercent": 0,
+          "distinctCount": 3,
+          "min": null,
+          "max": null,
+          "avg": null,
+          "topValues": [
+            {
+              "value": "paid",
+              "count": 13
+            },
+            {
+              "value": "open",
+              "count": 5
+            },
+            {
+              "value": "void",
+              "count": 2
+            }
+          ]
+        },
+        {
+          "name": "issued_on",
+          "type": "DATE",
+          "kind": "date",
+          "nullCount": 0,
+          "nullPercent": 0,
+          "distinctCount": 20,
+          "min": "2025-04-01",
+          "max": "2025-05-30",
+          "avg": null,
+          "topValues": []
+        }
+      ]
+    },
+    {
+      "tableName": "inv_line",
+      "rowCount": 24,
+      "columnCount": 5,
+      "generatedAt": 1797516251471,
+      "columns": [
+        {
+          "name": "id",
+          "type": "BIGINT",
+          "kind": "numeric",
+          "nullCount": 0,
+          "nullPercent": 0,
+          "distinctCount": 24,
+          "min": 1,
+          "max": 24,
+          "avg": 12.5,
+          "topValues": []
+        },
+        {
+          "name": "inv_id",
+          "type": "BIGINT",
+          "kind": "numeric",
+          "nullCount": 0,
+          "nullPercent": 0,
+          "distinctCount": 19,
+          "min": 1,
+          "max": 19,
+          "avg": 10,
+          "topValues": []
+        },
+        {
+          "name": "sku",
+          "type": "VARCHAR",
+          "kind": "text",
+          "nullCount": 0,
+          "nullPercent": 0,
+          "distinctCount": 6,
+          "min": null,
+          "max": null,
+          "avg": null,
+          "topValues": [
+            {
+              "value": "SW-CLD",
+              "count": 6
+            },
+            {
+              "value": "SV-SUP",
+              "count": 5
+            },
+            {
+              "value": "HW-LAP",
+              "count": 4
+            },
+            {
+              "value": "SW-IDE",
+              "count": 4
+            },
+            {
+              "value": "HW-MON",
+              "count": 3
+            }
+          ]
+        },
+        {
+          "name": "qty",
+          "type": "BIGINT",
+          "kind": "numeric",
+          "nullCount": 0,
+          "nullPercent": 0,
+          "distinctCount": 2,
+          "min": 1,
+          "max": 2,
+          "avg": 1.0833333333333333,
+          "topValues": []
+        },
+        {
+          "name": "unit_amt",
+          "type": "DOUBLE",
+          "kind": "numeric",
+          "nullCount": 0,
+          "nullPercent": 0,
+          "distinctCount": 6,
+          "min": 54,
+          "max": 1425,
+          "avg": 456,
+          "topValues": []
+        }
+      ]
+    },
+    {
+      "tableName": "inv_staging",
+      "rowCount": 5,
+      "columnCount": 6,
+      "generatedAt": 1797516251471,
+      "columns": [
+        {
+          "name": "id",
+          "type": "BIGINT",
+          "kind": "numeric",
+          "nullCount": 0,
+          "nullPercent": 0,
+          "distinctCount": 5,
+          "min": 1,
+          "max": 5,
+          "avg": 3,
+          "topValues": []
+        },
+        {
+          "name": "acct_id",
+          "type": "BIGINT",
+          "kind": "numeric",
+          "nullCount": 0,
+          "nullPercent": 0,
+          "distinctCount": 5,
+          "min": 1,
+          "max": 5,
+          "avg": 3,
+          "topValues": []
+        },
+        {
+          "name": "net_amt",
+          "type": "DOUBLE",
+          "kind": "numeric",
+          "nullCount": 0,
+          "nullPercent": 0,
+          "distinctCount": 5,
+          "min": 5555,
+          "max": 9999,
+          "avg": 7777,
+          "topValues": []
+        },
+        {
+          "name": "amt_txt",
+          "type": "VARCHAR",
+          "kind": "text",
+          "nullCount": 0,
+          "nullPercent": 0,
+          "distinctCount": 5,
+          "min": null,
+          "max": null,
+          "avg": null,
+          "topValues": [
+            {
+              "value": "5555.00 USD",
+              "count": 1
+            },
+            {
+              "value": "6666.00 USD",
+              "count": 1
+            },
+            {
+              "value": "7777.00 USD",
+              "count": 1
+            },
+            {
+              "value": "8888.00 USD",
+              "count": 1
+            },
+            {
+              "value": "9999.00 USD",
+              "count": 1
+            }
+          ]
+        },
+        {
+          "name": "status",
+          "type": "VARCHAR",
+          "kind": "text",
+          "nullCount": 0,
+          "nullPercent": 0,
+          "distinctCount": 1,
+          "min": null,
+          "max": null,
+          "avg": null,
+          "topValues": [
+            {
+              "value": "paid",
+              "count": 5
+            }
+          ]
+        },
+        {
+          "name": "issued_on",
+          "type": "DATE",
+          "kind": "date",
+          "nullCount": 0,
+          "nullPercent": 0,
+          "distinctCount": 5,
+          "min": "2025-06-01",
+          "max": "2025-06-05",
+          "avg": null,
+          "topValues": []
+        }
+      ]
+    },
+    {
+      "tableName": "pay",
+      "rowCount": 12,
+      "columnCount": 4,
+      "generatedAt": 1797516251471,
+      "columns": [
+        {
+          "name": "id",
+          "type": "BIGINT",
+          "kind": "numeric",
+          "nullCount": 0,
+          "nullPercent": 0,
+          "distinctCount": 12,
+          "min": 1,
+          "max": 12,
+          "avg": 6.5,
+          "topValues": []
+        },
+        {
+          "name": "inv_id",
+          "type": "BIGINT",
+          "kind": "numeric",
+          "nullCount": 0,
+          "nullPercent": 0,
+          "distinctCount": 12,
+          "min": 1,
+          "max": 18,
+          "avg": 8.666666666666666,
+          "topValues": []
+        },
+        {
+          "name": "amt",
+          "type": "DOUBLE",
+          "kind": "numeric",
+          "nullCount": 0,
+          "nullPercent": 0,
+          "distinctCount": 8,
+          "min": 54,
+          "max": 1425,
+          "avg": 738.5,
+          "topValues": []
+        },
+        {
+          "name": "paid_on",
+          "type": "DATE",
+          "kind": "date",
+          "nullCount": 0,
+          "nullPercent": 0,
+          "distinctCount": 12,
+          "min": "2025-04-05",
+          "max": "2025-05-29",
+          "avg": null,
+          "topValues": []
+        }
+      ]
+    },
+    {
+      "tableName": "plan_ref",
+      "rowCount": 3,
+      "columnCount": 3,
+      "generatedAt": 1797516251471,
+      "columns": [
+        {
+          "name": "plan_cd",
+          "type": "VARCHAR",
+          "kind": "text",
+          "nullCount": 0,
+          "nullPercent": 0,
+          "distinctCount": 3,
+          "min": null,
+          "max": null,
+          "avg": null,
+          "topValues": [
+            {
+              "value": "ENT",
+              "count": 1
+            },
+            {
+              "value": "PRO",
+              "count": 1
+            },
+            {
+              "value": "STR",
+              "count": 1
+            }
+          ]
+        },
+        {
+          "name": "nm",
+          "type": "VARCHAR",
+          "kind": "text",
+          "nullCount": 0,
+          "nullPercent": 0,
+          "distinctCount": 3,
+          "min": null,
+          "max": null,
+          "avg": null,
+          "topValues": [
+            {
+              "value": "Enterprise",
+              "count": 1
+            },
+            {
+              "value": "Professional",
+              "count": 1
+            },
+            {
+              "value": "Starter",
+              "count": 1
+            }
+          ]
+        },
+        {
+          "name": "mrr",
+          "type": "BIGINT",
+          "kind": "numeric",
+          "nullCount": 0,
+          "nullPercent": 0,
+          "distinctCount": 3,
+          "min": 100,
+          "max": 2000,
+          "avg": 866.6666666666666,
+          "topValues": []
+        }
+      ]
+    },
+    {
+      "tableName": "prod",
+      "rowCount": 6,
+      "columnCount": 5,
+      "generatedAt": 1797516251471,
+      "columns": [
+        {
+          "name": "id",
+          "type": "BIGINT",
+          "kind": "numeric",
+          "nullCount": 0,
+          "nullPercent": 0,
+          "distinctCount": 6,
+          "min": 1,
+          "max": 6,
+          "avg": 3.5,
+          "topValues": []
+        },
+        {
+          "name": "sku",
+          "type": "VARCHAR",
+          "kind": "text",
+          "nullCount": 0,
+          "nullPercent": 0,
+          "distinctCount": 6,
+          "min": null,
+          "max": null,
+          "avg": null,
+          "topValues": [
+            {
+              "value": "HW-LAP",
+              "count": 1
+            },
+            {
+              "value": "HW-MON",
+              "count": 1
+            },
+            {
+              "value": "SV-ONB",
+              "count": 1
+            },
+            {
+              "value": "SV-SUP",
+              "count": 1
+            },
+            {
+              "value": "SW-CLD",
+              "count": 1
+            }
+          ]
+        },
+        {
+          "name": "nm",
+          "type": "VARCHAR",
+          "kind": "text",
+          "nullCount": 0,
+          "nullPercent": 0,
+          "distinctCount": 6,
+          "min": null,
+          "max": null,
+          "avg": null,
+          "topValues": [
+            {
+              "value": "Cloud Seat",
+              "count": 1
+            },
+            {
+              "value": "IDE License",
+              "count": 1
+            },
+            {
+              "value": "Laptop",
+              "count": 1
+            },
+            {
+              "value": "Monitor",
+              "count": 1
+            },
+            {
+              "value": "Onboarding",
+              "count": 1
+            }
+          ]
+        },
+        {
+          "name": "cat_id",
+          "type": "BIGINT",
+          "kind": "numeric",
+          "nullCount": 0,
+          "nullPercent": 0,
+          "distinctCount": 3,
+          "min": 1,
+          "max": 3,
+          "avg": 2,
+          "topValues": []
+        },
+        {
+          "name": "list_amt",
+          "type": "DOUBLE",
+          "kind": "numeric",
+          "nullCount": 0,
+          "nullPercent": 0,
+          "distinctCount": 6,
+          "min": 60,
+          "max": 1500,
+          "avg": 560,
+          "topValues": []
+        }
+      ]
+    },
+    {
+      "tableName": "prod_cat",
+      "rowCount": 3,
+      "columnCount": 2,
+      "generatedAt": 1797516251471,
+      "columns": [
+        {
+          "name": "id",
+          "type": "BIGINT",
+          "kind": "numeric",
+          "nullCount": 0,
+          "nullPercent": 0,
+          "distinctCount": 3,
+          "min": 1,
+          "max": 3,
+          "avg": 2,
+          "topValues": []
+        },
+        {
+          "name": "nm",
+          "type": "VARCHAR",
+          "kind": "text",
+          "nullCount": 0,
+          "nullPercent": 0,
+          "distinctCount": 3,
+          "min": null,
+          "max": null,
+          "avg": null,
+          "topValues": [
+            {
+              "value": "Hardware",
+              "count": 1
+            },
+            {
+              "value": "Services",
+              "count": 1
+            },
+            {
+              "value": "Software",
+              "count": 1
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "tableName": "region",
+      "rowCount": 4,
+      "columnCount": 3,
+      "generatedAt": 1797516251471,
+      "columns": [
+        {
+          "name": "region_cd",
+          "type": "VARCHAR",
+          "kind": "text",
+          "nullCount": 0,
+          "nullPercent": 0,
+          "distinctCount": 4,
+          "min": null,
+          "max": null,
+          "avg": null,
+          "topValues": [
+            {
+              "value": "APAC",
+              "count": 1
+            },
+            {
+              "value": "EU",
+              "count": 1
+            },
+            {
+              "value": "NA-E",
+              "count": 1
+            },
+            {
+              "value": "NA-W",
+              "count": 1
+            }
+          ]
+        },
+        {
+          "name": "nm",
+          "type": "VARCHAR",
+          "kind": "text",
+          "nullCount": 0,
+          "nullPercent": 0,
+          "distinctCount": 4,
+          "min": null,
+          "max": null,
+          "avg": null,
+          "topValues": [
+            {
+              "value": "Asia Pacific",
+              "count": 1
+            },
+            {
+              "value": "East",
+              "count": 1
+            },
+            {
+              "value": "Europe",
+              "count": 1
+            },
+            {
+              "value": "West",
+              "count": 1
+            }
+          ]
+        },
+        {
+          "name": "country",
+          "type": "VARCHAR",
+          "kind": "text",
+          "nullCount": 0,
+          "nullPercent": 0,
+          "distinctCount": 3,
+          "min": null,
+          "max": null,
+          "avg": null,
+          "topValues": [
+            {
+              "value": "US",
+              "count": 2
+            },
+            {
+              "value": "DE",
+              "count": 1
+            },
+            {
+              "value": "SG",
+              "count": 1
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "tableName": "tkt",
+      "rowCount": 12,
+      "columnCount": 3,
+      "generatedAt": 1797516251471,
+      "columns": [
+        {
+          "name": "id",
+          "type": "BIGINT",
+          "kind": "numeric",
+          "nullCount": 0,
+          "nullPercent": 0,
+          "distinctCount": 12,
+          "min": 1,
+          "max": 12,
+          "avg": 6.5,
+          "topValues": []
+        },
+        {
+          "name": "cust_id",
+          "type": "BIGINT",
+          "kind": "numeric",
+          "nullCount": 0,
+          "nullPercent": 0,
+          "distinctCount": 7,
+          "min": 1,
+          "max": 13,
+          "avg": 5.25,
+          "topValues": []
+        },
+        {
+          "name": "sev",
+          "type": "VARCHAR",
+          "kind": "text",
+          "nullCount": 0,
+          "nullPercent": 0,
+          "distinctCount": 3,
+          "min": null,
+          "max": null,
+          "avg": null,
+          "topValues": [
+            {
+              "value": "low",
+              "count": 5
+            },
+            {
+              "value": "medium",
+              "count": 4
+            },
+            {
+              "value": "high",
+              "count": 3
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

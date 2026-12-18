@@ -37,7 +37,7 @@ const PROMPT: Duration = Duration::from_secs(5);
 /// time out where the test expects a result.
 const AMPLE: Duration = Duration::from_secs(2);
 
-/// A CSV file of the frozen oracle inputs.
+/// A CSV file of `fixtures/data`, which must not change.
 fn data(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../fixtures/data")

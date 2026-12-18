@@ -1,0 +1,30 @@
+# QueryPad semantic model
+generated_at: 2026-12-17T14:04:09.682Z
+entities:
+  - name: Event
+    table: events
+    synonyms: [events, event]
+    dimensions:
+      - {name: event_type, column: event_type, kind: categorical, values: [login, view, purchase, logout]}
+    measures:
+      - {name: events_count, agg: count}
+    belongs_to:
+      - User
+  - name: Payment
+    table: payments
+    synonyms: [payments, payment]
+    measures:
+      - {name: payments_count, agg: count}
+      - {name: sum_amount, agg: sum, column: amount}
+    belongs_to:
+      - User
+  - name: User
+    table: users
+    synonyms: [users, user]
+    dimensions:
+      - {name: plan, column: plan, kind: categorical, values: [paid, free]}
+    measures:
+      - {name: users_count, agg: count}
+    has_many:
+      - Payment
+      - Event

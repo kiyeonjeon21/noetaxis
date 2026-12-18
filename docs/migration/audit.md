@@ -1,5 +1,7 @@
 # Phase 0 audit of the QueryPad TypeScript implementation
 
+> This is a historical record: the implementation it describes was retired in [ADR 0026](../decisions/0026-retire-the-typescript-oracle.md), and its source is at the tag [`querypad-final`](https://github.com/kiyeonjeon21/noetaxis/tree/querypad-final).
+
 This document is the factual audit and reproduced baseline that `ROADMAP.md` Phase 0 asks for.
 Every statement below was checked against the source, a test, a command run, or a read-only `gh` observation at the time stated.
 Where a claim could not be checked, it is marked "not verified".
