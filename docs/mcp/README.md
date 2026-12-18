@@ -261,6 +261,7 @@ The daemon decides each request by the tool's name and the workspace's approval 
 The answer is `{"behavior": "allow", "updatedInput": <INPUT>}` with the input Claude Code gave, or `{"behavior": "deny", "message": <WHY>}`; it is a denial for every error, never a tool error and never an allow.
 The request, the approval and the outcome are in the block's transcript and events for every attached client.
 An administrator sets the allow list on the daemon's machine with `noetaxisd workspace approvals set <WORKSPACE_ID> --allow-tool <NAME>`, repeated for each tool; no tool and no request of the session protocol changes it.
+Claude Code waits for `permission_prompt` within its own MCP timeouts, which the daemon does not set: by default it may abort a call of a stdio server that answered nothing for 30 minutes (`CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT`), so an approval timeout above that may outlast its wait, and the approval then stays pending with no call waiting for it ([ADR 0041](../decisions/0041-claude-code-adapter.md), "The approval timeout and Claude Code's MCP timeouts").
 
 The queries `execute_query` runs for such a server name the block: the daemon records it as the `origin_block_id` of the artifact's provenance, which `noetaxis daemon artifact show` prints as `origin_block=<BLOCK_ID>` and the artifact's `artifact.created` event carries.
 

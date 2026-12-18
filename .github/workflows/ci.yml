@@ -218,6 +218,19 @@ jobs:
       # tests of the workspace, run by `cargo test --workspace` with no step or job
       # of their own, and compile neither DuckDB nor libghostty-vt again; they need
       # no PostgreSQL service.
+      # The Test step also runs the Agent block tests against a real noetaxisd whose
+      # Claude Code is the fake example crates/noetaxis-daemon/examples/fake_claude.rs,
+      # which `cargo test --workspace` builds and the Lint step lints
+      # (docs/decisions/0041-claude-code-adapter.md, "CI"): the daemon's
+      # tests/agent_replay.rs (the transcript captured from Claude Code, replayed),
+      # tests/agent_fixture.rs (the fixture's personal data scan), tests/agents.rs
+      # (the argument list, configuration isolation, bounds, a device message that
+      # resumes the session, the permission route) and tests/agents_recovery.rs
+      # (kill -9 and graceful restarts), and the CLI's tests/daemon_agent.rs,
+      # daemon_agent_permissions.rs and daemon_agent_marker.rs, in which the fake
+      # launches the built noetaxis mcp as Claude Code does. CI never runs the real
+      # Claude Code. They are ordinary tests of the workspace with no step or job of
+      # their own; only daemon_agent_marker.rs needs the PostgreSQL service.
       # The CLI's module mcp, the stdio MCP server of `noetaxis mcp` on rmcp
       # (docs/decisions/0031-mcp-server-placement-and-transport.md), is part of the
       # CLI's binary, so the Lint step also lints it and its tests: the end-to-end
@@ -255,7 +268,11 @@ jobs:
       # protocol crate on rmcp. The daemon's tests/discovery_reads.rs covers the
       # protocol read operations the MCP tools use, on both listeners, and its
       # tests/agent_queries.rs and agent_policy.rs the agent query operation and its
-      # query policy over the protocol, without noetaxis mcp.
+      # query policy over the protocol, without noetaxis mcp. The CLI's
+      # daemon_agent_marker.rs, the marker test of Agent blocks, looks for the
+      # fixture reader's password and the local token in every Agent block surface,
+      # the fake Claude Code's arguments and environment included, against the
+      # service container and fails instead of skipping without it.
       - name: Test
         env:
           NOETAXIS_TEST_POSTGRES_URL: postgres://postgres:noetaxis-fixture-password@localhost:5432/noetaxis_test

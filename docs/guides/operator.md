@@ -1,7 +1,7 @@
 # Operator guide
 
 This guide runs the noetaxis daemon, `noetaxisd`, on one machine and works with it through the `noetaxis daemon` client, locally and from an enrolled device.
-It goes in the order an operator needs it: build, choose a state directory, start, work, enroll a device, work in a Terminal block, point an agent at the MCP server, run Codex in a Terminal block, answer an agent's approvals, back up, stop and restart.
+It goes in the order an operator needs it: build, choose a state directory, start, work, enroll a device, work in a Terminal block, point an agent at the MCP server, run Codex in a Terminal block, answer an agent's approvals, work with a Claude Code Agent block, back up, stop and restart.
 Each command below takes its subcommands and flags from the `--help` of its binary, and `noetaxisd --help`, `noetaxisd run --help` and `noetaxis daemon --help` say more than this guide does.
 IDs in angle brackets, such as `<WORKSPACE_ID>`, stand for the IDs your daemon prints.
 The wire protocol is specified in [the protocol specification](../protocol/v1.md), and what the daemon defends against is in [the threat model](../security/threat-model.md).
@@ -536,7 +536,7 @@ approvals <WORKSPACE_ID> origin=default timeout_ms=300000 claude_code_tools=none
 A value outside its bounds is refused with status 1 and changes nothing.
 The next proposal takes the new timeout without a restart, and an approval already pending keeps the deadline it was requested with.
 No request of the session protocol and no MCP tool changes the settings, so neither an agent nor an enrolled device can lengthen a wait or widen the allow list.
-The Claude Code adapter, which enforces the allow list, comes in a later milestone.
+The allow list decides the tool permissions of Agent blocks ("Work with an Agent block" below).
 
 ### See what waits
 
@@ -591,6 +591,146 @@ An approve whose relationship the graph no longer holds, or whose source was rem
 A revoked device's decision is refused with `device_revoked`, and the approval stays as it was.
 No tool of `noetaxis mcp` lists, shows or answers an approval, so the agent cannot settle its own proposal through the server.
 An agent that runs as the same OS user as the daemon can still read the local token and run `noetaxis daemon approval approve` itself; [ADR 0039](../decisions/0039-policy-and-approvals.md) states this limit, and the decider and the events it records make such a decision visible to every client.
+
+## Work with an Agent block
+
+An Agent block is a Claude Code session that `noetaxisd` runs headless on its own machine, in a session: each turn starts with a user message, runs Claude Code to its result, and records its messages, tool calls and results, permission requests and their outcomes and its result in the block's transcript, which every client reads, on the daemon's machine or an enrolled device.
+[ADR 0041](../decisions/0041-claude-code-adapter.md) records how the daemon runs Claude Code, and [docs/protocol/v1.md](../protocol/v1.md), "Agent blocks", the operations.
+
+### Before you start one
+
+Install Claude Code on the daemon's machine and log in to it as the user the daemon runs as; the daemon uses that login and never reads it.
+The daemon runs `claude` from its `PATH` when each turn starts; to run another, start it with `--claude-code`, or set `NOETAXIS_CLAUDE_CODE`:
+
+```bash
+target/release/noetaxisd --state-dir <STATE_DIR> run --claude-code "$(command -v claude)"
+```
+
+Claude Code reaches the workspace through `noetaxis mcp`, which the daemon names in a configuration file of its own for each turn, bound to the block's workspace and session; the `noetaxis` beside `noetaxisd` is used, unless `--noetaxis-executable <PATH>` or `NOETAXIS_EXECUTABLE` names another.
+No client chooses either executable.
+Discover the sources Claude Code should see, as "Point an agent at the MCP server" above says.
+
+The daemon never changes Claude Code's configuration, and Claude Code keeps reading its own settings.
+Those settings decide which tools Claude Code asks about at all: a tool they allow, or a permission mode they set that accepts calls by itself, such as `auto`, runs with no approval, so review them before you let an Agent block run.
+
+### Set the allow list
+
+Every tool Claude Code asks about waits for a person's approval, unless the workspace's Claude Code allow list names it, which is empty by default.
+Allow, on the daemon's machine, only tools that change nothing, by the names Claude Code gives them, an MCP tool as `mcp__<SERVER>__<TOOL>`:
+
+```bash
+target/release/noetaxisd --state-dir <STATE_DIR> workspace approvals set <WORKSPACE_ID> --allow-tool Read --allow-tool Grep --allow-tool mcp__noetaxis__list_sources
+```
+
+```text
+approvals <WORKSPACE_ID> origin=workspace timeout_ms=300000 claude_code_tools=Read,Grep,mcp__noetaxis__list_sources
+```
+
+The next permission request takes it, without a restart, and no client or agent can change it ("The approval settings" above).
+
+### Start one
+
+```bash
+target/release/noetaxis daemon --state-dir <STATE_DIR> agent create <SESSION_ID> --message 'Which regions had sales in November?'
+```
+
+```text
+idempotency-key <KEY>
+ok <BLOCK_ID> seq=<N> state=running
+```
+
+Follow its transcript while the turn runs; the command ends when the turn does:
+
+```bash
+target/release/noetaxis daemon --state-dir <STATE_DIR> agent transcript --follow <BLOCK_ID>
+```
+
+```text
+item 1 user_message sender=local_owner truncated=false text=Which regions had sales in November?
+item 2 progress truncated=false text=session started
+item 3 tool_call tool_use=<TOOL_USE_ID> tool=mcp__noetaxis__execute_query truncated=false input={"source_id":"<SOURCE_ID>","statement":"SELECT region FROM orders","idempotency_key":"<KEY>"}
+item 4 tool_result tool_use=<TOOL_USE_ID> is_error=false truncated=false content=<RESULT>
+item 5 assistant_message truncated=false text=Three regions had sales in November: north, south and west.
+item 6 turn_result outcome=success duration_ms=<MS> truncated=false text=Three regions had sales in November: north, south and west.
+```
+
+`truncated=true` marks a text the daemon cut to its cap.
+`agent show` prints the block:
+
+```text
+agent <BLOCK_ID> state=idle reason=turn_completed claude_code_session=<CLAUDE_CODE_SESSION_ID> transcript_len=6 session=<SESSION_ID> last_turn=success duration_ms=<MS> truncated=false result=Three regions had sales in November: north, south and west.
+```
+
+Send the next message once the turn ended; it continues the same Claude Code session:
+
+```bash
+target/release/noetaxis daemon --state-dir <STATE_DIR> agent send <BLOCK_ID> --message 'And which of them grew since October?'
+```
+
+A message while a turn runs is refused, and nothing is recorded:
+
+```text
+error: agent_block_busy: Agent block <BLOCK_ID> runs a turn; send the message when it ends
+```
+
+A Claude Code the daemon cannot find or start is refused with `agent_spawn_failed`, and nothing is recorded.
+The query Claude Code runs through the MCP server names the block, which `noetaxis daemon artifact show` prints as `origin_block=<BLOCK_ID>` on its `provenance` line.
+
+### Answer its tool permissions from a device
+
+When Claude Code asks about a tool the allow list does not name, the transcript records the request with its approval, and the approval waits for anyone attached, on the daemon's machine or an enrolled device:
+
+```text
+item 7 permission_request tool_use=<TOOL_USE_ID> tool=Bash approval=<APPROVAL_ID> truncated=false input={"command":"ls data","description":"List the data files"}
+```
+
+```bash
+target/release/noetaxis daemon --device <DEVICE_FILE> approval list <WORKSPACE_ID> --pending
+target/release/noetaxis daemon --device <DEVICE_FILE> approval approve <APPROVAL_ID>
+```
+
+```text
+approval <APPROVAL_ID> state=pending action=claude_code_tool block=<BLOCK_ID> tool=Bash input_truncated=false requester=local_owner requested=<MS> expires=<MS> decided=- decided_by=- input={"command":"ls data","description":"List the data files"}
+ok <APPROVAL_ID> seq=<N>
+approval <APPROVAL_ID> state=approved action=claude_code_tool block=<BLOCK_ID> tool=Bash input_truncated=false requester=local_owner requested=<MS> expires=<MS> decided=<MS> decided_by=device:<DEVICE_ID> input={"command":"ls data","description":"List the data files"}
+```
+
+Claude Code runs the tool only after an approval; `approval deny` or the timeout makes it go without, and the transcript records the outcome with its decider, such as `item 8 permission_outcome tool_use=<TOOL_USE_ID> outcome=allow approval=<APPROVAL_ID> decided_by=device:<DEVICE_ID>`.
+`approval watch <WORKSPACE_ID>` prints each request as it comes.
+Read the input before you approve: it is what Claude Code will run.
+An input longer than 16384 bytes is shown cut, with `input_truncated=true`, while an approval lets Claude Code run the whole of it.
+Keep the approval timeout at 30 minutes or less: by default Claude Code may stop waiting for an MCP tool, the permission tool included, that answered nothing for 30 minutes (`CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT`), and an approval after that reaches no waiting call ([ADR 0041](../decisions/0041-claude-code-adapter.md)).
+
+### Continue from an enrolled device
+
+An enrolled device creates, sends to, resumes, shows and reads Agent blocks with the same commands and `--device`, and the transcript records it as the sender:
+
+```bash
+target/release/noetaxis daemon --device <DEVICE_FILE> agent send <BLOCK_ID> --message 'Summarize what you found.'
+```
+
+```text
+item 9 user_message sender=device:<DEVICE_ID> truncated=false text=Summarize what you found.
+```
+
+A device needs no grant for this, and it may also approve the permission requests its messages cause, so through Claude Code it can run programs on the daemon's machine as the daemon's user; enroll only devices you trust as much as that user ([threat model](../security/threat-model.md), "Device messages as execution reach").
+
+### What a stop does to an Agent block
+
+No Claude Code outlives the daemon, and nothing starts one again by itself.
+A graceful stop kills the Claude Code of every running block and records it `interrupted` with `reason=daemon_shutdown`; after `kill -9` of the daemon, the next start records it `interrupted` with `reason=daemon_restart`.
+The block keeps its whole transcript and its Claude Code session; continue it with a resume, which sends `Continue from where you stopped.` unless you give `--message`, or with a message:
+
+```bash
+target/release/noetaxis daemon --state-dir <STATE_DIR> agent resume <BLOCK_ID>
+```
+
+```text
+idempotency-key <KEY>
+ok <BLOCK_ID> seq=<N> state=running
+```
+
+A block whose turn ended `failed`, with `reason=process_failed`, takes a resume the same way.
 
 ## Back up, export and restore
 
@@ -662,7 +802,7 @@ Send SIGTERM or SIGINT to `noetaxisd run`, such as Ctrl-C in its terminal:
 kill -TERM <PID>
 ```
 
-It stops gracefully and exits with status 0: it refuses new work with `shutting_down`, records every queued or running query as `interrupted`, kills the process of every running terminal and records the terminal `interrupted` with its final screen, leaves every pending approval pending, neither approved nor denied, sends each open event stream every committed event and closes it with the reason `going_away`, and removes its `listen-address`, `local-token` and `remote-address` files.
+It stops gracefully and exits with status 0: it refuses new work with `shutting_down`, records every queued or running query as `interrupted`, kills the process of every running terminal and records the terminal `interrupted` with its final screen, kills the Claude Code of every running Agent block and records the block `interrupted`, leaves every pending approval pending, neither approved nor denied, sends each open event stream every committed event and closes it with the reason `going_away`, and removes its `listen-address`, `local-token` and `remote-address` files.
 A client following the stream sees the close as one line that names where to resume:
 
 ```text
@@ -679,6 +819,7 @@ Before its readiness line it:
 - records every query left `queued` or `running` as `interrupted`, with one `query.interrupted` event each, and never runs it again;
 - denies, by its timeout, every pending approval whose `expires` time passed while no daemon ran, with `decided_by=timeout` and one `approval.denied` event each, and leaves the graph unchanged;
 - records every terminal a killed daemon left `running` as `interrupted`, with `reason=daemon_restart`, one `terminal.interrupted` event each and the screen it saved last, and starts no process for it;
+- records every Agent block a killed daemon left `running` as `interrupted`, with `reason=daemon_restart` and one `agent.interrupted` event each, keeps its transcript, starts no Claude Code for it and removes the MCP configuration files of the turns it left;
 - removes every file of its artifact storage that no artifact record points at, and every file of `terminals/` that no terminal names.
 
 ```bash

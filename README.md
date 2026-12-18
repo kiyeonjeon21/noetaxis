@@ -11,12 +11,12 @@ Noetaxis answers those questions first, keeps the answers as persistent, verifia
 ## Status
 
 Noetaxis is a pre-release, built from source.
-The macOS, iOS and iPadOS clients are planned, and the agent and terminal integration has begun with an MCP server through which an agent discovers data, runs read-only queries and proposes corrections a person approves, and with persistent terminal blocks; see [ROADMAP.md](ROADMAP.md) for the phases and [docs/master-prompt.md](docs/master-prompt.md) for the full vision.
+The macOS, iOS and iPadOS clients are planned, and the agent and terminal integration has begun with an MCP server through which an agent discovers data, runs read-only queries and proposes corrections a person approves, with persistent terminal blocks, and with Agent blocks that run Claude Code on the daemon's machine; see [ROADMAP.md](ROADMAP.md) for the phases and [docs/master-prompt.md](docs/master-prompt.md) for the full vision.
 
 The foundation (Phase 1), connectivity and execution (Phase 2) and data intelligence (Phase 3) are delivered, and the persistent daemon and session protocol (Phase 4) in [pull request #34](https://github.com/kiyeonjeon21/noetaxis/pull/34).
-Agent and terminal integration (Phase 5) has begun: `noetaxis mcp` serves an agent read-only discovery tools, a tool that runs a read-only query as workspace state, under a query policy the daemon enforces, and a tool that proposes a semantic correction only a person's approval applies, and the daemon runs persistent terminal blocks that any client reattaches to.
+Agent and terminal integration (Phase 5) has begun: `noetaxis mcp` serves an agent read-only discovery tools, a tool that runs a read-only query as workspace state, under a query policy the daemon enforces, and a tool that proposes a semantic correction only a person's approval applies, and the daemon runs persistent terminal blocks that any client reattaches to and Claude Code sessions as Agent blocks that any client continues.
 The Rust workspace builds two binaries, `noetaxis` and the daemon `noetaxisd`.
-`noetaxis` has fifty commands, counting each subcommand of `eval`, `graph` and `daemon` as one command: the fourteen below, one per line, the thirty-five of its `daemon` group, the client of `noetaxisd` described further down, and `mcp`, the MCP server described after it.
+`noetaxis` has fifty-five commands, counting each subcommand of `eval`, `graph` and `daemon` as one command: the fourteen below, one per line, the forty of its `daemon` group, the client of `noetaxisd` described further down, and `mcp`, the MCP server described after it.
 
 ```bash
 cargo build
@@ -79,9 +79,9 @@ target/debug/noetaxisd --state-dir <STATE_DIR> run                          # pr
 target/debug/noetaxis daemon --state-dir <STATE_DIR> workspace create demo  # one client command: prints the `idempotency-key <KEY>` it sent, then `ok <WORKSPACE_ID> seq=1`
 ```
 
-The `daemon` group of `noetaxis` works on workspaces, sessions, sources, SQL blocks, queries, artifacts, approvals and terminal blocks, attaches to a session, prints a snapshot, follows the event stream and enrolls a device, and `noetaxisd` itself also issues enrollment tokens, lists and revokes devices, grants and revokes their terminal input, and backs up, exports and restores its state directory.
-[docs/guides/operator.md](docs/guides/operator.md) walks through starting the daemon, working with a workspace, enrolling a device, opening and reattaching to terminal blocks, pointing an agent at `noetaxis mcp`, running Codex in a terminal block with `noetaxis mcp` for that run only, answering approvals, backing up, exporting and restoring, and stopping it.
-[docs/security/threat-model.md](docs/security/threat-model.md) states what the daemon defends against, the agent queries, approvals and terminal blocks of Phase 5 included, and what it leaves open.
+The `daemon` group of `noetaxis` works on workspaces, sessions, sources, SQL blocks, queries, artifacts, approvals, terminal blocks and Agent blocks, attaches to a session, prints a snapshot, follows the event stream and enrolls a device, and `noetaxisd` itself also issues enrollment tokens, lists and revokes devices, grants and revokes their terminal input, and backs up, exports and restores its state directory.
+[docs/guides/operator.md](docs/guides/operator.md) walks through starting the daemon, working with a workspace, enrolling a device, opening and reattaching to terminal blocks, pointing an agent at `noetaxis mcp`, running Codex in a terminal block with `noetaxis mcp` for that run only, answering approvals, working with a Claude Code Agent block, backing up, exporting and restoring, and stopping it.
+[docs/security/threat-model.md](docs/security/threat-model.md) states what the daemon defends against, the agent queries, approvals, terminal blocks and Agent blocks of Phase 5 included, and what it leaves open.
 The test `the_vertical_slice_runs_on_two_clients_against_postgres_and_a_local_dataset` in `crates/noetaxis-cli/tests/daemon_slice.rs` runs all 18 steps of the vertical slice in section 28 of [docs/master-prompt.md](docs/master-prompt.md) with two clients, one local and one enrolled device, and an agent speaking MCP, on one workspace with a PostgreSQL source and a local dataset.
 [docs/performance/phase-4-baseline.md](docs/performance/phase-4-baseline.md) records the daemon's startup time, idle memory, binary size and added query latency on one machine as a baseline, measured with `scripts/perf-baseline.sh`.
 
@@ -109,7 +109,17 @@ target/debug/noetaxis daemon --state-dir <STATE_DIR> terminal create <SESSION_ID
 target/debug/noetaxis daemon --state-dir <STATE_DIR> terminal attach <TERMINAL_ID>                       # repaints the current screen, then follows and types into it; Ctrl-] detaches
 ```
 
-The Claude Code adapter is a later Phase 5 milestone.
+Phase 5 also adds Agent blocks.
+A client creates one in a session with a first message, and `noetaxisd` runs the Claude Code installed on its machine headless, one process per turn, with a Noetaxis MCP server of the block's own and never a flag that skips Claude Code's permission checks.
+Claude Code's messages, tool calls and results, session and turn results become a transcript and events every attached client reads, and a message from any client, an enrolled device included, continues the same Claude Code session.
+Each tool Claude Code asks about is allowed by the workspace's allow list, which only `noetaxisd workspace approvals set` changes, or waits for a person's approval with `noetaxis daemon approval`, and the timeout denies it; a restart records a running block `interrupted` and starts nothing until a client resumes it.
+
+```bash
+target/debug/noetaxis daemon --state-dir <STATE_DIR> agent create <SESSION_ID> --message 'Which regions had sales in November?'  # prints `ok <BLOCK_ID> seq=<N> state=running`
+target/debug/noetaxis daemon --state-dir <STATE_DIR> agent transcript --follow <BLOCK_ID>                                         # prints each transcript item as it is recorded, until the turn ends
+```
+
+[ADR 0041](docs/decisions/0041-claude-code-adapter.md) records how the daemon runs Claude Code, every flag it passes with its source, and what a device that drives an Agent block can reach.
 
 Noetaxis has no embeddings, agent loop of its own or native client yet, and does not render the semantic model as YAML, explain it in prose or export it to OKF.
 

@@ -1,7 +1,7 @@
 # Technology evaluation for the Noetaxis Rust core
 
 Status: research input for ADRs.
-All facts below were checked on 2026-12-15, except those of section 12, which were checked from 2026-12-17, and those of section 13, which were checked on 2026-12-18.
+All facts below were checked on 2026-12-15, except those of section 12, which were checked from 2026-12-17, those of sections 13 and 14, which were checked on 2026-12-18, and those of section 15, which were checked on 2026-12-19.
 Each section ends with a numbered source list, and every source entry carries its check date.
 Claims reference those sources as `[n]`.
 Where a fact could not be confirmed from a primary source, the text says "not verified".
@@ -991,6 +991,30 @@ Sources:
 
 1. `~/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/{rmcp-3.16.0,schemars-1.2.3,jsonschema-0.65.0}/Cargo.toml`, fields `license` and `rust-version`, and `cargo metadata --format-version 1 --locked` for the `license` and `rust_version` of every other package named here (checked 2026-12-18)
 2. `~/.cargo/registry/index/index.crates.io-1949cf8c6b5b557f/.cache/`, the entries of `rmcp`, `schemars` and `jsonschema`, field `pubtime` of the version in the row (checked 2026-12-18)
+
+## 15. Phase 5: Claude Code (2026-12-19)
+
+The Claude Code adapter milestone adds the daemon's module `agent`, which runs the installed Claude Code headless for Agent blocks; [ADR 0041](../decisions/0041-claude-code-adapter.md) records the interface, every flag with its source and the permission mechanism.
+Claude Code is not a dependency of any crate: it is an executable the user installs and logs in to, which the daemon runs as a child process and the tests replace with a fake.
+The milestone adds no crate and changes no version in `Cargo.lock`; the fake, `crates/noetaxis-daemon/examples/fake_claude.rs`, uses only the standard library and `serde_json`, already a dependency of the daemon.
+
+| Candidate | Version | Used or rejected | Reason |
+| --- | --- | --- | --- |
+| Claude Code, `claude -p` with stream-json input and output | 2.1.353 [1] | used, as a child process of the daemon | One JSON object per line in both directions, the session ID in its output, `--resume` to continue a session, `--mcp-config` with `--strict-mcp-config` for a run-local MCP server, and `--permission-prompt-tool` to route permission prompts to an MCP tool [1] [2]. |
+| Claude Code interactive, in a Terminal block | 2.1.353 | rejected for Agent blocks | Its output is a rendered screen, not structure, and terminal output never becomes a structured result ([ADR 0040](../decisions/0040-persistent-terminal-blocks.md)). |
+| The Claude Agent SDK | not evaluated further | rejected | A TypeScript or Python library: a second runtime for a Rust daemon. |
+
+### Verified in this repository (2026-12-19)
+
+- `claude --version` printed `2.1.353 (Claude Code)`, and `claude --help` lists `-p, --print`, `--input-format` with `stream-json`, `--output-format` with `stream-json`, `--verbose`, `--mcp-config`, `--strict-mcp-config` and `-r, --resume`, quoted in ADR 0041; `--permission-prompt-tool` has no entry of its own and is named only in the help of `--permission-prompts`.
+- `claude -p --input-format stream-json --output-format stream-json`, run without `--verbose` in a scratch directory, exited 1 with `Error: When using --print, --output-format=stream-json requires --verbose`.
+- One turn run through the adapter of `noetaxisd` on 2026-12-18 wrote the six stream-json lines of `crates/noetaxis-daemon/tests/fixtures/claude-code/transcript.jsonl`, whose README records the command line and the scrub; its `init` line named the MCP server of the run-local configuration as `connected`, and its `tool_result_meta` showed the Bash call accepted by the user's own settings without a permission prompt.
+- Tokio's `Command::process_group` (`tokio-1.54.2/src/process/mod.rs`, line 790) starts each turn's process as the leader of a new group, and rustix's safe `kill_process_group` (`rustix-1.1.6/src/process/kill.rs`, line 35) stops the group, both through features the daemon already enables.
+
+Sources:
+
+1. `claude --version` and `claude --help` of Claude Code 2.1.353, run on 2026-12-19
+2. https://code.claude.com/docs/en/cli-reference, https://code.claude.com/docs/en/headless, https://code.claude.com/docs/en/errors and https://code.claude.com/docs/en/env-vars (read 2026-12-19)
 
 ## Arrow version compatibility
 

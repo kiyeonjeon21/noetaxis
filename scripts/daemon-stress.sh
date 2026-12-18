@@ -7,19 +7,24 @@
 #   bash scripts/postgres-fixture.sh run bash scripts/daemon-stress.sh 10   the same with the PostgreSQL tests
 #
 # It builds once with `cargo test --workspace --no-run`, which also builds the sibling
-# noetaxisd binary the CLI tests drive, and lists the test executables from that build.
+# noetaxisd binary the CLI tests drive and the example fake_claude of noetaxis-daemon,
+# the fake Claude Code the Agent block tests run, and lists the test executables from
+# that build.
 # Each run then executes every test executable of noetaxis-daemon (its unit tests and
 # every file of crates/noetaxis-daemon/tests, discovery_reads.rs, approvals.rs,
-# approvals_remote.rs, approval_policy.rs and the terminal block tests terminals.rs,
-# terminals_remote.rs and terminals_recovery.rs included) and every `daemon_*` test
-# file of noetaxis-cli, one after the other from the package directory, as
-# `cargo test -p` does, and RUNS runs go at the same time.
-# The `daemon_*` selection takes the MCP, approval and terminal tests with no change
-# here: daemon_mcp.rs, daemon_mcp_query.rs, daemon_mcp_remote.rs,
+# approvals_remote.rs, approval_policy.rs, the terminal block tests terminals.rs,
+# terminals_remote.rs and terminals_recovery.rs, and the Agent block tests agents.rs,
+# agents_recovery.rs, agent_replay.rs and agent_fixture.rs included) and every
+# `daemon_*` test file of noetaxis-cli, one after the other from the package
+# directory, as `cargo test -p` does, and RUNS runs go at the same time.
+# The `daemon_*` selection takes the MCP, approval, terminal and agent tests with no
+# change here: daemon_mcp.rs, daemon_mcp_query.rs, daemon_mcp_remote.rs,
 # daemon_mcp_correction.rs, daemon_mcp_docs.rs and daemon_mcp_marker.rs, each of which
 # starts a noetaxisd and launches the built `noetaxis mcp` as a child process,
-# daemon_approval.rs, which answers approvals with the built `noetaxis daemon`, and
-# daemon_terminal.rs, which drives terminal blocks with `noetaxis daemon terminal`.
+# daemon_approval.rs, which answers approvals with the built `noetaxis daemon`,
+# daemon_terminal.rs, which drives terminal blocks with `noetaxis daemon terminal`, and
+# daemon_agent.rs, daemon_agent_permissions.rs and daemon_agent_marker.rs, which run
+# Agent blocks on the fake Claude Code, whose turns launch the built `noetaxis mcp`.
 # mcp_boundary.rs starts no daemon and is not selected.
 # The executables run directly rather than through RUNS `cargo test` commands:
 # `cargo test -p noetaxis-cli` resolves the features of its dependencies without the

@@ -1,6 +1,6 @@
 # ADR 0035: Artifact provenance
 
-Status: Accepted (2026-12-18)
+Status: Accepted (2026-12-18), amended by 0041
 
 ## Context
 
@@ -28,6 +28,7 @@ The protocol's `Artifact` gains `provenance`, an `ArtifactProvenance`:
 - `session_id`: the session of the producing query;
 - `query_id`: the producing query;
 - `origin_block_id`: the block the artifact was derived from, null in this version, where every artifact comes from a query; it is the place a later derived artifact names its origin.
+  [ADR 0041](0041-claude-code-adapter.md) now fills it with the Agent block whose MCP server made the agent query that produced the artifact, and leaves it null for every other artifact.
 
 The daemon fills it on every read of an artifact, its show, the snapshot and the attach (`protocol_artifact` in `service/artifacts.rs`): `agent` from the attribution the store copied to the artifact's row when its query completed (store migration step 6, the `attribution` column of `artifacts`), the session and the query from the records.
 An artifact recorded before step 6 has no attribution and reads with `agent: null`; its session and query are known from its query, so its provenance is otherwise complete.
@@ -43,11 +44,12 @@ Every artifact grows by a small object on the wire.
 ## Limitations
 
 - `origin_block_id` is always null in this version.
+  Resolved by [ADR 0041](0041-claude-code-adapter.md): it names the Agent block of an agent query made by that block's MCP server.
 - The provenance names the principal and the label of the request, not which agent process ran it (ADR 0034, "Limitations").
 
 ## Reversibility
 
-A later derived artifact fills `origin_block_id` without a new field.
+A later derived artifact fills `origin_block_id` without a new field, as the Agent blocks of [ADR 0041](0041-claude-code-adapter.md) now do.
 Dropping the copy on the artifact's row would make the daemon read the query instead, with the same answer on the wire.
 
 ## Evidence

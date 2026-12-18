@@ -14,7 +14,8 @@
 //! The tests fail when a cited name is not a test function under `crates/`
 //! (a `fn` with `#[test]` or `#[tokio::test]` among the attributes right
 //! above it), when it is one that is `#[ignore]`d, and when one of the eight
-//! threats of [`THREATS`] has no section, or a section that neither cites a
+//! threats of [`THREATS`] or of the three Agent block threats of
+//! [`AGENT_BLOCK_THREATS`] has no section, or a section that neither cites a
 //! test nor says "not mitigated in Phase 4".
 
 mod doc_support;
@@ -33,6 +34,14 @@ const THREATS: [&str; 8] = [
     "Artifact leakage",
     "Resource exhaustion",
     "SQL policy bypass",
+];
+
+/// The threats the Claude Code adapter milestone of Phase 5 adds, each the
+/// title of one `## ` section (ADR 0041).
+const AGENT_BLOCK_THREATS: [&str; 3] = [
+    "Agent execution",
+    "Prompt injection through tool results",
+    "Device messages as execution reach",
 ];
 
 /// The words a section uses for what Phase 4 leaves open.
@@ -97,7 +106,7 @@ fn the_threat_model_covers_each_threat_with_a_test_or_says_it_is_not_mitigated()
     let document = threat_model();
     let found = sections(&document);
     let mut problems = Vec::new();
-    for threat in THREATS {
+    for threat in THREATS.into_iter().chain(AGENT_BLOCK_THREATS) {
         match found.get(threat) {
             None => problems.push(format!("no `## {threat}` section")),
             Some(body) => {

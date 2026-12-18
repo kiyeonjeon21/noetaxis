@@ -39,12 +39,13 @@ Upstream facts in these records come from [technology-evaluation.md](../architec
 | [0032](0032-mcp-agent-identity-and-attribution.md) | MCP agent identity and attribution | Accepted (2026-12-18) |
 | [0033](0033-mcp-read-tools-and-output-bounds.md) | MCP read tools and output bounds | Accepted (2026-12-18) |
 | [0034](0034-agent-request-identification-and-attribution.md) | Agent request identification and attribution | Accepted (2026-12-18) |
-| [0035](0035-artifact-provenance.md) | Artifact provenance | Accepted (2026-12-18) |
+| [0035](0035-artifact-provenance.md) | Artifact provenance | Accepted (2026-12-18), amended by 0041 |
 | [0036](0036-agent-query-operation-is-additive-to-protocol-version-1.md) | The agent query operation is additive to protocol version 1 | Accepted (2026-12-18) |
 | [0037](0037-query-policy-engine.md) | The query policy engine | Accepted (2026-12-18) |
 | [0038](0038-mcp-query-tools.md) | MCP query tools | Accepted (2026-12-18) |
 | [0039](0039-policy-and-approvals.md) | Policy and approvals | Accepted (2026-12-19) |
 | [0040](0040-persistent-terminal-blocks.md) | Persistent terminal blocks | Accepted (2026-12-19), amends 0028 |
+| [0041](0041-claude-code-adapter.md) | The Claude Code adapter and Agent blocks | Accepted (2026-12-19), amends 0035 |
 
 A status names the records that amend a record and the records it amends, as its `Status:` line does.
 The notes of 2026-12-18 under the status of [0005](0005-sqlite-wal-persistence.md), [0006](0006-workspace-session-block-identity.md) and [0013](0013-data-context-graph-model-and-storage.md) say which Phase 4 records validated, completed or amended them.
@@ -112,3 +113,18 @@ Each decision the milestone that adds persistent Terminal blocks asks a record f
 | The scrollback caps, the drop record and the environment allowlist | [0040](0040-persistent-terminal-blocks.md) |
 | Persistence cadence and restart behavior | [0040](0040-persistent-terminal-blocks.md), following [0024](0024-execution-states-recovery-and-shutdown.md) |
 | The protocol change, additive to version 1 | [0040](0040-persistent-terminal-blocks.md), following [0036](0036-agent-query-operation-is-additive-to-protocol-version-1.md) |
+
+## Phase 5 Claude Code adapter decision topics
+
+Each decision the milestone that adds the Claude Code adapter and Agent blocks asks a record for, and the record that decides it:
+
+| Topic | Records |
+| --- | --- |
+| The interface to Claude Code, the verified version and every flag with its source | [0041](0041-claude-code-adapter.md) |
+| The stream-json messages relied on, one process per turn and the resume option | [0041](0041-claude-code-adapter.md) |
+| The permission mechanism and the Claude Code allow list it enforces | [0041](0041-claude-code-adapter.md), enforcing the allow list of [0039](0039-policy-and-approvals.md) |
+| The child's environment and what the adapter never does | [0041](0041-claude-code-adapter.md), following the allowlist of [0040](0040-persistent-terminal-blocks.md) |
+| States, restart and shutdown | [0041](0041-claude-code-adapter.md), following [0024](0024-execution-states-recovery-and-shutdown.md) |
+| Which principals drive an Agent block, and its residual risk | [0041](0041-claude-code-adapter.md) |
+| The Agent block named as the origin of an artifact | [0041](0041-claude-code-adapter.md), amending [0035](0035-artifact-provenance.md) |
+| The protocol change, additive to version 1 | [0041](0041-claude-code-adapter.md), following [0036](0036-agent-query-operation-is-additive-to-protocol-version-1.md) |
