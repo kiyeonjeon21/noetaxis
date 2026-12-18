@@ -38,6 +38,9 @@
 //! A test of the remote listener includes `remote.rs` beside this file,
 //! which starts the daemon with `--remote-listen` and reads the remote line
 //! the daemon prints before its readiness line from [`Daemon`]'s preamble.
+//! A test of approvals includes `approvals.rs` beside this file, a client
+//! with a discovered source that proposes corrections, reads approvals and
+//! reads the state of the source's graph a decision may change.
 
 use std::fs;
 use std::io::{BufRead, BufReader, Read};

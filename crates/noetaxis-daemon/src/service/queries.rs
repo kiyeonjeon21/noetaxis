@@ -463,7 +463,9 @@ impl Service {
             client,
         } = request;
         check_statement(&statement)?;
-        let client = client.map(reported_client).transpose()?;
+        let client = client
+            .map(|label| reported_client(label, "an agent query"))
+            .transpose()?;
         let source = parse_source_id(&source_id)?;
         // Taken before anything is written, so a query committed here has a
         // driver the shutdown waits for.
@@ -1158,15 +1160,15 @@ fn check_statement(statement: &str) -> Result<(), ErrorBody> {
     Ok(())
 }
 
-/// The client label `label` of an agent query as its attribution keeps it,
-/// marked as reported by the client, or the refusal of a label that is too
-/// long, has an empty name or holds a control character
-/// ([`ClientLabel::is_valid`]).
-fn reported_client(label: ClientLabel) -> Result<ReportedClient, ErrorBody> {
+/// The client label `label` of an agent request, `what` (such as `an agent
+/// query`), as its attribution keeps it, marked as reported by the client,
+/// or the refusal of a label that is too long, has an empty name or holds a
+/// control character ([`ClientLabel::is_valid`]).
+pub(super) fn reported_client(label: ClientLabel, what: &str) -> Result<ReportedClient, ErrorBody> {
     if !label.is_valid() {
         return Err(invalid(format!(
-            "the client label of an agent query is a name of 1 to {max} bytes and a version of \
-             at most {max} bytes, without control characters",
+            "the client label of {what} is a name of 1 to {max} bytes and a version of at most \
+             {max} bytes, without control characters",
             max = ClientLabel::MAX_LEN
         )));
     }

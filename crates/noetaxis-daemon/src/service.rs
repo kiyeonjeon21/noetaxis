@@ -12,9 +12,11 @@
 //! executing them, running agent queries under the workspace's query
 //! policy, showing that policy and showing and cancelling their queries, in
 //! [`artifacts`], showing, paging and
-//! deleting the artifacts that completed queries keep, and, in [`devices`],
+//! deleting the artifacts that completed queries keep, in [`devices`],
 //! enrolling, listing, revoking and authenticating the devices of the
-//! remote listener.
+//! remote listener, and, in [`approvals`], proposing semantic corrections,
+//! listing, showing and deciding their approvals, showing the approval
+//! policy and denying an approval no one decided in time.
 //! It takes and returns the types of `noetaxis-protocol` and refuses with
 //! its structured [`ErrorBody`]; the transport only carries them.
 //!
@@ -51,8 +53,9 @@
 //! process committed for it and wakes its watchers when it rises
 //! ([`Service::watch_advanced`]).
 //! It is raised after a commit, never before, by every mutation of this
-//! service, by the driver of each query after each of its transitions, and
-//! by the control lines of `noetaxisd run` ([`Service::advanced`]); it
+//! service, by the driver of each query after each of its transitions, by
+//! the timeout of each approval that denies it, and by the control lines of
+//! `noetaxisd run` ([`Service::advanced`]); it
 //! carries no event, so a watcher reads the events from the store, where
 //! they already are.
 //! The feeders of [`stream`] are its watchers.
@@ -77,7 +80,9 @@
 //!    HTTP connections to close once their request is answered;
 //! 2. cancels every live execution with the stop reason shutdown; each
 //!    driver, which also watches the phase, records its query `interrupted`
-//!    at once, without waiting for the engine's thread to end;
+//!    at once, without waiting for the engine's thread to end; the timeout
+//!    of each pending approval, which watches the phase too, ends without
+//!    settling it, so the approval stays pending;
 //! 3. waits, for at most [`SHUTDOWN_WORK_DEADLINE`], until no admitted work
 //!    remains;
 //! 4. moves to [`Phase::GoingAway`]: each subscription sends every event
@@ -87,6 +92,7 @@
 //! 5. waits, for at most [`SHUTDOWN_STREAM_DEADLINE`], until every stream
 //!    wrote its close.
 
+pub mod approvals;
 pub mod artifacts;
 pub mod devices;
 pub mod knowledge;
@@ -117,6 +123,7 @@ use tokio::{task, time};
 use crate::id::{SessionId, WorkspaceId};
 use crate::store::{self, Committed, KeyedWrite, SessionState, Store, StoreError};
 
+pub use approvals::Resumed;
 pub use queries::{QueryHost, RETENTION};
 pub use sources::{ITEM_PREFIX, PrepareError, SourceHost, Swept};
 pub use stream::{
@@ -135,6 +142,7 @@ pub struct Service {
     queries: QueryHost,
     lifecycle: Lifecycle,
     revocations: devices::Revocations,
+    settling: approvals::Settling,
 }
 
 /// How long [`Service::shut_down`] waits for the admitted work, the drivers
@@ -342,6 +350,7 @@ impl Service {
             queries,
             lifecycle: Lifecycle::default(),
             revocations: devices::Revocations::default(),
+            settling: approvals::Settling::default(),
         }
     }
 
@@ -808,6 +817,8 @@ fn store_error(error: StoreError) -> ErrorBody {
         StoreError::UnknownArtifact { .. } => ErrorCode::UnknownArtifact,
         StoreError::QuotaExceeded { .. } => ErrorCode::QuotaExceeded,
         StoreError::InvalidQueryPolicy { .. } => ErrorCode::InvalidRequest,
+        StoreError::InvalidApprovalPolicy { .. } => ErrorCode::InvalidRequest,
+        StoreError::UnknownApproval { .. } => ErrorCode::UnknownApproval,
         StoreError::EmptyDeviceName => ErrorCode::InvalidRequest,
         StoreError::EnrollmentTokenInvalid => ErrorCode::EnrollmentTokenInvalid,
         StoreError::EnrollmentTokenUsed { .. } => ErrorCode::EnrollmentTokenUsed,
@@ -1061,6 +1072,24 @@ mod tests {
                     id: crate::id::DeviceId::mint().unwrap(),
                 },
                 ErrorCode::UnknownDevice,
+            ),
+            (
+                StoreError::UnknownApproval {
+                    id: crate::id::ApprovalId::mint().unwrap(),
+                },
+                ErrorCode::UnknownApproval,
+            ),
+            (
+                StoreError::InvalidApprovalPolicy {
+                    reason: "too long".to_owned(),
+                },
+                ErrorCode::InvalidRequest,
+            ),
+            (
+                StoreError::TimeoutNeverApproves {
+                    id: crate::id::ApprovalId::mint().unwrap(),
+                },
+                ErrorCode::Internal,
             ),
         ] {
             assert_eq!(store_error(error).code, code);

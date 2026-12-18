@@ -246,8 +246,9 @@ impl SourceHost {
         Ok(swept)
     }
 
-    /// Takes the lock of the source `id`, which discovery and removal hold.
-    async fn lock(&self, id: &SourceId) -> OwnedMutexGuard<()> {
+    /// Takes the lock of the source `id`, which discovery, removal and the
+    /// approval of a correction to its graph hold.
+    pub(super) async fn lock(&self, id: &SourceId) -> OwnedMutexGuard<()> {
         let mutex = Arc::clone(lock(&self.locks).entry(id.clone()).or_default());
         mutex.lock_owned().await
     }

@@ -20,11 +20,20 @@
 //! ([`Caller`]).
 //! The query policy of a workspace is read only: its path has no `POST`,
 //! so no request of either listener changes it.
-//! The agent query passes the principal the listener authenticated: the
-//! local owner on the local listener, and on the remote listener the device
-//! whose credential the request carried, from the
+//! The agent query and the correction proposal pass the principal the
+//! listener authenticated: the local owner on the local listener, and on the
+//! remote listener the device whose credential the request carried, from the
 //! [`AuthenticatedDevice`] the credential check put into the request; never
 //! anything the body says.
+//! A decision on an approval passes it the same way, as its decider, so both
+//! listeners serve the decision and record who sent it.
+//! A decision is idempotent by its own rule, a repeat answering the approval
+//! as it stands, so it takes no idempotency key, as the protocol documents;
+//! it holds an admission like every mutating request.
+//! The approvals of a workspace are narrowed to the pending ones by the
+//! query parameter `state=pending`; any other value of it is
+//! `invalid_request`.
+//! The approval policy of a workspace is read only, like the query policy.
 //!
 //! [`Caller`]: crate::service::sources::Caller
 //!
@@ -50,26 +59,29 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use noetaxis_protocol::local::{
-    AGENT_QUERIES_PATH, ARROW_STREAM_CONTENT_TYPE, ARTIFACT_PAGE_PATH, ARTIFACT_PATH,
-    ATTACH_SESSION_PATH, BEARER_SCHEME, BLOCKS_PATH, CANCEL_QUERY_PATH, CLOSE_SESSION_PATH,
-    DEFAULT_PAGE_LIMIT, DELETE_ARTIFACT_PATH, DETACH_SESSION_PATH, DISCOVER_SOURCE_PATH,
-    EVENTS_PATH, EXECUTE_BLOCK_PATH, IDEMPOTENCY_KEY_HEADER, NEGOTIATE_PATH, PAGE_LIMIT_PARAM,
-    PAGE_OFFSET_PARAM, QUERY_PATH, QUERY_POLICY_PATH, REMOVE_SOURCE_PATH, RENAME_WORKSPACE_PATH,
-    RESOLVE_TERMS_PATH, SEMANTIC_MODEL_PATH, SESSIONS_PATH, SNAPSHOT_PATH, SOURCE_PATH,
-    SOURCE_SCHEMA_PATH, SOURCES_PATH, VALIDATE_STATEMENT_PATH, VERIFIED_KNOWLEDGE_PATH,
-    WORKSPACE_PATH, WORKSPACES_PATH,
+    AGENT_QUERIES_PATH, APPROVAL_PATH, APPROVAL_POLICY_PATH, APPROVAL_STATE_PARAM, APPROVALS_PATH,
+    ARROW_STREAM_CONTENT_TYPE, ARTIFACT_PAGE_PATH, ARTIFACT_PATH, ATTACH_SESSION_PATH,
+    BEARER_SCHEME, BLOCKS_PATH, CANCEL_QUERY_PATH, CLOSE_SESSION_PATH, CORRECTION_PROPOSALS_PATH,
+    DECIDE_APPROVAL_PATH, DEFAULT_PAGE_LIMIT, DELETE_ARTIFACT_PATH, DETACH_SESSION_PATH,
+    DISCOVER_SOURCE_PATH, EVENTS_PATH, EXECUTE_BLOCK_PATH, IDEMPOTENCY_KEY_HEADER, NEGOTIATE_PATH,
+    PAGE_LIMIT_PARAM, PAGE_OFFSET_PARAM, PENDING_APPROVAL_STATE, QUERY_PATH, QUERY_POLICY_PATH,
+    REMOVE_SOURCE_PATH, RENAME_WORKSPACE_PATH, RESOLVE_TERMS_PATH, SEMANTIC_MODEL_PATH,
+    SESSIONS_PATH, SNAPSHOT_PATH, SOURCE_PATH, SOURCE_SCHEMA_PATH, SOURCES_PATH,
+    VALIDATE_STATEMENT_PATH, VERIFIED_KNOWLEDGE_PATH, WORKSPACE_PATH, WORKSPACES_PATH,
 };
 use noetaxis_protocol::remote::{DEVICES_PATH, ENROLL_PATH, REVOKE_DEVICE_PATH};
 use noetaxis_protocol::{
     AgentQueryRequest, AgentQueryResponse, AttachResponse, CancelQueryResponse,
     CloseSessionResponse, CreateSessionRequest, CreateSessionResponse, CreateSqlBlockRequest,
-    CreateSqlBlockResponse, CreateWorkspaceRequest, CreateWorkspaceResponse,
-    DeleteArtifactResponse, DetachResponse, DiscoverSourceRequest, DiscoverSourceResponse,
-    EnrollRequest, EnrollResponse, ErrorBody, ErrorCode, ExecuteBlockResponse, IdempotencyKey,
-    ListDevicesResponse, ListSessionsResponse, ListSourcesResponse, ListWorkspacesResponse,
-    NegotiateRequest, NegotiateResponse, Principal, RegisterSourceRequest, RegisterSourceResponse,
-    RemoveSourceResponse, RenameWorkspaceRequest, RenameWorkspaceResponse, ResolveTermsRequest,
-    ResolveTermsResponse, RevokeDeviceResponse, SemanticModelResponse, ShowArtifactResponse,
+    CreateSqlBlockResponse, CreateWorkspaceRequest, CreateWorkspaceResponse, DecideApprovalRequest,
+    DecideApprovalResponse, DeleteArtifactResponse, DetachResponse, DiscoverSourceRequest,
+    DiscoverSourceResponse, EnrollRequest, EnrollResponse, ErrorBody, ErrorCode,
+    ExecuteBlockResponse, IdempotencyKey, ListApprovalsResponse, ListDevicesResponse,
+    ListSessionsResponse, ListSourcesResponse, ListWorkspacesResponse, NegotiateRequest,
+    NegotiateResponse, Principal, ProposeCorrectionRequest, ProposeCorrectionResponse,
+    RegisterSourceRequest, RegisterSourceResponse, RemoveSourceResponse, RenameWorkspaceRequest,
+    RenameWorkspaceResponse, ResolveTermsRequest, ResolveTermsResponse, RevokeDeviceResponse,
+    SemanticModelResponse, ShowApprovalPolicyResponse, ShowApprovalResponse, ShowArtifactResponse,
     ShowQueryPolicyResponse, ShowQueryResponse, ShowSourceResponse, ShowWorkspaceResponse,
     Snapshot, SourceSchemaResponse, ValidateStatementRequest, ValidateStatementResponse,
     VerifiedKnowledgeResponse,
@@ -145,6 +157,8 @@ fn routes() -> Router<Connection> {
         .route(SNAPSHOT_PATH, get(snapshot))
         .route(EVENTS_PATH, get(super::ws::events))
         .route(QUERY_POLICY_PATH, get(show_query_policy))
+        .route(APPROVALS_PATH, get(list_approvals))
+        .route(APPROVAL_POLICY_PATH, get(show_approval_policy))
         .route(CLOSE_SESSION_PATH, post(close_session))
         .route(ATTACH_SESSION_PATH, post(attach))
         .route(DETACH_SESSION_PATH, post(detach))
@@ -159,6 +173,9 @@ fn routes() -> Router<Connection> {
         .route(VERIFIED_KNOWLEDGE_PATH, get(verified_knowledge))
         .route(BLOCKS_PATH, post(create_sql_block))
         .route(AGENT_QUERIES_PATH, post(agent_query))
+        .route(CORRECTION_PROPOSALS_PATH, post(propose_correction))
+        .route(APPROVAL_PATH, get(show_approval))
+        .route(DECIDE_APPROVAL_PATH, post(decide_approval))
         .route(EXECUTE_BLOCK_PATH, post(execute_block))
         .route(QUERY_PATH, get(show_query))
         .route(CANCEL_QUERY_PATH, post(cancel_query))
@@ -265,6 +282,26 @@ async fn show_query_policy(
 ) -> Reply<ShowQueryPolicyResponse> {
     let id = path_id(id)?;
     Ok(Json(connection.service.show_query_policy(&id).await?))
+}
+
+async fn list_approvals(
+    State(connection): State<Connection>,
+    id: Result<Path<String>, PathRejection>,
+    RawQuery(query): RawQuery,
+) -> Reply<ListApprovalsResponse> {
+    let id = path_id(id)?;
+    let pending_only = pending_only(query.as_deref())?;
+    Ok(Json(
+        connection.service.list_approvals(&id, pending_only).await?,
+    ))
+}
+
+async fn show_approval_policy(
+    State(connection): State<Connection>,
+    id: Result<Path<String>, PathRejection>,
+) -> Reply<ShowApprovalPolicyResponse> {
+    let id = path_id(id)?;
+    Ok(Json(connection.service.show_approval_policy(&id).await?))
 }
 
 async fn close_session(
@@ -445,6 +482,52 @@ async fn agent_query(
     ))
 }
 
+async fn propose_correction(
+    State(connection): State<Connection>,
+    device: Option<Extension<AuthenticatedDevice>>,
+    id: Result<Path<String>, PathRejection>,
+    headers: HeaderMap,
+    body: Result<Bytes, BytesRejection>,
+) -> Reply<ProposeCorrectionResponse> {
+    let _admitted = connection.service.admit()?;
+    let id = path_id(id)?;
+    let key = idempotency_key(&headers)?;
+    let request: ProposeCorrectionRequest = parse_body(body)?;
+    let principal = principal(connection.caller, device)?;
+    Ok(Json(
+        connection
+            .service
+            .propose_correction(&id, &key, request, principal)
+            .await?,
+    ))
+}
+
+async fn show_approval(
+    State(connection): State<Connection>,
+    id: Result<Path<String>, PathRejection>,
+) -> Reply<ShowApprovalResponse> {
+    let id = path_id(id)?;
+    Ok(Json(connection.service.show_approval(&id).await?))
+}
+
+async fn decide_approval(
+    State(connection): State<Connection>,
+    device: Option<Extension<AuthenticatedDevice>>,
+    id: Result<Path<String>, PathRejection>,
+    body: Result<Bytes, BytesRejection>,
+) -> Reply<DecideApprovalResponse> {
+    let _admitted = connection.service.admit()?;
+    let id = path_id(id)?;
+    let request: DecideApprovalRequest = parse_body(body)?;
+    let principal = principal(connection.caller, device)?;
+    Ok(Json(
+        connection
+            .service
+            .decide_approval(&id, request, principal)
+            .await?,
+    ))
+}
+
 async fn execute_block(
     State(connection): State<Connection>,
     id: Result<Path<String>, PathRejection>,
@@ -576,6 +659,30 @@ fn page_range(query: Option<&str>) -> Result<(u64, u64), Refusal> {
     Ok((offset, limit))
 }
 
+/// Whether the query string of a list of approvals asks for the pending
+/// ones only, with `state=pending`; another value of `state` is refused and
+/// other parameters are ignored.
+fn pending_only(query: Option<&str>) -> Result<bool, Refusal> {
+    let mut pending_only = false;
+    for pair in query.unwrap_or_default().split('&') {
+        let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
+        if name != APPROVAL_STATE_PARAM {
+            continue;
+        }
+        if value != PENDING_APPROVAL_STATE {
+            return Err(Refusal(ErrorBody::new(
+                ErrorCode::InvalidRequest,
+                format!(
+                    "the {APPROVAL_STATE_PARAM} of a list of approvals is \
+                     {PENDING_APPROVAL_STATE}, or absent for every approval"
+                ),
+            )));
+        }
+        pending_only = true;
+    }
+    Ok(pending_only)
+}
+
 /// `text` as a whole number written with decimal digits only.
 fn whole_number(text: &str) -> Option<u64> {
     if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
@@ -648,6 +755,23 @@ mod tests {
             "offset",
         ] {
             let Refusal(refusal) = page_range(Some(query)).unwrap_err();
+            assert_eq!(refusal.code, ErrorCode::InvalidRequest, "{query}");
+        }
+    }
+
+    #[test]
+    fn a_list_of_approvals_is_narrowed_by_state_pending_only() {
+        for (query, narrowed) in [
+            (None, false),
+            (Some(""), false),
+            (Some("other=x"), false),
+            (Some("state=pending"), true),
+            (Some("other=x&state=pending"), true),
+        ] {
+            assert_eq!(pending_only(query).unwrap(), narrowed, "{query:?}");
+        }
+        for query in ["state=", "state=approved", "state=PENDING", "state"] {
+            let Refusal(refusal) = pending_only(Some(query)).unwrap_err();
             assert_eq!(refusal.code, ErrorCode::InvalidRequest, "{query}");
         }
     }

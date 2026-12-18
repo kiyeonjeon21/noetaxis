@@ -36,7 +36,7 @@ use noetaxis_daemon::logging::{self, LOG_LEVEL_VAR, LogLevel, Redactor};
 use noetaxis_daemon::secret::{self, BackendKind, Resolver, SECRET_BACKEND_VAR};
 use noetaxis_daemon::service::{
     DEFAULT_EVENT_RETENTION, EVENT_BUFFER, EVENT_BUFFER_VAR, EVENT_RETENTION_VAR, QueryHost,
-    Service, SourceHost, Swept,
+    Resumed, Service, SourceHost, Swept,
 };
 use noetaxis_daemon::state_dir::{self, Environment, Platform, StateDirLock};
 use noetaxis_daemon::store::Store;
@@ -80,23 +80,26 @@ enum Commands {
     ///
     /// It creates and locks the state directory, opens and migrates the
     /// store, records every query a killed daemon left queued or running as
-    /// interrupted (it never runs one again), removes every file of the
-    /// artifacts directory that no artifact record points at, listens for
-    /// local clients of the session protocol on a loopback address, writes
-    /// that address and a new local token to the owner-only files
-    /// listen-address and local-token in the state directory, then prints the
-    /// readiness line `noetaxisd ready listen=<HOST:PORT> state-dir=<DIR>` on
-    /// stdout. A recorded artifact whose file is missing or unreadable stops
+    /// interrupted (it never runs one again), denies by its timeout every
+    /// pending approval whose deadline passed while no daemon ran (every
+    /// other one stays pending until its deadline, and none is approved),
+    /// removes every file of the artifacts directory that no artifact record
+    /// points at, listens for local clients of the session protocol on a
+    /// loopback address, writes that address and a new local token to the
+    /// owner-only files listen-address and local-token in the state
+    /// directory, then prints the readiness line `noetaxisd ready
+    /// listen=<HOST:PORT> state-dir=<DIR>` on stdout. A recorded artifact whose file is missing or unreadable stops
     /// it before the readiness line, naming the artifact. A second daemon on
     /// the same state directory fails at once. Every client request must
     /// carry the token as `Authorization: Bearer <TOKEN>`.
     ///
     /// On SIGTERM or SIGINT it stops gracefully: it refuses new work with
     /// shutting_down and stops listening, records every running or queued
-    /// query as interrupted, sends each event stream every committed event
-    /// and closes it with the reason going_away, removes the listen-address
-    /// and local-token files, and exits with status 0; a second signal
-    /// during the shutdown changes nothing. While it runs, it also reads one
+    /// query as interrupted, leaves every pending approval pending, sends
+    /// each event stream every committed event and closes it with the reason
+    /// going_away, removes the listen-address and local-token files, and
+    /// exits with status 0; a second signal during the shutdown changes
+    /// nothing. While it runs, it also reads one
     /// command per line on stdin (`workspace create <NAME>`, `workspace
     /// rename <ID> <NAME>`, `session create <WORKSPACE_ID>`, `session close
     /// <ID>`) and answers each with `ok <ID> seq=<N>` or `error: <MESSAGE>` on
@@ -758,6 +761,20 @@ fn run(state_dir: &Path, settings: &Settings) -> Result<(), Failure> {
     let service = Arc::new(
         Service::new(Arc::clone(&store), sources, queries).with_event_buffer(settings.event_buffer),
     );
+    // Beside the interrupted queries, before anything is served: every
+    // approval left pending whose deadline passed while no daemon ran is
+    // denied by its timeout, and every other one waits for its original
+    // deadline; none is ever approved here.
+    let resumed = runtime
+        .block_on(service.resume_approvals())
+        .map_err(|refusal| refusal.message)?;
+    if resumed != Resumed::default() {
+        tracing::info!(
+            denied = resumed.denied,
+            armed = resumed.armed,
+            "pending approvals resumed"
+        );
+    }
     let (stopped, shut_down) = oneshot::channel();
     let stopping = Arc::clone(&service);
     runtime.spawn(async move {

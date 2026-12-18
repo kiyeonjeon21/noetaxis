@@ -239,7 +239,7 @@ fn unreadable(name: &str, cause: &dyn fmt::Display) -> ErrorBody {
 
 /// The number of the latest revision of the graph file `path` of the source
 /// named `name`, and its view; runs on a blocking thread.
-fn read_view(name: &str, path: &Path) -> Result<(u64, GraphView), ErrorBody> {
+pub(super) fn read_view(name: &str, path: &Path) -> Result<(u64, GraphView), ErrorBody> {
     if !path.is_file() {
         return Err(not_discovered(name));
     }
