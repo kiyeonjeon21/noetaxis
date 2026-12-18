@@ -675,6 +675,9 @@ fn a_key_retried_after_the_daemon_restarts_answers_the_first_response_and_change
     );
 }
 
+/// A block ID no block has.
+const UNKNOWN_BLOCK: &str = "blk_01jfz92a3b4c5d6e7f8g9h0j1k";
+
 #[test]
 fn a_mutating_request_without_a_valid_idempotency_key_is_refused_and_changes_nothing() {
     let dir = scratch("idempotency-missing");
@@ -692,6 +695,12 @@ fn a_mutating_request_without_a_valid_idempotency_key_is_refused_and_changes_not
             (local::rename_workspace_path(&id), r#"{"name":"y"}"#),
             (local::sessions_path(&id), "{}"),
             (local::close_session_path(&session_id), ""),
+            (local::agent_blocks_path(&session_id), r#"{"message":"x"}"#),
+            (
+                local::agent_messages_path(UNKNOWN_BLOCK),
+                r#"{"message":"x"}"#,
+            ),
+            (local::agent_resume_path(UNKNOWN_BLOCK), "{}"),
         ] {
             assert_refused(
                 &client.post(&path, key, body),

@@ -1442,7 +1442,7 @@ fn build_environment(
 
 /// The names of the environment variables any registered source uses as
 /// its password reference.
-fn env_references(store: &Store) -> Result<HashSet<String>, ErrorBody> {
+pub(super) fn env_references(store: &Store) -> Result<HashSet<String>, ErrorBody> {
     let mut names = HashSet::new();
     for workspace in store.workspaces().map_err(store_error)? {
         for source in store.sources(&workspace.id).map_err(store_error)? {

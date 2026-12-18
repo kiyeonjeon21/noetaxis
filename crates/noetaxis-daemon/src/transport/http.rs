@@ -46,6 +46,15 @@
 //! [`MAX_SNAPSHOT_SCROLLBACK_ROWS`]; any other value of it is
 //! `invalid_request`.
 //! The output stream of a terminal is the WebSocket of `terminal_ws`.
+//! The Agent block operations pass the principal the same way: creating a
+//! block, sending it a message and resuming it record that principal as the
+//! sender of the user message, while showing a block and reading its
+//! transcript take none.
+//! A transcript page takes the index it starts after by the query parameter
+//! `after`, a whole number, 0 when absent, and its most items by `limit`, a
+//! whole number of at least 1, [`DEFAULT_TRANSCRIPT_PAGE_ITEMS`] when absent
+//! and lowered to [`MAX_TRANSCRIPT_PAGE_ITEMS`]; any other value of either
+//! is `invalid_request`.
 //!
 //! [`Caller`]: crate::service::sources::Caller
 //!
@@ -71,37 +80,41 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use noetaxis_protocol::local::{
-    AGENT_QUERIES_PATH, APPROVAL_PATH, APPROVAL_POLICY_PATH, APPROVAL_STATE_PARAM, APPROVALS_PATH,
-    ARROW_STREAM_CONTENT_TYPE, ARTIFACT_PAGE_PATH, ARTIFACT_PATH, ATTACH_SESSION_PATH,
-    BEARER_SCHEME, BLOCKS_PATH, CANCEL_QUERY_PATH, CLOSE_SESSION_PATH, CORRECTION_PROPOSALS_PATH,
-    DECIDE_APPROVAL_PATH, DEFAULT_PAGE_LIMIT, DELETE_ARTIFACT_PATH, DETACH_SESSION_PATH,
-    DISCOVER_SOURCE_PATH, EVENTS_PATH, EXECUTE_BLOCK_PATH, IDEMPOTENCY_KEY_HEADER, NEGOTIATE_PATH,
-    PAGE_LIMIT_PARAM, PAGE_OFFSET_PARAM, PENDING_APPROVAL_STATE, QUERY_PATH, QUERY_POLICY_PATH,
-    REMOVE_SOURCE_PATH, RENAME_WORKSPACE_PATH, RESOLVE_TERMS_PATH, SEMANTIC_MODEL_PATH,
-    SESSIONS_PATH, SNAPSHOT_PATH, SOURCE_PATH, SOURCE_SCHEMA_PATH, SOURCES_PATH,
-    TERMINAL_INPUT_PATH, TERMINAL_OUTPUT_PATH, TERMINAL_PATH, TERMINAL_RESIZE_PATH,
-    TERMINAL_SCROLLBACK_PARAM, TERMINAL_SIGNAL_PATH, TERMINAL_SNAPSHOT_PATH, TERMINALS_PATH,
+    AGENT_BLOCK_PATH, AGENT_BLOCKS_PATH, AGENT_MESSAGES_PATH, AGENT_QUERIES_PATH,
+    AGENT_RESUME_PATH, AGENT_TRANSCRIPT_PATH, APPROVAL_PATH, APPROVAL_POLICY_PATH,
+    APPROVAL_STATE_PARAM, APPROVALS_PATH, ARROW_STREAM_CONTENT_TYPE, ARTIFACT_PAGE_PATH,
+    ARTIFACT_PATH, ATTACH_SESSION_PATH, BEARER_SCHEME, BLOCKS_PATH, CANCEL_QUERY_PATH,
+    CLOSE_SESSION_PATH, CORRECTION_PROPOSALS_PATH, DECIDE_APPROVAL_PATH, DEFAULT_PAGE_LIMIT,
+    DELETE_ARTIFACT_PATH, DETACH_SESSION_PATH, DISCOVER_SOURCE_PATH, EVENTS_PATH,
+    EXECUTE_BLOCK_PATH, IDEMPOTENCY_KEY_HEADER, NEGOTIATE_PATH, PAGE_LIMIT_PARAM,
+    PAGE_OFFSET_PARAM, PENDING_APPROVAL_STATE, QUERY_PATH, QUERY_POLICY_PATH, REMOVE_SOURCE_PATH,
+    RENAME_WORKSPACE_PATH, RESOLVE_TERMS_PATH, SEMANTIC_MODEL_PATH, SESSIONS_PATH, SNAPSHOT_PATH,
+    SOURCE_PATH, SOURCE_SCHEMA_PATH, SOURCES_PATH, TERMINAL_INPUT_PATH, TERMINAL_OUTPUT_PATH,
+    TERMINAL_PATH, TERMINAL_RESIZE_PATH, TERMINAL_SCROLLBACK_PARAM, TERMINAL_SIGNAL_PATH,
+    TERMINAL_SNAPSHOT_PATH, TERMINALS_PATH, TRANSCRIPT_AFTER_PARAM, TRANSCRIPT_LIMIT_PARAM,
     VALIDATE_STATEMENT_PATH, VERIFIED_KNOWLEDGE_PATH, WORKSPACE_PATH, WORKSPACES_PATH,
 };
 use noetaxis_protocol::remote::{DEVICES_PATH, ENROLL_PATH, REVOKE_DEVICE_PATH};
 use noetaxis_protocol::{
-    AgentQueryRequest, AgentQueryResponse, AttachResponse, CancelQueryResponse,
-    CloseSessionResponse, CreateSessionRequest, CreateSessionResponse, CreateSqlBlockRequest,
-    CreateSqlBlockResponse, CreateTerminalRequest, CreateTerminalResponse, CreateWorkspaceRequest,
-    CreateWorkspaceResponse, DecideApprovalRequest, DecideApprovalResponse, DeleteArtifactResponse,
-    DetachResponse, DiscoverSourceRequest, DiscoverSourceResponse, EnrollRequest, EnrollResponse,
-    ErrorBody, ErrorCode, ExecuteBlockResponse, IdempotencyKey, ListApprovalsResponse,
-    ListDevicesResponse, ListSessionsResponse, ListSourcesResponse, ListWorkspacesResponse,
-    MAX_SNAPSHOT_SCROLLBACK_ROWS, NegotiateRequest, NegotiateResponse, Principal,
-    ProposeCorrectionRequest, ProposeCorrectionResponse, RegisterSourceRequest,
-    RegisterSourceResponse, RemoveSourceResponse, RenameWorkspaceRequest, RenameWorkspaceResponse,
-    ResizeTerminalRequest, ResizeTerminalResponse, ResolveTermsRequest, ResolveTermsResponse,
-    RevokeDeviceResponse, SemanticModelResponse, ShowApprovalPolicyResponse, ShowApprovalResponse,
-    ShowArtifactResponse, ShowQueryPolicyResponse, ShowQueryResponse, ShowSourceResponse,
-    ShowTerminalResponse, ShowWorkspaceResponse, SignalTerminalRequest, SignalTerminalResponse,
-    Snapshot, SourceSchemaResponse, TerminalInputRequest, TerminalInputResponse,
-    TerminalSnapshotResponse, ValidateStatementRequest, ValidateStatementResponse,
-    VerifiedKnowledgeResponse,
+    AgentQueryRequest, AgentQueryResponse, AgentTranscriptResponse, AttachResponse,
+    CancelQueryResponse, CloseSessionResponse, CreateAgentBlockRequest, CreateAgentBlockResponse,
+    CreateSessionRequest, CreateSessionResponse, CreateSqlBlockRequest, CreateSqlBlockResponse,
+    CreateTerminalRequest, CreateTerminalResponse, CreateWorkspaceRequest, CreateWorkspaceResponse,
+    DEFAULT_TRANSCRIPT_PAGE_ITEMS, DecideApprovalRequest, DecideApprovalResponse,
+    DeleteArtifactResponse, DetachResponse, DiscoverSourceRequest, DiscoverSourceResponse,
+    EnrollRequest, EnrollResponse, ErrorBody, ErrorCode, ExecuteBlockResponse, IdempotencyKey,
+    ListApprovalsResponse, ListDevicesResponse, ListSessionsResponse, ListSourcesResponse,
+    ListWorkspacesResponse, MAX_SNAPSHOT_SCROLLBACK_ROWS, MAX_TRANSCRIPT_PAGE_ITEMS,
+    NegotiateRequest, NegotiateResponse, Principal, ProposeCorrectionRequest,
+    ProposeCorrectionResponse, RegisterSourceRequest, RegisterSourceResponse, RemoveSourceResponse,
+    RenameWorkspaceRequest, RenameWorkspaceResponse, ResizeTerminalRequest, ResizeTerminalResponse,
+    ResolveTermsRequest, ResolveTermsResponse, ResumeAgentBlockRequest, ResumeAgentBlockResponse,
+    RevokeDeviceResponse, SemanticModelResponse, SendAgentMessageRequest, SendAgentMessageResponse,
+    ShowAgentBlockResponse, ShowApprovalPolicyResponse, ShowApprovalResponse, ShowArtifactResponse,
+    ShowQueryPolicyResponse, ShowQueryResponse, ShowSourceResponse, ShowTerminalResponse,
+    ShowWorkspaceResponse, SignalTerminalRequest, SignalTerminalResponse, Snapshot,
+    SourceSchemaResponse, TerminalInputRequest, TerminalInputResponse, TerminalSnapshotResponse,
+    ValidateStatementRequest, ValidateStatementResponse, VerifiedKnowledgeResponse,
 };
 use serde::de::DeserializeOwned;
 
@@ -206,6 +219,11 @@ fn routes() -> Router<Connection> {
         .route(TERMINAL_INPUT_PATH, post(terminal_input))
         .route(TERMINAL_RESIZE_PATH, post(resize_terminal))
         .route(TERMINAL_SIGNAL_PATH, post(signal_terminal))
+        .route(AGENT_BLOCKS_PATH, post(create_agent))
+        .route(AGENT_BLOCK_PATH, get(show_agent))
+        .route(AGENT_MESSAGES_PATH, post(send_agent_message))
+        .route(AGENT_RESUME_PATH, post(resume_agent))
+        .route(AGENT_TRANSCRIPT_PATH, get(agent_transcript))
 }
 
 async fn not_found() -> Refusal {
@@ -720,6 +738,89 @@ async fn signal_terminal(
     ))
 }
 
+async fn create_agent(
+    State(connection): State<Connection>,
+    device: Option<Extension<AuthenticatedDevice>>,
+    id: Result<Path<String>, PathRejection>,
+    headers: HeaderMap,
+    body: Result<Bytes, BytesRejection>,
+) -> Reply<CreateAgentBlockResponse> {
+    let _admitted = connection.service.admit()?;
+    let id = path_id(id)?;
+    let key = idempotency_key(&headers)?;
+    let request: CreateAgentBlockRequest = parse_body(body)?;
+    let principal = principal(connection.caller, device)?;
+    Ok(Json(
+        connection
+            .service
+            .create_agent(&id, &key, request, principal)
+            .await?,
+    ))
+}
+
+async fn show_agent(
+    State(connection): State<Connection>,
+    id: Result<Path<String>, PathRejection>,
+) -> Reply<ShowAgentBlockResponse> {
+    let id = path_id(id)?;
+    Ok(Json(connection.service.show_agent(&id).await?))
+}
+
+async fn send_agent_message(
+    State(connection): State<Connection>,
+    device: Option<Extension<AuthenticatedDevice>>,
+    id: Result<Path<String>, PathRejection>,
+    headers: HeaderMap,
+    body: Result<Bytes, BytesRejection>,
+) -> Reply<SendAgentMessageResponse> {
+    let _admitted = connection.service.admit()?;
+    let id = path_id(id)?;
+    let key = idempotency_key(&headers)?;
+    let request: SendAgentMessageRequest = parse_body(body)?;
+    let principal = principal(connection.caller, device)?;
+    Ok(Json(
+        connection
+            .service
+            .send_agent_message(&id, &key, request, principal)
+            .await?,
+    ))
+}
+
+async fn resume_agent(
+    State(connection): State<Connection>,
+    device: Option<Extension<AuthenticatedDevice>>,
+    id: Result<Path<String>, PathRejection>,
+    headers: HeaderMap,
+    body: Result<Bytes, BytesRejection>,
+) -> Reply<ResumeAgentBlockResponse> {
+    let _admitted = connection.service.admit()?;
+    let id = path_id(id)?;
+    let key = idempotency_key(&headers)?;
+    let request: ResumeAgentBlockRequest = parse_body(body)?;
+    let principal = principal(connection.caller, device)?;
+    Ok(Json(
+        connection
+            .service
+            .resume_agent(&id, &key, request, principal)
+            .await?,
+    ))
+}
+
+async fn agent_transcript(
+    State(connection): State<Connection>,
+    id: Result<Path<String>, PathRejection>,
+    RawQuery(query): RawQuery,
+) -> Reply<AgentTranscriptResponse> {
+    let id = path_id(id)?;
+    let (after, limit) = transcript_range(query.as_deref())?;
+    Ok(Json(
+        connection
+            .service
+            .agent_transcript(&id, after, limit)
+            .await?,
+    ))
+}
+
 async fn enroll(
     State(connection): State<Connection>,
     body: Result<Bytes, BytesRejection>,
@@ -782,6 +883,37 @@ fn page_range(query: Option<&str>) -> Result<(u64, u64), Refusal> {
         })?;
     }
     Ok((offset, limit))
+}
+
+/// The `after` and `limit` of a transcript page's query string: whole
+/// numbers when present, else 0 and [`DEFAULT_TRANSCRIPT_PAGE_ITEMS`]; a
+/// `limit` of 0 is refused and a greater one than
+/// [`MAX_TRANSCRIPT_PAGE_ITEMS`] lowered to it; other parameters are
+/// ignored.
+fn transcript_range(query: Option<&str>) -> Result<(u64, u64), Refusal> {
+    let mut after = 0;
+    let mut limit = DEFAULT_TRANSCRIPT_PAGE_ITEMS;
+    for pair in query.unwrap_or_default().split('&') {
+        let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
+        let target = match name {
+            TRANSCRIPT_AFTER_PARAM => &mut after,
+            TRANSCRIPT_LIMIT_PARAM => &mut limit,
+            _ => continue,
+        };
+        *target = whole_number(value).ok_or_else(|| {
+            Refusal(ErrorBody::new(
+                ErrorCode::InvalidRequest,
+                format!("the {name} of a transcript page must be a whole number"),
+            ))
+        })?;
+    }
+    if limit == 0 {
+        return Err(Refusal(ErrorBody::new(
+            ErrorCode::InvalidRequest,
+            format!("the {TRANSCRIPT_LIMIT_PARAM} of a transcript page is at least 1"),
+        )));
+    }
+    Ok((after, limit.min(MAX_TRANSCRIPT_PAGE_ITEMS)))
 }
 
 /// Whether the query string of a list of approvals asks for the pending
@@ -927,6 +1059,23 @@ mod tests {
             "scrollback",
         ] {
             let Refusal(refusal) = scrollback_rows(Some(query)).unwrap_err();
+            assert_eq!(refusal.code, ErrorCode::InvalidRequest, "{query}");
+        }
+    }
+
+    #[test]
+    fn a_transcript_page_takes_whole_numbers_a_positive_limit_and_defaults() {
+        for (query, range) in [
+            (None, (0, DEFAULT_TRANSCRIPT_PAGE_ITEMS)),
+            (Some(""), (0, DEFAULT_TRANSCRIPT_PAGE_ITEMS)),
+            (Some("after=7"), (7, DEFAULT_TRANSCRIPT_PAGE_ITEMS)),
+            (Some("after=2&limit=3&other=x"), (2, 3)),
+            (Some("limit=99999"), (0, MAX_TRANSCRIPT_PAGE_ITEMS)),
+        ] {
+            assert_eq!(transcript_range(query).unwrap(), range, "{query:?}");
+        }
+        for query in ["limit=0", "after=-1", "after=", "limit=1.5", "after"] {
+            let Refusal(refusal) = transcript_range(Some(query)).unwrap_err();
             assert_eq!(refusal.code, ErrorCode::InvalidRequest, "{query}");
         }
     }

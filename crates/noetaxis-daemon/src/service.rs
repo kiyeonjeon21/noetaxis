@@ -16,10 +16,13 @@
 //! enrolling, listing, revoking and authenticating the devices of the
 //! remote listener, in [`approvals`], proposing semantic corrections,
 //! listing, showing and deciding their approvals, showing the approval
-//! policy and denying an approval no one decided in time, and, in
+//! policy and denying an approval no one decided in time, in
 //! [`terminals`], creating terminal blocks, showing them, taking snapshots
 //! of their screens, following their output, and sending them input,
-//! resizes and signals.
+//! resizes and signals, and, in [`agents`], creating Agent blocks, showing
+//! them, sending them messages, resuming them and reading their
+//! transcripts, each turn a Claude Code process the service drives to its
+//! end.
 //! It takes and returns the types of `noetaxis-protocol` and refuses with
 //! its structured [`ErrorBody`]; the transport only carries them.
 //!
@@ -58,7 +61,8 @@
 //! It is raised after a commit, never before, by every mutation of this
 //! service, by the driver of each query after each of its transitions, by
 //! the timeout of each approval that denies it, by the owner of each
-//! terminal that records its end, and by the control lines of
+//! terminal that records its end, by the driver of each Agent block's turn
+//! after each line it records, and by the control lines of
 //! `noetaxisd run` ([`Service::advanced`]); it
 //! carries no event, so a watcher reads the events from the store, where
 //! they already are.
@@ -72,8 +76,10 @@
 //! Work is admitted only while it serves: the transport takes an
 //! [`Admitted`] ticket with [`Service::admit`] for each mutating request,
 //! each query's driver holds one until its query reached a terminal state,
-//! and the owner of each live terminal holds one until it recorded the
-//! terminal's end; once the service stops serving, [`Service::admit`]
+//! the owner of each live terminal holds one until it recorded the
+//! terminal's end, and the driver of each Agent block's turn holds one until
+//! it recorded the turn's end; once the service stops serving,
+//! [`Service::admit`]
 //! refuses with [`ErrorCode::ShuttingDown`].
 //! Each event stream and each terminal output stream holds a [`Streaming`]
 //! ticket from [`Service::open_stream`] until its close is written.
@@ -92,9 +98,14 @@
 //!    persists its final screen, records the terminal `interrupted` with the
 //!    reason `daemon_shutdown` and the status it reaped, ends its output
 //!    streams with [`OutputEnd::GoingAway`] and closes its PTY (see
-//!    "Stopping and restarting" in [`terminals`]);
+//!    "Stopping and restarting" in [`terminals`]); and the driver of each
+//!    Agent block's turn, which watches the phase too, kills its Claude Code
+//!    process with its process group, reaps it and records the block
+//!    `interrupted` with the reason `daemon_shutdown` (see "Stopping and
+//!    restarting" in [`agents`]);
 //! 3. waits, for at most [`SHUTDOWN_WORK_DEADLINE`], until no admitted work
-//!    remains, the owners of the terminals included;
+//!    remains, the owners of the terminals and the drivers of the turns
+//!    included;
 //! 4. moves to [`Phase::GoingAway`]: each subscription sends every event
 //!    committed up to then, the `interrupted` ones included, and ends with
 //!    [`StreamEnd::GoingAway`], which the transport closes with the reason
@@ -102,6 +113,7 @@
 //! 5. waits, for at most [`SHUTDOWN_STREAM_DEADLINE`], until every stream
 //!    wrote its close.
 
+pub mod agents;
 pub mod approvals;
 pub mod artifacts;
 pub mod devices;
@@ -159,6 +171,7 @@ pub struct Service {
     revocations: devices::Revocations,
     settling: approvals::Settling,
     terminals: terminals::Terminals,
+    agents: agents::Agents,
 }
 
 /// How long [`Service::shut_down`] waits for the admitted work, the drivers
@@ -359,9 +372,12 @@ impl Service {
     /// their artifacts through `queries`, whose subscriptions queue at most
     /// [`EVENT_BUFFER`] events, and whose terminals keep at most
     /// [`DEFAULT_TERMINAL_SCROLLBACK_BYTES`] of history each and persist
-    /// their screens in the state directory of `sources`.
+    /// their screens in the state directory of `sources`, and whose Agent
+    /// blocks run the default executables of [`crate::agent`] in that state
+    /// directory.
     pub fn new(store: Arc<Store>, sources: SourceHost, queries: QueryHost) -> Self {
         let terminals = terminals::Terminals::new(&sources.state_dir());
+        let agents = agents::Agents::new(&sources.state_dir());
         Self {
             store,
             advanced: Signals::default(),
@@ -373,6 +389,7 @@ impl Service {
             revocations: devices::Revocations::default(),
             settling: approvals::Settling::default(),
             terminals,
+            agents,
         }
     }
 
@@ -448,9 +465,10 @@ impl Service {
     }
 
     /// Stops the service gracefully: refuses new work, records every live
-    /// query and every live terminal `interrupted`, the terminal's process
-    /// killed and reaped, sends the event streams what is committed and
-    /// closes them; see "Shutting down" in the module documentation.
+    /// query, every live terminal and every Agent block whose turn runs
+    /// `interrupted`, the terminal's and the turn's process killed and
+    /// reaped, sends the event streams what is committed and closes them;
+    /// see "Shutting down" in the module documentation.
     ///
     /// A second call finds the work already stopped and waits only for what
     /// is left.
@@ -854,6 +872,11 @@ fn store_error(error: StoreError) -> ErrorBody {
         StoreError::UnknownTerminal { .. } => ErrorCode::UnknownTerminal,
         StoreError::TerminalNotRunning { .. } => ErrorCode::TerminalNotRunning,
         StoreError::InvalidTerminal { .. } => ErrorCode::InvalidRequest,
+        StoreError::UnknownAgent { .. } => ErrorCode::UnknownAgentBlock,
+        StoreError::AgentBusy { .. } => ErrorCode::AgentBlockBusy,
+        StoreError::AgentNotResumable { .. } => ErrorCode::AgentBlockNotResumable,
+        StoreError::AgentNotRunning { .. } => ErrorCode::AgentBlockNotRunning,
+        StoreError::InvalidAgent { .. } => ErrorCode::InvalidRequest,
         _ => ErrorCode::Internal,
     };
     ErrorBody::new(code, error.to_string())
@@ -1137,6 +1160,39 @@ mod tests {
             (
                 StoreError::InvalidTerminal {
                     reason: "no command".to_owned(),
+                },
+                ErrorCode::InvalidRequest,
+            ),
+            (
+                StoreError::UnknownAgent {
+                    id: crate::id::BlockId::mint().unwrap(),
+                },
+                ErrorCode::UnknownAgentBlock,
+            ),
+            (
+                StoreError::AgentBusy {
+                    id: crate::id::BlockId::mint().unwrap(),
+                },
+                ErrorCode::AgentBlockBusy,
+            ),
+            (
+                StoreError::AgentNotResumable {
+                    id: crate::id::BlockId::mint().unwrap(),
+                    state: store::AgentState::Idle,
+                    has_session: true,
+                },
+                ErrorCode::AgentBlockNotResumable,
+            ),
+            (
+                StoreError::AgentNotRunning {
+                    id: crate::id::BlockId::mint().unwrap(),
+                    state: store::AgentState::Failed,
+                },
+                ErrorCode::AgentBlockNotRunning,
+            ),
+            (
+                StoreError::InvalidAgent {
+                    reason: "too long".to_owned(),
                 },
                 ErrorCode::InvalidRequest,
             ),

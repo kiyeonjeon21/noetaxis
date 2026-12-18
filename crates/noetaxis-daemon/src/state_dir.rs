@@ -2,8 +2,11 @@
 //! use it.
 //!
 //! The state directory holds the workspace store and the daemon lock, the
-//! [`GRAPHS_DIR`] directory of the graph files of registered sources, and
-//! the [`TERMINALS_DIR`] directory of the persisted screens of terminals.
+//! [`GRAPHS_DIR`] directory of the graph files of registered sources, the
+//! [`TERMINALS_DIR`] directory of the persisted screens of terminals, the
+//! [`AGENTS_DIR`] directory of the working directories of Agent blocks, and
+//! the [`AGENT_RUNS_DIR`] directory of the MCP configurations of the turns
+//! that run.
 //! It is chosen, first match wins, by:
 //!
 //! 1. the `--state-dir` flag of `noetaxisd`;
@@ -54,6 +57,18 @@ pub const GRAPHS_DIR: &str = "graphs";
 /// per terminal, named by its `blk_` ID, holding its persisted screen; see
 /// "Persistence" in [`crate::service::terminals`].
 pub const TERMINALS_DIR: &str = "terminals";
+
+/// The directory of the Agent blocks in the state directory: one working
+/// directory per Agent block, named by its `blk_` ID, in which every turn of
+/// the block runs Claude Code; see "Working directories" in
+/// [`crate::agent`].
+pub const AGENTS_DIR: &str = "agents";
+
+/// The directory of the run-local MCP configurations in the state
+/// directory: one file per running turn, `<BLOCK_ID>-<VERSION>.mcp.json`,
+/// removed when the turn ends and swept when the daemon starts; see
+/// [`crate::agent::mcp_config`].
+pub const AGENT_RUNS_DIR: &str = "agent-runs";
 
 /// Everything that can go wrong with the state directory.
 #[derive(Debug, thiserror::Error)]

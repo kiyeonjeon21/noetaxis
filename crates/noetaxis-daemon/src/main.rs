@@ -24,6 +24,9 @@ use std::thread;
 use std::time::Duration;
 
 use clap::{ArgGroup, CommandFactory, Parser, Subcommand};
+use noetaxis_daemon::agent::{
+    self as adapter, CLAUDE_CODE_VAR, Executables, NOETAXIS_EXECUTABLE_VAR,
+};
 use noetaxis_daemon::artifact::{
     self, ArtifactDir, Caps, MAX_BYTES_VAR, MAX_ROWS_VAR, SweepReport, WORKSPACE_QUOTA_VAR,
 };
@@ -37,7 +40,7 @@ use noetaxis_daemon::secret::{self, BackendKind, Resolver, SECRET_BACKEND_VAR};
 use noetaxis_daemon::service::{
     DEFAULT_EVENT_RETENTION, DEFAULT_TERMINAL_SCROLLBACK_BYTES, EVENT_BUFFER, EVENT_BUFFER_VAR,
     EVENT_RETENTION_VAR, QueryHost, Resumed, Service, SourceHost, Swept,
-    TERMINAL_SCROLLBACK_BYTES_VAR, terminals,
+    TERMINAL_SCROLLBACK_BYTES_VAR, agents, terminals,
 };
 use noetaxis_daemon::state_dir::{self, Environment, Platform, StateDirLock};
 use noetaxis_daemon::store::Store;
@@ -84,7 +87,9 @@ enum Commands {
     /// interrupted (it never runs one again), records every terminal a
     /// killed daemon left running as interrupted (it starts no process for
     /// it and signals none), removes every file of the terminals directory
-    /// that no terminal names, denies by its timeout every
+    /// that no terminal names, records every Agent block a killed daemon left
+    /// running as interrupted (it starts no Claude Code for it) and removes
+    /// the MCP configurations of its turns, denies by its timeout every
     /// pending approval whose deadline passed while no daemon ran (every
     /// other one stays pending until its deadline, and none is approved),
     /// removes every file of the artifacts directory that no artifact record
@@ -101,7 +106,9 @@ enum Commands {
     /// shutting_down and stops listening, records every running or queued
     /// query as interrupted, persists the screen of every running terminal,
     /// kills and reaps its process and records it as interrupted, closing
-    /// its output streams with the reason going_away, leaves every pending
+    /// its output streams with the reason going_away, kills and reaps the
+    /// Claude Code process of every Agent block whose turn runs and records
+    /// the block as interrupted, leaves every pending
     /// approval pending, sends each event stream every committed event and
     /// closes it with the reason going_away, removes the listen-address and
     /// local-token files, and
@@ -122,6 +129,17 @@ enum Commands {
     /// client names and TERM, keeps its screen whether or not a client is
     /// attached, and persists that screen in the terminals directory of the
     /// state directory.
+    ///
+    /// Clients create Agent blocks: each turn of one is a Claude Code
+    /// process the daemon runs headless with --print and stream-json input
+    /// and output, with an MCP configuration of its own that names `noetaxis
+    /// mcp` for the block, in the agent-runs directory of the state
+    /// directory, and with only the variables HOME, PATH, USER, LOGNAME,
+    /// SHELL, TMPDIR, LANG, LC_ALL, LC_CTYPE, LC_MESSAGES, TZ and
+    /// CLAUDE_CONFIG_DIR of the daemon's environment. The daemon records
+    /// what Claude Code writes as the block's transcript; it never passes a
+    /// flag that skips Claude Code's permission checks and never reads or
+    /// writes Claude Code's own configuration.
     ///
     /// It writes its log on stderr, one JSON object per line with the keys
     /// timestamp (RFC 3339, UTC), level, target, message and fields (the
@@ -237,6 +255,26 @@ enum Commands {
         /// sets it; the default is 4194304 (4 MiB).
         #[arg(long, value_name = "BYTES")]
         terminal_scrollback_bytes: Option<NonZeroU64>,
+
+        /// The Claude Code executable the turns of Agent blocks run: a path,
+        /// or a name looked up on PATH when each turn starts.
+        ///
+        /// No request of a client chooses it. Without this flag, the
+        /// NOETAXIS_CLAUDE_CODE environment variable sets it; the default is
+        /// claude, looked up on PATH. A turn whose executable cannot be found
+        /// or started is refused with agent_spawn_failed and records
+        /// nothing.
+        #[arg(long, value_name = "PATH")]
+        claude_code: Option<PathBuf>,
+
+        /// The noetaxis executable the MCP configuration of each Agent block
+        /// names, which Claude Code starts as `noetaxis mcp` for the block.
+        ///
+        /// No request of a client chooses it. Without this flag, the
+        /// NOETAXIS_EXECUTABLE environment variable sets it; the default is
+        /// the noetaxis beside this noetaxisd.
+        #[arg(long, value_name = "PATH")]
+        noetaxis_executable: Option<PathBuf>,
     },
 
     /// Prints the state directory and exits, without creating it or starting
@@ -603,6 +641,8 @@ fn execute(flag: Option<&Path>, command: Commands) -> Result<(), Failure> {
             artifact_max_bytes,
             workspace_quota_bytes,
             terminal_scrollback_bytes,
+            claude_code,
+            noetaxis_executable,
         } => {
             const POSITIVE: &str = "a positive integer";
             let positive = |value: u64| NonZeroU64::new(value).unwrap_or(NonZeroU64::MIN);
@@ -658,6 +698,20 @@ fn execute(flag: Option<&Path>, command: Commands) -> Result<(), Failure> {
                     POSITIVE,
                 )?
                 .get(),
+                executables: Executables {
+                    claude_code: setting(
+                        claude_code,
+                        CLAUDE_CODE_VAR,
+                        PathBuf::from(adapter::DEFAULT_CLAUDE_CODE),
+                        "a path",
+                    )?,
+                    noetaxis: setting(
+                        noetaxis_executable,
+                        NOETAXIS_EXECUTABLE_VAR,
+                        adapter::default_noetaxis(),
+                        "a path",
+                    )?,
+                },
             };
             run(&state_dir, &settings)
         }
@@ -691,6 +745,7 @@ struct Settings {
     caps: Caps,
     workspace_quota: u64,
     terminal_scrollback: u64,
+    executables: Executables,
 }
 
 /// The value of a setting: the flag's `flag`, else the environment
@@ -747,6 +802,22 @@ fn run(state_dir: &Path, settings: &Settings) -> Result<(), Failure> {
         tracing::info!(
             files = recovered.swept,
             "terminal files no terminal names removed"
+        );
+    }
+    // No Claude Code runs for this process yet: every Agent block still
+    // recorded running was left by a daemon that was killed, and only a
+    // client's message or resume starts it again.
+    let recovered = agents::recover(&store, state_dir)?;
+    if recovered.interrupted > 0 {
+        tracing::info!(
+            agent_blocks = recovered.interrupted,
+            "running Agent blocks recorded as interrupted"
+        );
+    }
+    if recovered.swept > 0 {
+        tracing::info!(
+            files = recovered.swept,
+            "MCP configurations of ended turns removed"
         );
     }
     let backend = secret::open(settings.secret_backend, state_dir)?;
@@ -811,7 +882,8 @@ fn run(state_dir: &Path, settings: &Settings) -> Result<(), Failure> {
     let service = Arc::new(
         Service::new(Arc::clone(&store), sources, queries)
             .with_event_buffer(settings.event_buffer)
-            .with_terminal_scrollback_bytes(settings.terminal_scrollback),
+            .with_terminal_scrollback_bytes(settings.terminal_scrollback)
+            .with_agent_executables(settings.executables.clone()),
     );
     // Beside the interrupted queries, before anything is served: every
     // approval left pending whose deadline passed while no daemon ran is

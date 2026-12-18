@@ -44,6 +44,10 @@
 //! A test of terminals includes `terminals.rs` beside this file, which
 //! creates terminals, follows their output streams and waits for their
 //! states and persisted screens.
+//! A test of Agent blocks includes `agents.rs` beside this file, which runs
+//! the daemon with the fake Claude Code of `examples/fake_claude.rs`,
+//! creates Agent blocks, sends them messages and follows their turns'
+//! events.
 //! A test of terminal leaks includes `processes.rs` beside this file, which
 //! counts a daemon's open descriptors and reads the state, parent and
 //! children of processes from outside the daemon.
@@ -120,6 +124,8 @@ impl Daemon {
             .env_remove("NOETAXIS_ARTIFACT_MAX_BYTES")
             .env_remove("NOETAXIS_WORKSPACE_QUOTA_BYTES")
             .env_remove("NOETAXIS_TERMINAL_SCROLLBACK_BYTES")
+            .env_remove("NOETAXIS_CLAUDE_CODE")
+            .env_remove("NOETAXIS_EXECUTABLE")
             .env("NOETAXIS_SECRET_BACKEND", "file")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
