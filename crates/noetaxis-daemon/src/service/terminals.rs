@@ -163,7 +163,7 @@
 //! the offset, so every byte comes once at its offset, and queues each chunk
 //! in a queue of [`OUTPUT_QUEUE_CHUNKS`] chunks of the client's own, a chunk
 //! pushed behind others joining the last one queued when it can (see
-//! [`queue`]).
+//! `service/terminals/queue.rs`).
 //! A chunk that finds the queue full, or a subscription that fell behind the
 //! replay ring, ends the stream with [`OutputEnd::ResnapshotRequired`]
 //! before any chunk still queued, never with a gap.
@@ -312,7 +312,7 @@ pub const OUTPUT_END_GRACE: Duration = Duration::from_secs(2);
 
 /// How many chunks of output one client's queue holds; a chunk is at most
 /// 16 KiB, and one pushed behind others joins the last one queued when it
-/// can (see [`queue`]).
+/// can (see `service/terminals/queue.rs`).
 pub const OUTPUT_QUEUE_CHUNKS: usize = 256;
 
 /// How many of the latest idempotency keys of input and signals a terminal
