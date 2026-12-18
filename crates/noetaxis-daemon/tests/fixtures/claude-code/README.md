@@ -45,7 +45,8 @@ The block ended `idle` with the reason `turn_completed`.
 - The output has six lines: `system` of subtype `init`, `assistant` with a `tool_use` block, `rate_limit_event`, `user` with a `tool_result` block, `assistant` with a `text` block, and `result`.
 - Every line carries the session ID, and the `init` line names the MCP server `noetaxis` of the run-local configuration as `connected`, with the source `dynamic`.
 - Lines and fields the parser does not know, such as `rate_limit_event`, the `caller` of a `tool_use` block, `wire_tool_inputs` and `tool_result_meta`, are ignored; the parser needed no change.
-- The `init` line reports the `permissionMode` `auto`, which comes from the user's own Claude Code settings: the adapter passes no permission mode.
+- The `init` line reports the `permissionMode` `auto`, which came from the user's own Claude Code settings: at the time of the capture the adapter passed no permission mode.
+  It now passes `--permission-mode manual` on every turn for this reason (ADR 0041, "The permission mode"); the command line above is the one of the capture, without it.
   The `tool_result_meta` of the Bash call reports `"decision":"accept","source":"config","reason_type":"classifier"`, so Claude Code accepted the call itself and did not call the permission prompt tool; the transcript holds no `permission_request`.
 
 ## Scrub record

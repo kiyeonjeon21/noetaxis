@@ -611,7 +611,8 @@ No client chooses either executable.
 Discover the sources Claude Code should see, as "Point an agent at the MCP server" above says.
 
 The daemon never changes Claude Code's configuration, and Claude Code keeps reading its own settings.
-Those settings decide which tools Claude Code asks about at all: a tool they allow, or a permission mode they set that accepts calls by itself, such as `auto`, runs with no approval, so review them before you let an Agent block run.
+The daemon starts every turn in Claude Code's Manual permission mode (`--permission-mode manual`), whatever mode those settings set, so a mode such as `auto` there does not let Claude Code run a command by itself.
+The rest of those settings still decide which tools Claude Code asks about at all: a call their `permissions.allow` rules, a `PreToolUse` hook or an installed mod approve runs with no approval, so review them before you let an Agent block run.
 
 ### Set the allow list
 

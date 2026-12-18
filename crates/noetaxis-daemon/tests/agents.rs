@@ -114,8 +114,10 @@ fn arguments(invocation: &Value) -> Vec<String> {
 }
 
 /// Checks the arguments of one start of the fake against the adapter's
-/// documented list, resuming `resume` when given, with none of the flags or
-/// modes that skip Claude Code's permission checks, and answers the MCP
+/// documented list, resuming `resume` when given, with the permission mode
+/// `manual` exactly once and none of the flags or modes that skip Claude
+/// Code's permission checks or accept tool calls without asking, and
+/// answers the MCP
 /// configuration file it names, which must lie in `state_dir`.
 fn check_arguments(invocation: &Value, state_dir: &Path, resume: Option<&str>) -> PathBuf {
     let args = arguments(invocation);
@@ -135,6 +137,8 @@ fn check_arguments(invocation: &Value, state_dir: &Path, resume: Option<&str>) -
     expected.extend(
         [
             "--strict-mcp-config",
+            "--permission-mode",
+            "manual",
             "--permission-prompt-tool",
             "mcp__noetaxis__permission_prompt",
         ]
@@ -155,9 +159,15 @@ fn check_arguments(invocation: &Value, state_dir: &Path, resume: Option<&str>) -
     for arg in &args {
         assert_ne!(arg, SKIP_FLAG);
         assert_ne!(arg, ALLOW_SKIP_FLAG);
-        assert!(!arg.starts_with("--permission-mode"), "{arg}");
+        assert!(!arg.starts_with("--permission-mode="), "{arg}");
         assert!(!FORBIDDEN_MODES.contains(&arg.as_str()), "{arg}");
     }
+    let modes: Vec<&str> = args
+        .windows(2)
+        .filter(|pair| pair[0] == "--permission-mode")
+        .map(|pair| pair[1].as_str())
+        .collect();
+    assert_eq!(modes, ["manual"]);
     config
 }
 

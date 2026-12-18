@@ -46,7 +46,9 @@
 //! # What the adapter never does
 //!
 //! - It never passes a flag or a permission mode that skips Claude Code's
-//!   permission checks: every tool Claude Code would ask about goes to the
+//!   permission checks or accepts a tool call without asking: it pins the
+//!   Manual mode ([`args::MANUAL_MODE`]) over the mode of the user's
+//!   settings, and every tool Claude Code would ask about goes to the
 //!   permission tool of the block's MCP server ([`args::PERMISSION_TOOL`]).
 //! - It never reads, writes or forwards Claude Code's own configuration,
 //!   its authentication or its internal storage: no code of the daemon

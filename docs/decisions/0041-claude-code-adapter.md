@@ -41,6 +41,17 @@ This record decides the interface the daemon uses to run Claude Code, the flags 
 - **Claude Code's permission prompt tool, an MCP tool of the block's own MCP server that answers each permission request through the daemon.**
   This is the chosen option.
 
+### The permission mode
+
+- **No `--permission-mode`, so Claude Code starts in the mode of the user's settings.**
+  Rejected: the capture shows that mode was `auto`, in which Claude Code accepted a Bash call by itself and never asked the permission tool, so a message from any device ran a command with no approval and no `approval.requested` record.
+- **A mode that asks nobody, such as `dontAsk`.**
+  Rejected: Claude Code denies every call that would prompt (https://code.claude.com/docs/en/permission-modes, "Deny tool calls that need approval with dontAsk mode"), so a person's approval could never let a tool run.
+- **`--permission-mode manual`, pinned on every turn.**
+  This is the chosen option: Manual mode asks before most edits, shell commands and network requests, and the permission tool is what asks.
+- **Also leaving out the user's settings with `--setting-sources`, so that their `permissions.allow` rules and hooks cannot approve a tool.**
+  Not chosen in this milestone: it would also drop the user's `permissions.deny` rules and settings Claude Code needs to run, such as a credential helper (`apiKeyHelper`, https://code.claude.com/docs/en/settings), and its effect on a real turn was not captured; the residual risk is under "Limitations".
+
 ### Where an Agent block lives in the store
 
 - **A row of `blocks` with a new block type.**
@@ -89,11 +100,13 @@ The adapter was verified against Claude Code 2.1.353, the version `claude --vers
 | `--verbose` | Required for stream-json output in print mode. | `claude --help` 2.1.353: "--verbose  Override the verbose setting"; executed on 2.1.353, `claude -p --input-format stream-json --output-format stream-json` without it exits 1 with `Error: When using --print, --output-format=stream-json requires --verbose`; every stream-json example of https://code.claude.com/docs/en/cli-reference passes it. |
 | `--mcp-config <FILE>` | The run-local MCP configuration of the turn, a file in the daemon's state directory. | `claude --help` 2.1.353: "--mcp-config <configs...>  Load MCP servers from JSON files or strings (space-separated)". |
 | `--strict-mcp-config` | Claude Code loads the MCP servers of that file and none of the user's other MCP configurations. | `claude --help` 2.1.353: "--strict-mcp-config  Only use built-in MCP servers and those from --mcp-config, ignoring all other MCP configurations"; https://code.claude.com/docs/en/cli-reference, `--strict-mcp-config`, which names `.mcp.json`, `~/.claude.json` and plugins as the configurations skipped. |
+| `--permission-mode manual` | Claude Code starts the turn in Manual mode, whatever permission mode the user's settings set, so a tool call that needs approval goes to the permission tool and is not accepted by a mode such as `auto`. | `claude --help` 2.1.353: "--permission-mode <mode>  Permission mode to use for the session (choices: "acceptEdits", "auto", "bypassPermissions", "manual", "dontAsk", "plan")"; https://code.claude.com/docs/en/cli-reference, `--permission-mode`: "Accepts `default`, ... or `manual` as an alias for `default`", "Overrides `defaultMode` from settings files"; https://code.claude.com/docs/en/permission-modes, "Which mode a session starts in", where the flag comes before every settings file, and "Tool calls denied in `claude -p` and Agent SDK runs": "Calls needing approval are denied unless you approve them with an allow rule, hook, `canUseTool` callback, or `--permission-prompt-tool`"; https://code.claude.com/docs/en/sessions, "Permission mode on resume": `claude -p --resume` starts in the mode a new `claude -p` run would, so the flag holds on a resumed turn too. |
 | `--permission-prompt-tool mcp__noetaxis__permission_prompt` | Claude Code asks the permission tool of the block's Noetaxis MCP server before it uses a tool it would otherwise ask a person about. | It has no `--help` entry of its own in 2.1.353; the help of `--permission-prompts` names it ("host" (the SDK host or --permission-prompt-tool)), and https://code.claude.com/docs/en/cli-reference, `--permission-prompt-tool`, documents it: "Specify an MCP tool to handle permission prompts in non-interactive mode. Pass the full name, such as `mcp__<server>__<tool>`, of a tool on an MCP server that the run loads." |
 | `--resume <SESSION_ID>`, only on a turn that resumes | Claude Code continues the session the daemon recorded from an earlier turn's output. | `claude --help` 2.1.353: "-r, --resume [value]  Resume a conversation by session ID or name, or pick from a list"; https://code.claude.com/docs/en/headless, "Use ... `--resume` with a session ID to continue a specific conversation". |
 
 No other argument is ever passed.
 The documentation and source URLs were read on 2026-12-19.
+The committed capture predates `--permission-mode manual`: it ran with every other argument of the table, and no turn with the pinned mode was captured, so what the mode does rests on the help text and the documentation cited above.
 
 ### The stream-json messages relied on
 
@@ -157,7 +170,7 @@ The working directory is `<state-dir>/agents/<BLOCK_ID>`, created 0700 at the bl
 
 ### What the adapter never does
 
-- It never passes a flag or a permission mode that skips Claude Code's permission checks, and builds no `--permission-mode` at all.
+- It never passes a flag or a permission mode that skips Claude Code's permission checks or accepts a tool call without asking: its one `--permission-mode` is `manual`, and it never passes `bypassPermissions`, `acceptEdits`, `auto`, `dontAsk` or `plan`.
 - It never reads, writes or forwards Claude Code's configuration, authentication or internal storage: no code of the daemon builds a path under the home directory's `.claude`, its `.claude.json` or `CLAUDE_CONFIG_DIR`.
 - The MCP configuration it writes is the owner-only file `<state-dir>/agent-runs/<BLOCK_ID>-<VERSION>.mcp.json`, outside every working directory, removed when the turn ends and swept when the daemon starts; it holds no secret, since `noetaxis mcp` reads the local token from the state directory itself.
 - It never gives the process a credential of the daemon.
@@ -275,9 +288,10 @@ The daemon depends on the stream-json shapes of one Claude Code version, verifie
 
 ## Limitations
 
-- Claude Code asks the permission tool only about a tool it would otherwise ask a person about; the user's own Claude Code settings, which the adapter neither reads nor overrides, decide that.
-  The capture shows it: its `init` line reported the permission mode `auto` from the user's settings, and Claude Code accepted the Bash call by itself (`"decision":"accept","source":"config","reason_type":"classifier"`), so no permission request reached the daemon.
-  A tool the user's settings allow runs on an Agent block's turn with no approval.
+- Claude Code asks the permission tool only about a tool call Manual mode asks about.
+  Manual mode runs file reads within the working directories and a built-in set of read-only shell commands without asking (https://code.claude.com/docs/en/permissions, "Permission system" and "Read-only commands").
+  The user's own Claude Code settings, which the adapter neither reads nor overrides but for the permission mode, still apply: a tool call their `permissions.allow` rules, a `PreToolUse` hook or a mod the user installed approve (https://code.claude.com/docs/en/permissions, "Precedence among rules, hooks, and mods"), a read in a directory their `additionalDirectories` adds, and what managed settings decide, all run on an Agent block's turn with no approval and no `approval.requested` record.
+  The capture, made before the adapter pinned the mode, shows the hole the pinned mode closes: its `init` line reported the permission mode `auto` from the user's settings, and Claude Code accepted the Bash call by itself (`"decision":"accept","source":"config","reason_type":"classifier"`), so no permission request reached the daemon.
 - No test runs the real Claude Code: CI replays the capture through the fake, whose MCP client mode plays what the documentation says Claude Code does with the permission tool; a real permission request was not captured, and the hand-run end to end with real Claude Code belongs to the last milestone of Phase 5.
 - A device that can message a block and approve its permission requests has execution on the daemon's machine ("Device authorization").
 - An approval timeout above 30 minutes may outlast Claude Code's wait ("The approval timeout and Claude Code's MCP timeouts").
@@ -289,7 +303,7 @@ The daemon depends on the stream-json shapes of one Claude Code version, verifie
 
 The tables are migration step 10; a later step can add columns, and the wire types gain fields a reader of version 1 ignores.
 Requiring a grant for messages from devices is a decision of `ApprovalPolicy::decide` and a refusal with the existing `policy_denied`, with no protocol change.
-Passing a permission mode, or a setting source, so that the user's settings no longer let Claude Code run tools without asking, is a change of `agent/args.rs` and of the table above, after reading that version's help.
+Passing a setting source list without `user`, so that the user's allow rules and hooks no longer let Claude Code run tools without asking, is a change of `agent/args.rs` and of the table above, after reading that version's help and capturing a turn with it.
 Setting a per-server timeout in the run-local MCP configuration, which https://code.claude.com/docs/en/env-vars says overrides `MCP_TOOL_TIMEOUT` for that server and raises its idle window, would let a longer approval timeout hold; it is a change of `agent/mcp_config.rs`.
 A long-lived process per block would replace the driver of a turn, not the protocol.
 Another agent's adapter would be a module beside `agent`, with its own record.
@@ -301,7 +315,7 @@ Each test below exists under `crates/`, checked with `grep -rn 'fn <name>' crate
 
 - The replay of the capture: `crates/noetaxis-daemon/tests/agent_replay.rs`, `a_replayed_capture_reaches_the_event_stream_and_the_block_state` and `the_scenario_lines_of_the_agent_tests_have_the_shape_of_the_capture`.
 - The fixture's scan: `crates/noetaxis-daemon/tests/agent_fixture.rs`, `every_fixture_file_is_free_of_personal_data` and `the_scan_detects_a_seeded_sample_of_each_category`.
-- The argument list, on what the fake received for a first and a resumed run: `crates/noetaxis-daemon/tests/agents.rs`, `the_fake_receives_the_documented_arguments_for_a_first_and_a_resumed_run`; unit tests `agent::args::tests::a_first_turn_passes_the_documented_flags_in_order` and `agent::args::tests::a_resumed_turn_adds_the_resume_flag_and_the_session_id_last` in `crates/noetaxis-daemon/src/agent/args.rs`.
+- The argument list, on what the fake received for a first and a resumed run: `crates/noetaxis-daemon/tests/agents.rs`, `the_fake_receives_the_documented_arguments_for_a_first_and_a_resumed_run`; unit tests `agent::args::tests::a_first_turn_passes_the_documented_flags_in_order`, `agent::args::tests::a_resumed_turn_adds_the_resume_flag_and_the_session_id_last` and `agent::args::tests::every_turn_pins_the_manual_permission_mode_once` in `crates/noetaxis-daemon/src/agent/args.rs`.
 - The configuration isolation, with the home directory's `.claude`, `.claude.json` and `CLAUDE_CONFIG_DIR` as sentinel files of mode 000 that a daemon running as their owner cannot read, unchanged and with nothing added after a run, a failed turn and a resume: `crates/noetaxis-daemon/tests/agents.rs`, `the_daemon_reads_and_writes_nothing_of_claude_codes_own_configuration`.
 - The environment: unit tests `agent::process::tests::the_environment_holds_the_allowed_variables_the_daemon_has_and_nothing_else` and `agent::process::tests::a_bare_name_is_looked_up_on_the_path_and_a_path_is_made_absolute` in `crates/noetaxis-daemon/src/agent/process.rs`; `agent::mcp_config::tests::the_document_names_one_stdio_server_bound_to_the_block` in `crates/noetaxis-daemon/src/agent/mcp_config.rs`.
 - The bounds and unreadable lines: `crates/noetaxis-daemon/tests/agents.rs`, `oversize_texts_and_unreadable_lines_are_bounded_and_flagged_without_a_crash`; unit tests `agent::stream::tests::lines_longer_than_the_cap_are_dropped_as_they_are_read`, `agent::stream::tests::unreadable_lines_are_flagged_and_texts_are_cut_to_their_caps`, `agent::stream::tests::the_known_lines_map_to_their_entries_and_unknown_fields_are_ignored`, `agent::stream::tests::a_result_line_ends_the_turn_with_its_outcome_and_text` and `agent::stream::tests::the_user_message_is_one_stream_json_line` in `crates/noetaxis-daemon/src/agent/stream.rs`; `agent::tests::bounded_text_cuts_at_a_character_boundary_and_flags_the_cut` and `agent::tests::messages_are_bounded_and_not_blank_and_the_caps_hold_their_order` in `crates/noetaxis-protocol/src/agent.rs`; `store::agents::tests::the_largest_entry_under_the_caps_fits_the_entry_bound` in `crates/noetaxis-daemon/src/store/agents.rs`.
@@ -316,4 +330,4 @@ Each test below exists under `crates/`, checked with `grep -rn 'fn <name>' crate
 - The additive protocol change: unit tests `error::tests::agent_block_codes_have_their_wire_names_and_differ_from_internal` in `crates/noetaxis-protocol/src/error.rs`, `event::tests::agent_events_carry_transcript_items_and_their_states_parse` in `crates/noetaxis-protocol/src/event.rs`, `message::tests::a_claude_code_tool_approval_names_its_agent_block_and_bounds_its_input` in `crates/noetaxis-protocol/src/message.rs`, and, in `crates/noetaxis-protocol/src/agent.rs`, `agent::tests::every_agent_record_and_body_round_trips_and_ignores_unknown_fields`, `agent::tests::a_transcript_entry_of_an_unknown_kind_is_kept_as_unknown_in_its_item`, `agent::tests::states_reasons_and_outcomes_have_their_wire_names_and_keep_unknown_text` and `agent::tests::a_resume_without_a_message_has_an_empty_body_and_the_tagged_entries_keep_their_kind`; `crates/noetaxis-protocol/tests/doc_completeness.rs`, `version_1_document_names_every_error_code_event_type_close_code_stream_message_and_path` and `version_1_document_names_every_agent_block_state_reason_outcome_entry_kind_and_cap`, and `crates/noetaxis-protocol/tests/doc_examples.rs`, `every_protocol_document_example_parses_as_its_marked_type`.
 - The MCP documents: `crates/noetaxis-cli/tests/daemon_mcp_docs.rs`, `docs_mcp_documents_every_declared_tool_with_its_exact_schema_and_a_valid_example` and `every_example_call_answers_a_result_with_the_documented_fields`, which run the `permission_prompt` examples against a server bound to a real Agent block.
 
-Upstream facts: the help text quoted above is that of `claude --help` of Claude Code 2.1.353 on 2026-12-19; the documentation pages are https://code.claude.com/docs/en/cli-reference, https://code.claude.com/docs/en/headless, https://code.claude.com/docs/en/errors and https://code.claude.com/docs/en/env-vars, read the same day.
+Upstream facts: the help text quoted above is that of `claude --help` of Claude Code 2.1.353 on 2026-12-19; the documentation pages are https://code.claude.com/docs/en/cli-reference, https://code.claude.com/docs/en/headless, https://code.claude.com/docs/en/errors, https://code.claude.com/docs/en/env-vars, https://code.claude.com/docs/en/permission-modes, https://code.claude.com/docs/en/permissions, https://code.claude.com/docs/en/sessions and https://code.claude.com/docs/en/settings, read the same day.

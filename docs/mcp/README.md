@@ -256,7 +256,7 @@ For each of its turns the daemon writes a run-local MCP configuration in its own
 }
 ```
 
-Claude Code runs with that file alone (`--mcp-config` and `--strict-mcp-config`) and with `--permission-prompt-tool mcp__noetaxis__permission_prompt`, so it asks `permission_prompt` before it uses a tool it would otherwise ask a person about.
+Claude Code runs with that file alone (`--mcp-config` and `--strict-mcp-config`), in Manual mode whatever mode the user's settings set (`--permission-mode manual`), and with `--permission-prompt-tool mcp__noetaxis__permission_prompt`, so it asks `permission_prompt` before it uses a tool Manual mode would otherwise ask a person about.
 The daemon decides each request by the tool's name and the workspace's approval policy: a tool on the workspace's Claude Code allow list is allowed at once, with no approval; any other waits for a person's approval, from anyone attached, the local owner or an enrolled device, or for the approval timeout, which denies.
 The answer is `{"behavior": "allow", "updatedInput": <INPUT>}` with the input Claude Code gave, or `{"behavior": "deny", "message": <WHY>}`; it is a denial for every error, never a tool error and never an allow.
 The request, the approval and the outcome are in the block's transcript and events for every attached client.
