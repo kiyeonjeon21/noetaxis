@@ -138,6 +138,7 @@ After a graceful stop the persisted screen is the final one; after `kill -9` it 
 There is no exclusive writer: every principal the policy allows may write.
 `POST /v1/terminals/{terminal_id}/input` carries standard base64 bytes, 1 to `MAX_TERMINAL_INPUT_BYTES` (65536) once decoded.
 A terminal's input requests take one lock in the order they arrive, and each request's bytes are written whole under the PTY writer's own lock, which the terminal's replies (below) take too, so the bytes of two requests, or of a request and a reply, never mix.
+A request whose bytes the process leaves unread holds that lock until the process reads them or ends, and the later requests wait behind it; once the process ended, by a signal, by itself or by the shutdown, the waiting request is refused with `terminal_not_running`.
 Input records no event and is never stored.
 
 Input and signals carry an idempotency key.
@@ -152,6 +153,8 @@ The terminal's replies, such as the answers to device attribute and cursor posit
 A terminal has one size for every client, and the last resize the daemon accepted wins.
 Resizes of a terminal take one lock; each resizes the emulator first, then the PTY, which sends `SIGWINCH` to the process, then records the size with one `terminal.resized` event.
 A resize to the size the terminal has changes nothing and records no event, so a resize is idempotent by its own rule and takes no idempotency key.
+The PTY's size is set with `TIOCSWINSZ` on a descriptor of its controlling side, beside the PTY writer's lock, so a resize never waits for an input the process leaves unread, and neither do the snapshots, status, signals and shutdown the terminal's owner serves after it.
+It goes through rustix's safe `tcsetwinsize` (`rustix-1.1.6/src/termios/tc.rs`, line 223), as `pty-process`'s own `resize` does (`pty-process-0.5.4/src/sys.rs`, lines 29 to 34), so the workspace's `rustix` pin adds the `termios` feature, which `pty-process` already enables on the same `rustix` and which so adds no crate and no compile.
 Sizes go from 1 to 500 rows and 1 to 1000 columns, 24 by 80 by default.
 
 ### Signals and exit
@@ -273,7 +276,9 @@ Each test below exists under `crates/`, checked with `grep -rn 'fn <name>' crate
   `crates/noetaxis-daemon/tests/terminal.rs`, `a_snapshot_taken_mid_output_and_the_output_from_its_offset_hold_every_later_byte_once`, `an_offset_older_than_the_replay_ring_is_refused_and_the_drop_is_reported` and `a_reader_that_fell_behind_catches_up_from_the_ring_or_is_told_it_lagged`;
   unit tests `terminal::tests::output_frames_carry_their_offset_big_endian_before_the_bytes` and `terminal::tests::the_output_stream_skips_unknown_messages_and_carries_type_tags` in `crates/noetaxis-protocol/src/terminal.rs`.
 - Resize precedence:
-  `crates/noetaxis-daemon/tests/terminals.rs`, `a_resize_reaches_the_process_and_the_next_snapshot`, where the child's own `WINCH` trap reports the new size, and `the_last_resize_of_two_clients_wins`.
+  `crates/noetaxis-daemon/tests/terminals.rs`, `a_resize_reaches_the_process_and_the_next_snapshot`, where the child's own `WINCH` trap reports the new size, and `the_last_resize_of_two_clients_wins`;
+  `crates/noetaxis-daemon/tests/terminals_recovery.rs`, `a_terminal_whose_input_waits_still_resizes_snapshots_and_takes_a_kill` and `a_graceful_stop_while_a_terminals_input_waits_records_daemon_shutdown`, where an input larger than the PTY's input buffer waits for a process in raw mode that never reads while a resize, a snapshot, the status, a `kill` signal and a graceful stop are each answered;
+  `crates/noetaxis-daemon/tests/terminal.rs`, `a_resize_and_a_signal_do_not_wait_for_a_write_the_child_leaves_unread`.
 - Input arbitration and retries:
   `crates/noetaxis-daemon/tests/terminals.rs`, `two_clients_inputs_each_arrive_whole`;
   unit test `service::terminals::tests::recent_keys_answer_the_same_request_refuse_another_and_stay_bounded` in `crates/noetaxis-daemon/src/service/terminals.rs`;

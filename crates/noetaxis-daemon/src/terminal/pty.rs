@@ -43,8 +43,28 @@
 //! the child whole and in the order they took the lock, never interleaved
 //! inside one write.
 //! A write waits while the PTY's input buffer is full, that is while the
-//! child does not read its input, and holds the lock meanwhile; a resize,
-//! which sets the size through the write half, waits for it too.
+//! child does not read its input, and holds the lock meanwhile, so the
+//! writes after it wait as well.
+//! A write, waiting for the lock or for room in the buffer, ends once the
+//! child was reaped (or its process shut down or dropped) and answers
+//! [`PtyError::Reaped`], with as many of its bytes written as the buffer
+//! took: input to a child that is gone has nowhere to go, and so a write to
+//! a child that never reads ends when a signal or the shutdown ends the
+//! child.
+//! Once the child ended, the kernel may answer the write `EIO` before the
+//! child is reaped, as macOS 26 does when the session leader exits; that
+//! write answers [`PtyError::Closed`].
+//!
+//! # Size
+//!
+//! [`PtyProcess::resize`] sets the size with `TIOCSWINSZ` on the PTY's
+//! controlling side (rustix's `tcsetwinsize`, as pty-process's own `resize`
+//! does, `pty-process-0.5.4/src/sys.rs`, lines 29 to 34), through the
+//! descriptor the reader also reads from without waiting, never through the
+//! write half's lock.
+//! So a resize never waits for a write: before, a resize waited behind an
+//! input the child left unread, and with it the task that served the
+//! terminal's every other request.
 //!
 //! # Environment and working directory
 //!
@@ -71,7 +91,8 @@
 //! without a runtime, tokio's `kill_on_drop` and its orphan queue are the
 //! last resort.
 //! The PTY's file descriptors close once the reader, with its two
-//! duplicates, and every [`PtyWriter`] are dropped.
+//! duplicates, and every [`PtyWriter`], which shares the controlling
+//! duplicate with the reader, are dropped.
 //!
 //! # Descriptors and fork
 //!
@@ -87,7 +108,7 @@
 
 use std::ffi::OsString;
 use std::io;
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::process::ExitStatusExt;
 use std::path::PathBuf;
 use std::process::ExitStatus;
@@ -256,7 +277,7 @@ pub enum PtyError {
         cols: u16,
         /// The underlying cause.
         #[source]
-        source: pty_process::Error,
+        source: io::Error,
     },
 
     /// The child could not be spawned.
@@ -276,6 +297,11 @@ pub enum PtyError {
     /// Writing to the PTY failed.
     #[error("cannot write to the PTY: {0}")]
     Write(#[source] io::Error),
+
+    /// No process holds the PTY's terminal side any more, or the kernel hung
+    /// it up, so no write reaches the child; the PTY answers `EIO`.
+    #[error("the terminal side of the PTY is closed")]
+    Closed,
 
     /// Reading the PTY failed.
     #[error("cannot read the PTY: {0}")]
@@ -315,8 +341,9 @@ pub enum PtyError {
 #[derive(Debug)]
 pub struct PtyReader {
     pty: OwnedReadPty,
-    /// The controlling side, for reads that do not wait.
-    controlling: OwnedFd,
+    /// The controlling side, for reads that do not wait; the writers set
+    /// the PTY's size through it.
+    controlling: Arc<OwnedFd>,
     /// The terminal side, kept open until the reaped child's output was
     /// read; `None` from then on.
     terminal: Option<OwnedFd>,
@@ -379,34 +406,68 @@ fn finish(read: io::Result<usize>, bytes: Vec<u8>) -> Result<Option<Vec<u8>>, Pt
 }
 
 /// The write half of a PTY, shared by the writes of input and of the
-/// terminal's replies; see "Writing" in the module documentation.
+/// terminal's replies; see "Writing" and "Size" in the module
+/// documentation.
 ///
 /// The PTY's descriptor closes once the [`PtyReader`] and every clone of
 /// its writer are dropped.
 #[derive(Debug, Clone)]
-pub struct PtyWriter(Arc<tokio::sync::Mutex<OwnedWritePty>>);
+pub struct PtyWriter {
+    pty: Arc<tokio::sync::Mutex<OwnedWritePty>>,
+    /// The controlling side the reader shares, which sets the size.
+    controlling: Arc<OwnedFd>,
+    /// Becomes true, or closes, once the child was reaped.
+    reaped: watch::Receiver<bool>,
+}
 
 impl PtyWriter {
     /// Writes all of `bytes` to the PTY, under the lock, so no other write
     /// comes between them.
+    ///
+    /// It answers [`PtyError::Reaped`] once the child was reaped while the
+    /// write still waited, for the lock or for the child to read; a write
+    /// that can go on is never cut short by the reap.
     pub async fn write(&self, bytes: &[u8]) -> Result<(), PtyError> {
-        let mut writer = self.0.lock().await;
-        writer.write_all(bytes).await.map_err(PtyError::Write)?;
-        writer.flush().await.map_err(PtyError::Write)
+        let mut gone = self.reaped.clone();
+        tokio::select! {
+            biased;
+            written = self.write_whole(bytes) => written,
+            () = reaped(&mut gone) => Err(PtyError::Reaped),
+        }
     }
 
-    /// Sets the PTY's size, once no write holds the lock.
-    async fn resize(&self, size: Size) -> Result<(), PtyError> {
-        self.0
-            .lock()
-            .await
-            .resize(pty_process::Size::new(size.rows, size.cols))
-            .map_err(|source| PtyError::Resize {
-                rows: size.rows,
-                cols: size.cols,
-                source,
-            })
+    async fn write_whole(&self, bytes: &[u8]) -> Result<(), PtyError> {
+        let mut writer = self.pty.lock().await;
+        writer.write_all(bytes).await.map_err(write_error)?;
+        writer.flush().await.map_err(write_error)
     }
+
+    /// Sets the PTY's size at once, whatever write waits.
+    fn resize(&self, size: Size) -> Result<(), PtyError> {
+        set_size(&self.controlling, size)
+    }
+}
+
+/// The error of a write of the PTY that failed with `error`.
+fn write_error(error: io::Error) -> PtyError {
+    if error.raw_os_error() == Some(Errno::IO.raw_os_error()) {
+        PtyError::Closed
+    } else {
+        PtyError::Write(error)
+    }
+}
+
+/// Sets the size of the PTY whose controlling side is `controlling`.
+fn set_size(controlling: impl AsFd, size: Size) -> Result<(), PtyError> {
+    rustix::termios::tcsetwinsize(
+        controlling,
+        rustix::termios::Winsize::from(pty_process::Size::new(size.rows, size.cols)),
+    )
+    .map_err(|errno| PtyError::Resize {
+        rows: size.rows,
+        cols: size.cols,
+        source: errno.into(),
+    })
 }
 
 /// A child process on a PTY, and the write half of that PTY.
@@ -440,14 +501,9 @@ impl PtyProcess {
         // leaves nothing inconsistent.
         let spawning = SPAWNING.lock().unwrap_or_else(PoisonError::into_inner);
         let (pty, pts) = pty_process::open().map_err(PtyError::Open)?;
-        pty.resize(pty_process::Size::new(size.rows, size.cols))
-            .map_err(|source| PtyError::Resize {
-                rows: size.rows,
-                cols: size.cols,
-                source,
-            })?;
         let duplicate = |errno: Errno| PtyError::Duplicate(errno.into());
-        let controlling = rustix::io::fcntl_dupfd_cloexec(&pty, 0).map_err(duplicate)?;
+        let controlling = Arc::new(rustix::io::fcntl_dupfd_cloexec(&pty, 0).map_err(duplicate)?);
+        set_size(&controlling, size)?;
         let terminal = rustix::io::fcntl_dupfd_cloexec(&pts, 0).map_err(duplicate)?;
         let mut spawn = pty_process::Command::new(&program)
             .args(&args)
@@ -467,7 +523,11 @@ impl PtyProcess {
         let (reader, writer) = pty.into_split();
         let (reaped, reaped_receiver) = watch::channel(false);
         let process = Self {
-            writer: PtyWriter(Arc::new(tokio::sync::Mutex::new(writer))),
+            writer: PtyWriter {
+                pty: Arc::new(tokio::sync::Mutex::new(writer)),
+                controlling: Arc::clone(&controlling),
+                reaped: reaped_receiver.clone(),
+            },
             child: Some(child),
             pid,
             exit: None,
@@ -499,9 +559,10 @@ impl PtyProcess {
     }
 
     /// Sets the PTY's size, which sends `SIGWINCH` to the child's
-    /// foreground process group.
-    pub async fn resize(&self, size: Size) -> Result<(), PtyError> {
-        self.writer.resize(size).await
+    /// foreground process group, without waiting for a write (see "Size" in
+    /// the module documentation).
+    pub fn resize(&self, size: Size) -> Result<(), PtyError> {
+        self.writer.resize(size)
     }
 
     /// Sends `signal` to the child, unless it was reaped.

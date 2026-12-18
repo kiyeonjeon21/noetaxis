@@ -54,6 +54,8 @@ The documentation comment of each test names its case after `Cross-device case:`
 | Terminal output is never a structured result | `crates/noetaxis-daemon/tests/terminals.rs` | `output_shaped_like_results_and_events_creates_nothing_but_terminal_events` | continuation of running work |
 | `kill -9` restart with a running terminal | `crates/noetaxis-daemon/tests/terminals_recovery.rs` | `kill_9_of_the_daemon_leaves_a_running_terminal_interrupted_once_with_its_persisted_screen` | state recovery |
 | Graceful restart with a running terminal | `crates/noetaxis-daemon/tests/terminals_recovery.rs` | `a_graceful_stop_leaves_a_running_terminal_interrupted_once_with_its_final_screen` | state recovery |
+| A terminal stays served while its input waits | `crates/noetaxis-daemon/tests/terminals_recovery.rs` | `a_terminal_whose_input_waits_still_resizes_snapshots_and_takes_a_kill` | continuation of running work |
+| Graceful restart while a terminal's input waits | `crates/noetaxis-daemon/tests/terminals_recovery.rs` | `a_graceful_stop_while_a_terminals_input_waits_records_daemon_shutdown` | state recovery |
 | No zombie or leaked descriptor after a process exit | `crates/noetaxis-daemon/tests/terminals_recovery.rs` | `a_reaped_terminal_leaves_no_zombie_and_no_descriptor` | continuation of running work |
 | No zombie or leaked descriptor after a graceful stop | `crates/noetaxis-daemon/tests/terminals_recovery.rs` | `a_graceful_stop_with_a_running_terminal_leaves_no_zombie_and_no_descriptor` | state recovery |
 | No zombie or leaked descriptor after `kill -9` and a restart | `crates/noetaxis-daemon/tests/terminals_recovery.rs` | `kill_9_and_a_restart_leave_no_zombie_and_no_descriptor` | state recovery |

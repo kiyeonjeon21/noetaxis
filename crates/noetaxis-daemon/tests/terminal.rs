@@ -2,7 +2,8 @@
 //! scripts but for the environment test, under a multi-thread tokio
 //! runtime: spawn and read, a write the child acts on, a resize the child
 //! itself reports from its `SIGWINCH` trap with the new size, a signal that
-//! ends the child, the exit code of a child that ends on its own, a snapshot
+//! ends the child, a resize and a signal that do not wait for a write the
+//! child leaves unread, which ends with the child, the exit code of a child that ends on its own, a snapshot
 //! of an alternate-screen program, taken after its first reader left, that
 //! restores to the same screen cell for cell, and a snapshot taken while the
 //! output stops inside an escape sequence.
@@ -27,7 +28,7 @@ use std::collections::BTreeSet;
 use std::fs;
 
 use noetaxis_daemon::terminal::emulator::{OUTPUT_CHUNKS, OutputError, Subscription};
-use noetaxis_daemon::terminal::pty::{Exit, PtyCommand, Signal};
+use noetaxis_daemon::terminal::pty::{Exit, PtyCommand, PtyError, Signal};
 use noetaxis_daemon::terminal::snapshot::{Cell, CellStyle, Color, Cursor, Screen, Snapshot};
 use noetaxis_daemon::terminal::{HostOptions, Size, TerminalError, TerminalHost, emulator_version};
 use tokio::time::timeout;
@@ -108,6 +109,50 @@ async fn signal_ends_the_child_with_a_signal_exit_status() {
     );
     // A reaped child is not signaled again: its process ID may be reused.
     assert!(host.signal(Signal::Terminate).is_err());
+    host.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_resize_and_a_signal_do_not_wait_for_a_write_the_child_leaves_unread() {
+    // In raw mode the child reads 16 bytes, then never reads again.
+    let script = "read go; stty raw -echo; printf 'ready\\n'; \
+                  dd bs=1 count=16 of=/dev/null 2>/dev/null; \
+                  printf 'consumed\\n'; exec sleep 1000";
+    let mut host = spawn(sh(script, SIZE)).await;
+    let mut output = host.subscribe().unwrap();
+    host.write(b"go\n").await.unwrap();
+    read_until(&mut output, b"ready").await;
+
+    // More than the PTY's input buffer (1022 bytes on macOS 26, 18432 on
+    // Linux 6, in raw mode): once the child read its 16 bytes, the rest of
+    // this write waits for good, holding the writer's lock.
+    let writer = host.writer();
+    let unread = tokio::spawn(async move { writer.write(&vec![b'a'; 65_536]).await });
+    read_until(&mut output, b"consumed").await;
+
+    let size = Size {
+        rows: 30,
+        cols: 100,
+    };
+    timeout(DEADLINE, host.resize(size))
+        .await
+        .expect("the resize waited for the unread write")
+        .unwrap();
+    assert_eq!(host.size(), size);
+    let screen = host.screen().await.unwrap().value;
+    assert_eq!((screen.rows, screen.cols), (30, 100));
+
+    host.signal(Signal::Kill).unwrap();
+    assert_eq!(exit(&mut host).await, Exit::Signal(Signal::Kill.number()));
+    // The write ends with the child, which can never read it.
+    let written = timeout(DEADLINE, unread)
+        .await
+        .expect("the unread write outlived the child")
+        .unwrap();
+    assert!(
+        matches!(written, Err(PtyError::Reaped | PtyError::Closed)),
+        "{written:?}"
+    );
     host.shutdown().await.unwrap();
 }
 

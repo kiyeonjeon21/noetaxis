@@ -13,6 +13,9 @@
 //! `kill -9` of the daemon and a restart, the terminal's process no longer
 //! exists, not even as a zombie, and the running daemon's descriptor count
 //! is back at its baseline.
+//! A terminal stays served while an input to it waits for a process that
+//! never reads: a resize, a snapshot, the status, a `kill` signal and a
+//! graceful stop that records `daemon_shutdown` are each answered.
 //!
 //! Each test runs its own daemons on its own state directory under
 //! `CARGO_TARGET_TMPDIR`, on ports the operating system chose.
@@ -40,6 +43,7 @@ mod scratch_support;
 use std::fs;
 use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
+use std::thread;
 
 use noetaxis_daemon::id::WorkspaceId;
 use noetaxis_daemon::service::terminals::SCREEN_FILE;
@@ -47,9 +51,9 @@ use noetaxis_daemon::state_dir::TERMINALS_DIR;
 use noetaxis_daemon::store::Store;
 use noetaxis_protocol::local::{self, bearer};
 use noetaxis_protocol::{
-    CreateSessionResponse, CreateWorkspaceResponse, ErrorCode, Snapshot, Terminal,
-    TerminalExitReason, TerminalExitStatus, TerminalInputRequest, TerminalServerMessage,
-    TerminalSnapshotResponse, TerminalState,
+    CreateSessionResponse, CreateWorkspaceResponse, ErrorCode, ResizeTerminalResponse,
+    SignalTerminalResponse, Snapshot, Terminal, TerminalExitReason, TerminalExitStatus,
+    TerminalInputRequest, TerminalServerMessage, TerminalSnapshotResponse, TerminalState,
 };
 use serde_json::json;
 
@@ -449,6 +453,166 @@ fn a_graceful_stop_leaves_a_running_terminal_interrupted_once_with_its_final_scr
     let restored = snapshot(&mut client, &terminal.id, None);
     assert_eq!(restored.screen, seen.screen);
     assert_eq!(restored.output_offset, seen.output_offset);
+}
+
+/// A script that waits for a line, then puts its terminal in raw mode
+/// without echo, prints `ready`, reads [`CONSUMED`] bytes of input, prints
+/// `consumed` and never reads again.
+const UNREAD_INPUT: &str = "read go; stty raw -echo; printf 'ready\\n'; \
+                            dd bs=1 count=16 of=/dev/null 2>/dev/null; \
+                            printf 'consumed\\n'; exec sleep 1000";
+
+/// How many bytes of input [`UNREAD_INPUT`] reads before it stops reading.
+const CONSUMED: usize = 16;
+
+/// The bytes of the input [`UNREAD_INPUT`] leaves unread: the most one
+/// request takes, more than the input buffer of a PTY (1022 bytes on macOS
+/// 26 and 18432 on Linux 6, measured with Python's `pty.openpty` in raw
+/// mode), so its write waits for good once the script stopped reading.
+fn unread_input() -> Vec<u8> {
+    vec![b'a'; noetaxis_protocol::MAX_TERMINAL_INPUT_BYTES]
+}
+
+/// Creates a terminal of [`UNREAD_INPUT`] in `desk`'s session, sends it
+/// [`unread_input`] from a client of its own on a thread, and returns once
+/// the script read the first [`CONSUMED`] bytes of it, so the write of the
+/// rest holds the PTY's writer and cannot end while the process lives; the
+/// thread answers the input's reply.
+fn stalled_input(
+    daemon: &Daemon,
+    desk: &mut Desk,
+    work: &Path,
+) -> (Terminal, Output, thread::JoinHandle<daemon_support::Reply>) {
+    let terminal = create(
+        &mut desk.client,
+        &desk.session_id,
+        &sh(UNREAD_INPUT, work, 24, 80),
+    );
+    let (mut output, _) = Output::local(daemon, &terminal.id, 0);
+    input(&mut desk.client, &terminal.id, b"go\n");
+    output.read_until(b"ready\n");
+    let mut writer = daemon.client();
+    let id = terminal.id.clone();
+    let stalled = thread::spawn(move || {
+        writer.post(
+            &local::terminal_input_path(&id),
+            Some(&key("unread")),
+            &serde_json::to_string(&TerminalInputRequest::from_bytes(&unread_input())).unwrap(),
+        )
+    });
+    output.read_until(b"consumed\n");
+    assert!(CONSUMED < unread_input().len());
+    (terminal, output, stalled)
+}
+
+/// Checks that a resize, the snapshot and the status of the terminal `id`
+/// are answered while an input to it waits for the process to read, and
+/// answers the snapshot, which has the new size.
+fn served_while_input_waits(client: &mut Client, id: &str) -> TerminalSnapshotResponse {
+    let resized: ResizeTerminalResponse = client
+        .post(
+            &local::terminal_resize_path(id),
+            None,
+            &json!({ "size": { "rows": 30, "cols": 100 } }).to_string(),
+        )
+        .json();
+    assert_eq!(
+        (resized.terminal.size.rows, resized.terminal.size.cols),
+        (30, 100)
+    );
+    let taken = snapshot(client, id, None);
+    assert_eq!(taken.state, TerminalState::Running);
+    assert_eq!((taken.screen.rows, taken.screen.cols), (30, 100));
+    let running = status(client, id);
+    assert_eq!(running.state, TerminalState::Running);
+    assert_eq!((running.size.rows, running.size.cols), (30, 100));
+    taken
+}
+
+/// Cross-device case: a terminal stays served while its input waits.
+/// Section 9 label: continuation of running work.
+///
+/// While an input larger than the PTY's input buffer waits for a process
+/// in raw mode that never reads, a resize, a snapshot, the status and a
+/// `kill` signal of the terminal are each answered within the harness
+/// deadline, the process ends by the signal and is recorded `exited`, and
+/// the waiting input is answered `terminal_not_running`.
+#[test]
+fn a_terminal_whose_input_waits_still_resizes_snapshots_and_takes_a_kill() {
+    let dir = scratch("unread-input-kill");
+    let daemon = Daemon::start(&dir.join("state"));
+    let mut desk = Desk::open(&daemon, "unread-input-kill");
+    let (terminal, _output, stalled) = stalled_input(&daemon, &mut desk, &dir.join("work"));
+    served_while_input_waits(&mut desk.client, &terminal.id);
+
+    let sent: SignalTerminalResponse = desk
+        .client
+        .post(
+            &local::terminal_signal_path(&terminal.id),
+            Some(&key("kill")),
+            &json!({ "signal": "kill" }).to_string(),
+        )
+        .json();
+    assert_eq!(sent.terminal.id, terminal.id);
+    let ended = wait_for_state(&mut desk.client, &terminal.id, TerminalState::Exited);
+    assert_eq!(
+        ended.exit_status,
+        Some(TerminalExitStatus::Signal { signal: 9 })
+    );
+    let refused = stalled.join().unwrap().error(409);
+    assert_eq!(refused.code, ErrorCode::TerminalNotRunning);
+    let last = snapshot(&mut desk.client, &terminal.id, None);
+    assert_eq!(last.state, TerminalState::Exited);
+    assert_eq!((last.screen.rows, last.screen.cols), (30, 100));
+}
+
+/// Cross-device case: graceful restart while a terminal's input waits.
+/// Section 9 label: state recovery.
+///
+/// While an input larger than the PTY's input buffer waits for a process
+/// in raw mode that never reads, and after a resize, a graceful stop
+/// (SIGTERM) ends within the daemon's shutdown deadline without logging that
+/// it passed, answers the waiting input `terminal_not_running`, records the
+/// terminal `interrupted` with the reason `daemon_shutdown`, and the next
+/// start serves the final screen, of the new size, cell for cell.
+#[test]
+fn a_graceful_stop_while_a_terminals_input_waits_records_daemon_shutdown() {
+    let dir = scratch("unread-input-stop");
+    let state_dir = dir.join("state");
+    let daemon = Daemon::start(&state_dir);
+    let mut desk = Desk::open(&daemon, "unread-input-stop");
+    let (terminal, output, stalled) = stalled_input(&daemon, &mut desk, &dir.join("work"));
+    let seen = served_while_input_waits(&mut desk.client, &terminal.id);
+    drop(output);
+    drop(desk);
+
+    signal_support::send(&daemon, "TERM");
+    let stopped = signal_support::exit(daemon);
+    assert_eq!(stopped.status.code(), Some(0), "{}", stopped.stderr);
+    assert!(
+        !stopped.stderr.contains("shutdown deadline passed"),
+        "{}",
+        stopped.stderr
+    );
+    let refused = stalled.join().unwrap().error(409);
+    assert_eq!(refused.code, ErrorCode::TerminalNotRunning);
+
+    let daemon = Daemon::start(&state_dir);
+    let mut client = daemon.client();
+    let interrupted = status(&mut client, &terminal.id);
+    assert_eq!(interrupted.state, TerminalState::Interrupted);
+    assert_eq!(
+        interrupted.exit_reason,
+        Some(TerminalExitReason::DaemonShutdown)
+    );
+    assert_eq!(
+        interrupted.exit_status,
+        Some(TerminalExitStatus::Signal { signal: 9 })
+    );
+    assert_eq!(interrupted.persisted_offset, Some(seen.output_offset));
+    let restored = snapshot(&mut client, &terminal.id, None);
+    assert_eq!(restored.output_offset, seen.output_offset);
+    assert_eq!(restored.screen, seen.screen);
 }
 
 /// Creates a terminal that ends at once in `session_id` and waits until it

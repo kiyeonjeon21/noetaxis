@@ -88,6 +88,10 @@
 //! Input does not go through it: it is written with the PTY writer of the
 //! terminal's [`Input`], so a write the process leaves unread holds back
 //! neither the wait for its end nor a snapshot.
+//! A resize does not wait for that write either, since the PTY's size is
+//! set beside its writer's lock (see "Size" in [`crate::terminal::pty`]),
+//! so such a write holds back no request the owner serves, nor its
+//! shutdown.
 //!
 //! When the process ends, the owner reaps it, waits up to
 //! [`OUTPUT_END_GRACE`] for the rest of its output (a background process
@@ -112,6 +116,10 @@
 //! kept key answers the first response without writing or signalling again,
 //! and the same key with another request is refused with
 //! `idempotency_key_reused`.
+//! A request whose bytes the process leaves unread waits, and the later
+//! requests wait behind it, until the process reads them or is reaped, by
+//! a signal, by its own end or by the shutdown; a request the end of the
+//! process ended is refused with `terminal_not_running`.
 //! Input to a terminal that left `running` is refused with
 //! `terminal_not_running`; input records no event and is never stored.
 //!
@@ -1080,7 +1088,7 @@ impl Service {
             return Err(not_running(&id, "takes no input"));
         };
         if let Err(error) = writer.write(&bytes).await {
-            if live.ended() {
+            if live.ended() || matches!(error, PtyError::Reaped | PtyError::Closed) {
                 return Err(not_running(&id, "takes no input"));
             }
             return Err(internal(format!(

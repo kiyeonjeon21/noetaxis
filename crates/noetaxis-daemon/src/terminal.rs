@@ -246,7 +246,7 @@ impl TerminalHost {
     /// is drawn on a terminal of the new size until a resize succeeds.
     pub async fn resize(&mut self, size: Size) -> Result<(), TerminalError> {
         self.emulator.resize(size).await?;
-        if let Err(error) = self.process.resize(size).await {
+        if let Err(error) = self.process.resize(size) {
             self.emulator.resize(self.size).await?;
             return Err(error.into());
         }

@@ -66,9 +66,10 @@ rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs"
 # what was verified of it.
 rmcp = { version = "~3.16", default-features = false }
 rusqlite = { version = "0.44", default-features = false, features = ["bundled", "column_decltype", "hooks"] }
-# The signals the PTY host sends to its child, through rustix's safe `kill`;
-# already in Cargo.lock at this version, which pty-process also uses.
-rustix = { version = "1.1.6", features = ["process"] }
+# The signals the PTY host sends to its child, through rustix's safe `kill`,
+# and the PTY's size, through its safe `tcsetwinsize` (`termios`); already in
+# Cargo.lock at this version, which pty-process also uses with both features.
+rustix = { version = "1.1.6", features = ["process", "termios"] }
 rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 # The macOS Keychain secret backend of noetaxisd: its generic password
 # functions only, so no default feature.
