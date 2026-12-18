@@ -1,8 +1,13 @@
 //! The secret marker test of `noetaxis mcp`: with the password of a
 //! PostgreSQL source registered once by reference and once inline, every
-//! read tool is called through the built `noetaxis mcp`, failing calls
-//! included, and no surface the tools reach shows the password
-//! ([ADR 0021], [ADR 0033]).
+//! tool is called through the built `noetaxis mcp`, failing calls included,
+//! and no surface the tools reach shows the password
+//! ([ADR 0021], [ADR 0033], [ADR 0038]).
+//! The query tools run on each PostgreSQL source over connections made with
+//! the password: `execute_query` for a read that completes, a write the
+//! daemon refuses, a statement the server rejects, a statement past the
+//! policy's timeout and a source the policy denies, and `inspect_artifact`
+//! for a page of each result and for an artifact no one has.
 //!
 //! The marker is the real password of the fixture role `noetaxis_reader`,
 //! [`READER_PASSWORD`], which holds an at sign, a slash, a colon, a percent
@@ -13,11 +18,14 @@
 //! The scanned surfaces are every tool result, the whole stdout and stderr of
 //! the `noetaxis mcp` child, those of a `noetaxis mcp` that refused to start,
 //! every `noetaxis daemon` output from the first registration of a
-//! PostgreSQL source on, the workspace's snapshot, its events (the event
-//! lines of `noetaxisd workspace show` and, with their payloads, the store),
-//! every other file of the state directory but the file backend's items,
-//! and the daemon's stdout and log, once at the default log level and once
-//! at the most verbose one.
+//! PostgreSQL source on, the agent queries' `query show`, `artifact show` and
+//! `artifact page` outputs, the outputs of `noetaxisd workspace policy`, the
+//! workspace's snapshot, its events (the lines of a `noetaxis daemon follow`
+//! from the first event, which carry the agent queries' attribution, the
+//! event lines of `noetaxisd workspace show` and, with their payloads, the
+//! store), the agent queries' artifact files, every other file of the state
+//! directory but the file backend's items, and the daemon's stdout and log,
+//! once at the default log level and once at the most verbose one.
 //! The scan is shown not to be vacuous: it finds each form of the marker in
 //! a text that holds it, and the sources really connect with the password.
 //!
@@ -33,6 +41,7 @@
 //!
 //! [ADR 0021]: ../../../docs/decisions/0021-credentials-and-secret-storage.md
 //! [ADR 0033]: ../../../docs/decisions/0033-mcp-read-tools-and-output-bounds.md
+//! [ADR 0038]: ../../../docs/decisions/0038-mcp-query-tools.md
 
 #[path = "../../noetaxis-core/tests/postgres_support/mod.rs"]
 mod postgres_support;
@@ -40,12 +49,16 @@ mod postgres_support;
 mod mcp_support;
 
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::thread;
 
 use mcp_support::{
-    Daemon, Mcp, csv_dir, failure, mcp_output, noetaxisd, scratch, sqlite_file, success, text,
+    DEADLINE, Daemon, Mcp, csv_dir, failure, mcp_output, noetaxis, noetaxisd, scratch, sqlite_file,
+    success, text,
 };
 use postgres_support::{READER_PASSWORD, Server, Url, server};
 use serde_json::{Value, json};
@@ -54,7 +67,7 @@ use serde_json::{Value, json};
 const SUITE: &str = "daemon MCP marker";
 
 /// The tools the server declares, in the order it lists them.
-const TOOLS: [&str; 9] = [
+const TOOLS: [&str; 11] = [
     "list_sources",
     "describe_schema",
     "describe_table",
@@ -64,7 +77,12 @@ const TOOLS: [&str; 9] = [
     "list_metrics",
     "validate_sql",
     "get_verified_knowledge",
+    "execute_query",
+    "inspect_artifact",
 ];
+
+/// The read of the query tools, on the fixture's ledger.
+const TRANSFERS: &str = "SELECT id, payer, cents FROM ledger.transfers ORDER BY id";
 
 /// A password the reader does not have, which the test writes into the
 /// password file to make the source unavailable.
@@ -72,6 +90,9 @@ const WRONG_PASSWORD: &str = "wrong@reader/pw:17% unsafe";
 
 /// A source ID no daemon knows.
 const UNKNOWN_SOURCE: &str = "src_01jfz8m7r1n5c2h3k4p5q6r7sb";
+
+/// An artifact ID no daemon knows.
+const UNKNOWN_ARTIFACT: &str = "art_01jfz8m7r1n5c2h3k4p5q6r7sd";
 
 /// The hexadecimal digits of a percent-encoding, in upper and lower case.
 const UPPER: &[u8; 16] = b"0123456789ABCDEF";
@@ -263,6 +284,55 @@ fn files_under(dir: &Path, skipped: &Path) -> Vec<PathBuf> {
     files
 }
 
+/// The stdout and the stderr of `noetaxis daemon follow` on the workspace
+/// `workspace_id` of `daemon` from its first event, read through the event
+/// `latest`, each line within [`DEADLINE`], after which it is killed.
+fn follow(daemon: &Daemon, workspace_id: &str, latest: u64) -> (String, String) {
+    let mut child = Command::new(noetaxis())
+        .arg("daemon")
+        .arg("--state-dir")
+        .arg(&daemon.state_dir)
+        .args(["follow", workspace_id, "--after", "0"])
+        .env_remove("NOETAXIS_STATE_DIR")
+        .env_remove("NOETAXIS_DEVICE")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let (sender, lines) = mpsc::channel();
+    thread::spawn(move || {
+        for line in BufReader::new(stdout).lines() {
+            let Ok(line) = line else { break };
+            if sender.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let mut stderr = child.stderr.take().unwrap();
+    let stderr = thread::spawn(move || {
+        let mut text = Vec::new();
+        let _ = stderr.read_to_end(&mut text);
+        String::from_utf8_lossy(&text).into_owned()
+    });
+    let last = format!("event {latest} ");
+    let mut followed = Vec::new();
+    loop {
+        let line = lines
+            .recv_timeout(DEADLINE)
+            .unwrap_or_else(|_| panic!("no event {latest} within {DEADLINE:?}"));
+        let done = line.starts_with(&last);
+        followed.push(line);
+        if done {
+            break;
+        }
+    }
+    child.kill().unwrap();
+    child.wait().unwrap();
+    (followed.join("\n"), stderr.join().unwrap())
+}
+
 /// The messages of the log `log`, each line parsed as one record.
 fn messages(log: &str) -> Vec<String> {
     log.lines()
@@ -421,13 +491,97 @@ fn marker_reaches_no_mcp_surface(test: &str, log_level: Option<&str>) {
         }
     }
 
+    // The query tools on each PostgreSQL source, over connections made with
+    // the marker: a read that completes and a page of its artifact, then the
+    // calls that fail, a write the daemon refuses, a statement the server
+    // rejects, a statement past the policy's timeout and a source the policy
+    // denies, each set and reset with `noetaxisd workspace policy`.
+    let mut completed = Vec::new();
+    for (index, source) in postgres.iter().enumerate() {
+        let execute = |statement: &str, key: &str| {
+            json!({
+                "source_id": source,
+                "statement": statement,
+                "idempotency_key": format!("{key}-{index}"),
+            })
+        };
+        let executed = success(&surfaces.call(&mcp, "execute_query", execute(TRANSFERS, "read")));
+        assert_eq!(
+            (&executed["row_count"], &executed["truncated"]),
+            (&json!(5), &json!(false)),
+            "{executed}"
+        );
+        let artifact = executed["artifact_id"].as_str().unwrap().to_owned();
+        let page = success(&surfaces.call(
+            &mcp,
+            "inspect_artifact",
+            json!({"artifact_id": artifact, "offset": 1, "limit": 2}),
+        ));
+        assert_eq!(page["rows"], json!([[2, 20, 250], [3, 10, 9900]]));
+        let query = executed["query_id"].as_str().unwrap().to_owned();
+        completed.push((query, artifact));
+        for (statement, key, code) in [
+            ("DELETE FROM ledger.transfers", "write", "read_only"),
+            (
+                "SELECT nope FROM ledger.transfers",
+                "rejected",
+                "query_failed",
+            ),
+        ] {
+            assert_eq!(
+                surfaces.failed(&mcp, "execute_query", execute(statement, key)),
+                code
+            );
+        }
+        let policy = |surfaces: &mut Surfaces, args: &[&str]| {
+            let mut command = vec!["workspace", "policy"];
+            command.extend(args);
+            command.push(&workspace_id);
+            let output = daemon.admin(&command);
+            surfaces.add("the stdout of noetaxisd workspace policy", output.stdout);
+            surfaces.add("the stderr of noetaxisd workspace policy", output.stderr);
+            assert_eq!(output.status.code(), Some(0), "{command:?}");
+        };
+        policy(&mut surfaces, &["set", "--statement-timeout-ms", "100"]);
+        assert_eq!(
+            surfaces.failed(
+                &mcp,
+                "execute_query",
+                execute("SELECT 1 AS slept FROM pg_sleep(30)", "timeout"),
+            ),
+            "statement_timeout"
+        );
+        policy(&mut surfaces, &["set", "--allow-source", &shop]);
+        assert_eq!(
+            surfaces.failed(&mcp, "execute_query", execute(TRANSFERS, "denied")),
+            "policy_denied"
+        );
+        policy(&mut surfaces, &["reset"]);
+    }
+    assert_eq!(
+        surfaces.failed(
+            &mcp,
+            "inspect_artifact",
+            json!({"artifact_id": UNKNOWN_ARTIFACT}),
+        ),
+        "unknown_artifact"
+    );
+
     // Calls that fail: an unknown source for every tool that names one, an
     // unknown table, and sources made unavailable.
-    for name in &TOOLS[1..] {
+    for name in TOOLS
+        .iter()
+        .filter(|name| !matches!(**name, "list_sources" | "inspect_artifact"))
+    {
         let arguments = match *name {
             "describe_table" => json!({"source_id": UNKNOWN_SOURCE, "table": "transfers"}),
             "resolve_term" => json!({"source_id": UNKNOWN_SOURCE, "term": "transfers"}),
             "validate_sql" => json!({"source_id": UNKNOWN_SOURCE, "statements": ["SELECT 1"]}),
+            "execute_query" => json!({
+                "source_id": UNKNOWN_SOURCE,
+                "statement": "SELECT 1",
+                "idempotency_key": "unknown-source",
+            }),
             _ => json!({"source_id": UNKNOWN_SOURCE}),
         };
         assert_eq!(surfaces.failed(&mcp, name, arguments), "unknown_source");
@@ -449,14 +603,29 @@ fn marker_reaches_no_mcp_surface(test: &str, log_level: Option<&str>) {
     // The password file comes to hold a wrong password, then goes: the
     // source that read the marker from it is unavailable, and the inline one
     // still connects.
+    let execute = |key: &str| {
+        json!({
+            "source_id": by_reference,
+            "statement": TRANSFERS,
+            "idempotency_key": key,
+        })
+    };
     fs::write(&password_file, format!("{WRONG_PASSWORD}\n")).unwrap();
     assert_eq!(
         surfaces.failed(&mcp, "validate_sql", validate(&by_reference)),
         "source_unavailable"
     );
+    assert_eq!(
+        surfaces.failed(&mcp, "execute_query", execute("wrong-password")),
+        "source_unavailable"
+    );
     fs::remove_file(&password_file).unwrap();
     assert_eq!(
         surfaces.failed(&mcp, "validate_sql", validate(&by_reference)),
+        "secret_unavailable"
+    );
+    assert_eq!(
+        surfaces.failed(&mcp, "execute_query", execute("no-password")),
         "secret_unavailable"
     );
     success(&surfaces.call(&mcp, "validate_sql", validate(&inline)));
@@ -471,12 +640,48 @@ fn marker_reaches_no_mcp_surface(test: &str, log_level: Option<&str>) {
     surfaces.add("the stdout of a refused noetaxis mcp", refused.stdout);
     surfaces.add("the stderr of a refused noetaxis mcp", refused.stderr);
 
-    // The workspace's snapshot and events.
+    // The workspace's snapshot, every query of it and every artifact of the
+    // agent queries that completed, and its events from the first one, those
+    // of the agent queries with their attribution.
     let snapshot = surfaces.daemon(&daemon, &["snapshot", &workspace_id]);
+    let latest: u64 = snapshot[0]
+        .strip_prefix(&format!("snapshot {workspace_id} seq="))
+        .unwrap_or_else(|| panic!("not a snapshot line: {snapshot:?}"))
+        .parse()
+        .unwrap();
+    let query_lines: Vec<&String> = snapshot
+        .iter()
+        .filter(|line| line.starts_with("query "))
+        .collect();
+    // A read, a write, a rejected statement and a timeout on each source,
+    // and the two calls of the source whose password went: a denied call
+    // records no query.
+    assert_eq!(query_lines.len(), 10, "{snapshot:?}");
+    for line in query_lines {
+        let query = line.split(' ').nth(1).unwrap();
+        surfaces.daemon(&daemon, &["query", "show", query]);
+    }
+    for (query, artifact) in &completed {
+        let shown = surfaces.daemon(&daemon, &["artifact", "show", artifact]);
+        assert!(
+            shown.contains(&format!(
+                "provenance session={session_id} query={query} origin_block=none"
+            )),
+            "{shown:?}"
+        );
+        let page = surfaces.daemon(&daemon, &["artifact", "page", artifact]);
+        assert_eq!(page.len(), 6, "{page:?}");
+    }
+    let (followed, stderr) = follow(&daemon, &workspace_id, latest);
+    let attribution = format!(" agent=local_owner session={session_id} ");
     assert!(
-        snapshot[0].starts_with(&format!("snapshot {workspace_id} seq=")),
-        "{snapshot:?}"
+        followed
+            .lines()
+            .any(|line| line.contains(" query.failed ") && line.contains(&attribution)),
+        "no attributed query.failed event"
     );
+    surfaces.add("the stdout of noetaxis daemon follow", followed);
+    surfaces.add("the stderr of noetaxis daemon follow", stderr);
     let shown = daemon.admin(&["workspace", "show", &workspace_id]);
     assert_eq!(shown.status.code(), Some(0), "{shown:?}");
     let events = String::from_utf8(shown.stdout.clone()).unwrap();
@@ -495,7 +700,13 @@ fn marker_reaches_no_mcp_surface(test: &str, log_level: Option<&str>) {
     match log_level {
         None => assert_eq!(log, ""),
         Some(_) => {
-            for message in ["source registered", "source discovered"] {
+            for message in [
+                "source registered",
+                "source discovered",
+                "query queued",
+                "query ended",
+                "agent query denied by the query policy",
+            ] {
                 assert!(
                     logged.iter().any(|logged| logged == message),
                     "no {message} record"
@@ -511,6 +722,13 @@ fn marker_reaches_no_mcp_surface(test: &str, log_level: Option<&str>) {
     let files = files_under(&daemon.state_dir, &daemon.state_dir.join("secrets"));
     for source in postgres {
         assert!(files.contains(&daemon.graph(source)), "{files:?}");
+    }
+    for (query, _) in &completed {
+        let artifact_file = daemon
+            .state_dir
+            .join("artifacts")
+            .join(format!("{query}.arrow"));
+        assert!(files.contains(&artifact_file), "{files:?}");
     }
     let store: Vec<u8> = files
         .iter()

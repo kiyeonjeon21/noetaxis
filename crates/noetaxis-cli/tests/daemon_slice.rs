@@ -1,7 +1,9 @@
-//! The initial vertical slice of master prompt section 28, steps 1 to 8 and
-//! 11 to 18, end to end: a real `noetaxisd run` with its TLS remote
-//! listener, the PostgreSQL fixture server, a local CSV dataset and two
-//! `noetaxis daemon` clients run as processes.
+//! The initial vertical slice of master prompt section 28, all 18 steps, end
+//! to end: a real `noetaxisd run` with its TLS remote listener, the
+//! PostgreSQL fixture server, a local CSV dataset, an agent speaking MCP to
+//! a `noetaxis mcp` child and two `noetaxis daemon` clients run as
+//! processes.
+//! Each step is labeled `Step <N>` where the test does it.
 //!
 //! Client A is local: every one of its commands passes `--state-dir` and
 //! never `--device`.
@@ -9,8 +11,16 @@
 //! commands passes `--device` with its credential file, never
 //! `--state-dir`, so it reaches the daemon over TLS pinned to the daemon's
 //! certificate, as a phone on another network would.
-//! Steps 9 and 10, an agent connected through MCP that requests a query, are
-//! stood in for by the clients issuing the requests themselves.
+//! The agent of steps 9 and 10 is the scripted rmcp client of
+//! tests/mcp_support/client.rs: it spawns `noetaxis mcp` bound to the
+//! workspace and the session as the local owner, completes the MCP
+//! handshake, discovers the sources and a schema, and runs its query with
+//! the `execute_query` tool on the PostgreSQL source.
+//! No `noetaxis daemon` client issues the agent's query: step 11 and the
+//! steps after it check what the daemon recorded for it, the events with
+//! the agent's attribution, its SQL and Table blocks and its artifact's
+//! provenance, as both clients see them ([ADR 0034], [ADR 0035],
+//! [ADR 0038]).
 //!
 //! The daemon is the `noetaxisd` binary next to the `noetaxis` binary under
 //! test, which `cargo test --workspace` builds with it, and the server is the
@@ -24,18 +34,23 @@
 //! the local dataset is the committed CSV files of evals/dataset, read in
 //! place, outside the daemon's state directory.
 //!
-//! The stdout and stderr of every client command and of every follower are
-//! kept, and at the end none of them may hold a password of the fixture
-//! server, the enrollment token or the device secret, plain or
-//! percent-encoded; no failure message prints any of them either.
+//! The stdout and stderr of every client command, of every follower and of
+//! the `noetaxis mcp` child, and the text of every tool result, are kept,
+//! and at the end none of them may hold a password of the fixture server,
+//! the enrollment token or the device secret, plain or percent-encoded; no
+//! failure message prints any of them either.
 //!
 //! The test runs its own daemon on its own state directory under
 //! `CARGO_TARGET_TMPDIR`, with the file secret backend and both listeners on
 //! ports the operating system chose, so copies of this binary run side by
 //! side.
 //! No fixed sleep gates an assertion: every wait is for the readiness line,
-//! an output line or a query state the daemon reports, polled with a
-//! generous deadline.
+//! an output line, an MCP answer or a query state the daemon reports, polled
+//! with a generous deadline.
+//!
+//! [ADR 0034]: ../../../docs/decisions/0034-agent-request-identification-and-attribution.md
+//! [ADR 0035]: ../../../docs/decisions/0035-artifact-provenance.md
+//! [ADR 0038]: ../../../docs/decisions/0038-mcp-query-tools.md
 
 #[path = "../../noetaxis-core/tests/postgres_support/mod.rs"]
 mod postgres_support;
@@ -43,8 +58,12 @@ mod postgres_support;
 #[path = "../../noetaxis-daemon/tests/scratch_support/mod.rs"]
 mod scratch_support;
 
+#[path = "mcp_support/client.rs"]
+mod mcp_client;
+
 use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
@@ -54,10 +73,12 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use mcp_client::{Mcp, success, text as tool_text};
 use noetaxis_protocol::EnrollmentPayload;
 use postgres_support::{Server, URL_VARIABLE, server};
+use rmcp::model::Implementation;
 use scratch_support::Scratch;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 /// How long the test waits for a line, an exit or a query state before it
 /// fails.
@@ -84,6 +105,22 @@ const CUSTOMER_ROWS: [&str; 5] = [
 const ORDERS_BY_REGION: &str = "SELECT r.name AS region, count(*) AS orders \
      FROM orders o JOIN regions r ON r.id = o.billing_region_id \
      GROUP BY r.name ORDER BY r.name";
+
+/// The query the agent requests in step 10, a native PostgreSQL query: the
+/// orders of each customer, one with none.
+const ORDERS_BY_CUSTOMER: &str = "SELECT c.name, count(o.id) AS orders \
+     FROM shop.customers c LEFT JOIN shop.orders o ON o.customer_id = c.id \
+     GROUP BY c.name ORDER BY c.name";
+
+/// The rows of [`ORDERS_BY_CUSTOMER`] as `artifact page` prints them, header
+/// first, from the committed fixture.
+const CUSTOMER_ORDER_ROWS: [&str; 5] = [
+    "name\torders",
+    "'Alice'\t2",
+    "'Bob'\t1",
+    "'Carol'\t1",
+    "'Dan'\t0",
+];
 
 /// The additional request of step 17, a native PostgreSQL query: the orders
 /// of each status.
@@ -649,6 +686,101 @@ fn event_lines(first: u64, events: &[(String, String)]) -> Vec<String> {
         .collect()
 }
 
+/// The label the scripted rmcp client reports in its MCP handshake, as an
+/// attribution prints it.
+fn agent_label() -> String {
+    let client = Implementation::from_build_env();
+    format!("{}/{}", client.name, client.version)
+}
+
+/// The rows of a tool result as `artifact page` prints them: an integer
+/// bare, text as an SQL string literal and null as `NULL`.
+fn page_lines(rows: &Value) -> Vec<String> {
+    rows.as_array()
+        .unwrap()
+        .iter()
+        .map(|row| {
+            row.as_array()
+                .unwrap()
+                .iter()
+                .map(|cell| match cell {
+                    Value::Null => "NULL".to_owned(),
+                    Value::String(text) => format!("'{}'", text.replace('\'', "''")),
+                    other => other.to_string(),
+                })
+                .collect::<Vec<_>>()
+                .join("\t")
+        })
+        .collect()
+}
+
+/// The agent of steps 9 and 10: the scripted rmcp client and the
+/// `noetaxis mcp` child it speaks to, whose tool results and output go to
+/// the transcript.
+struct Agent<'a> {
+    mcp: Mcp,
+    transcript: &'a Transcript,
+}
+
+impl<'a> Agent<'a> {
+    /// Spawns `noetaxis mcp` bound to `workspace_id` and `session_id` of the
+    /// daemon of `state_dir`, as the local owner, and completes the MCP
+    /// handshake with it.
+    fn start(
+        state_dir: &Path,
+        workspace_id: &str,
+        session_id: &str,
+        transcript: &'a Transcript,
+    ) -> Self {
+        let args: Vec<OsString> = vec![
+            "--state-dir".into(),
+            state_dir.into(),
+            "--workspace".into(),
+            workspace_id.into(),
+            "--session".into(),
+            session_id.into(),
+        ];
+        Self {
+            mcp: Mcp::start(&args),
+            transcript,
+        }
+    }
+
+    /// The structured content of the tool `name`'s result for `arguments`,
+    /// which must succeed; the result's text goes to the transcript.
+    fn call(&self, name: &str, arguments: Value) -> Value {
+        let result = self.mcp.call(name, arguments);
+        let text = tool_text(&result);
+        self.transcript
+            .record(format!("the result of the tool {name}"), text.clone());
+        assert_eq!(
+            result.is_error,
+            Some(false),
+            "{name} failed: {}",
+            self.transcript.redact(&text)
+        );
+        success(&result)
+    }
+
+    /// Closes the client, keeps all the server printed, which must be MCP
+    /// messages on stdout and nothing on stderr, and waits for its exit.
+    fn close(self) {
+        let stdout = self.mcp.stdout();
+        let stderr = self.mcp.stderr();
+        self.transcript
+            .record("the stdout of noetaxis mcp".to_owned(), stdout.clone());
+        self.transcript
+            .record("the stderr of noetaxis mcp".to_owned(), stderr.clone());
+        for line in stdout.lines() {
+            let message: Value = serde_json::from_str(line)
+                .unwrap_or_else(|_| panic!("not an MCP message: {}", self.transcript.redact(line)));
+            assert_eq!(message["jsonrpc"], "2.0");
+        }
+        assert!(stderr.is_empty(), "{}", self.transcript.redact(&stderr));
+        assert_eq!(self.mcp.close().code(), Some(0));
+    }
+}
+
 #[test]
 fn the_vertical_slice_runs_on_two_clients_against_postgres_and_a_local_dataset() {
     let Some((binary, server)) = prerequisites() else {
@@ -836,6 +968,9 @@ fn the_vertical_slice_runs_on_two_clients_against_postgres_and_a_local_dataset()
         format!("source {warehouse} postgres name=warehouse engine=postgres"),
         "row_count 4".to_owned(),
         "truncated false".to_owned(),
+        // A client's query names no agent.
+        format!("provenance session={session} query={customers_query} origin_block=none"),
+        "agent none".to_owned(),
     ] {
         assert!(
             customers_metadata.contains(&expected),
@@ -861,38 +996,179 @@ fn the_vertical_slice_runs_on_two_clients_against_postgres_and_a_local_dataset()
     let regions_page = a.success(&["artifact", "page", &regions_artifact]);
     assert_eq!(regions_page, region_rows);
 
-    // Steps 9 and 10, an external agent connected through MCP and the query
-    // it requests, are stood in for by the client issuing the requests
-    // itself: the two queries above and the one of step 17.
-
-    // Step 12: client A attaches to the session and receives the snapshot
-    // of the workspace with both queries and both artifacts.
-    let attached = a.success(&["attach", &session]);
-    assert_eq!(attached[0], format!("attached {session}"));
-    assert_eq!(attached.last().unwrap(), &format!("detached {session}"));
-    let latest = snapshot_seq(&attached[1]);
-    for expected in [&customers_line, &regions_line] {
-        assert!(
-            attached.contains(expected),
-            "{}",
-            transcript.redact(expected)
-        );
-    }
-    for (artifact, query) in [
-        (&customers_artifact, &customers_query),
-        (&regions_artifact, &regions_query),
+    // Step 9: an external AI agent connects through MCP. The scripted rmcp
+    // client spawns `noetaxis mcp` bound to the workspace and the session as
+    // the local owner, completes the handshake, finds the query tools among
+    // those listed, lists the workspace's sources and reads the PostgreSQL
+    // source's schema.
+    let agent = Agent::start(&state, &workspace, &session, &transcript);
+    let (server_name, _, tools_capability, _) = agent.mcp.server();
+    assert_eq!((server_name.as_str(), tools_capability), ("noetaxis", true));
+    let tools: Vec<String> = agent
+        .mcp
+        .tools()
+        .iter()
+        .map(|tool| tool.name.to_string())
+        .collect();
+    for tool in [
+        "list_sources",
+        "describe_schema",
+        "execute_query",
+        "inspect_artifact",
     ] {
         assert!(
-            attached
+            tools.iter().any(|name| name == tool),
+            "no tool {tool} in {tools:?}"
+        );
+    }
+    let sources = agent.call("list_sources", json!({}));
+    assert_eq!(sources["workspace_id"], workspace.as_str());
+    assert_eq!(sources["session_id"], session.as_str());
+    let listed: Vec<(&str, &str, &str)> = sources["sources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|source| {
+            (
+                source["id"].as_str().unwrap(),
+                source["name"].as_str().unwrap(),
+                source["kind"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        listed,
+        [
+            (warehouse.as_str(), "warehouse", "postgres"),
+            (local.as_str(), "local", "csv"),
+        ]
+    );
+    let schema = agent.call("describe_schema", json!({"source_id": warehouse}));
+    assert_eq!(schema["revision"], 1);
+    for table in ["customers", "orders"] {
+        assert!(
+            schema["tables"]
+                .as_array()
+                .unwrap()
                 .iter()
-                .any(|line| line.starts_with(&format!("artifact {artifact} query={query} rows="))),
-            "no artifact {artifact} in the snapshot"
+                .any(|found| found["schema"] == "shop" && found["name"] == table),
+            "no table shop.{table} in the schema the agent read"
         );
     }
 
-    // Step 11: the results are structured workspace events: following from
-    // cursor 0, client A sees every event up to the snapshot's, the query and
-    // artifact events of both queries included.
+    // Step 10: the agent requests a read-only native PostgreSQL query with
+    // execute_query, which waits for it to end and answers its query, its
+    // blocks, its artifact and a preview of its rows; the agent then reads
+    // the artifact back with inspect_artifact.
+    let executed = agent.call(
+        "execute_query",
+        json!({
+            "source_id": warehouse,
+            "statement": ORDERS_BY_CUSTOMER,
+            "idempotency_key": "agent-q1",
+        }),
+    );
+    let id = |name: &str| executed[name].as_str().unwrap().to_owned();
+    let agent_query = id("query_id");
+    let agent_block = id("sql_block_id");
+    let agent_artifact = id("artifact_id");
+    let agent_table_block = id("table_block_id");
+    assert_eq!(
+        (
+            &executed["row_count"],
+            &executed["artifact_truncated"],
+            &executed["truncated"]
+        ),
+        (&json!(4), &json!(false), &json!(false))
+    );
+    let columns: Vec<&str> = executed["columns"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|column| column["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(columns, ["name", "orders"]);
+    let preview = page_lines(&executed["rows"]);
+    assert_eq!(preview, CUSTOMER_ORDER_ROWS[1..]);
+    let inspected = agent.call("inspect_artifact", json!({"artifact_id": agent_artifact}));
+    assert_eq!(inspected["rows"], executed["rows"]);
+    assert_eq!(inspected["columns"], executed["columns"]);
+    assert_eq!(
+        (&inspected["row_count"], &inspected["next_offset"]),
+        (&json!(4), &Value::Null)
+    );
+    agent.close();
+
+    // Step 11: the agent's result is structured workspace state and events.
+    // Client A finds the agent's query completed with its SQL block, its
+    // artifact and its Table block in the workspace's snapshot, and the
+    // artifact's provenance names the agent, the session and the query.
+    let attribution = format!(
+        "agent=local_owner session={session} client={}",
+        agent_label()
+    );
+    let agent_line = a.wait_for(&agent_query, "completed");
+    assert_eq!(
+        agent_line,
+        format!(
+            "query {agent_query} completed block={agent_block} source={warehouse} \
+             engine=postgres artifact={agent_artifact} table_block={agent_table_block}"
+        )
+    );
+    let snapshot = a.success(&["snapshot", &workspace]);
+    let latest = snapshot_seq(&snapshot[0]);
+    assert!(
+        snapshot.contains(&agent_line),
+        "no agent query in the snapshot"
+    );
+    for (block, kind) in [(&agent_block, "sql"), (&agent_table_block, "table")] {
+        assert!(
+            snapshot
+                .iter()
+                .any(|line| line.starts_with(&format!("block {block} {kind} "))),
+            "no {kind} block {block} in the snapshot"
+        );
+    }
+    let agent_metadata = a.success(&["artifact", "show", &agent_artifact]);
+    assert_eq!(
+        agent_metadata[..4],
+        [
+            format!("artifact {agent_artifact}"),
+            format!("workspace_id {workspace}"),
+            format!("query_id {agent_query}"),
+            format!("block_id {agent_block}"),
+        ]
+    );
+    for expected in [
+        format!("source {warehouse} postgres name=warehouse engine=postgres"),
+        "row_count 4".to_owned(),
+        "truncated false".to_owned(),
+        format!("provenance session={session} query={agent_query} origin_block=none"),
+        format!("agent {attribution}"),
+    ] {
+        assert!(
+            agent_metadata.contains(&expected),
+            "no {expected} line in {agent_metadata:?}"
+        );
+    }
+    let schema_lines: Vec<String> = executed["columns"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|column| {
+            format!(
+                "column {} {}",
+                column["name"].as_str().unwrap(),
+                column["type"].as_str().unwrap()
+            )
+        })
+        .collect();
+    assert_eq!(agent_metadata[agent_metadata.len() - 2..], schema_lines[..]);
+    // Following from cursor 0, client A receives every event up to the
+    // snapshot's: those of the client queries without an attribution, and
+    // each of the agent query's with the attribution the daemon recorded,
+    // the local owner, the session and the label the agent's client
+    // reported.
     let mut follower = a.follow(&workspace, 0);
     assert_eq!(
         follower.next("subscription"),
@@ -910,7 +1186,52 @@ fn the_vertical_slice_runs_on_two_clients_against_postgres_and_a_local_dataset()
     ];
     expected.extend(query_events(&customers_block, &customers_line));
     expected.extend(query_events(&regions_block, &regions_line));
-    assert_eq!(replayed, event_lines(1, &expected));
+    let mut expected_lines = event_lines(1, &expected);
+    expected_lines.extend(
+        event_lines(
+            expected.len() as u64 + 1,
+            &query_events(&agent_block, &agent_line),
+        )
+        .into_iter()
+        .map(|line| format!("{line} {attribution}")),
+    );
+    assert_eq!(latest, expected_lines.len() as u64);
+    transcript.assert_same(&replayed, &expected_lines, "the events client A followed");
+
+    // Step 12: client A attaches to the session and receives the snapshot
+    // of the workspace, with the client's two queries and the agent's, their
+    // artifacts and the agent's Table block, and reads the agent's rows,
+    // which are those of the agent's preview.
+    let attached = a.success(&["attach", &session]);
+    assert_eq!(attached[0], format!("attached {session}"));
+    assert_eq!(attached.last().unwrap(), &format!("detached {session}"));
+    transcript.assert_same(
+        &attached[1..attached.len() - 1],
+        &snapshot,
+        "the attachment and the snapshot of client A",
+    );
+    for expected in [&customers_line, &regions_line, &agent_line] {
+        assert!(
+            attached.contains(expected),
+            "{}",
+            transcript.redact(expected)
+        );
+    }
+    for (artifact, query) in [
+        (&customers_artifact, &customers_query),
+        (&regions_artifact, &regions_query),
+        (&agent_artifact, &agent_query),
+    ] {
+        assert!(
+            attached
+                .iter()
+                .any(|line| line.starts_with(&format!("artifact {artifact} query={query} rows="))),
+            "no artifact {artifact} in the snapshot"
+        );
+    }
+    let agent_page = a.success(&["artifact", "page", &agent_artifact]);
+    assert_eq!(agent_page, CUSTOMER_ORDER_ROWS);
+    assert_eq!(agent_page[1..], preview[..]);
     // Client A keeps the sequence number of the last event it applied.
     let a_cursor = latest;
 
@@ -958,8 +1279,9 @@ fn the_vertical_slice_runs_on_two_clients_against_postgres_and_a_local_dataset()
     );
 
     // Step 15: client B restores the same workspace and session: it lists
-    // the same IDs client A created and attaches to the same session, with
-    // the same snapshot client A received.
+    // the same IDs client A created, attaches to the same session, with the
+    // same snapshot client A received, and following from cursor 0 receives
+    // the same events, the agent's attribution included.
     let workspaces = b.success(&["workspace", "list"]);
     assert_eq!(workspaces, a.success(&["workspace", "list"]));
     assert_eq!(
@@ -973,9 +1295,32 @@ fn the_vertical_slice_runs_on_two_clients_against_postgres_and_a_local_dataset()
         &attached,
         "the attachments of client B and client A",
     );
+    let mut follower = b.follow(&workspace, 0);
+    assert_eq!(
+        follower.next("subscription"),
+        format!("following {workspace} after=0 latest_seq={latest}")
+    );
+    let b_replayed: Vec<String> = (0..latest)
+        .map(|_| follower.next("replayed event"))
+        .collect();
+    transcript.assert_same(
+        &b_replayed,
+        &replayed,
+        "the events client B and client A followed",
+    );
+    assert_eq!(follower.stop(), Vec::<String>::new());
 
-    // Step 16: client B inspects the existing results: the same metadata
-    // and the same rows client A read.
+    // Step 16: client B inspects the existing results: the same metadata,
+    // the agent's provenance included, and the same rows client A read, the
+    // agent's those of its preview.
+    assert_eq!(
+        b.success(&["artifact", "show", &agent_artifact]),
+        agent_metadata
+    );
+    assert_eq!(
+        b.success(&["artifact", "page", &agent_artifact]),
+        agent_page
+    );
     assert_eq!(
         b.success(&["artifact", "show", &customers_artifact]),
         customers_metadata
