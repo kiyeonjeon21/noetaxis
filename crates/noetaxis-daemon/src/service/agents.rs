@@ -105,8 +105,10 @@
 //! signals no process (no process ID is recorded), and removes every MCP
 //! configuration file a killed daemon left; an approval a permission
 //! request left pending is resumed with the others, after it.
-//! A killed daemon's Claude Code process reads the end of its standard input
-//! and its output's reader is gone, so it ends by itself.
+//! A killed daemon's Claude Code process is not stopped by the restart: it
+//! keeps running its turn and its tools until its next write to its
+//! standard output, which fails as the output's reader is gone, and ends
+//! then.
 //!
 //! # Tool permissions
 //!
@@ -201,15 +203,11 @@ use crate::store::{
 /// turn's result or closed its output, before its driver kills it.
 pub const EXIT_GRACE: Duration = Duration::from_secs(10);
 
-/// The Agent blocks of the service: the executables they run, the state
-/// directory their working directories and MCP configurations live in, and
-/// the turns whose driver runs.
+/// The Agent blocks of the service: what starts their turns, and the turns
+/// whose driver runs.
 #[derive(Debug)]
 pub(super) struct Agents {
-    executables: Executables,
-    /// The state directory, absolute, since the process and its MCP server
-    /// run in another working directory.
-    state_dir: PathBuf,
+    launcher: Launcher,
     live: LiveTurns,
 }
 
@@ -244,16 +242,12 @@ impl Agents {
     /// with the default executables.
     pub(super) fn new(state_dir: &Path) -> Self {
         Self {
-            executables: Executables::defaults(),
-            state_dir: std::path::absolute(state_dir).unwrap_or_else(|_| state_dir.to_path_buf()),
+            launcher: Launcher {
+                executables: Executables::defaults(),
+                state_dir: std::path::absolute(state_dir)
+                    .unwrap_or_else(|_| state_dir.to_path_buf()),
+            },
             live: LiveTurns::default(),
-        }
-    }
-
-    fn launcher(&self) -> Launcher {
-        Launcher {
-            executables: self.executables.clone(),
-            state_dir: self.state_dir.clone(),
         }
     }
 }
@@ -286,11 +280,14 @@ pub fn recover(store: &Store, state_dir: &Path) -> Result<Recovered, RecoveryErr
     })
 }
 
-/// What starts a turn's process; see "Starting a turn" in the module
-/// documentation.
+/// What starts a turn's process: the executables Agent blocks run and the
+/// state directory their working directories and MCP configurations live
+/// in; see "Starting a turn" in the module documentation.
 #[derive(Debug, Clone)]
 struct Launcher {
     executables: Executables,
+    /// The state directory, absolute, since the process and its MCP server
+    /// run in another working directory.
     state_dir: PathBuf,
 }
 
@@ -446,7 +443,7 @@ impl Service {
     /// The service whose Agent blocks run `executables`; see "The
     /// executables" in [`crate::agent`].
     pub fn with_agent_executables(mut self, executables: Executables) -> Self {
-        self.agents.executables = executables;
+        self.agents.launcher.executables = executables;
         self
     }
 
@@ -480,7 +477,7 @@ impl Service {
         // Taken before anything starts, so a turn recorded here has a driver
         // the shutdown waits for.
         let admitted = self.admit()?;
-        let launcher = self.agents.launcher();
+        let launcher = self.agents.launcher.clone();
         let message = request.message.clone();
         let new = NewAgent {
             creator: principal,
@@ -591,7 +588,7 @@ impl Service {
     {
         let key = key.as_str().to_owned();
         let admitted = self.admit()?;
-        let launcher = self.agents.launcher();
+        let launcher = self.agents.launcher.clone();
         let message = turn.message.clone();
         let begun = self
             .blocking(move |store| {

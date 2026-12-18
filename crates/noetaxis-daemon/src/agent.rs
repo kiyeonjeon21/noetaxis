@@ -34,7 +34,8 @@
 //! arguments of [`args::arguments`], writes the turn's user message on its
 //! standard input as one stream-json line ([`stream::user_message_line`]) and
 //! closes its standard input, so Claude Code ends once it wrote the turn's
-//! result, and ends at the end of its input if the daemon is gone.
+//! result; if the daemon is gone, it ends at its next write to its standard
+//! output, which fails then.
 //! The first turn of a block starts a new Claude Code session; every later
 //! turn resumes the session the daemon recorded from Claude Code's output
 //! with [`args::RESUME_FLAG`] followed by its session ID, so Claude Code

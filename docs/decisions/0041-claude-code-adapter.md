@@ -143,7 +143,7 @@ Only `noetaxisd workspace approvals set --allow-tool` on the daemon's machine ch
 ### One process per turn
 
 A turn is one Claude Code process.
-The daemon starts it, writes the turn's user message as one stream-json line, closes standard input, discards standard error, and reads standard output line by line; Claude Code ends once it wrote the turn's result, and ends at the end of its input if the daemon is gone.
+The daemon starts it, writes the turn's user message as one stream-json line, closes standard input, discards standard error, and reads standard output line by line; Claude Code ends once it wrote the turn's result; if the daemon is gone, it ends at its next write to standard output, which then fails.
 Once the result is recorded, or the output closed, the process has `EXIT_GRACE` (10 s) to end, after which the daemon kills its process group and reaps it.
 The first turn starts a new Claude Code session; every later turn, a message or a resume, starts a new process with `--resume` and the session ID recorded from the output, so Claude Code continues the same conversation.
 A turn of a block whose earlier turns recorded no session ID starts a new session.
@@ -185,7 +185,8 @@ An Agent block is `running` while a turn runs, `idle` after a turn that ended wi
 
 No Claude Code process outlives the daemon that runs it, and nothing starts one again but a client.
 On SIGTERM or SIGINT, the driver of each running turn kills the process group, reaps it and records the block `interrupted` with `daemon_shutdown` and one `agent.interrupted` event, within the shutdown's work deadline, since it holds an admission the shutdown waits for; a turn whose result was recorded stays `idle`.
-When `noetaxisd run` starts, before it listens, `agents::recover` records each block still `running`, which only a killed daemon leaves, `interrupted` with `daemon_restart` and one `agent.interrupted` event, starts no process, signals none (no process ID is recorded), and removes every MCP configuration file a killed daemon left; a killed daemon's Claude Code reads the end of its input and its output's reader is gone, so it ends by itself.
+When `noetaxisd run` starts, before it listens, `agents::recover` records each block still `running`, which only a killed daemon leaves, `interrupted` with `daemon_restart` and one `agent.interrupted` event, starts no process, signals none (no process ID is recorded), and removes every MCP configuration file a killed daemon left.
+A killed daemon's Claude Code keeps running its turn and its tools until its next write to standard output, which fails as the output's reader is gone, and ends then.
 An interrupted block keeps its whole transcript, its session ID and its last result.
 
 ### Bounds
@@ -265,7 +266,7 @@ When the installed Claude Code changes:
 1. Run `claude --version` and `claude --help`, and compare the help text of every flag of the table above; read the documentation URLs of the table again.
 2. Run `claude -p --input-format stream-json --output-format stream-json` without `--verbose` and check that it is still refused, or remove `--verbose` from the table and the code together.
 3. Capture a turn again as the fixture README describes, keeping the state directory and the raw output in a scratch directory that is never committed, scrub it with the categories of its scrub record, and replace `transcript.jsonl` and the README's version, date and record.
-4. Run `cargo test -p noetaxis-daemon --test agent_fixture --test agent_replay --test agents --test agents_recovery` and, after `cargo test --workspace --no-run`, which builds the sibling `noetaxisd` and the fake example, `cargo test --workspace --test daemon_agent --test daemon_agent_permissions --test daemon_mcp_docs`.
+4. Run `cargo build -p noetaxis-daemon --example fake_claude`, which builds the fake that selecting test targets does not, then `cargo test -p noetaxis-daemon --test agent_fixture --test agent_replay --test agents --test agents_recovery` and, after `cargo test --workspace --no-run`, which builds the sibling `noetaxisd` and the fake example, `cargo test --workspace --test daemon_agent --test daemon_agent_permissions --test daemon_mcp_docs`.
 5. Change the verified version and the dates of this record.
 
 A flag that changed meaning or disappeared changes `agent/args.rs`, its unit tests, this table and the argument assertions of `tests/agents.rs` together.
@@ -295,7 +296,7 @@ The daemon depends on the stream-json shapes of one Claude Code version, verifie
 - No test runs the real Claude Code: CI replays the capture through the fake, whose MCP client mode plays what the documentation says Claude Code does with the permission tool; a real permission request was not captured, and the hand-run end to end with real Claude Code belongs to the last milestone of Phase 5.
 - A device that can message a block and approve its permission requests has execution on the daemon's machine ("Device authorization").
 - An approval timeout above 30 minutes may outlast Claude Code's wait ("The approval timeout and Claude Code's MCP timeouts").
-- A killed daemon's Claude Code ends at the end of its input, but a tool it started may outlive it; the restarted daemon signals nothing, since it records no process ID.
+- A killed daemon's Claude Code is not stopped: the end of its input does not end a turn already running, so it keeps running the turn and its tools until its next write to standard output fails, and a tool it started may outlive it; the restarted daemon signals nothing, since it records no process ID.
 - The transcript, the approvals and the working directory are not encrypted at rest; the state directory's modes protect them.
 - Windows is not supported: the adapter uses Unix process groups and signals.
 

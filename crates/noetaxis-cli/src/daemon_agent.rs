@@ -418,20 +418,11 @@ pub(crate) fn agent_line(agent: &AgentBlock) -> String {
          last_turn={}",
         agent.id,
         escape(agent.state.as_str()),
-        agent
-            .state_reason
-            .as_ref()
-            .map_or_else(|| "-".to_owned(), |reason| escape(reason.as_str())),
-        agent
-            .claude_code_session_id
-            .as_deref()
-            .map_or_else(|| "-".to_owned(), escape),
+        optional(agent.state_reason.as_ref().map(|reason| reason.as_str())),
+        optional(agent.claude_code_session_id.as_deref()),
         agent.transcript_len,
         escape(&agent.session_id),
-        agent
-            .last_turn
-            .as_ref()
-            .map_or_else(|| "-".to_owned(), |turn| escape(turn.outcome.as_str()))
+        optional(agent.last_turn.as_ref().map(|turn| turn.outcome.as_str()))
     );
     if let Some(turn) = &agent.last_turn {
         line.push_str(&format!(
@@ -461,9 +452,9 @@ fn bounded(field: &str, text: &BoundedText) -> String {
     )
 }
 
-/// `-` for none, else the escaped `id`.
-fn optional(id: Option<&str>) -> String {
-    id.map_or_else(|| "-".to_owned(), escape)
+/// `-` for none, else the escaped `text`.
+fn optional(text: Option<&str>) -> String {
+    text.map_or_else(|| "-".to_owned(), escape)
 }
 
 /// `item <INDEX> <KIND>` and the fields of the kind of `item`, as the module
