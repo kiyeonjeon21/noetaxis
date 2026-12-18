@@ -187,7 +187,8 @@ A snapshot's format is opaque to this repository and unstable across releases, i
 - Terminal events are dropped, so a program that waits for the answer to a device attributes query waits until a later milestone writes the answers back.
 - A snapshot taken while more than 64 KiB of one escape sequence is unfinished fails until the sequence ends.
 - Windows is not supported: the module uses Unix PTYs, signals and exit statuses.
-- The spawn lock covers the module's own spawns only: a fork elsewhere in the process while a PTY is being opened could still inherit its controlling side. The daemon forks nowhere else today; code that adds a fork must take the same lock or open its descriptors with `O_CLOEXEC` in one call.
+- The spawn lock covers the module's own spawns only: a fork elsewhere in the process while a PTY is being opened could still inherit its controlling side.
+  The daemon forks nowhere else today; code that adds a fork must take the same lock or open its descriptors with `O_CLOEXEC` in one call.
   No test reproduces the race, whose window is two system calls; the lock is shown by reading the code.
 - Nothing is persisted: terminals, snapshots and output live in the daemon process, and no screen survives a restart.
 

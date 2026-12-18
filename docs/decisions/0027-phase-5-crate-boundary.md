@@ -109,7 +109,7 @@ Three more modules in the daemon make it the largest crate of the workspace, and
 
 - The locations of the MCP server, the adapter and the policy engine are decided before any of their code exists; the milestones that build them may find a criterion that holds and then need a record of their own.
 - Which official interface of Claude Code the adapter uses is not decided here and not verified; no fact about Claude Code is relied on in this record.
-- The compile time that libghostty-vt adds to the daemon on Linux is not measured yet ([ADR 0028](0028-pty-host-and-terminal-emulation.md), "CI").
+- Building libghostty-vt from source adds compile time to the daemon on Linux: the `rust` job of CI run 50234795558 at commit fe34ce1 took about 4 minutes longer than the run before the module, nearly all of it in the `Lint` step ([ADR 0028](0028-pty-host-and-terminal-emulation.md), "CI").
 
 ## Reversibility
 
