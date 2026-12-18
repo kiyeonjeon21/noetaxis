@@ -822,6 +822,15 @@ fn permission_requests_are_decided_by_the_allow_list_replayed_by_key_and_refused
     assert!(set.status.success(), "{set:?}");
     let mut events = Events::local(&daemon, &workspace_id, 0);
     let block = create(&mut client, &session_id, "Look around.");
+    // The fake plays its turns by the order of its starts, not of the
+    // blocks: the second block starts only once this one's fake recorded its
+    // session, so this block plays the turn that runs until the daemon stops.
+    loop {
+        let event = events.next();
+        if event.subject_id == block.id && event.event_type == EventType::AgentSessionRecorded {
+            break;
+        }
+    }
     let approvals = |client: &mut Client| -> ListApprovalsResponse {
         client.get(&local::approvals_path(&workspace_id)).json()
     };
