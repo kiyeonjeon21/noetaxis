@@ -7,16 +7,18 @@
 //! A client reads both, sends the token as
 //! `Authorization: Bearer <token>` ([`AUTHORIZATION_HEADER`],
 //! [`BEARER_SCHEME`]) on every HTTP request and on the WebSocket upgrade of
-//! the event stream, and calls the paths below.
+//! the event stream and of a terminal's output stream, and calls the paths
+//! below.
 //!
 //! Path templates name their parameters in braces, `{workspace_id}`,
 //! `{session_id}`, `{source_id}`, `{block_id}`, `{query_id}`,
-//! `{artifact_id}` and `{approval_id}`; the functions next to them fill them
-//! in.
+//! `{artifact_id}`, `{approval_id}` and `{terminal_id}`; the functions next
+//! to them fill them in.
 //! A page of an artifact takes its rows by the query parameters
 //! [`PAGE_OFFSET_PARAM`] and [`PAGE_LIMIT_PARAM`] and answers
 //! [`ARROW_STREAM_CONTENT_TYPE`]; the approvals of a workspace are narrowed
-//! to the pending ones by [`APPROVAL_STATE_PARAM`].
+//! to the pending ones by [`APPROVAL_STATE_PARAM`], and a terminal's snapshot
+//! takes rows of history by [`TERMINAL_SCROLLBACK_PARAM`].
 
 /// The file in the state directory that holds the daemon's listening address,
 /// `host:port`, on one line.
@@ -89,6 +91,34 @@ pub const APPROVAL_STATE_PARAM: &str = "state";
 
 /// The value of [`APPROVAL_STATE_PARAM`] that lists the pending approvals.
 pub const PENDING_APPROVAL_STATE: &str = "pending";
+
+/// The terminals of a session, `POST` creates one and starts its process.
+pub const TERMINALS_PATH: &str = "/v1/sessions/{session_id}/terminals";
+
+/// One terminal, `GET` shows its status; its ID is its block's `blk_` ID.
+pub const TERMINAL_PATH: &str = "/v1/terminals/{terminal_id}";
+
+/// The snapshot of a terminal's screen, `GET`, with the query parameter
+/// [`TERMINAL_SCROLLBACK_PARAM`] for rows of history.
+pub const TERMINAL_SNAPSHOT_PATH: &str = "/v1/terminals/{terminal_id}/snapshot";
+
+/// The output stream of a terminal, `GET` with a WebSocket upgrade.
+pub const TERMINAL_OUTPUT_PATH: &str = "/v1/terminals/{terminal_id}/output";
+
+/// Sending input to a terminal, `POST`.
+pub const TERMINAL_INPUT_PATH: &str = "/v1/terminals/{terminal_id}/input";
+
+/// Resizing a terminal, `POST`.
+pub const TERMINAL_RESIZE_PATH: &str = "/v1/terminals/{terminal_id}/resize";
+
+/// Sending a signal to a terminal's process, `POST`.
+pub const TERMINAL_SIGNAL_PATH: &str = "/v1/terminals/{terminal_id}/signal";
+
+/// The query parameter of [`TERMINAL_SNAPSHOT_PATH`] that holds how many rows
+/// of history above the screen to answer, at most
+/// [`MAX_SNAPSHOT_SCROLLBACK_ROWS`](crate::terminal::MAX_SNAPSHOT_SCROLLBACK_ROWS);
+/// absent, none.
+pub const TERMINAL_SCROLLBACK_PARAM: &str = "scrollback";
 
 /// Closing a session, `POST`.
 pub const CLOSE_SESSION_PATH: &str = "/v1/sessions/{session_id}/close";
@@ -251,6 +281,50 @@ pub fn correction_proposals_path(session_id: &str) -> String {
     CORRECTION_PROPOSALS_PATH.replace("{session_id}", session_id)
 }
 
+/// [`TERMINALS_PATH`] for `session_id`.
+pub fn terminals_path(session_id: &str) -> String {
+    TERMINALS_PATH.replace("{session_id}", session_id)
+}
+
+/// [`TERMINAL_PATH`] for `terminal_id`.
+pub fn terminal_path(terminal_id: &str) -> String {
+    TERMINAL_PATH.replace("{terminal_id}", terminal_id)
+}
+
+/// [`TERMINAL_SNAPSHOT_PATH`] for `terminal_id`, without rows of history.
+pub fn terminal_snapshot_path(terminal_id: &str) -> String {
+    TERMINAL_SNAPSHOT_PATH.replace("{terminal_id}", terminal_id)
+}
+
+/// [`TERMINAL_SNAPSHOT_PATH`] for `terminal_id` with at most `rows` rows of
+/// history.
+pub fn terminal_snapshot_uri(terminal_id: &str, rows: u64) -> String {
+    format!(
+        "{}?{TERMINAL_SCROLLBACK_PARAM}={rows}",
+        terminal_snapshot_path(terminal_id)
+    )
+}
+
+/// [`TERMINAL_OUTPUT_PATH`] for `terminal_id`.
+pub fn terminal_output_path(terminal_id: &str) -> String {
+    TERMINAL_OUTPUT_PATH.replace("{terminal_id}", terminal_id)
+}
+
+/// [`TERMINAL_INPUT_PATH`] for `terminal_id`.
+pub fn terminal_input_path(terminal_id: &str) -> String {
+    TERMINAL_INPUT_PATH.replace("{terminal_id}", terminal_id)
+}
+
+/// [`TERMINAL_RESIZE_PATH`] for `terminal_id`.
+pub fn terminal_resize_path(terminal_id: &str) -> String {
+    TERMINAL_RESIZE_PATH.replace("{terminal_id}", terminal_id)
+}
+
+/// [`TERMINAL_SIGNAL_PATH`] for `terminal_id`.
+pub fn terminal_signal_path(terminal_id: &str) -> String {
+    TERMINAL_SIGNAL_PATH.replace("{terminal_id}", terminal_id)
+}
+
 /// [`CLOSE_SESSION_PATH`] for `session_id`.
 pub fn close_session_path(session_id: &str) -> String {
     CLOSE_SESSION_PATH.replace("{session_id}", session_id)
@@ -399,6 +473,13 @@ mod tests {
             ARTIFACT_PATH,
             ARTIFACT_PAGE_PATH,
             DELETE_ARTIFACT_PATH,
+            TERMINALS_PATH,
+            TERMINAL_PATH,
+            TERMINAL_SNAPSHOT_PATH,
+            TERMINAL_OUTPUT_PATH,
+            TERMINAL_INPUT_PATH,
+            TERMINAL_RESIZE_PATH,
+            TERMINAL_SIGNAL_PATH,
         ] {
             assert!(template.starts_with(&format!("{V1_PREFIX}/")));
         }
@@ -466,6 +547,20 @@ mod tests {
             correction_proposals_path("ses_b"),
             "/v1/sessions/ses_b/correction-proposals"
         );
+        assert_eq!(terminals_path("ses_b"), "/v1/sessions/ses_b/terminals");
+        assert_eq!(terminal_path("blk_d"), "/v1/terminals/blk_d");
+        assert_eq!(
+            terminal_snapshot_path("blk_d"),
+            "/v1/terminals/blk_d/snapshot"
+        );
+        assert_eq!(
+            terminal_snapshot_uri("blk_d", 200),
+            "/v1/terminals/blk_d/snapshot?scrollback=200"
+        );
+        assert_eq!(terminal_output_path("blk_d"), "/v1/terminals/blk_d/output");
+        assert_eq!(terminal_input_path("blk_d"), "/v1/terminals/blk_d/input");
+        assert_eq!(terminal_resize_path("blk_d"), "/v1/terminals/blk_d/resize");
+        assert_eq!(terminal_signal_path("blk_d"), "/v1/terminals/blk_d/signal");
     }
 
     #[test]

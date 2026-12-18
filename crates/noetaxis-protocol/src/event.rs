@@ -1,8 +1,10 @@
 //! Events and the event stream of a workspace.
 //!
 //! Every committed state transition of a workspace, or of a session, block,
-//! source, query, artifact or approval in it, is one [`Event`] with the next
-//! number of the workspace's sequence.
+//! source, query, artifact, approval or terminal in it, is one [`Event`] with
+//! the next number of the workspace's sequence.
+//! A terminal's output is never an event: it travels on the terminal's own
+//! output stream ([`crate::terminal`]).
 //! A client follows a workspace by opening its event stream, a WebSocket,
 //! and sending [`ClientMessage::Subscribe`] with the versions it speaks and
 //! the sequence number it has seen; the daemon answers
@@ -13,6 +15,9 @@
 //! is disconnected with [`DisconnectReason::SlowConsumer`].
 //! On the remote listener, the stream of a device that is revoked while it
 //! is open is closed with [`DisconnectReason::DeviceRevoked`].
+//! The output stream of a terminal closes with the same reasons, and with
+//! [`DisconnectReason::UnknownTerminal`] and
+//! [`DisconnectReason::TerminalEnded`] of its own.
 //!
 //! Compatibility: a message of a type this crate does not know parses as
 //! [`ServerMessage::Unknown`] or [`ClientMessage::Unknown`], and an event of a
@@ -103,13 +108,24 @@ pub enum EventType {
     /// the `approval` as it is after the decision, whose `decided_by` has the
     /// kind `timeout` for a timeout.
     ApprovalDenied,
+    /// A terminal's process ended and was reaped; the payload has the
+    /// terminal's `state`, `exit_status`, `exit_reason` and final
+    /// `output_offset`, and its block's new `block_lifecycle` and
+    /// `block_version`.
+    TerminalExited,
+    /// A stop of the daemon ended a terminal; the payload has the same
+    /// fields as [`EventType::TerminalExited`], `exit_status` null when the
+    /// daemon did not see the process end.
+    TerminalInterrupted,
+    /// A terminal took a new size; the payload has its `rows` and `cols`.
+    TerminalResized,
     /// A type this crate does not know; a client skips the event.
     Unknown(String),
 }
 
 impl EventType {
     /// Every type this crate knows, in declaration order.
-    pub const KNOWN: [Self; 21] = [
+    pub const KNOWN: [Self; 24] = [
         Self::WorkspaceCreated,
         Self::WorkspaceRenamed,
         Self::SessionCreated,
@@ -131,6 +147,9 @@ impl EventType {
         Self::ApprovalRequested,
         Self::ApprovalApproved,
         Self::ApprovalDenied,
+        Self::TerminalExited,
+        Self::TerminalInterrupted,
+        Self::TerminalResized,
     ];
 
     /// The type as it is written on the wire, the same text the daemon's
@@ -158,6 +177,9 @@ impl EventType {
             Self::ApprovalRequested => "approval.requested",
             Self::ApprovalApproved => "approval.approved",
             Self::ApprovalDenied => "approval.denied",
+            Self::TerminalExited => "terminal.exited",
+            Self::TerminalInterrupted => "terminal.interrupted",
+            Self::TerminalResized => "terminal.resized",
             Self::Unknown(text) => text,
         }
     }
@@ -209,8 +231,8 @@ pub struct Event {
     /// What the transition did.
     #[serde(rename = "type")]
     pub event_type: EventType,
-    /// The ID of the workspace, session, block, source, query, artifact or
-    /// approval the transition changed.
+    /// The ID of the workspace, session, block, source, query, artifact,
+    /// approval or terminal the transition changed.
     pub subject_id: String,
     /// The details of the transition, a JSON object whose keys the type
     /// defines.
@@ -302,14 +324,17 @@ pub enum ServerMessage {
     Unknown,
 }
 
-/// Why the daemon closed an event stream, sent as the WebSocket close code
-/// and, as [`DisconnectReason::as_str`], the close reason.
+/// Why the daemon closed an event stream or a terminal's output stream, sent
+/// as the WebSocket close code and, as [`DisconnectReason::as_str`], the
+/// close reason.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DisconnectReason {
     /// The client did not read its events fast enough and its buffer filled.
     SlowConsumer,
-    /// The cursor is outside the retained events.
+    /// The cursor is outside the retained events, or, on a terminal's output
+    /// stream, the offset is outside the retained output or the client did
+    /// not keep up.
     ResnapshotRequired,
     /// The client offered no supported protocol version.
     UnsupportedVersion,
@@ -326,11 +351,16 @@ pub enum DisconnectReason {
     /// closed without a restart of the daemon, and every later request with
     /// the device's credential is refused with `device_revoked`.
     DeviceRevoked,
+    /// The terminal of an output stream does not exist.
+    UnknownTerminal,
+    /// The terminal of an output stream left `running`, and every byte of
+    /// its output was sent.
+    TerminalEnded,
 }
 
 impl DisconnectReason {
     /// Every reason, in declaration order.
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 10] = [
         Self::SlowConsumer,
         Self::ResnapshotRequired,
         Self::UnsupportedVersion,
@@ -339,11 +369,13 @@ impl DisconnectReason {
         Self::GoingAway,
         Self::Internal,
         Self::DeviceRevoked,
+        Self::UnknownTerminal,
+        Self::TerminalEnded,
     ];
 
     /// The WebSocket close code: the standard `1001` and `1011` where they
     /// fit, otherwise a code of the private range 4000 to 4999, from `4000`
-    /// for `slow_consumer` to `4005` for `device_revoked`.
+    /// for `slow_consumer` to `4007` for `terminal_ended`.
     pub fn close_code(self) -> u16 {
         match self {
             Self::SlowConsumer => 4000,
@@ -354,6 +386,8 @@ impl DisconnectReason {
             Self::GoingAway => 1001,
             Self::Internal => 1011,
             Self::DeviceRevoked => 4005,
+            Self::UnknownTerminal => 4006,
+            Self::TerminalEnded => 4007,
         }
     }
 
@@ -375,6 +409,8 @@ impl DisconnectReason {
             Self::GoingAway => "going_away",
             Self::Internal => "internal",
             Self::DeviceRevoked => "device_revoked",
+            Self::UnknownTerminal => "unknown_terminal",
+            Self::TerminalEnded => "terminal_ended",
         }
     }
 }
@@ -426,6 +462,9 @@ mod tests {
             "approval.requested",
             "approval.approved",
             "approval.denied",
+            "terminal.exited",
+            "terminal.interrupted",
+            "terminal.resized",
         ];
         assert_eq!(names.len(), EventType::KNOWN.len());
         for (event_type, name) in EventType::KNOWN.into_iter().zip(names) {
@@ -620,5 +659,51 @@ mod tests {
             reason
         );
         assert_eq!(reason.as_str(), ErrorCode::DeviceRevoked.as_str());
+    }
+
+    #[test]
+    fn terminal_events_carry_no_output_and_their_close_reasons_have_private_codes() {
+        let mut exited = event("terminal.exited");
+        exited["subject_id"] = json!("blk_01jfz8m7r1n5c2h3k4p5q6r7sa");
+        exited["payload"] = json!({
+            "state": "exited",
+            "exit_status": {"kind": "code", "code": 0},
+            "exit_reason": "process_exited",
+            "output_offset": 512,
+            "block_lifecycle": "exited",
+            "block_version": 2,
+        });
+        let parsed: Event = serde_json::from_value(exited.clone()).unwrap();
+        assert_eq!(parsed.event_type, EventType::TerminalExited);
+        assert_eq!(serde_json::to_value(&parsed).unwrap(), exited);
+        let status: crate::terminal::TerminalExitStatus =
+            serde_json::from_value(parsed.payload["exit_status"].clone()).unwrap();
+        assert_eq!(
+            status,
+            crate::terminal::TerminalExitStatus::Code { code: 0 }
+        );
+        assert_eq!(
+            EventType::parse("terminal.interrupted"),
+            EventType::TerminalInterrupted
+        );
+        assert_eq!(
+            EventType::parse("terminal.resized"),
+            EventType::TerminalResized
+        );
+
+        for (reason, code, name) in [
+            (DisconnectReason::UnknownTerminal, 4006, "unknown_terminal"),
+            (DisconnectReason::TerminalEnded, 4007, "terminal_ended"),
+        ] {
+            assert!(DisconnectReason::ALL.contains(&reason));
+            assert_eq!(reason.close_code(), code);
+            assert_eq!(reason.as_str(), name);
+            assert_eq!(DisconnectReason::from_close_code(code), Some(reason));
+            assert_eq!(serde_json::to_value(reason).unwrap(), json!(name));
+        }
+        assert_eq!(
+            DisconnectReason::UnknownTerminal.as_str(),
+            ErrorCode::UnknownTerminal.as_str()
+        );
     }
 }

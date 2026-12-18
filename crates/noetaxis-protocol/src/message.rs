@@ -68,13 +68,15 @@ pub struct Block {
     pub workspace_id: String,
     /// The session it was created in.
     pub session_id: String,
-    /// Its type, fixed at creation: `sql` or `table`.
+    /// Its type, fixed at creation: `sql`, `table` or `terminal`.
     #[serde(rename = "type")]
     pub block_type: String,
     /// Its configuration, a JSON object whose keys its type defines.
     pub config: Value,
     /// Its lifecycle state: `draft`, `queued`, `running`, `completed`,
-    /// `failed`, `cancelled` or `interrupted`.
+    /// `failed`, `cancelled` or `interrupted`, and for a `terminal` block
+    /// its [`TerminalState`](crate::terminal::TerminalState), `running`,
+    /// `exited` or `interrupted`.
     pub lifecycle: String,
     /// Its version: 1 at creation, one more for every change.
     pub version: u64,

@@ -25,6 +25,13 @@
 //!   proposed semantic correction ([`ProposeCorrectionRequest`]) with its
 //!   decision ([`DecideApprovalRequest`]) and the workspace's
 //!   [`ApprovalPolicy`].
+//! - [`terminal`]: terminal blocks, the [`Terminal`] record with its
+//!   [`TerminalState`], [`TerminalExitStatus`] and [`TerminalExitReason`],
+//!   the create ([`CreateTerminalRequest`]), status, input, resize and signal
+//!   bodies, the snapshot ([`TerminalSnapshotResponse`]) with its cell grid
+//!   ([`TerminalScreen`]) and output offset, the messages of the output
+//!   stream ([`TerminalClientMessage`], [`TerminalServerMessage`]), the
+//!   binary [`OutputFrame`] of output bytes, and the base64 of input bytes.
 //! - [`event`]: the [`Event`] envelope and the messages of the event stream.
 //! - [`local`]: the local transport's file names, headers, paths and content
 //!   types.
@@ -52,6 +59,7 @@ pub mod event;
 pub mod local;
 pub mod message;
 pub mod remote;
+pub mod terminal;
 pub mod version;
 
 pub use error::{ErrorBody, ErrorCode};
@@ -83,6 +91,17 @@ pub use message::{
     VerifiedKnowledgeResponse, Workspace,
 };
 pub use remote::{DeviceCredential, EnrollmentPayload, InvalidEnrollmentPayload};
+pub use terminal::{
+    CreateTerminalRequest, CreateTerminalResponse, Follow, Following, InvalidBase64,
+    InvalidOutputFrame, MAX_SNAPSHOT_SCROLLBACK_ROWS, MAX_TERMINAL_INPUT_BYTES,
+    OUTPUT_FRAME_HEADER_LEN, OutputFrame, ResizeTerminalRequest, ResizeTerminalResponse,
+    ShowTerminalResponse, SignalTerminalRequest, SignalTerminalResponse, TERM_VALUE, Terminal,
+    TerminalCell, TerminalCellStyle, TerminalClientMessage, TerminalColor, TerminalCursor,
+    TerminalDrop, TerminalEnded, TerminalEnvVar, TerminalExitReason, TerminalExitStatus,
+    TerminalInputRequest, TerminalInputResponse, TerminalResnapshotRequired, TerminalScreen,
+    TerminalServerMessage, TerminalSignal, TerminalSize, TerminalSnapshotResponse, TerminalState,
+    base64_decode, base64_encode, encode_output_frame,
+};
 pub use version::{
     NegotiateRequest, NegotiateResponse, PROTOCOL_VERSION, ProtocolVersion, SUPPORTED_VERSIONS,
     UnsupportedVersion, negotiate,

@@ -10,9 +10,12 @@
 //! - the close reasons are [`DisconnectReason::ALL`], each with its
 //!   [`DisconnectReason::close_code`];
 //! - the stream message types are the serde `type` of one value of every
-//!   [`ClientMessage`] and [`ServerMessage`] variant but `Unknown`, whose
-//!   variant lists [`client_messages`] and [`server_messages`] are guarded by
-//!   exhaustive matches without a wildcard arm;
+//!   variant but `Unknown` of the event stream's [`ClientMessage`] and
+//!   [`ServerMessage`] and of a terminal output stream's
+//!   [`TerminalClientMessage`] and [`TerminalServerMessage`], whose variant
+//!   lists [`client_messages`], [`server_messages`],
+//!   [`terminal_client_messages`] and [`terminal_server_messages`] are
+//!   guarded by exhaustive matches without a wildcard arm;
 //! - the paths are the string of every `pub const <NAME>_PATH: &str = "...";`
 //!   declaration of `src/local.rs` and `src/remote.rs` ([`declared_paths`]).
 //!
@@ -29,8 +32,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use noetaxis_protocol::{
-    ClientMessage, DisconnectReason, ErrorBody, ErrorCode, Event, EventFrame, EventType,
-    PROTOCOL_VERSION, ResnapshotRequired, ServerMessage, Subscribe, Subscribed, local, remote,
+    ClientMessage, DisconnectReason, ErrorBody, ErrorCode, Event, EventFrame, EventType, Follow,
+    Following, PROTOCOL_VERSION, ResnapshotRequired, ServerMessage, Subscribe, Subscribed,
+    TerminalClientMessage, TerminalEnded, TerminalExitReason, TerminalExitStatus,
+    TerminalResnapshotRequired, TerminalServerMessage, TerminalState, local, remote,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -203,6 +208,63 @@ fn listed_server_message(message: &ServerMessage) -> bool {
     }
 }
 
+/// One value of every [`TerminalClientMessage`] variant but `Unknown`; each
+/// passes [`listed_terminal_client_message`].
+fn terminal_client_messages() -> Vec<TerminalClientMessage> {
+    vec![TerminalClientMessage::Follow(Follow {
+        versions: vec![PROTOCOL_VERSION],
+        from: 0,
+    })]
+}
+
+/// Whether [`terminal_client_messages`] lists the variant of `message`;
+/// `Unknown` has no wire `type` of its own.
+/// The match has no wildcard arm, so a new variant does not compile until it
+/// is added here and a value of it to [`terminal_client_messages`].
+fn listed_terminal_client_message(message: &TerminalClientMessage) -> bool {
+    match message {
+        TerminalClientMessage::Follow(_) => true,
+        TerminalClientMessage::Unknown => false,
+    }
+}
+
+/// One value of every [`TerminalServerMessage`] variant but `Unknown`; each
+/// passes [`listed_terminal_server_message`].
+fn terminal_server_messages() -> Vec<TerminalServerMessage> {
+    vec![
+        TerminalServerMessage::Following(Following {
+            version: PROTOCOL_VERSION,
+            from: 0,
+            output_offset: 12,
+        }),
+        TerminalServerMessage::ResnapshotRequired(TerminalResnapshotRequired {
+            first_available_offset: 900,
+            output_offset: 1500,
+        }),
+        TerminalServerMessage::Ended(TerminalEnded {
+            state: TerminalState::Exited,
+            exit_status: Some(TerminalExitStatus::Code { code: 0 }),
+            exit_reason: Some(TerminalExitReason::ProcessExited),
+            output_offset: 1500,
+        }),
+        TerminalServerMessage::Error(ErrorBody::new(ErrorCode::UnknownTerminal, "m")),
+    ]
+}
+
+/// Whether [`terminal_server_messages`] lists the variant of `message`;
+/// `Unknown` has no wire `type` of its own.
+/// The match has no wildcard arm, so a new variant does not compile until it
+/// is added here and a value of it to [`terminal_server_messages`].
+fn listed_terminal_server_message(message: &TerminalServerMessage) -> bool {
+    match message {
+        TerminalServerMessage::Following(_)
+        | TerminalServerMessage::ResnapshotRequired(_)
+        | TerminalServerMessage::Ended(_)
+        | TerminalServerMessage::Error(_) => true,
+        TerminalServerMessage::Unknown => false,
+    }
+}
+
 /// The serde `type` of `message`.
 fn wire_type(message: &impl Serialize) -> String {
     match serde_json::to_value(message).unwrap() {
@@ -214,7 +276,21 @@ fn wire_type(message: &impl Serialize) -> String {
     }
 }
 
-/// The wire `type` of every stream message, client and server.
+/// The wire `type` of every message of one stream, client and server, each
+/// of which a variant lists once.
+fn distinct_types(stream: &str, types: Vec<String>) -> Vec<String> {
+    let distinct: BTreeSet<&String> = types.iter().collect();
+    assert_eq!(
+        distinct.len(),
+        types.len(),
+        "a variant of the {stream} is listed twice: {types:?}"
+    );
+    types
+}
+
+/// The wire `type` of every stream message, client and server, of the event
+/// stream and of a terminal's output stream; the two streams share the
+/// `type` of their `resnapshot_required` and `error` messages.
 fn stream_message_types() -> Vec<String> {
     let clients = client_messages();
     let servers = server_messages();
@@ -224,17 +300,36 @@ fn stream_message_types() -> Vec<String> {
     for message in &servers {
         assert!(listed_server_message(message), "{message:?} is not listed");
     }
-    let types: Vec<String> = clients
-        .iter()
-        .map(wire_type)
-        .chain(servers.iter().map(wire_type))
-        .collect();
-    let distinct: BTreeSet<&String> = types.iter().collect();
-    assert_eq!(
-        distinct.len(),
-        types.len(),
-        "a variant is listed twice: {types:?}"
+    let terminal_clients = terminal_client_messages();
+    let terminal_servers = terminal_server_messages();
+    for message in &terminal_clients {
+        assert!(
+            listed_terminal_client_message(message),
+            "{message:?} is not listed"
+        );
+    }
+    for message in &terminal_servers {
+        assert!(
+            listed_terminal_server_message(message),
+            "{message:?} is not listed"
+        );
+    }
+    let mut types = distinct_types(
+        "event stream",
+        clients
+            .iter()
+            .map(wire_type)
+            .chain(servers.iter().map(wire_type))
+            .collect(),
     );
+    types.extend(distinct_types(
+        "terminal output stream",
+        terminal_clients
+            .iter()
+            .map(wire_type)
+            .chain(terminal_servers.iter().map(wire_type))
+            .collect(),
+    ));
     types
 }
 
