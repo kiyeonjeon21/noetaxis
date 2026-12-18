@@ -48,7 +48,8 @@ Everything below was built in the TypeScript implementation; the paths are those
 
 Phase 3 ported per-column profiling, relationship inference, the semantic model, both curation layers, the metric compiler, lexical term resolution and the engine suites to the Rust core; [`docs/capability-matrix.md`](docs/capability-matrix.md) names the Rust tests of each.
 Phase 2 replaced the attach path with native PostgreSQL and SQLite connectors.
-The folder scan (the Rust commands take data files as arguments), embeddings for vector term resolution, MySQL, the agent toolkit and loop, the agent suite and the MCP server are not ported.
+The folder scan (the Rust commands take data files as arguments), embeddings for vector term resolution, MySQL, the agent toolkit and loop and the agent suite are not ported.
+The MCP server has a successor in Phase 5, `noetaxis mcp`, with read-only discovery tools of its own; the toolkit's query tools, `run_sql`, `query_metric` and `sample_table`, have no counterpart yet.
 
 The central claim, that grounding makes an agent more accurate on hard data, was last measured on 2026-07-26: grounded 55/60 runs (91.7%) versus raw-SQL 35/60 (58.3%), **+33.3 points**.
 Configuration: hard dataset, 12 cases, repeat 5, verify on, maxSteps 12, Sonnet at default temperature, accuracy-only grading in both arms (`npm run eval:ab:hard`).
@@ -70,7 +71,7 @@ Security, verification and an early cross-device prototype are not deferred to t
 | 2 | Connectivity and execution: PostgreSQL, DuckDB and local files, execution routing | Delivered and merged into `main` (PR #31); its CI jobs pass on GitHub |
 | 3 | Data intelligence migration: profiling, relationships, Data Context Graph, `.datactx` migration | Delivered and merged into `main` (PR #32); its CI jobs pass on GitHub. Profiling, relationship discovery, the semantic model, curation, term resolution, the metric compiler and the engine evaluation are ported, and profiling and discovery run natively on SQLite, DuckDB and PostgreSQL within a row budget; a versioned Data Context Graph keeps statuses, revisions and decisions; `.datactx` folders import into it, and a graph exports and imports as one portable document |
 | 4 | Persistent daemon and session protocol: workspaces, sessions, events, replay | Delivered in [pull request #34](https://github.com/kiyeonjeon21/noetaxis/pull/34): `noetaxisd` keeps workspaces, sessions, sources, queries, artifacts and a sequenced event log, recovers after a restart and enrolls devices over TLS, with session protocol version 1 and the `noetaxis daemon` client on it; vertical slice steps 1 to 8 and 11 to 18 are covered by `the_vertical_slice_runs_on_two_clients_against_postgres_and_a_local_dataset` in `crates/noetaxis-cli/tests/daemon_slice.rs`, and steps 9 and 10, the MCP agent, are Phase 5 |
-| 5 | Agent and terminal integration: MCP, PTY sessions, structured artifacts, approvals | Planned |
+| 5 | Agent and terminal integration: MCP, PTY sessions, structured artifacts, approvals | In progress: the daemon's PTY host with libghostty-vt terminal emulation (ADRs 0027 to 0029), and `noetaxis mcp`, a stdio MCP server with nine read-only discovery tools over five new read operations of session protocol version 1 (ADRs 0030 to 0033); query execution, results, corrections, policy, approvals, terminal blocks and the Claude Code adapter are later milestones |
 | 6 | Native macOS workspace | Planned |
 | 7 | Mobile continuity: iOS and iPadOS clients, device enrollment | Planned |
 | 8 | Verification and federation | Planned |
@@ -209,19 +210,34 @@ It adds two crates, `crates/noetaxis-daemon` with the binary `noetaxisd` and `cr
 
 The first end-to-end product demonstration is the vertical slice in section 28 of [`docs/master-prompt.md`](docs/master-prompt.md): one PostgreSQL source and one local dataset, queried through the daemon by an agent over MCP, with a second client reattaching to the same session and seeing the same results.
 It matters more than connector breadth or desktop polish.
-Before MCP exists, the daemon is tested against that slice without the agent.
+Until an agent can request a query over MCP, the daemon is tested against that slice without the agent.
 `the_vertical_slice_runs_on_two_clients_against_postgres_and_a_local_dataset` in `crates/noetaxis-cli/tests/daemon_slice.rs` covers steps 1 to 8 and 11 to 18 with two `noetaxis daemon` clients, one local and one enrolled as the device `mobile` over pinned TLS, against the PostgreSQL fixture and a local CSV dataset.
-Steps 9 and 10, an agent connected over MCP requesting a query, are Phase 5; in the test the clients issue the query instead.
+Steps 9 and 10, an agent connected over MCP requesting a query, need the query tool of a later Phase 5 milestone; in the test the clients issue the query instead.
 The cross-device suite gives each case of the master prompt's "Cross-device evaluation" (section 26), as the Phase 4 scope lists them in its section 9, a named test against a real `noetaxisd` over real sockets, and [docs/cross-device-tests.md](docs/cross-device-tests.md) maps each case to its test and to "state recovery" or "continuation of running work".
 
 Not in Phase 4: MCP and agent integration, PTY sessions and terminal blocks, the native clients, QR display of the enrollment payload, a relay or hosted mode and cross-source execution.
 That a committed change survives a host power loss is not verified ([ADR 0017](docs/decisions/0017-workspace-store-and-state-directory.md)).
 
-### Phase 5 and later
+### Phase 5 - Agent and terminal integration
+
+Status: in progress, in milestones.
+Its parts live where [ADR 0027](docs/decisions/0027-phase-5-crate-boundary.md) puts them, with no new crate.
+
+- A PTY host and terminal emulation on the execution host.
+  Delivered as the daemon's module `terminal`: a child on its own PTY with resize, signals and reaping, and a libghostty-vt terminal whose snapshot restores the screen cell for cell ([ADR 0028](docs/decisions/0028-pty-host-and-terminal-emulation.md), [ADR 0029](docs/decisions/0029-rust-version-1-96.md)).
+  Nothing in the service, the protocol or `noetaxisd` uses it yet.
+- An MCP server with read-only discovery tools.
+  Delivered as `noetaxis mcp`, a stdio MCP server in the CLI on the `rmcp` SDK that an external agent launches, bound to one workspace and one open session of a running `noetaxisd`, reaching it as a local client or as an enrolled device over pinned TLS, and never depending on the daemon crate ([ADR 0031](docs/decisions/0031-mcp-server-placement-and-transport.md), [ADR 0032](docs/decisions/0032-mcp-agent-identity-and-attribution.md)).
+  Its nine tools list the sources, describe the schema and a table, list relationships, read the semantic model and its metrics, resolve a business term, validate SQL by its route and the read-only check without running it, and retrieve verified knowledge, only `declared` and `approved` items; every result is bounded and says whether it was cut, and every failure is a tool result with a stable code ([ADR 0033](docs/decisions/0033-mcp-read-tools-and-output-bounds.md), [`docs/mcp/`](docs/mcp/README.md)).
+  The tools use five read operations added to session protocol version 1 ([ADR 0030](docs/decisions/0030-protocol-read-operations-for-discovery.md)).
+  Streamable HTTP is decided against for now; the server speaks stdio only.
+
+Not yet delivered in Phase 5: running a query and reading its results through MCP, which completes steps 9 and 10 of the vertical slice, proposing a semantic correction, the policy engine and approvals, terminal blocks, the Claude Code adapter and agent blocks.
+
+### Phase 6 and later
 
 The scope of each later phase is in [`docs/master-prompt.md`](docs/master-prompt.md) section 27.
 Each gets its own milestone plan, with acceptance criteria, when it starts.
-Phase 5 adds the MCP server and agent integration, which completes steps 9 and 10 of the vertical slice.
 
 ## Principles
 

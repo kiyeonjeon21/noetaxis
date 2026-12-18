@@ -1,7 +1,7 @@
 # Operator guide
 
 This guide runs the noetaxis daemon, `noetaxisd`, on one machine and works with it through the `noetaxis daemon` client, locally and from an enrolled device.
-It goes in the order an operator needs it: build, choose a state directory, start, work, enroll a device, back up, stop and restart.
+It goes in the order an operator needs it: build, choose a state directory, start, work, enroll a device, point an agent at the MCP server, back up, stop and restart.
 Each command below takes its subcommands and flags from the `--help` of its binary, and `noetaxisd --help`, `noetaxisd run --help` and `noetaxis daemon --help` say more than this guide does.
 IDs in angle brackets, such as `<WORKSPACE_ID>`, stand for the IDs your daemon prints.
 The wire protocol is specified in [the protocol specification](../protocol/v1.md), and what the daemon defends against is in [the threat model](../security/threat-model.md).
@@ -260,6 +260,64 @@ error: device_revoked: device <DEVICE_ID> was revoked
 ```
 
 [ADR 0025](../decisions/0025-remote-transport-and-device-authentication.md) records the remote transport and the device authentication.
+
+## Point an agent at the MCP server
+
+`noetaxis mcp` is a Model Context Protocol server over stdio that an agent launches as a child process.
+It gives the agent read-only discovery tools over the sources of one workspace, through the running daemon; nothing it does runs a query or changes the workspace, and it records no event.
+[docs/mcp/README.md](../mcp/README.md) documents its flags, results, caps and errors, and [docs/mcp/tools.md](../mcp/tools.md) each tool.
+
+The tools answer from what discovery recorded, so discover each source the agent should see, and create the session the server is bound to:
+
+```bash
+target/release/noetaxis daemon --state-dir <STATE_DIR> source discover <SOURCE_ID>
+target/release/noetaxis daemon --state-dir <STATE_DIR> session create <WORKSPACE_ID>
+```
+
+```text
+idempotency-key <KEY>
+ok <SOURCE_ID> seq=<N> revision=<R> tables=<T> relationships=<K>
+idempotency-key <KEY>
+ok <SESSION_ID> seq=<N>
+```
+
+A source that was never discovered answers every tool but `list_sources` and `validate_sql` with the tool error `source_not_discovered`.
+
+The agent starts the server itself, so the server is configured, not run.
+Write the agent's MCP configuration into a file of its own, anywhere, rather than into the agent's global or project configuration, and give the absolute paths of the binary and the state directory, since the agent may start the server from another working directory:
+
+```json
+{
+  "mcpServers": {
+    "noetaxis": {
+      "command": "<REPOSITORY>/target/release/noetaxis",
+      "args": [
+        "mcp",
+        "--state-dir",
+        "<STATE_DIR>",
+        "--workspace",
+        "<WORKSPACE_ID>",
+        "--session",
+        "<SESSION_ID>"
+      ]
+    }
+  }
+}
+```
+
+An agent that reads its MCP servers from a file named on its command line then uses the server for that run only; Claude Code does so with `claude --mcp-config <FILE>`, and `--strict-mcp-config` makes it use only the servers of that file.
+Nothing in the agent's own configuration, or in your shell's, changes, so removing the file removes the server.
+On an enrolled device, put `--device` and the credential file's path in `args` instead of `--state-dir`: the server then reaches the daemon's remote listener as that device, and a revoked device gets no answer.
+
+To try the server by hand, start it with the same arguments; it waits for MCP messages on stdin and exits with status 0 when stdin closes.
+A workspace or session that is not open, or a daemon it cannot reach, is one line on stderr and exit status 1 before it reads anything:
+
+```bash
+target/release/noetaxis mcp --state-dir <STATE_DIR> --workspace <WORKSPACE_ID> --session <SESSION_ID> </dev/null
+```
+
+Each tool call opens its own connection to the daemon, so after a restart of the daemon on the same state directory the next call succeeds without restarting the agent; a call made while the daemon is down is the tool error `daemon_unreachable`.
+The server's identity toward the daemon is that of the local token's owner or of the enrolled device, with the bound workspace and session, never the name the agent reports ([ADR 0032](../decisions/0032-mcp-agent-identity-and-attribution.md)); [ADR 0031](../decisions/0031-mcp-server-placement-and-transport.md) records why it serves stdio and not Streamable HTTP.
 
 ## Back up, export and restore
 

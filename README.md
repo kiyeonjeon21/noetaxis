@@ -11,11 +11,12 @@ Noetaxis answers those questions first, keeps the answers as persistent, verifia
 ## Status
 
 Noetaxis is a pre-release, built from source.
-The macOS, iOS and iPadOS clients and the agent integration are planned; see [ROADMAP.md](ROADMAP.md) for the phases and [docs/master-prompt.md](docs/master-prompt.md) for the full vision.
+The macOS, iOS and iPadOS clients are planned, and the agent integration has begun with a read-only MCP server; see [ROADMAP.md](ROADMAP.md) for the phases and [docs/master-prompt.md](docs/master-prompt.md) for the full vision.
 
 The foundation (Phase 1), connectivity and execution (Phase 2) and data intelligence (Phase 3) are delivered, and the persistent daemon and session protocol (Phase 4) in [pull request #34](https://github.com/kiyeonjeon21/noetaxis/pull/34).
+Agent and terminal integration (Phase 5) has begun: the daemon holds a PTY host that nothing uses yet, and `noetaxis mcp` serves read-only discovery tools to an agent.
 The Rust workspace builds two binaries, `noetaxis` and the daemon `noetaxisd`.
-`noetaxis` has thirty-seven commands, counting each subcommand of `eval`, `graph` and `daemon` as one command: the fourteen below, one per line, and the twenty-three of its `daemon` group, the client of `noetaxisd` described further down.
+`noetaxis` has thirty-eight commands, counting each subcommand of `eval`, `graph` and `daemon` as one command: the fourteen below, one per line, the twenty-three of its `daemon` group, the client of `noetaxisd` described further down, and `mcp`, the MCP server described after it.
 
 ```bash
 cargo build
@@ -79,12 +80,23 @@ target/debug/noetaxis daemon --state-dir <STATE_DIR> workspace create demo  # on
 ```
 
 The `daemon` group of `noetaxis` works on workspaces, sessions, sources, SQL blocks, queries and artifacts, attaches to a session, prints a snapshot, follows the event stream and enrolls a device, and `noetaxisd` itself also issues enrollment tokens, lists and revokes devices, and backs up, exports and restores its state directory.
-[docs/guides/operator.md](docs/guides/operator.md) walks through starting the daemon, working with a workspace, enrolling a device, backing up, exporting and restoring, and stopping it.
+[docs/guides/operator.md](docs/guides/operator.md) walks through starting the daemon, working with a workspace, enrolling a device, pointing an agent at `noetaxis mcp`, backing up, exporting and restoring, and stopping it.
 [docs/security/threat-model.md](docs/security/threat-model.md) states what the daemon defends against and what Phase 4 leaves open.
-The test `the_vertical_slice_runs_on_two_clients_against_postgres_and_a_local_dataset` in `crates/noetaxis-cli/tests/daemon_slice.rs` runs steps 1 to 8 and 11 to 18 of the vertical slice in section 28 of [docs/master-prompt.md](docs/master-prompt.md) with two clients, one local and one enrolled device, on one workspace with a PostgreSQL source and a local dataset; steps 9 and 10, an agent over MCP, wait for Phase 5.
+The test `the_vertical_slice_runs_on_two_clients_against_postgres_and_a_local_dataset` in `crates/noetaxis-cli/tests/daemon_slice.rs` runs steps 1 to 8 and 11 to 18 of the vertical slice in section 28 of [docs/master-prompt.md](docs/master-prompt.md) with two clients, one local and one enrolled device, on one workspace with a PostgreSQL source and a local dataset; steps 9 and 10, an agent requesting a query over MCP, wait for the query tool of a later Phase 5 milestone.
 [docs/performance/phase-4-baseline.md](docs/performance/phase-4-baseline.md) records the daemon's startup time, idle memory, binary size and added query latency on one machine as a baseline, measured with `scripts/perf-baseline.sh`.
 
-Noetaxis has no embeddings, agent, MCP server or native client yet, and does not render the semantic model as YAML, explain it in prose or export it to OKF.
+Phase 5 adds `noetaxis mcp`, a Model Context Protocol server over stdio that an external agent launches as a child process.
+It is bound to one workspace and one open session of a running `noetaxisd`, reaches the daemon as a local client or as an enrolled device, and offers nine read-only discovery tools: list the sources, describe the schema and a table, list relationships, read the semantic model and its metric definitions, resolve a business term, validate SQL without running it, and retrieve verified knowledge, the items a source declares or a person approved.
+Every result is bounded by an items cap and a bytes cap and says with `truncated` whether it was cut, and every failure is a tool result with a stable error code.
+
+```bash
+target/debug/noetaxis mcp --state-dir <STATE_DIR> --workspace <WORKSPACE_ID> --session <SESSION_ID>  # what an agent launches; stdout carries only MCP messages
+```
+
+[docs/mcp/](docs/mcp/README.md) documents how to launch it, locally and as an enrolled device, and every tool with its input schema, caps and an example, and the operator guide shows how to point an agent at it for one session without changing the agent's global configuration.
+Running a query, reading results and proposing a semantic correction through MCP, approvals, terminal blocks and the Claude Code adapter are later Phase 5 milestones.
+
+Noetaxis has no embeddings, agent loop of its own or native client yet, and does not render the semantic model as YAML, explain it in prose or export it to OKF.
 
 ## How relationship discovery works
 
@@ -96,7 +108,8 @@ A confidence score blends four signals, value overlap (dominant), name similarit
 
 Noetaxis is the successor of QueryPad, a TypeScript CLI and MCP server, and was renamed from it on 2026-12-15.
 That implementation is retired ([ADR 0026](docs/decisions/0026-retire-the-typescript-oracle.md)); its last source, with its documentation, is at the tag [`querypad-final`](https://github.com/kiyeonjeon21/noetaxis/tree/querypad-final).
-Its `ask` agent, MCP server, embeddings, `enrich`, `explain`, OKF export and MySQL support have no counterpart here yet, so install it from that tag if you need them.
+Its `ask` agent, embeddings, `enrich`, `explain`, OKF export and MySQL support have no counterpart here yet, so install it from that tag if you need them.
+Its MCP server's successor is `noetaxis mcp`, whose read-only tools are new and do not yet run queries as the old server's `run_sql` and `query_metric` did.
 `noetaxis graph import-datactx` brings a `.datactx` folder it wrote, with your verdicts and glossary, into a graph file.
 
 ## Releases

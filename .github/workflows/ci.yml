@@ -201,6 +201,12 @@ jobs:
       # restored cell for cell, and tests/terminal_leaks.rs, no zombie and no leaked
       # file descriptor after a reap, a shutdown or a drop. They are the Linux
       # evidence of that ADR; they need neither the PostgreSQL service nor noetaxisd.
+      # The CLI's module mcp, the stdio MCP server of `noetaxis mcp` on rmcp
+      # (docs/decisions/0031-mcp-server-placement-and-transport.md), is part of the
+      # CLI's binary, so the Lint step also lints it and its tests: the end-to-end
+      # tests tests/daemon_mcp.rs, daemon_mcp_remote.rs, daemon_mcp_docs.rs and
+      # daemon_mcp_marker.rs, the dependency check tests/mcp_boundary.rs and the
+      # daemon's tests/discovery_reads.rs.
       - name: Lint
         run: cargo clippy --all-targets -- -D warnings
 
@@ -217,6 +223,16 @@ jobs:
       # query record, artifact, event, error and log line and in every file of a
       # portable export. With CARGO_BUILD_TARGET set on the job, this step reuses the
       # DuckDB C++ build of the Lint step.
+      # It also runs the MCP tests of the CLI against the noetaxisd it builds: the
+      # stdio server driven by an rmcp client in tests/daemon_mcp.rs, the server as
+      # an enrolled device over TLS in daemon_mcp_remote.rs, docs/mcp/ checked against
+      # the declared tools in daemon_mcp_docs.rs, and daemon_mcp_marker.rs, the marker
+      # test of the MCP tools, which looks for the fixture reader's password in every
+      # tool result and every output of noetaxis mcp and noetaxisd against the service
+      # container and fails instead of skipping without it; and tests/mcp_boundary.rs,
+      # which fails if the CLI ever depends on noetaxis-daemon or the core or the
+      # protocol crate on rmcp. The daemon's tests/discovery_reads.rs covers the
+      # protocol read operations the MCP tools use, on both listeners.
       - name: Test
         env:
           NOETAXIS_TEST_POSTGRES_URL: postgres://postgres:noetaxis-fixture-password@localhost:5432/noetaxis_test

@@ -34,6 +34,10 @@ Upstream facts in these records come from [technology-evaluation.md](../architec
 | [0027](0027-phase-5-crate-boundary.md) | Phase 5 crate boundary | Accepted (2026-12-18) |
 | [0028](0028-pty-host-and-terminal-emulation.md) | PTY host and terminal emulation | Accepted (2026-12-18) |
 | [0029](0029-rust-version-1-96.md) | Workspace rust-version 1.96 | Accepted (2026-12-18) |
+| [0030](0030-protocol-read-operations-for-discovery.md) | Protocol read operations for discovery | Accepted (2026-12-18) |
+| [0031](0031-mcp-server-placement-and-transport.md) | MCP server placement and transport | Accepted (2026-12-18) |
+| [0032](0032-mcp-agent-identity-and-attribution.md) | MCP agent identity and attribution | Accepted (2026-12-18) |
+| [0033](0033-mcp-read-tools-and-output-bounds.md) | MCP read tools and output bounds | Accepted (2026-12-18) |
 
 A status names the records that amend a record and the records it amends, as its `Status:` line does.
 The notes of 2026-12-18 under the status of [0005](0005-sqlite-wal-persistence.md), [0006](0006-workspace-session-block-identity.md) and [0013](0013-data-context-graph-model-and-storage.md) say which Phase 4 records validated, completed or amended them.
@@ -52,3 +56,15 @@ Each of the eight decision topics the Phase 4 specification asks a record for, a
 | Event stream, snapshot, replay, idempotency and retention | [0020](0020-event-stream-snapshot-replay-idempotency-and-retention.md) |
 | Artifact storage and quotas | [0023](0023-artifact-storage-and-portable-export.md) |
 | Graph location, amending 0013 | [0022](0022-workspace-graph-location.md) |
+
+## Phase 5 MCP server decision topics
+
+Each decision the milestone that adds the MCP server asks a record for, and the record that decides it:
+
+| Topic | Records |
+| --- | --- |
+| MCP server placement, in the CLI and never on the daemon crate | [0031](0031-mcp-server-placement-and-transport.md), following [0027](0027-phase-5-crate-boundary.md) |
+| Transport, stdio, and against Streamable HTTP for now | [0031](0031-mcp-server-placement-and-transport.md) |
+| Agent identity and attribution of an MCP connection | [0032](0032-mcp-agent-identity-and-attribution.md) |
+| The tool set, each tool's output bounds and the error shape | [0033](0033-mcp-read-tools-and-output-bounds.md) |
+| The protocol change, additive to version 1 | [0030](0030-protocol-read-operations-for-discovery.md) |
