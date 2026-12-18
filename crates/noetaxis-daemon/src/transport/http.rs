@@ -48,8 +48,10 @@
 //! The output stream of a terminal is the WebSocket of `terminal_ws`.
 //! The Agent block operations pass the principal the same way: creating a
 //! block, sending it a message and resuming it record that principal as the
-//! sender of the user message, while showing a block and reading its
-//! transcript take none.
+//! sender of the user message, a tool permission request is decided by the
+//! approval policy for that principal and records it as the requester of
+//! its approval, while showing a block and reading its transcript take
+//! none.
 //! A transcript page takes the index it starts after by the query parameter
 //! `after`, a whole number, 0 when absent, and its most items by `limit`, a
 //! whole number of at least 1, [`DEFAULT_TRANSCRIPT_PAGE_ITEMS`] when absent
@@ -80,13 +82,13 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use noetaxis_protocol::local::{
-    AGENT_BLOCK_PATH, AGENT_BLOCKS_PATH, AGENT_MESSAGES_PATH, AGENT_QUERIES_PATH,
-    AGENT_RESUME_PATH, AGENT_TRANSCRIPT_PATH, APPROVAL_PATH, APPROVAL_POLICY_PATH,
-    APPROVAL_STATE_PARAM, APPROVALS_PATH, ARROW_STREAM_CONTENT_TYPE, ARTIFACT_PAGE_PATH,
-    ARTIFACT_PATH, ATTACH_SESSION_PATH, BEARER_SCHEME, BLOCKS_PATH, CANCEL_QUERY_PATH,
-    CLOSE_SESSION_PATH, CORRECTION_PROPOSALS_PATH, DECIDE_APPROVAL_PATH, DEFAULT_PAGE_LIMIT,
-    DELETE_ARTIFACT_PATH, DETACH_SESSION_PATH, DISCOVER_SOURCE_PATH, EVENTS_PATH,
-    EXECUTE_BLOCK_PATH, IDEMPOTENCY_KEY_HEADER, NEGOTIATE_PATH, PAGE_LIMIT_PARAM,
+    AGENT_BLOCK_PATH, AGENT_BLOCKS_PATH, AGENT_MESSAGES_PATH, AGENT_PERMISSIONS_PATH,
+    AGENT_QUERIES_PATH, AGENT_RESUME_PATH, AGENT_TRANSCRIPT_PATH, APPROVAL_PATH,
+    APPROVAL_POLICY_PATH, APPROVAL_STATE_PARAM, APPROVALS_PATH, ARROW_STREAM_CONTENT_TYPE,
+    ARTIFACT_PAGE_PATH, ARTIFACT_PATH, ATTACH_SESSION_PATH, BEARER_SCHEME, BLOCKS_PATH,
+    CANCEL_QUERY_PATH, CLOSE_SESSION_PATH, CORRECTION_PROPOSALS_PATH, DECIDE_APPROVAL_PATH,
+    DEFAULT_PAGE_LIMIT, DELETE_ARTIFACT_PATH, DETACH_SESSION_PATH, DISCOVER_SOURCE_PATH,
+    EVENTS_PATH, EXECUTE_BLOCK_PATH, IDEMPOTENCY_KEY_HEADER, NEGOTIATE_PATH, PAGE_LIMIT_PARAM,
     PAGE_OFFSET_PARAM, PENDING_APPROVAL_STATE, QUERY_PATH, QUERY_POLICY_PATH, REMOVE_SOURCE_PATH,
     RENAME_WORKSPACE_PATH, RESOLVE_TERMS_PATH, SEMANTIC_MODEL_PATH, SESSIONS_PATH, SNAPSHOT_PATH,
     SOURCE_PATH, SOURCE_SCHEMA_PATH, SOURCES_PATH, TERMINAL_INPUT_PATH, TERMINAL_OUTPUT_PATH,
@@ -96,21 +98,22 @@ use noetaxis_protocol::local::{
 };
 use noetaxis_protocol::remote::{DEVICES_PATH, ENROLL_PATH, REVOKE_DEVICE_PATH};
 use noetaxis_protocol::{
-    AgentQueryRequest, AgentQueryResponse, AgentTranscriptResponse, AttachResponse,
-    CancelQueryResponse, CloseSessionResponse, CreateAgentBlockRequest, CreateAgentBlockResponse,
-    CreateSessionRequest, CreateSessionResponse, CreateSqlBlockRequest, CreateSqlBlockResponse,
-    CreateTerminalRequest, CreateTerminalResponse, CreateWorkspaceRequest, CreateWorkspaceResponse,
-    DEFAULT_TRANSCRIPT_PAGE_ITEMS, DecideApprovalRequest, DecideApprovalResponse,
-    DeleteArtifactResponse, DetachResponse, DiscoverSourceRequest, DiscoverSourceResponse,
-    EnrollRequest, EnrollResponse, ErrorBody, ErrorCode, ExecuteBlockResponse, IdempotencyKey,
-    ListApprovalsResponse, ListDevicesResponse, ListSessionsResponse, ListSourcesResponse,
-    ListWorkspacesResponse, MAX_SNAPSHOT_SCROLLBACK_ROWS, MAX_TRANSCRIPT_PAGE_ITEMS,
-    NegotiateRequest, NegotiateResponse, Principal, ProposeCorrectionRequest,
-    ProposeCorrectionResponse, RegisterSourceRequest, RegisterSourceResponse, RemoveSourceResponse,
-    RenameWorkspaceRequest, RenameWorkspaceResponse, ResizeTerminalRequest, ResizeTerminalResponse,
-    ResolveTermsRequest, ResolveTermsResponse, ResumeAgentBlockRequest, ResumeAgentBlockResponse,
-    RevokeDeviceResponse, SemanticModelResponse, SendAgentMessageRequest, SendAgentMessageResponse,
-    ShowAgentBlockResponse, ShowApprovalPolicyResponse, ShowApprovalResponse, ShowArtifactResponse,
+    AgentPermissionRequest, AgentPermissionResponse, AgentQueryRequest, AgentQueryResponse,
+    AgentTranscriptResponse, AttachResponse, CancelQueryResponse, CloseSessionResponse,
+    CreateAgentBlockRequest, CreateAgentBlockResponse, CreateSessionRequest, CreateSessionResponse,
+    CreateSqlBlockRequest, CreateSqlBlockResponse, CreateTerminalRequest, CreateTerminalResponse,
+    CreateWorkspaceRequest, CreateWorkspaceResponse, DEFAULT_TRANSCRIPT_PAGE_ITEMS,
+    DecideApprovalRequest, DecideApprovalResponse, DeleteArtifactResponse, DetachResponse,
+    DiscoverSourceRequest, DiscoverSourceResponse, EnrollRequest, EnrollResponse, ErrorBody,
+    ErrorCode, ExecuteBlockResponse, IdempotencyKey, ListApprovalsResponse, ListDevicesResponse,
+    ListSessionsResponse, ListSourcesResponse, ListWorkspacesResponse,
+    MAX_SNAPSHOT_SCROLLBACK_ROWS, MAX_TRANSCRIPT_PAGE_ITEMS, NegotiateRequest, NegotiateResponse,
+    Principal, ProposeCorrectionRequest, ProposeCorrectionResponse, RegisterSourceRequest,
+    RegisterSourceResponse, RemoveSourceResponse, RenameWorkspaceRequest, RenameWorkspaceResponse,
+    ResizeTerminalRequest, ResizeTerminalResponse, ResolveTermsRequest, ResolveTermsResponse,
+    ResumeAgentBlockRequest, ResumeAgentBlockResponse, RevokeDeviceResponse, SemanticModelResponse,
+    SendAgentMessageRequest, SendAgentMessageResponse, ShowAgentBlockResponse,
+    ShowApprovalPolicyResponse, ShowApprovalResponse, ShowArtifactResponse,
     ShowQueryPolicyResponse, ShowQueryResponse, ShowSourceResponse, ShowTerminalResponse,
     ShowWorkspaceResponse, SignalTerminalRequest, SignalTerminalResponse, Snapshot,
     SourceSchemaResponse, TerminalInputRequest, TerminalInputResponse, TerminalSnapshotResponse,
@@ -224,6 +227,7 @@ fn routes() -> Router<Connection> {
         .route(AGENT_MESSAGES_PATH, post(send_agent_message))
         .route(AGENT_RESUME_PATH, post(resume_agent))
         .route(AGENT_TRANSCRIPT_PATH, get(agent_transcript))
+        .route(AGENT_PERMISSIONS_PATH, post(request_agent_permission))
 }
 
 async fn not_found() -> Refusal {
@@ -817,6 +821,26 @@ async fn agent_transcript(
         connection
             .service
             .agent_transcript(&id, after, limit)
+            .await?,
+    ))
+}
+
+async fn request_agent_permission(
+    State(connection): State<Connection>,
+    device: Option<Extension<AuthenticatedDevice>>,
+    id: Result<Path<String>, PathRejection>,
+    headers: HeaderMap,
+    body: Result<Bytes, BytesRejection>,
+) -> Reply<AgentPermissionResponse> {
+    let _admitted = connection.service.admit()?;
+    let id = path_id(id)?;
+    let key = idempotency_key(&headers)?;
+    let request: AgentPermissionRequest = parse_body(body)?;
+    let principal = principal(connection.caller, device)?;
+    Ok(Json(
+        connection
+            .service
+            .request_agent_permission(&id, &key, request, principal)
             .await?,
     ))
 }

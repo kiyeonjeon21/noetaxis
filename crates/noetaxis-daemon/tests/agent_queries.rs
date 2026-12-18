@@ -10,7 +10,8 @@
 //! another body or another principal is refused as reused; writes and
 //! multi-statement texts end `failed` with `read_only` and change nothing;
 //! the default policy caps the artifact and sets the statement timeout,
-//! lowered by the daemon's own caps; and the refusals of the route.
+//! lowered by the daemon's own caps; and the refusals of the route, an
+//! origin that is no Agent block of the session among them.
 //!
 //! Each test runs its own daemon on its own state directory under
 //! `CARGO_TARGET_TMPDIR`, listening on ports the operating system chose.
@@ -698,8 +699,16 @@ fn the_agent_query_route_refuses_a_bad_request_and_writes_nothing() {
     let shop = sqlite_source(&mut desk, &database);
     let mut other = Desk::open(&daemon, "other");
     let foreign = sqlite_source(&mut other, &database);
+    // A block of the session that is no Agent block, which an agent query
+    // cannot name as its origin.
+    let sql_block = desk.sql_block(&shop, CUSTOMERS, &json!({})).id;
     let session_id = desk.session_id.clone();
     let last_seq = desk.last_seq();
+    let from_block = |block: &str| {
+        let mut request: Value = serde_json::from_str(&body(&shop, CUSTOMERS, None)).unwrap();
+        request["agent_block_id"] = json!(block);
+        request.to_string()
+    };
     let (mut follower, _) = Follower::subscribe(&daemon, &desk.workspace_id, last_seq);
     let too_long = "x".repeat(ClientLabel::MAX_LEN + 1);
     for (reply, status, code) in [
@@ -791,6 +800,36 @@ fn the_agent_query_route_refuses_a_bad_request_and_writes_nothing() {
             ),
             404,
             ErrorCode::UnknownSession,
+        ),
+        (
+            send(
+                &mut desk.client,
+                &session_id,
+                &key("origin"),
+                &from_block(&sql_block),
+            ),
+            404,
+            ErrorCode::UnknownAgentBlock,
+        ),
+        (
+            send(
+                &mut desk.client,
+                &session_id,
+                &key("origin"),
+                &from_block("blk_01jfz8m7r1n5c2h3k4p5q6r7sa"),
+            ),
+            404,
+            ErrorCode::UnknownAgentBlock,
+        ),
+        (
+            send(
+                &mut desk.client,
+                &session_id,
+                &key("origin"),
+                &from_block(&session_id),
+            ),
+            404,
+            ErrorCode::UnknownAgentBlock,
         ),
     ] {
         assert_eq!(reply.error(status).code, code, "{}", reply.body);

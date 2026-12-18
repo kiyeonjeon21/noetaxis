@@ -21,6 +21,12 @@
 //!   be read as JSON).
 //! - `<PATH>.stdin` gets one JSON line per line read on standard input:
 //!   `invocation` (the 1-based number of the start) and `line`.
+//! - `<PATH>.mcp` gets one JSON line per MCP tool call of a `permission` or
+//!   `mcp_call` step: `invocation`, `tool`, `arguments` and `response`, the
+//!   JSON-RPC `result` or `error` of the call, and for a `permission` step
+//!   also `answer`, the JSON its text content holds.
+//! - `<PATH>.mcp-stderr` gets the standard error of the MCP servers it
+//!   starts.
 //!
 //! A turn is a JSON object:
 //!
@@ -34,18 +40,36 @@
 //!   output is closed, so the process ends once its reader is gone) or
 //!   `wait` (a name: the same as `hang` until the file `<PATH>.<name>`
 //!   exists, which a test creates to tell the turn to go on, then the next
-//!   step);
+//!   step), `permission` (an object with `tool_name`, `input` and
+//!   `tool_use_id`: the call of the permission prompt tool, see below) or
+//!   `mcp_call` (an object with `name` and `arguments`: a call of that tool
+//!   of the same MCP server);
 //! - `exit_code` (default 0): the status it exits with.
+//!
+//! The MCP client mode plays what Claude Code does with the MCP server of
+//! its `--mcp-config` file: at the first `permission` or `mcp_call` step of
+//! a start, it launches the server the value of `--permission-prompt-tool`
+//! names, `mcp__<SERVER>__<TOOL>`, from the `command` and `args` the file
+//! gives it, with its own environment, and speaks newline-delimited
+//! JSON-RPC to it on the server's standard input and output: `initialize`,
+//! `notifications/initialized`, then one `tools/call` per step, each waited
+//! for, the notifications the server sends being skipped.
+//! A `permission` step calls `<TOOL>` with the step's object as its
+//! arguments, as Claude Code calls its permission prompt tool.
+//! The server's standard input is closed, and the server waited for, once
+//! the steps are played.
+//! A start whose arguments name no such server, or whose server cannot be
+//! started or answers no JSON-RPC, ends with status 5.
 //!
 //! A write to standard output that fails, as when the daemon is gone, ends
 //! the process with status 0.
 
 use std::env;
 use std::fs::{self, OpenOptions};
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
-use std::process::{self, ExitCode};
+use std::process::{self, Child, ChildStdin, ChildStdout, Command, ExitCode, Stdio};
 use std::thread;
 use std::time::Duration;
 
@@ -105,13 +129,242 @@ fn main() -> ExitCode {
         }
     }
 
+    let mut player = Player {
+        invocation,
+        args: &args[1..],
+        file: &file,
+        mcp: None,
+    };
+    let mut played = Ok(());
     for step in turn["steps"].as_array().cloned().unwrap_or_default() {
-        if play(&step, file).is_err() {
-            return ExitCode::SUCCESS;
+        played = player.play(&step);
+        if played.is_err() {
+            break;
         }
     }
-    let code = turn["exit_code"].as_u64().unwrap_or(0);
-    ExitCode::from(u8::try_from(code).unwrap_or(1))
+    if let Some(mcp) = player.mcp.take() {
+        mcp.close();
+    }
+    match played {
+        Ok(()) => {
+            let code = turn["exit_code"].as_u64().unwrap_or(0);
+            ExitCode::from(u8::try_from(code).unwrap_or(1))
+        }
+        Err(Stop::OutputClosed) => ExitCode::SUCCESS,
+        Err(Stop::Mcp(error)) => {
+            eprintln!("fake_claude: {error}");
+            ExitCode::from(5)
+        }
+    }
+}
+
+/// Why the steps stopped before their end.
+enum Stop {
+    /// A write to standard output failed.
+    OutputClosed,
+    /// The MCP server could not be reached.
+    Mcp(String),
+}
+
+impl From<io::Error> for Stop {
+    fn from(_: io::Error) -> Self {
+        Self::OutputClosed
+    }
+}
+
+/// What plays the steps of one start.
+struct Player<'a, F: Fn(&str) -> PathBuf> {
+    /// The 1-based number of the start.
+    invocation: usize,
+    /// The arguments after `argv[0]`.
+    args: &'a [String],
+    /// The files beside the fake, by their suffix.
+    file: &'a F,
+    /// The MCP server, once a step started it.
+    mcp: Option<McpClient>,
+}
+
+impl<F: Fn(&str) -> PathBuf> Player<'_, F> {
+    /// Plays one step.
+    fn play(&mut self, step: &Value) -> Result<(), Stop> {
+        if let Some(arguments) = step.get("permission") {
+            let (_, tool) = self.permission_tool()?;
+            let response = self.mcp()?.call(&tool, arguments)?;
+            let answer = response["result"]["content"][0]["text"]
+                .as_str()
+                .and_then(|text| serde_json::from_str::<Value>(text).ok())
+                .unwrap_or(Value::Null);
+            return self.record(&tool, arguments, &response, Some(answer));
+        }
+        if let Some(call) = step.get("mcp_call") {
+            let tool = call["name"].as_str().unwrap_or_default().to_owned();
+            let response = self.mcp()?.call(&tool, &call["arguments"])?;
+            return self.record(&tool, &call["arguments"], &response, None);
+        }
+        Ok(play(step, self.file)?)
+    }
+
+    /// The server and the tool `--permission-prompt-tool` names.
+    fn permission_tool(&self) -> Result<(String, String), Stop> {
+        let named = self
+            .args
+            .iter()
+            .position(|arg| arg == "--permission-prompt-tool")
+            .and_then(|index| self.args.get(index + 1))
+            .ok_or_else(|| Stop::Mcp("no --permission-prompt-tool argument".to_owned()))?;
+        named
+            .strip_prefix("mcp__")
+            .and_then(|rest| rest.split_once("__"))
+            .map(|(server, tool)| (server.to_owned(), tool.to_owned()))
+            .ok_or_else(|| Stop::Mcp(format!("{named} names no tool of an MCP server")))
+    }
+
+    /// The MCP server of the start, launched and initialized the first time.
+    fn mcp(&mut self) -> Result<&mut McpClient, Stop> {
+        if self.mcp.is_none() {
+            let (server, _) = self.permission_tool()?;
+            let config = self
+                .args
+                .iter()
+                .position(|arg| arg == "--mcp-config")
+                .and_then(|index| self.args.get(index + 1))
+                .ok_or_else(|| Stop::Mcp("no --mcp-config argument".to_owned()))?;
+            let document: Value = fs::read_to_string(config)
+                .ok()
+                .and_then(|text| serde_json::from_str(&text).ok())
+                .ok_or_else(|| Stop::Mcp(format!("cannot read the MCP configuration {config}")))?;
+            let named = &document["mcpServers"][&server];
+            let stderr = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open((self.file)(".mcp-stderr"))
+                .map_err(|error| Stop::Mcp(format!("cannot open the MCP stderr file: {error}")))?;
+            self.mcp = Some(McpClient::start(named, stderr)?);
+        }
+        self.mcp
+            .as_mut()
+            .ok_or_else(|| Stop::Mcp("the MCP server did not start".to_owned()))
+    }
+
+    /// Records one tool call in `<PATH>.mcp`.
+    fn record(
+        &self,
+        tool: &str,
+        arguments: &Value,
+        response: &Value,
+        answer: Option<Value>,
+    ) -> Result<(), Stop> {
+        let mut record = json!({
+            "invocation": self.invocation,
+            "tool": tool,
+            "arguments": arguments,
+            "response": response.get("result").or_else(|| response.get("error")),
+        });
+        if let Some(answer) = answer {
+            record["answer"] = answer;
+        }
+        append(&(self.file)(".mcp"), &record)
+            .map_err(|error| Stop::Mcp(format!("cannot record the MCP call: {error}")))
+    }
+}
+
+/// A stdio MCP server the fake launched, as Claude Code launches the
+/// servers of its MCP configuration.
+struct McpClient {
+    child: Child,
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+    /// The ID of the next request.
+    next_id: u64,
+}
+
+impl McpClient {
+    /// Launches the server `server`, an entry of `mcpServers`, with its
+    /// standard error to `stderr`, and initializes it.
+    fn start(server: &Value, stderr: fs::File) -> Result<Self, Stop> {
+        let command = server["command"]
+            .as_str()
+            .ok_or_else(|| Stop::Mcp(format!("the MCP server {server} has no command")))?;
+        let args: Vec<&str> = server["args"]
+            .as_array()
+            .map(|args| args.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        let mut child = Command::new(command)
+            .args(&args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(stderr)
+            .spawn()
+            .map_err(|error| {
+                Stop::Mcp(format!("cannot start the MCP server {command}: {error}"))
+            })?;
+        let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+            return Err(Stop::Mcp("the MCP server has no pipes".to_owned()));
+        };
+        let mut client = Self {
+            child,
+            stdin,
+            stdout: BufReader::new(stdout),
+            next_id: 0,
+        };
+        client.request(
+            "initialize",
+            &json!({
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": {"name": "fake-claude", "version": "0"},
+            }),
+        )?;
+        client.send(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}))?;
+        Ok(client)
+    }
+
+    /// Calls the tool `name` with `arguments` and answers the response.
+    fn call(&mut self, name: &str, arguments: &Value) -> Result<Value, Stop> {
+        self.request("tools/call", &json!({"name": name, "arguments": arguments}))
+    }
+
+    /// Sends the request `method` with `params` and reads lines until its
+    /// response.
+    fn request(&mut self, method: &str, params: &Value) -> Result<Value, Stop> {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.send(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}))?;
+        loop {
+            let mut line = String::new();
+            let read = self
+                .stdout
+                .read_line(&mut line)
+                .map_err(|error| Stop::Mcp(format!("cannot read the MCP server: {error}")))?;
+            if read == 0 {
+                return Err(Stop::Mcp(format!(
+                    "the MCP server ended before it answered {method}"
+                )));
+            }
+            let message: Value = serde_json::from_str(&line)
+                .map_err(|error| Stop::Mcp(format!("the MCP server wrote {line:?}: {error}")))?;
+            if message.get("id") == Some(&json!(id)) {
+                return Ok(message);
+            }
+        }
+    }
+
+    /// Writes `message` as one line.
+    fn send(&mut self, message: &Value) -> Result<(), Stop> {
+        self.stdin
+            .write_all(format!("{message}\n").as_bytes())
+            .and_then(|()| self.stdin.flush())
+            .map_err(|error| Stop::Mcp(format!("cannot write to the MCP server: {error}")))
+    }
+
+    /// Closes the server's standard input, which ends it, and waits for it.
+    fn close(self) {
+        let Self {
+            mut child, stdin, ..
+        } = self;
+        drop(stdin);
+        let _ = child.wait();
+    }
 }
 
 /// Records this start in `path` and answers its 1-based number.

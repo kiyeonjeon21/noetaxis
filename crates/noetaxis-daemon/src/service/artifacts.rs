@@ -140,9 +140,10 @@ impl Service {
 /// its shape.
 ///
 /// Its provenance names the attribution the artifact keeps, if any, as its
-/// agent, and the session and the query from the records; an artifact
+/// agent, the session and the query from the records, and the Agent block
+/// whose MCP server made the query as its `origin_block_id`; an artifact
 /// recorded before the store kept attributions has none, and its agent is
-/// null.
+/// null, and one of a query made outside any Agent block names no block.
 pub(super) fn protocol_artifact(
     record: &store::Artifact,
     query: &store::Query,
@@ -170,7 +171,10 @@ pub(super) fn protocol_artifact(
             agent,
             session_id: query.session_id.as_str().to_owned(),
             query_id: record.query_id.as_str().to_owned(),
-            origin_block_id: None,
+            origin_block_id: record
+                .origin_block_id
+                .as_ref()
+                .map(|block| block.as_str().to_owned()),
         }),
     })
 }

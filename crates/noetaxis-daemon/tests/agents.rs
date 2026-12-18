@@ -6,7 +6,12 @@
 //! nothing of Claude Code's own configuration, a message from an enrolled
 //! device over the remote listener that resumes the session as that
 //! device, a client that comes later and finds the block in its snapshot
-//! and attach, and the refusals that start no process.
+//! and attach, the answers of the permission request route by the
+//! workspace's allow list, replayed by their key, and its refusals, and the
+//! refusals that start no process.
+//! The permission requests here are sent by the test itself; the tests of
+//! `noetaxis-cli` (tests/daemon_agent_permissions.rs) send them through the
+//! MCP server the adapter's configuration launches.
 //!
 //! Each test runs its own daemon on its own state directory under
 //! `CARGO_TARGET_TMPDIR`, on ports the operating system chose, with a fake
@@ -33,10 +38,12 @@ use std::time::{Duration, Instant};
 
 use noetaxis_protocol::local::{self, bearer};
 use noetaxis_protocol::{
-    AgentState, AgentStateReason, AgentTranscriptEntry, AgentTranscriptItem, AgentTurnOutcome,
-    AttachResponse, BoundedText, CreateAgentBlockResponse, DEFAULT_RESUME_MESSAGE, ErrorCode,
-    EventType, InvalidLineReason, MAX_AGENT_LINE_BYTES, MAX_AGENT_MESSAGE_BYTES,
-    MAX_AGENT_TOOL_RESULT_BYTES, Principal, Snapshot,
+    AgentPermissionOutcome, AgentPermissionResponse, AgentState, AgentStateReason,
+    AgentTranscriptEntry, AgentTranscriptItem, AgentTurnOutcome, ApprovalAction, ApprovalDecider,
+    ApprovalState, AttachResponse, BoundedText, CreateAgentBlockResponse, DEFAULT_RESUME_MESSAGE,
+    DecideApprovalResponse, ErrorCode, EventType, InvalidLineReason, ListApprovalsResponse,
+    MAX_AGENT_LINE_BYTES, MAX_AGENT_MESSAGE_BYTES, MAX_AGENT_TOOL_RESULT_BYTES, Principal,
+    Snapshot,
 };
 use serde_json::{Value, json};
 
@@ -764,6 +771,200 @@ fn a_late_client_finds_the_block_and_a_running_turn_takes_no_message() {
     assert_eq!(busy.error(409).code, ErrorCode::AgentBlockBusy);
     assert_eq!(show(&mut late, &block.id).state, AgentState::Running);
     assert_eq!(fake.invocations().len(), 2);
+}
+
+/// Asks, as the local owner, whether the Agent block `block_id` may use
+/// `tool` with the input `{"command":"ls"}` as the call `tool_use_id`, under
+/// the key `key`.
+fn ask(client: &mut Client, block_id: &str, key: &str, tool: &str, tool_use_id: &str) -> Reply {
+    client.post(
+        &local::agent_permissions_path(block_id),
+        Some(key),
+        &json!({"tool_name": tool, "input": {"command": "ls"}, "tool_use_id": tool_use_id})
+            .to_string(),
+    )
+}
+
+#[test]
+fn permission_requests_are_decided_by_the_allow_list_replayed_by_key_and_refused_without_a_turn() {
+    let dir = scratch("permissions");
+    let state_dir = dir.join("state");
+    // The first block's turn runs until the daemon stops; the second one's
+    // ends at once.
+    let turns = [
+        turn(vec![init(SESSION), json!({"hang": true})]),
+        turn(vec![init(SESSION), result(SESSION, "Done.")]),
+    ];
+    let Some(fake) = FakeClaude::install(&dir.join("bin"), &turns) else {
+        return;
+    };
+    let daemon = Daemon::start_with(&state_dir, |command| fake.configure(command));
+    let mut client = daemon.client();
+    let (workspace_id, session_id) = desk(&mut client);
+    let set = Command::new(env!("CARGO_BIN_EXE_noetaxisd"))
+        .arg("--state-dir")
+        .arg(&state_dir)
+        .args(["workspace", "approvals", "set", &workspace_id])
+        .args(["--allow-tool", "Read"])
+        .env_remove("NOETAXIS_STATE_DIR")
+        .output()
+        .unwrap();
+    assert!(set.status.success(), "{set:?}");
+    let mut events = Events::local(&daemon, &workspace_id, 0);
+    let block = create(&mut client, &session_id, "Look around.");
+    let approvals = |client: &mut Client| -> ListApprovalsResponse {
+        client.get(&local::approvals_path(&workspace_id)).json()
+    };
+
+    // A tool on the allow list is allowed at once, with no approval; its
+    // key answers the same response again and records nothing more.
+    let read_key = key("permission");
+    let allowed = ask(&mut client, &block.id, &read_key, "Read", "toolu_read");
+    let first: AgentPermissionResponse = allowed.json();
+    assert_eq!(first.outcome, AgentPermissionOutcome::Allow);
+    assert_eq!((first.approval, first.message), (None, None));
+    assert_eq!(first.block_id, block.id);
+    let again = ask(&mut client, &block.id, &read_key, "Read", "toolu_read");
+    assert_eq!(again.body, allowed.body);
+    assert!(approvals(&mut client).approvals.is_empty());
+    let recorded: Vec<AgentTranscriptEntry> = transcript(&mut client, &block.id, 500)
+        .into_iter()
+        .map(|item| item.entry)
+        .filter(|entry| {
+            matches!(
+                entry,
+                AgentTranscriptEntry::PermissionRequest { .. }
+                    | AgentTranscriptEntry::PermissionOutcome { .. }
+            )
+        })
+        .collect();
+    assert_eq!(
+        recorded,
+        [
+            AgentTranscriptEntry::PermissionRequest {
+                tool_use_id: "toolu_read".to_owned(),
+                tool: "Read".to_owned(),
+                input: whole(r#"{"command":"ls"}"#),
+                approval_id: None,
+            },
+            AgentTranscriptEntry::PermissionOutcome {
+                tool_use_id: "toolu_read".to_owned(),
+                outcome: AgentPermissionOutcome::Allow,
+                approval_id: None,
+                decided_by: None,
+            },
+        ]
+    );
+
+    // Another tool waits for an approval of the block, once per key.
+    let bash_key = key("permission");
+    let pending = ask(&mut client, &block.id, &bash_key, "Bash", "toolu_bash");
+    let asked: AgentPermissionResponse = pending.json();
+    assert_eq!(asked.outcome, AgentPermissionOutcome::Pending);
+    let approval = asked.approval.unwrap();
+    assert_eq!(approval.state, ApprovalState::Pending);
+    assert_eq!(approval.block_id.as_deref(), Some(block.id.as_str()));
+    assert_eq!(approval.requester.principal, Principal::LocalOwner);
+    assert!(matches!(
+        &approval.action,
+        ApprovalAction::ClaudeCodeTool { tool, block_id, .. } if tool == "Bash" && *block_id == block.id
+    ));
+    let again = ask(&mut client, &block.id, &bash_key, "Bash", "toolu_bash");
+    assert_eq!(again.body, pending.body);
+    assert_eq!(approvals(&mut client).approvals.len(), 1);
+    let reused = ask(&mut client, &block.id, &bash_key, "Grep", "toolu_bash");
+    assert_eq!(reused.error(409).code, ErrorCode::IdempotencyKeyReused);
+
+    // Approving it touches nothing but the approval, and its outcome is
+    // appended to the transcript.
+    let decided: DecideApprovalResponse = client
+        .post(
+            &local::decide_approval_path(&approval.id),
+            None,
+            r#"{"decision":"approve"}"#,
+        )
+        .json();
+    assert_eq!(decided.approval.state, ApprovalState::Approved);
+    let outcome = AgentTranscriptEntry::PermissionOutcome {
+        tool_use_id: "toolu_bash".to_owned(),
+        outcome: AgentPermissionOutcome::Allow,
+        approval_id: Some(approval.id.clone()),
+        decided_by: Some(ApprovalDecider::LocalOwner),
+    };
+    loop {
+        let event = events.next();
+        if event.subject_id == block.id
+            && event.event_type == EventType::AgentItemAppended
+            && event.payload["item"]["entry"] == serde_json::to_value(&outcome).unwrap()
+        {
+            break;
+        }
+    }
+    let items = transcript(&mut client, &block.id, 500);
+    assert_eq!(items.last().map(|item| &item.entry), Some(&outcome));
+
+    // Refusals write nothing.
+    let before = show(&mut client, &block.id).transcript_len;
+    let path = local::agent_permissions_path(&block.id);
+    for (reply, status, code) in [
+        (
+            client.post(
+                &path,
+                None,
+                r#"{"tool_name":"Bash","input":{},"tool_use_id":"t"}"#,
+            ),
+            400,
+            ErrorCode::MissingIdempotencyKey,
+        ),
+        (
+            ask(
+                &mut client,
+                &block.id,
+                &key("permission"),
+                "",
+                "toolu_empty",
+            ),
+            400,
+            ErrorCode::InvalidRequest,
+        ),
+        (
+            ask(&mut client, &block.id, &key("permission"), "Bash", ""),
+            400,
+            ErrorCode::InvalidRequest,
+        ),
+        (
+            client.post(&path, Some(&key("permission")), r#"{"tool":"Bash"}"#),
+            400,
+            ErrorCode::InvalidRequest,
+        ),
+        (
+            ask(
+                &mut client,
+                "blk_01jfz92a3b4c5d6e7f8g9h0j1k",
+                &key("permission"),
+                "Bash",
+                "toolu_unknown",
+            ),
+            404,
+            ErrorCode::UnknownAgentBlock,
+        ),
+    ] {
+        assert_eq!(reply.error(status).code, code, "{}", reply.body);
+    }
+    assert_eq!(show(&mut client, &block.id).transcript_len, before);
+
+    // A block that runs no turn takes no permission request.
+    let ended = create(&mut client, &session_id, "Finish at once.");
+    events.until_turn_ends(&ended.id);
+    let refused = ask(
+        &mut client,
+        &ended.id,
+        &key("permission"),
+        "Read",
+        "toolu_late",
+    );
+    assert_eq!(refused.error(409).code, ErrorCode::AgentBlockNotRunning);
+    assert_eq!(approvals(&mut client).approvals.len(), 1);
 }
 
 #[test]

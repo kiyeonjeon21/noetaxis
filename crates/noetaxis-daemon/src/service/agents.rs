@@ -108,6 +108,51 @@
 //! A killed daemon's Claude Code process reads the end of its standard input
 //! and its output's reader is gone, so it ends by itself.
 //!
+//! # Tool permissions
+//!
+//! Claude Code asks before it uses a tool through the permission tool of the
+//! block's MCP server, which sends the request to
+//! [`Service::request_agent_permission`] with an idempotency key drawn from
+//! the tool call's ID.
+//! The request is refused with `invalid_request` before anything is read
+//! when its tool name or tool call ID is empty; then it is one keyed write
+//! of the store ([`Store::request_agent_permission_keyed`]), whose
+//! fingerprint holds the operation, the block, the principal and the body,
+//! so a retry answers the first response, `pending` included, and requests
+//! no second approval.
+//!
+//! The request is decided by the approval policy of the block's workspace,
+//! read from the store at each request, so a change applies to the next one
+//! without a restart: [`ApprovalPolicy::decide`] for
+//! [`ActionKind::ClaudeCodeTool`] with the tool's name only, and nothing
+//! else of the request, its input or any message, changes the outcome.
+//!
+//! - A tool the policy allows is answered `allow` at once: the write records
+//!   the `permission_request` and its `permission_outcome`, both without an
+//!   approval, and no approval and no `approval.requested` event exist for
+//!   it.
+//! - A tool that needs an approval is answered `pending` with the approval
+//!   the write requested, of the action `claude_code_tool` with the tool,
+//!   its input bounded by [`MAX_AGENT_TOOL_INPUT_BYTES`] and the block, whose
+//!   requester is an agent attribution of the principal the transport
+//!   authenticated in the block's workspace and session; it expires the
+//!   policy's `timeout_ms` after it was requested, and its timeout is armed
+//!   as every approval's is.
+//!   The settle paths of the `approvals` module, a decision or the timeout,
+//!   append its `permission_outcome` once it settled; approving it touches
+//!   no graph, and only an approving decision answers allow.
+//! - A tool the policy denies would be answered `deny` with a message,
+//!   recorded the same way as an allowed one; the policy of version 1 denies
+//!   no tool.
+//!
+//! The block must be an Agent block that runs a turn: an unknown block is
+//! refused with `unknown_agent_block`, and a block that runs none with
+//! `agent_block_not_running`, both writing nothing.
+//! The tool's input is never logged; the log names the block, the tool and
+//! the outcome.
+//!
+//! [`ApprovalPolicy::decide`]: crate::policy::ApprovalPolicy::decide
+//! [`Store::request_agent_permission_keyed`]: crate::store::Store::request_agent_permission_keyed
 //! [`Store::record_agent_session`]: crate::store::Store::record_agent_session
 //! [`Store::append_agent_items`]: crate::store::Store::append_agent_items
 //! [`Store::finish_agent_turn`]: crate::store::Store::finish_agent_turn
@@ -121,11 +166,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use noetaxis_protocol::{
-    AgentTranscriptResponse, CreateAgentBlockRequest, CreateAgentBlockResponse,
-    DEFAULT_RESUME_MESSAGE, ErrorBody, ErrorCode, IdempotencyKey, MAX_AGENT_LINE_BYTES,
-    MAX_AGENT_MESSAGE_BYTES, Principal, ResumeAgentBlockRequest, ResumeAgentBlockResponse,
-    SendAgentMessageRequest, SendAgentMessageResponse, ShowAgentBlockResponse,
-    is_valid_agent_message,
+    AGENT_ATTRIBUTION, AgentPermissionOutcome, AgentPermissionRequest, AgentPermissionResponse,
+    AgentTranscriptResponse, Attribution, BoundedText, CreateAgentBlockRequest,
+    CreateAgentBlockResponse, DEFAULT_RESUME_MESSAGE, ErrorBody, ErrorCode, IdempotencyKey,
+    MAX_AGENT_LINE_BYTES, MAX_AGENT_MESSAGE_BYTES, MAX_AGENT_TOOL_INPUT_BYTES, Principal,
+    ResumeAgentBlockRequest, ResumeAgentBlockResponse, SendAgentMessageRequest,
+    SendAgentMessageResponse, ShowAgentBlockResponse, is_valid_agent_message,
 };
 use serde_json::json;
 use tokio::io::{self as async_io, AsyncWriteExt};
@@ -133,6 +179,7 @@ use tokio::sync::watch;
 use tokio::task;
 use tokio::time::{self, Instant};
 
+use super::approvals::{policy_principal, protocol_approval};
 use super::terminals::{RecoveryError, env_references};
 use super::{
     Admitted, Lifecycle, Phase, Service, Signals, fingerprint, internal, parse_response,
@@ -143,10 +190,11 @@ use crate::agent::process::{self, AgentProcess, Launch};
 use crate::agent::stream::{self, Line, LineReader};
 use crate::agent::{Executables, args};
 use crate::id::BlockId;
+use crate::policy::{ActionKind, Outcome};
 use crate::state_dir::{self, AGENT_RUNS_DIR, AGENTS_DIR};
 use crate::store::{
-    self, AgentInterruption, AgentTurnStart, Committed, KeyedWrite, NewAgent, NewAgentTurn, Store,
-    StoreError,
+    self, AgentInterruption, AgentPermission, AgentPermissionDecision, AgentTurnStart, Committed,
+    KeyedWrite, NewAgent, NewAgentPermission, NewAgentTurn, Store, StoreError,
 };
 
 /// How long a turn's process may take to end once Claude Code wrote the
@@ -646,6 +694,144 @@ impl Service {
         })
         .await
     }
+
+    /// Decides the permission request `request` of `principal` for a tool
+    /// of the running Agent block `block_id` under the idempotency key
+    /// `key`, by the approval policy of its workspace; see "Tool
+    /// permissions" in the module documentation.
+    pub async fn request_agent_permission(
+        &self,
+        block_id: &str,
+        key: &IdempotencyKey,
+        request: AgentPermissionRequest,
+        principal: Principal,
+    ) -> Result<AgentPermissionResponse, ErrorBody> {
+        let id = parse_agent_id(block_id)?;
+        check_permission(&request)?;
+        let fingerprint = fingerprint(
+            "request_agent_permission",
+            json!({
+                "block_id": id.as_str(),
+                "principal": to_value(&principal)?,
+                "body": to_value(&request)?,
+            }),
+        );
+        let key = key.as_str().to_owned();
+        let AgentPermissionRequest {
+            tool_name,
+            input,
+            tool_use_id,
+        } = request;
+        let input = BoundedText::new(&input.to_string(), MAX_AGENT_TOOL_INPUT_BYTES);
+        let written = self
+            .blocking(move |store| {
+                let agent = store.agent(&id).map_err(store_error)?;
+                let policy = store
+                    .approval_policy(&agent.workspace_id)
+                    .map_err(store_error)?
+                    .unwrap_or_default();
+                let outcome = policy.decide(
+                    &ActionKind::ClaudeCodeTool {
+                        tool: tool_name.clone(),
+                    },
+                    &policy_principal(store, &principal)?,
+                );
+                let decision = match outcome {
+                    Outcome::Allow => AgentPermissionDecision::Allow,
+                    Outcome::Deny => AgentPermissionDecision::Deny,
+                    Outcome::NeedsApproval => AgentPermissionDecision::NeedsApproval {
+                        requester: to_value(&Attribution {
+                            kind: AGENT_ATTRIBUTION.to_owned(),
+                            principal,
+                            workspace_id: agent.workspace_id.as_str().to_owned(),
+                            session_id: agent.session_id.as_str().to_owned(),
+                            client: None,
+                        })?,
+                        timeout_ms: policy.timeout_ms,
+                    },
+                };
+                let permission = NewAgentPermission {
+                    tool_use_id,
+                    tool: tool_name,
+                    input,
+                    decision,
+                };
+                store
+                    .request_agent_permission_keyed(
+                        &id,
+                        &permission,
+                        &key,
+                        &fingerprint,
+                        |committed| render(&permission_response(&permission, committed)?),
+                    )
+                    .map_err(store_error)
+            })
+            .await?;
+        if let KeyedWrite::Applied { committed, .. } = &written {
+            let AgentPermission {
+                agent, approval, ..
+            } = &committed.record;
+            tracing::info!(
+                agent_block_id = %agent.id,
+                workspace_id = %agent.workspace_id,
+                approval_id = approval.as_ref().map(|approval| approval.id.as_str()),
+                "agent tool permission requested"
+            );
+            if let Some(approval) = approval {
+                self.arm(approval.id.clone(), approval.expires_at);
+            }
+        }
+        self.answer(&written)
+    }
+}
+
+/// Refuses a permission request whose tool name or tool call ID is empty.
+fn check_permission(request: &AgentPermissionRequest) -> Result<(), ErrorBody> {
+    for (field, value) in [
+        ("tool_name", &request.tool_name),
+        ("tool_use_id", &request.tool_use_id),
+    ] {
+        if value.is_empty() {
+            return Err(ErrorBody::new(
+                ErrorCode::InvalidRequest,
+                format!("the {field} of a permission request is not empty"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The answer to the permission request `permission` that `committed`
+/// recorded: `pending` with its approval, or the policy's own answer.
+fn permission_response(
+    permission: &NewAgentPermission,
+    committed: &Committed<AgentPermission>,
+) -> Result<AgentPermissionResponse, String> {
+    let record = &committed.record;
+    let approval = record
+        .approval
+        .as_ref()
+        .map(protocol_approval)
+        .transpose()
+        .map_err(|refusal| refusal.message)?;
+    let (outcome, message) = match &permission.decision {
+        AgentPermissionDecision::Allow => (AgentPermissionOutcome::Allow, None),
+        AgentPermissionDecision::Deny => (
+            AgentPermissionOutcome::Deny,
+            Some(format!(
+                "the approval policy of workspace {} does not allow the tool {}",
+                record.agent.workspace_id, permission.tool
+            )),
+        ),
+        AgentPermissionDecision::NeedsApproval { .. } => (AgentPermissionOutcome::Pending, None),
+    };
+    Ok(AgentPermissionResponse {
+        block_id: record.agent.id.as_str().to_owned(),
+        tool_use_id: permission.tool_use_id.clone(),
+        outcome,
+        approval,
+        message,
+    })
 }
 
 /// The driver of one turn; see "The driver of a turn" in the module

@@ -55,6 +55,13 @@ pub const MCP_SERVER_NAME: &str = "noetaxis";
 
 /// The tool of the Noetaxis MCP server that answers Claude Code's
 /// permission requests.
+///
+/// `noetaxis mcp` declares a tool of this name only when it is bound to an
+/// Agent block with the `--agent-block` flag the MCP configuration passes
+/// it; the daemon cannot share the name with the CLI's crate, so the
+/// `noetaxis-cli` test tests/daemon_agent_permissions.rs checks it end to
+/// end, the fake calling the tool this module names through the server the
+/// configuration launches.
 pub const PERMISSION_TOOL: &str = "permission_prompt";
 
 /// The name Claude Code gives the permission tool:

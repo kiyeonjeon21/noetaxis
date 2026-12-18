@@ -20,9 +20,9 @@
 //! [`terminals`], creating terminal blocks, showing them, taking snapshots
 //! of their screens, following their output, and sending them input,
 //! resizes and signals, and, in [`agents`], creating Agent blocks, showing
-//! them, sending them messages, resuming them and reading their
-//! transcripts, each turn a Claude Code process the service drives to its
-//! end.
+//! them, sending them messages, resuming them, reading their transcripts
+//! and deciding the tool permissions Claude Code asks for, each turn a
+//! Claude Code process the service drives to its end.
 //! It takes and returns the types of `noetaxis-protocol` and refuses with
 //! its structured [`ErrorBody`]; the transport only carries them.
 //!

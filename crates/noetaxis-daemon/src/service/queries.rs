@@ -110,6 +110,15 @@
 //! request holds the principal, so a key one principal used is refused to
 //! another as reused.
 //!
+//! A request made by the MCP server of an Agent block names the block as
+//! its `agent_block_id`: the store checks, in the write that queues the
+//! query, that it is an Agent block of the request's session, and refuses
+//! it with `unknown_agent_block` otherwise, an Agent block of another
+//! session told apart from no Agent block in no way; the query keeps the
+//! block as its origin, and its artifact and the artifact's
+//! `artifact.created` event name it as `origin_block_id`.
+//! A request that names no block records none.
+//!
 //! [`QueryPolicy::decide`]: crate::policy::QueryPolicy::decide
 //!
 //! # Shutting down
@@ -463,15 +472,8 @@ impl Service {
             client,
             agent_block_id,
         } = request;
-        // Recording an Agent block as the origin needs the block checked
-        // against the session, so a query that names one is refused until
-        // the daemon checks it, rather than recorded without it.
-        if agent_block_id.is_some() {
-            return Err(invalid(
-                "this daemon does not record an Agent block as the origin of an agent query",
-            ));
-        }
         check_statement(&statement)?;
+        let origin_block_id = agent_block_id.as_deref().map(parse_origin).transpose()?;
         let client = client
             .map(|label| reported_client(label, "an agent query"))
             .transpose()?;
@@ -531,7 +533,7 @@ impl Service {
                             sql,
                             route: Some(route),
                             attribution,
-                            origin_block_id: None,
+                            origin_block_id,
                         },
                         &key,
                         &fingerprint,
@@ -1242,6 +1244,17 @@ where
     task::spawn_blocking(work)
         .await
         .map_err(|error| internal(format!("a query task failed: {error}")))?
+}
+
+/// The Agent block `text` an agent query names as its origin; a text that
+/// is not a block ID names no Agent block.
+fn parse_origin(text: &str) -> Result<BlockId, ErrorBody> {
+    BlockId::parse(text).map_err(|_| {
+        ErrorBody::new(
+            ErrorCode::UnknownAgentBlock,
+            format!("no Agent block has the ID {text}"),
+        )
+    })
 }
 
 #[cfg(test)]

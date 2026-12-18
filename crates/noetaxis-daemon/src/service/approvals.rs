@@ -1,6 +1,8 @@
 //! The approval operations of the service: proposing a semantic correction,
 //! listing, showing and deciding approvals, showing the approval policy of a
 //! workspace, and the timeout that denies an approval no one decided.
+//! The approvals of Claude Code tool permissions are requested by the
+//! `agents` module ("Tool permissions") and settled here like every other.
 //!
 //! # Proposing a correction
 //!
@@ -59,8 +61,21 @@
 //!   key no longer names one relationship, is answered with `unknown_source`
 //!   or `unknown_relationship`, and the approval stays pending until another
 //!   decision or its timeout.
+//! - a pending Claude Code tool permission of an Agent block, which the
+//!   `agents` module requests, approved moves to `approved` with its
+//!   `approval.approved` event, and touches no graph: the MCP server that
+//!   waits for it reads it approved and allows the tool.
+//!
+//! Once a tool permission's approval is settled, by a decision or by its
+//! timeout, the outcome is appended to its Agent block's transcript with
+//! its event ([`Store::record_agent_permission_outcome`]): `allow` when it
+//! was approved, `deny` when it was denied, with the approval and its
+//! decider; the store records it once, and a failure to record it is logged
+//! without changing the settled approval or the answer.
 //!
 //! The advanced signal is raised after each commit.
+//!
+//! [`Store::record_agent_permission_outcome`]: crate::store::Store::record_agent_permission_outcome
 //!
 //! # The timeout
 //!
@@ -118,6 +133,10 @@ use crate::store::{
 
 /// The kind of the action of a semantic correction, as an approval keeps it.
 const SEMANTIC_CORRECTION: &str = "semantic_correction";
+
+/// The kind of the action of a Claude Code tool permission, as an approval
+/// keeps it.
+const CLAUDE_CODE_TOOL: &str = "claude_code_tool";
 
 /// The lock that decisions and timeouts hold while they settle an approval;
 /// see "Deciding" in the module documentation.
@@ -407,6 +426,7 @@ impl Service {
                     decided_by = %decider_name(&decider),
                     "approval decided"
                 );
+                record_permission_outcome(&self.store, &self.advanced, &committed.record).await;
                 Ok(DecideApprovalResponse {
                     approval: protocol_approval(&committed.record)?,
                     seq: Some(seq),
@@ -450,7 +470,7 @@ impl Service {
 
     /// Spawns the task that denies the approval `id` at `expires_at` unless
     /// it was settled before.
-    fn arm(&self, id: ApprovalId, expires_at: i64) {
+    pub(super) fn arm(&self, id: ApprovalId, expires_at: i64) {
         let timeout = Timeout {
             store: Arc::clone(&self.store),
             signals: self.advanced.clone(),
@@ -460,9 +480,11 @@ impl Service {
         tokio::spawn(timeout.run(id, expires_at));
     }
 
-    /// Records the verdict of the pending correction `approval` in its
-    /// source's graph through [`GraphStore::decide`], recorded by `decider`
-    /// and the approval; see "Deciding" in the module documentation.
+    /// Carries out what the pending `approval` asks before it is approved:
+    /// records the verdict of a correction in its source's graph through
+    /// [`GraphStore::decide`], recorded by `decider` and the approval, and
+    /// nothing for a Claude Code tool permission; see "Deciding" in the
+    /// module documentation.
     async fn apply(&self, approval: &Approval, decider: &ApprovalDecider) -> Result<(), ErrorBody> {
         let action: ApprovalAction =
             serde_json::from_value(approval.action.clone()).map_err(|error| {
@@ -471,17 +493,22 @@ impl Service {
                     approval.id
                 ))
             })?;
-        let ApprovalAction::SemanticCorrection {
-            source_id,
-            relationship_key,
-            verdict,
-            ..
-        } = action
-        else {
-            return Err(internal(format!(
-                "approval {} asks an action this daemon cannot carry out",
-                approval.id
-            )));
+        let (source_id, relationship_key, verdict) = match action {
+            ApprovalAction::SemanticCorrection {
+                source_id,
+                relationship_key,
+                verdict,
+                ..
+            } => (source_id, relationship_key, verdict),
+            // The MCP server that waits for the approval allows the tool
+            // once it reads it approved; the daemon itself does nothing.
+            ApprovalAction::ClaudeCodeTool { .. } => return Ok(()),
+            ApprovalAction::Unknown => {
+                return Err(internal(format!(
+                    "approval {} asks an action this daemon cannot carry out",
+                    approval.id
+                )));
+            }
         };
         let source = parse_source_id(&source_id)?;
         let _source = self.sources.lock(&source).await;
@@ -561,10 +588,10 @@ async fn deny_by_timeout(
     id: &ApprovalId,
     expires_at: i64,
 ) -> Result<Approval, ErrorBody> {
-    let (store, settling) = (Arc::clone(store), id.clone());
+    let (settling_store, settling) = (Arc::clone(store), id.clone());
     let settled = task::spawn_blocking(move || {
         let decided_at = unix_millis().max(expires_at);
-        store.settle_approval(
+        settling_store.settle_approval(
             &settling,
             Settlement::Denied,
             &ApprovalDecider::Timeout,
@@ -585,11 +612,49 @@ async fn deny_by_timeout(
                 workspace_id = %approval.workspace_id,
                 "approval denied by its timeout"
             );
+            record_permission_outcome(store, signals, &approval).await;
             Ok(approval)
         }
         SettleOutcome::AlreadySame(approval) | SettleOutcome::Conflict(approval) => Ok(approval),
         SettleOutcome::Unknown => Err(unknown_approval(id)),
     }
+}
+
+/// Appends the `permission_outcome` of the settled `approval` to its Agent
+/// block's transcript, with its event, when it is a Claude Code tool
+/// permission, and raises the advanced signal; any other approval records
+/// nothing.
+///
+/// The approval is settled already, so a write that fails is logged and
+/// changes no answer.
+async fn record_permission_outcome(store: &Arc<Store>, signals: &Signals, approval: &Approval) {
+    if !is_tool_permission(approval) {
+        return;
+    }
+    let (store, id) = (Arc::clone(store), approval.id.clone());
+    match task::spawn_blocking(move || store.record_agent_permission_outcome(&id)).await {
+        Ok(Ok(committed)) => {
+            if let Some(event) = &committed.event {
+                signals.raise(&event.workspace_id, event.seq);
+            }
+        }
+        Ok(Err(error)) => tracing::warn!(
+            approval_id = %approval.id,
+            error = %error,
+            "the outcome of a tool permission was not recorded in its transcript"
+        ),
+        Err(error) => tracing::warn!(
+            approval_id = %approval.id,
+            error = %error,
+            "a store task failed"
+        ),
+    }
+}
+
+/// Whether `approval` is the approval of a Claude Code tool permission of an
+/// Agent block.
+fn is_tool_permission(approval: &Approval) -> bool {
+    approval.action_kind == CLAUDE_CODE_TOOL && approval.block_id.is_some()
 }
 
 /// The answer to the decision `to` on the settled `approval`: the approval
@@ -902,5 +967,66 @@ mod tests {
             refused.message,
             format!("approval {} was already denied", approval.id)
         );
+        assert!(!is_tool_permission(&approval));
+    }
+
+    #[test]
+    fn a_tool_permission_is_an_approval_of_its_agent_block_and_reads_as_its_action() {
+        let block = crate::id::BlockId::mint().unwrap();
+        let mut approval = Approval {
+            id: ApprovalId::mint().unwrap(),
+            workspace_id: crate::id::WorkspaceId::mint().unwrap(),
+            session_id: crate::id::SessionId::mint().unwrap(),
+            requester: json!({
+                "kind": "agent",
+                "principal": {"type": "local_owner"},
+                "workspace_id": "ws_x",
+                "session_id": "ses_x",
+                "client": null,
+            }),
+            block_id: Some(block.clone()),
+            action_kind: CLAUDE_CODE_TOOL.to_owned(),
+            action: json!({
+                "kind": CLAUDE_CODE_TOOL,
+                "tool": "Bash",
+                "input": {"text": "{\"command\":\"ls\"}", "truncated": false},
+                "block_id": block.as_str(),
+            }),
+            state: ApprovalState::Approved,
+            decided_by: Some(ApprovalDecider::LocalOwner),
+            requested_at: 1,
+            expires_at: 2,
+            decided_at: Some(2),
+        };
+        assert!(is_tool_permission(&approval));
+        let wire = protocol_approval(&approval).unwrap();
+        assert_eq!(wire.block_id.as_deref(), Some(block.as_str()));
+        let ApprovalAction::ClaudeCodeTool {
+            tool,
+            input,
+            block_id,
+        } = wire.action
+        else {
+            panic!("not a tool permission: {:?}", wire.action);
+        };
+        assert_eq!((tool.as_str(), block_id.as_str()), ("Bash", block.as_str()));
+        assert_eq!(input.text, "{\"command\":\"ls\"}");
+        // A repeated approval answers it as it stands, and a denial after it
+        // is refused, as for every action.
+        assert_eq!(
+            already_settled(approval.clone(), Settlement::Approved)
+                .unwrap()
+                .seq,
+            None
+        );
+        assert_eq!(
+            already_settled(approval.clone(), Settlement::Denied)
+                .unwrap_err()
+                .code,
+            ErrorCode::ApprovalSettled
+        );
+        // An approval of the action without a block is no tool permission.
+        approval.block_id = None;
+        assert!(!is_tool_permission(&approval));
     }
 }
