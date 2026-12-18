@@ -833,6 +833,14 @@ pub struct ClientLabel {
 impl ClientLabel {
     /// The longest name or version, in bytes.
     pub const MAX_LEN: usize = 128;
+
+    /// Whether the daemon takes the label: a name that is not blank, and a
+    /// name and a version of at most [`ClientLabel::MAX_LEN`] bytes without a
+    /// control character.
+    pub fn is_valid(&self) -> bool {
+        let fits = |text: &str| text.len() <= Self::MAX_LEN && !text.chars().any(char::is_control);
+        !self.name.trim().is_empty() && fits(&self.name) && fits(&self.version)
+    }
 }
 
 /// The client label of an attribution, kept as the client reported it.

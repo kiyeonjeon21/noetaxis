@@ -206,16 +206,14 @@ impl ServerHandler for Server {
 }
 
 /// The client label of the name and version an MCP client reported in its
-/// handshake, or `None` when the protocol would refuse it: a name that is
-/// empty, or a name or version longer than [`ClientLabel::MAX_LEN`] bytes or
-/// with a control character.
+/// handshake, or `None` when the protocol would refuse it
+/// ([`ClientLabel::is_valid`]).
 fn client_label(name: &str, version: &str) -> Option<ClientLabel> {
-    let fits =
-        |text: &str| text.len() <= ClientLabel::MAX_LEN && !text.chars().any(char::is_control);
-    (!name.is_empty() && fits(name) && fits(version)).then(|| ClientLabel {
+    Some(ClientLabel {
         name: name.to_owned(),
         version: version.to_owned(),
     })
+    .filter(ClientLabel::is_valid)
 }
 
 /// Runs `noetaxis mcp` with `args` until stdin closes.
@@ -273,6 +271,7 @@ mod tests {
         assert!(client_label("agent", "").is_some());
         assert!(client_label(&"n".repeat(ClientLabel::MAX_LEN), "1").is_some());
         assert_eq!(client_label("", "1"), None);
+        assert_eq!(client_label(" ", "1"), None);
         assert_eq!(
             client_label(&"n".repeat(ClientLabel::MAX_LEN + 1), "1"),
             None

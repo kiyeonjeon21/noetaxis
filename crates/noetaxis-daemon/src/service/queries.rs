@@ -1160,11 +1160,10 @@ fn check_statement(statement: &str) -> Result<(), ErrorBody> {
 
 /// The client label `label` of an agent query as its attribution keeps it,
 /// marked as reported by the client, or the refusal of a label that is too
-/// long, has an empty name or holds a control character.
+/// long, has an empty name or holds a control character
+/// ([`ClientLabel::is_valid`]).
 fn reported_client(label: ClientLabel) -> Result<ReportedClient, ErrorBody> {
-    let fits =
-        |text: &str| text.len() <= ClientLabel::MAX_LEN && !text.chars().any(char::is_control);
-    if label.name.trim().is_empty() || !fits(&label.name) || !fits(&label.version) {
+    if !label.is_valid() {
         return Err(invalid(format!(
             "the client label of an agent query is a name of 1 to {max} bytes and a version of \
              at most {max} bytes, without control characters",
