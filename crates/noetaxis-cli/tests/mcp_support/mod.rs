@@ -12,6 +12,8 @@
 //! `CARGO_TARGET_TMPDIR` ([`scratch`]), listening on a port the operating
 //! system chose, with the owner-only file secret backend, so no test touches
 //! an OS keyring.
+//! [`Daemon`] keeps the daemon's stderr, its log, and also starts a daemon
+//! with a remote listener.
 //! No fixed sleep gates an assertion: every wait is for the readiness line,
 //! an answer, an output line or an exit, with the deadline [`DEADLINE`]; the
 //! only sleep is the pause of a poll loop bounded by it.
@@ -144,6 +146,9 @@ fn wait_with_deadline(child: &mut Child, what: &str) -> ExitStatus {
 /// A `noetaxisd run` child, killed and waited for when dropped.
 pub struct Daemon {
     child: Child,
+    /// Every byte of its stderr, its log, once it has exited; `None` once
+    /// [`Daemon::stop`] took it.
+    log: Option<Receiver<Vec<u8>>>,
     /// Its readiness line, `noetaxisd ready listen=<HOST:PORT> ...`.
     pub readiness: String,
     /// Its state directory.
@@ -154,6 +159,13 @@ impl Daemon {
     /// Starts `noetaxisd run` on `state_dir` with an ephemeral loopback port,
     /// the file secret backend and `extra` arguments of `run`, and waits for
     /// its readiness line.
+    ///
+    /// With `--remote-listen` among `extra`, the remote line that comes right
+    /// before the readiness line is skipped; the remote address is in the
+    /// state directory's `remote-address` file and the fingerprint in every
+    /// enrollment payload.
+    /// With `--log-level` among `extra`, the log is what [`Daemon::stop`]
+    /// returns.
     pub fn start(binary: &Path, state_dir: &Path, extra: &[&str]) -> Self {
         let mut child = Command::new(binary)
             .arg("--state-dir")
@@ -168,31 +180,51 @@ impl Daemon {
             .env("NOETAXIS_SECRET_BACKEND", "file")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()
             .unwrap();
+        let mut stderr = child.stderr.take().unwrap();
+        let (sender, log) = mpsc::channel();
+        thread::spawn(move || {
+            let mut bytes = Vec::new();
+            let _ = stderr.read_to_end(&mut bytes);
+            let _ = sender.send(bytes);
+        });
         let lines = lines_of(child.stdout.take().unwrap());
-        let readiness = match lines.recv_timeout(DEADLINE) {
+        let next = || match lines.recv_timeout(DEADLINE) {
             Ok(line) => line,
             Err(RecvTimeoutError::Timeout) => panic!("no readiness line within {DEADLINE:?}"),
             Err(RecvTimeoutError::Disconnected) => panic!("noetaxisd exited before it was ready"),
         };
+        let mut readiness = next();
+        if readiness.starts_with("noetaxisd remote listen=") {
+            readiness = next();
+        }
         assert!(
             readiness.starts_with("noetaxisd ready listen="),
             "not a readiness line: {readiness}"
         );
         Self {
             child,
+            log: Some(log),
             readiness,
             state_dir: state_dir.to_path_buf(),
         }
     }
 
-    /// Kills the daemon and waits for it, as a crash would stop it; its
-    /// address and token files stay behind.
-    pub fn stop(&mut self) {
+    /// Kills the daemon and waits for it, as a crash would stop it, and
+    /// returns its whole log, empty after the first call; its address and
+    /// token files stay behind.
+    pub fn stop(&mut self) -> String {
         let _ = self.child.kill();
         let _ = self.child.wait();
+        let Some(log) = self.log.take() else {
+            return String::new();
+        };
+        let bytes = log
+            .recv_timeout(DEADLINE)
+            .unwrap_or_else(|_| panic!("the stderr of noetaxisd did not end within {DEADLINE:?}"));
+        String::from_utf8(bytes).unwrap()
     }
 
     /// The local token the daemon minted, which no output may show.
@@ -280,7 +312,13 @@ impl Daemon {
 
 impl Drop for Daemon {
     fn drop(&mut self) {
-        self.stop();
+        if thread::panicking() {
+            // A test that failed already must not fail again here.
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        } else {
+            self.stop();
+        }
     }
 }
 
