@@ -20,6 +20,7 @@ mod graph;
 mod graph_import;
 mod intelligence;
 mod limits;
+mod mcp;
 mod query;
 mod render;
 mod semantic;
@@ -496,6 +497,29 @@ enum Command {
     /// Every failure is one error line on stderr, starting with the protocol
     /// error code when the daemon refused the request, and exit status 1.
     Daemon(daemon_client::DaemonArgs),
+    /// Serve read-only discovery tools of a running noetaxisd to an agent
+    /// over the Model Context Protocol on stdin and stdout.
+    ///
+    /// An agent launches it as a stdio MCP server, bound to one workspace and
+    /// one open session: --workspace <WORKSPACE_ID> --session <SESSION_ID>.
+    /// It finds the daemon as `noetaxis daemon` does, through --state-dir,
+    /// NOETAXIS_STATE_DIR or the default state directory with its local
+    /// token, or, with --device or NOETAXIS_DEVICE, as an enrolled device
+    /// over TLS pinned to the daemon's certificate.
+    ///
+    /// The tools are list_sources, describe_schema, describe_table,
+    /// list_relationships, get_semantic_model, resolve_term, list_metrics,
+    /// validate_sql and get_verified_knowledge. They read only: nothing they
+    /// do runs a query or changes a workspace, a source or a graph. Each
+    /// result is a JSON object with truncated true when --max-items or
+    /// --max-bytes cut it; each failure is a tool result with isError true
+    /// and {"error":{"code","message"}}.
+    ///
+    /// stdout carries only MCP messages. A workspace that does not exist, a
+    /// session that is not one of its open sessions or a daemon that cannot
+    /// be reached at startup is one error line on stderr and exit status 1;
+    /// the server exits with status 0 when stdin closes.
+    Mcp(mcp::McpArgs),
 }
 
 #[derive(Debug, Subcommand)]
@@ -1253,6 +1277,7 @@ fn run(command: Command) -> Result<(), Failure> {
             &budget.profile_options(),
         ),
         Command::Daemon(args) => daemon_client::run(args),
+        Command::Mcp(args) => mcp::run(args),
     }
 }
 

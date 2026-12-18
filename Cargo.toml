@@ -42,6 +42,12 @@ ghostty-vt = { version = "=0.9.0", default-features = false }
 http-body-util = "0.1.5"
 hyper = { version = "1.13.1", default-features = false }
 hyper-util = { version = "0.1.22", default-features = false }
+# A JSON Schema validator for the tests of `noetaxis mcp`, which check that
+# every tool's input schema is a valid schema and that arguments and the
+# examples of docs/mcp/ validate against it; a dev-dependency only, without
+# the default features, so it compiles no HTTP client, no TLS and no file
+# resolver for remote references.
+jsonschema = { version = "0.65.0", default-features = false }
 log = "0.4.35"
 # The pseudo-terminal of the PTY host: opens the PTY pair and spawns the child
 # as a session leader with the PTY as its controlling terminal, without unsafe
@@ -52,6 +58,13 @@ pty-process = { version = "0.5.4", features = ["async"] }
 # generated through aws-lc-rs, the provider rustls already uses, so it adds no
 # ring and no second rustls; pem for the files the daemon keeps them in.
 rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs", "pem"] }
+# The Model Context Protocol server of `noetaxis mcp` and the scripted client
+# of its tests, pinned to one minor because the SDK changes its API between
+# minors; without the default features, so each crate manifest names the
+# features it uses (the CLI: `server` and `transport-io`, its tests:
+# `client`). Section 14 of docs/architecture/technology-evaluation.md records
+# what was verified of it.
+rmcp = { version = "~3.16", default-features = false }
 rusqlite = { version = "0.44", default-features = false, features = ["bundled", "column_decltype", "hooks"] }
 # The signals the PTY host sends to its child, through rustix's safe `kill`;
 # already in Cargo.lock at this version, which pty-process also uses.

@@ -91,7 +91,9 @@ use noetaxis_protocol::{
 use noetaxis_protocol::{
     CredentialRef, DiscoverSourceRequest, DiscoverSourceResponse, GraphRelationship,
     ListSourcesResponse, RegisterSourceRequest, RegisterSourceResponse, RemoveSourceResponse,
-    ShowSourceResponse, Source, SourceCredential, SourceGraph,
+    ResolveTermsRequest, ResolveTermsResponse, SemanticModelResponse, ShowSourceResponse, Source,
+    SourceCredential, SourceGraph, SourceSchemaResponse, ValidateStatementRequest,
+    ValidateStatementResponse, VerifiedKnowledgeResponse,
 };
 use noetaxis_protocol::{EnrollRequest, EnrollResponse, EnrollmentPayload, remote::ENROLL_PATH};
 use rustls::ClientConfig;
@@ -138,9 +140,10 @@ pub struct DaemonArgs {
     command: ClientCommand,
 }
 
-/// Where the daemon is and how to authenticate to it.
-#[derive(Debug, Args)]
-struct Target {
+/// Where the daemon is and how to authenticate to it; `noetaxis mcp` takes
+/// the same flags.
+#[derive(Debug, Clone, Args)]
+pub(crate) struct Target {
     /// The daemon's state directory, which holds its address and local token
     /// files, listen-address and local-token.
     ///
@@ -661,7 +664,7 @@ pub fn run(args: DaemonArgs) -> Result<(), Failure> {
 /// The device credential file the command uses: `--device`, else
 /// `variable`, the value of [`DEVICE_VAR`], when it is not empty and neither
 /// `--state-dir` nor `--token-file` selects the local daemon.
-fn device_file(target: &Target, variable: Option<OsString>) -> Option<PathBuf> {
+pub(crate) fn device_file(target: &Target, variable: Option<OsString>) -> Option<PathBuf> {
     if let Some(path) = &target.device {
         return Some(path.clone());
     }
@@ -757,8 +760,7 @@ async fn execute(
     command: DaemonCommand,
     out: &mut impl Write,
 ) -> Result<(), Failure> {
-    let mut client = Client::connect(endpoint).await?;
-    client.negotiate().await?;
+    let mut client = Client::open(endpoint).await?;
     match command {
         DaemonCommand::Workspace(WorkspaceCommand::List) => {
             let list: ListWorkspacesResponse = client.get(WORKSPACES_PATH).await?;
@@ -767,7 +769,7 @@ async fn execute(
             }
         }
         DaemonCommand::Workspace(WorkspaceCommand::Show { id }) => {
-            let shown: ShowWorkspaceResponse = client.get(&local::workspace_path(&id)).await?;
+            let shown = client.show_workspace(&id).await?;
             writeln!(out, "{}", workspace_line(&shown.workspace))?;
             for session in &shown.sessions {
                 writeln!(out, "{}", session_line(session))?;
@@ -796,8 +798,7 @@ async fn execute(
             writeln!(out, "{}", ok_line(&renamed.workspace.id, renamed.seq))?;
         }
         DaemonCommand::Session(SessionCommand::List { workspace_id }) => {
-            let list: ListSessionsResponse =
-                client.get(&local::sessions_path(&workspace_id)).await?;
+            let list = client.list_sessions(&workspace_id).await?;
             for session in &list.sessions {
                 writeln!(out, "{}", session_line(session))?;
             }
@@ -848,7 +849,7 @@ async fn execute(
             writeln!(out, "detached {}", detached?.session.id)?;
         }
         DaemonCommand::Snapshot { workspace_id } => {
-            let snapshot: Snapshot = client.get(&local::snapshot_path(&workspace_id)).await?;
+            let snapshot = client.snapshot(&workspace_id).await?;
             write_snapshot(out, &snapshot)?;
         }
         DaemonCommand::Follow {
@@ -888,13 +889,13 @@ async fn source_command(
             writeln!(out, "{}", source_line(&registered.source))?;
         }
         SourceCommand::List { workspace_id } => {
-            let list: ListSourcesResponse = client.get(&local::sources_path(&workspace_id)).await?;
+            let list = client.list_sources(&workspace_id).await?;
             for source in &list.sources {
                 writeln!(out, "{}", source_line(source))?;
             }
         }
         SourceCommand::Show { source_id } => {
-            let shown: ShowSourceResponse = client.get(&local::source_path(&source_id)).await?;
+            let shown = client.show_source(&source_id).await?;
             writeln!(out, "{}", source_line(&shown.source))?;
             if let Some(credential) = &shown.source.credential {
                 writeln!(out, "{}", credential_line(credential))?;
@@ -1142,7 +1143,7 @@ fn generate_key() -> Result<IdempotencyKey, ClientError> {
 
 /// The values of the process environment the state directory is chosen by.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-struct StateDirEnvironment {
+pub(crate) struct StateDirEnvironment {
     /// The value of [`STATE_DIR_VAR`].
     state_dir: Option<OsString>,
     /// The value of `HOME`.
@@ -1154,7 +1155,7 @@ struct StateDirEnvironment {
 }
 
 impl StateDirEnvironment {
-    fn from_process() -> Self {
+    pub(crate) fn from_process() -> Self {
         Self {
             state_dir: std::env::var_os(STATE_DIR_VAR),
             home: std::env::var_os("HOME"),
@@ -1208,7 +1209,7 @@ fn resolve_state_dir(
 /// The local daemon is reached over TCP with its local token; a remote one
 /// over TLS, pinned to its certificate's fingerprint, with a device
 /// credential.
-struct Endpoint {
+pub(crate) struct Endpoint {
     /// The daemon's `host:port`.
     address: String,
     /// The `Authorization` value of every request; `None` only while
@@ -1221,7 +1222,7 @@ struct Endpoint {
 impl Endpoint {
     /// The remote daemon of the credential file `device` when there is one,
     /// else the local daemon.
-    fn find(
+    pub(crate) fn find(
         target: &Target,
         device: Option<&Path>,
         environment: &StateDirEnvironment,
@@ -1326,7 +1327,7 @@ fn read_authorization(path: &Path) -> Result<HeaderValue, ClientError> {
 }
 
 /// One HTTP/1.1 connection to the daemon.
-struct Client {
+pub(crate) struct Client {
     sender: SendRequest<Full<Bytes>>,
     host: String,
     authorization: Option<HeaderValue>,
@@ -1394,6 +1395,110 @@ impl Client {
     ) -> Result<T, ClientError> {
         let body = body.map(to_json).transpose()?;
         self.send(Method::POST, path, Some(key), body).await
+    }
+
+    /// Connects to the daemon of `endpoint` and negotiates the protocol
+    /// version.
+    pub(crate) async fn open(endpoint: &Endpoint) -> Result<Self, ClientError> {
+        let mut client = Self::connect(endpoint).await?;
+        client.negotiate().await?;
+        Ok(client)
+    }
+
+    /// Shows the workspace `workspace_id` with its sessions.
+    pub(crate) async fn show_workspace(
+        &mut self,
+        workspace_id: &str,
+    ) -> Result<ShowWorkspaceResponse, ClientError> {
+        self.get(&local::workspace_path(workspace_id)).await
+    }
+
+    /// Lists the sessions of the workspace `workspace_id`.
+    pub(crate) async fn list_sessions(
+        &mut self,
+        workspace_id: &str,
+    ) -> Result<ListSessionsResponse, ClientError> {
+        self.get(&local::sessions_path(workspace_id)).await
+    }
+
+    /// The snapshot of the workspace `workspace_id`.
+    pub(crate) async fn snapshot(&mut self, workspace_id: &str) -> Result<Snapshot, ClientError> {
+        self.get(&local::snapshot_path(workspace_id)).await
+    }
+
+    /// Lists the sources of the workspace `workspace_id`.
+    pub(crate) async fn list_sources(
+        &mut self,
+        workspace_id: &str,
+    ) -> Result<ListSourcesResponse, ClientError> {
+        self.get(&local::sources_path(workspace_id)).await
+    }
+
+    /// Shows the source `source_id` with its latest recorded discovery.
+    pub(crate) async fn show_source(
+        &mut self,
+        source_id: &str,
+    ) -> Result<ShowSourceResponse, ClientError> {
+        self.get(&local::source_path(source_id)).await
+    }
+
+    /// The schema of the source `source_id`'s latest recorded discovery.
+    pub(crate) async fn source_schema(
+        &mut self,
+        source_id: &str,
+    ) -> Result<SourceSchemaResponse, ClientError> {
+        self.get(&local::source_schema_path(source_id)).await
+    }
+
+    /// The semantic model of the source `source_id`'s latest recorded
+    /// discovery.
+    pub(crate) async fn semantic_model(
+        &mut self,
+        source_id: &str,
+    ) -> Result<SemanticModelResponse, ClientError> {
+        self.get(&local::semantic_model_path(source_id)).await
+    }
+
+    /// Resolves a term against the semantic model of the source `source_id`;
+    /// a read, so it carries no idempotency key.
+    pub(crate) async fn resolve_terms(
+        &mut self,
+        source_id: &str,
+        request: &ResolveTermsRequest,
+    ) -> Result<ResolveTermsResponse, ClientError> {
+        let body = to_json(request)?;
+        self.send(
+            Method::POST,
+            &local::resolve_terms_path(source_id),
+            None,
+            Some(body),
+        )
+        .await
+    }
+
+    /// Validates a statement against the source `source_id` without running
+    /// it; a read, so it carries no idempotency key.
+    pub(crate) async fn validate_statement(
+        &mut self,
+        source_id: &str,
+        request: &ValidateStatementRequest,
+    ) -> Result<ValidateStatementResponse, ClientError> {
+        let body = to_json(request)?;
+        self.send(
+            Method::POST,
+            &local::validate_statement_path(source_id),
+            None,
+            Some(body),
+        )
+        .await
+    }
+
+    /// The verified knowledge of the source `source_id`'s graph.
+    pub(crate) async fn verified_knowledge(
+        &mut self,
+        source_id: &str,
+    ) -> Result<VerifiedKnowledgeResponse, ClientError> {
+        self.get(&local::verified_knowledge_path(source_id)).await
     }
 
     /// Sends `method path` and reads the answer as `T`, or the daemon's
