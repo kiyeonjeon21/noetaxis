@@ -275,7 +275,8 @@ Tests:
 
 Not mitigated in this milestone:
 
-- An agent runtime that holds the local token or a device credential and runs arbitrary commands can use the operations that are not agent requests, such as creating and executing an SQL block, which carry no attribution and no query policy, and a process of the owner's user can change the policy itself (ADR 0034 and ADR 0037, "Limitations"); the policy bounds an agent confined to the MCP tools and every enrolled device.
+- An agent runtime that holds the local token or a device credential and runs arbitrary commands can use the operations that are not agent requests, such as creating and executing an SQL block, which carry no attribution and no query policy, and a process of the owner's user can change the policy itself (ADR 0034 and ADR 0037, "Limitations").
+  The policy bounds every request of the agent query operation, and so an agent confined to the MCP tools, local or on an enrolled device; it does not bound a principal, the local owner or an enrolled device, that uses the block and execute operations.
 - The policy allows or denies whole sources: within an allowed source, a statement reads every table and view the source allows ("SQL policy bypass"), and those rows reach the agent's context.
 - What an agent does with the rows it reads, such as following instructions planted in them in its next tool call, is outside the daemon; each such call is decided again by the same policy.
 - The client label is not verified, and two agents of one principal are told apart only by it.

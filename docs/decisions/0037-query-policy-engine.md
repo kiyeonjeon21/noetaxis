@@ -102,7 +102,8 @@ The policy is read once per agent query, one more indexed read of the store befo
 ## Limitations
 
 - A process running as the same OS user, with access to the state directory, can change the policy: it can run `noetaxisd workspace policy set` or write the store directly.
-  The policy bounds an agent confined to the MCP tools and every enrolled device; it does not bound code that runs as the user, which [ADR 0034](0034-agent-request-identification-and-attribution.md) notes can already use the operations that are not agent requests.
+  The policy bounds every request of the agent query operation, and so an agent confined to the MCP tools, local or on an enrolled device.
+  It does not bound a principal, the local owner or an enrolled device, that uses the block and execute operations, which are not agent requests ([ADR 0034](0034-agent-request-identification-and-attribution.md)), nor code that runs as the user.
 - No rule tells two principals, or two agents of one principal, apart.
 - The rules cover agent queries only; corrections, terminal input and other agent actions get their policies with their milestones.
 

@@ -497,8 +497,8 @@ enum Command {
     /// Every failure is one error line on stderr, starting with the protocol
     /// error code when the daemon refused the request, and exit status 1.
     Daemon(daemon_client::DaemonArgs),
-    /// Serve read-only discovery tools of a running noetaxisd to an agent
-    /// over the Model Context Protocol on stdin and stdout.
+    /// Serve discovery and agent query tools of a running noetaxisd to an
+    /// agent over the Model Context Protocol on stdin and stdout.
     ///
     /// An agent launches it as a stdio MCP server, bound to one workspace and
     /// one open session: --workspace <WORKSPACE_ID> --session <SESSION_ID>.
@@ -507,13 +507,21 @@ enum Command {
     /// token, or, with --device or NOETAXIS_DEVICE, as an enrolled device
     /// over TLS pinned to the daemon's certificate.
     ///
-    /// The tools are list_sources, describe_schema, describe_table,
+    /// The discovery tools are list_sources, describe_schema, describe_table,
     /// list_relationships, get_semantic_model, resolve_term, list_metrics,
-    /// validate_sql and get_verified_knowledge. They read only: nothing they
-    /// do runs a query or changes a workspace, a source or a graph. Each
+    /// validate_sql and get_verified_knowledge. They and inspect_artifact,
+    /// which reads one bounded page of an artifact, read only: nothing they
+    /// do runs a query or changes a workspace, a source or a graph.
+    /// execute_query runs one read-only statement as workspace state: the
+    /// daemon records an SQL block, a query, an artifact, a Table block and
+    /// their events in the bound session, attributed to the agent, under
+    /// the workspace's query policy, and never writes to a source. Each
     /// result is a JSON object with truncated true when --max-items or
-    /// --max-bytes cut it; each failure is a tool result with isError true
-    /// and {"error":{"code","message"}}.
+    /// --max-bytes cut it, and execute_query also answers
+    /// artifact_truncated true when the artifact itself was cut at its rows
+    /// or bytes cap;
+    /// each failure is a tool result with isError true and
+    /// {"error":{"code","message"}}.
     ///
     /// stdout carries only MCP messages. A workspace that does not exist, a
     /// session that is not one of its open sessions or a daemon that cannot
