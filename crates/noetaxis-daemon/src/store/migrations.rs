@@ -39,6 +39,10 @@ pub const MIGRATIONS: &[Migration] = &[
         version: 6,
         sql: MIGRATION_6,
     },
+    Migration {
+        version: 7,
+        sql: MIGRATION_7,
+    },
 ];
 
 /// The schema version this binary writes and the newest it opens.
@@ -393,6 +397,32 @@ BEGIN
 END;
 ALTER TABLE artifacts ADD COLUMN attribution TEXT
     CHECK (attribution IS NULL OR (json_valid(attribution) AND json_type(attribution) IS 'object'));
+";
+
+/// Version 7: the query policy of a workspace's agent queries.
+///
+/// - `workspace_query_policies`: at most one row per workspace, the policy
+///   an administrator set for its agent queries: the most rows and bytes
+///   the artifact of one agent query keeps, the statement timeout in
+///   milliseconds, each at least 1, and `allowed_source_ids`, `NULL` for
+///   every source of the workspace or a JSON array of source IDs, with when
+///   it was last set.
+///   A workspace without a row runs under the daemon's default policy, so
+///   every store of an earlier version keeps its behavior; resetting a
+///   policy deletes its row.
+///   The row holds no statement, no row and no credential.
+///
+/// Times are Unix milliseconds.
+const MIGRATION_7: &str = "
+CREATE TABLE workspace_query_policies (
+    workspace_id TEXT PRIMARY KEY REFERENCES workspaces (id),
+    max_rows INTEGER NOT NULL CHECK (max_rows >= 1),
+    max_result_bytes INTEGER NOT NULL CHECK (max_result_bytes >= 1),
+    statement_timeout_ms INTEGER NOT NULL CHECK (statement_timeout_ms >= 1),
+    allowed_source_ids TEXT CHECK (allowed_source_ids IS NULL
+        OR (json_valid(allowed_source_ids) AND json_type(allowed_source_ids) IS 'array')),
+    updated_at INTEGER NOT NULL
+) STRICT;
 ";
 
 #[cfg(test)]

@@ -18,6 +18,8 @@
 //! The source registration passes the connection's caller to the service,
 //! which refuses an `env` or `file` credential from a device
 //! ([`Caller`]).
+//! The query policy of a workspace is read only: its path has no `POST`,
+//! so no request of either listener changes it.
 //! The agent query passes the principal the listener authenticated: the
 //! local owner on the local listener, and on the remote listener the device
 //! whose credential the request carried, from the
@@ -52,10 +54,10 @@ use noetaxis_protocol::local::{
     ATTACH_SESSION_PATH, BEARER_SCHEME, BLOCKS_PATH, CANCEL_QUERY_PATH, CLOSE_SESSION_PATH,
     DEFAULT_PAGE_LIMIT, DELETE_ARTIFACT_PATH, DETACH_SESSION_PATH, DISCOVER_SOURCE_PATH,
     EVENTS_PATH, EXECUTE_BLOCK_PATH, IDEMPOTENCY_KEY_HEADER, NEGOTIATE_PATH, PAGE_LIMIT_PARAM,
-    PAGE_OFFSET_PARAM, QUERY_PATH, REMOVE_SOURCE_PATH, RENAME_WORKSPACE_PATH, RESOLVE_TERMS_PATH,
-    SEMANTIC_MODEL_PATH, SESSIONS_PATH, SNAPSHOT_PATH, SOURCE_PATH, SOURCE_SCHEMA_PATH,
-    SOURCES_PATH, VALIDATE_STATEMENT_PATH, VERIFIED_KNOWLEDGE_PATH, WORKSPACE_PATH,
-    WORKSPACES_PATH,
+    PAGE_OFFSET_PARAM, QUERY_PATH, QUERY_POLICY_PATH, REMOVE_SOURCE_PATH, RENAME_WORKSPACE_PATH,
+    RESOLVE_TERMS_PATH, SEMANTIC_MODEL_PATH, SESSIONS_PATH, SNAPSHOT_PATH, SOURCE_PATH,
+    SOURCE_SCHEMA_PATH, SOURCES_PATH, VALIDATE_STATEMENT_PATH, VERIFIED_KNOWLEDGE_PATH,
+    WORKSPACE_PATH, WORKSPACES_PATH,
 };
 use noetaxis_protocol::remote::{DEVICES_PATH, ENROLL_PATH, REVOKE_DEVICE_PATH};
 use noetaxis_protocol::{
@@ -68,8 +70,9 @@ use noetaxis_protocol::{
     NegotiateRequest, NegotiateResponse, Principal, RegisterSourceRequest, RegisterSourceResponse,
     RemoveSourceResponse, RenameWorkspaceRequest, RenameWorkspaceResponse, ResolveTermsRequest,
     ResolveTermsResponse, RevokeDeviceResponse, SemanticModelResponse, ShowArtifactResponse,
-    ShowQueryResponse, ShowSourceResponse, ShowWorkspaceResponse, Snapshot, SourceSchemaResponse,
-    ValidateStatementRequest, ValidateStatementResponse, VerifiedKnowledgeResponse,
+    ShowQueryPolicyResponse, ShowQueryResponse, ShowSourceResponse, ShowWorkspaceResponse,
+    Snapshot, SourceSchemaResponse, ValidateStatementRequest, ValidateStatementResponse,
+    VerifiedKnowledgeResponse,
 };
 use serde::de::DeserializeOwned;
 
@@ -141,6 +144,7 @@ fn routes() -> Router<Connection> {
         .route(SESSIONS_PATH, get(list_sessions).post(create_session))
         .route(SNAPSHOT_PATH, get(snapshot))
         .route(EVENTS_PATH, get(super::ws::events))
+        .route(QUERY_POLICY_PATH, get(show_query_policy))
         .route(CLOSE_SESSION_PATH, post(close_session))
         .route(ATTACH_SESSION_PATH, post(attach))
         .route(DETACH_SESSION_PATH, post(detach))
@@ -253,6 +257,14 @@ async fn snapshot(
 ) -> Reply<Snapshot> {
     let id = path_id(id)?;
     Ok(Json(connection.service.snapshot(&id).await?))
+}
+
+async fn show_query_policy(
+    State(connection): State<Connection>,
+    id: Result<Path<String>, PathRejection>,
+) -> Reply<ShowQueryPolicyResponse> {
+    let id = path_id(id)?;
+    Ok(Json(connection.service.show_query_policy(&id).await?))
 }
 
 async fn close_session(

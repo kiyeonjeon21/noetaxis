@@ -47,7 +47,8 @@
 //! A write that fails at any point before its commit, its events included,
 //! rolls back as a whole.
 //! The device writes are the exception: devices belong to no workspace, so
-//! they record no event (see "Devices" below).
+//! they record no event (see "Devices" below); so are the query policy
+//! writes, which are administrative (see "Query policies" below).
 //!
 //! A minted ID is drawn again when the ledger already holds it, and ledger
 //! rows are never deleted, so no ID is minted twice, not even the ID of a
@@ -125,6 +126,18 @@
 //! The store keeps only the SHA-256 digest of a token and of a device's
 //! secret, and compares a presented one in constant time.
 //! See the `devices` submodule for the writes, the refusals and the reads.
+//!
+//! # Query policies
+//!
+//! A workspace has at most one query policy, the bounds of its agent
+//! queries ([`QueryPolicy`]); without one it runs under the default policy.
+//! Setting and resetting it ([`Store::set_query_policy`],
+//! [`Store::reset_query_policy`]) are administrative writes: each is one
+//! `BEGIN IMMEDIATE` transaction that advances no sequence and records no
+//! event, like a device write, and a refused one changes nothing.
+//! A policy is refused unless it passes [`QueryPolicy::check`] and every
+//! source it allows is a source of its workspace.
+//! [`Store::query_policy`] reads it.
 //!
 //! # Retention
 //!
@@ -210,6 +223,7 @@ use crate::id::{
     self, ArtifactId, BlockId, DeviceId, EnrollmentTokenId, EventId, IdError, IdKind, QueryId,
     SessionId, SourceId, WorkspaceId,
 };
+use crate::policy::QueryPolicy;
 use crate::state_dir::{self, StateDirError};
 
 /// The name of the database file in the state directory.
@@ -459,6 +473,14 @@ pub enum StoreError {
         workspace: WorkspaceId,
         /// The name that is taken.
         name: String,
+    },
+
+    /// A query policy is outside the bounds of a policy; nothing was
+    /// changed.
+    #[error("{reason}")]
+    InvalidQueryPolicy {
+        /// Which limit is outside its bounds, and its bounds.
+        reason: String,
     },
 
     /// A device name is empty.
@@ -1161,6 +1183,100 @@ impl Store {
     /// The source `id`.
     pub fn source(&self, id: &SourceId) -> Result<Source, StoreError> {
         self.read(|connection, path| require_source(connection, path, id))
+    }
+
+    /// The query policy set for the workspace `workspace_id`, or `None` when
+    /// it has none and runs under the default policy; see "Query policies"
+    /// in the module documentation.
+    pub fn query_policy(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> Result<Option<QueryPolicy>, StoreError> {
+        self.read(|connection, path| {
+            require_workspace(connection, path, workspace_id)?;
+            read_query_policy(connection, path, workspace_id)
+        })
+    }
+
+    /// Sets the query policy of the workspace `workspace_id` to `policy`,
+    /// replacing the one it had; see "Query policies" in the module
+    /// documentation.
+    ///
+    /// A policy outside its bounds is refused with
+    /// [`StoreError::InvalidQueryPolicy`], and one that allows a source of
+    /// another workspace or an unknown one with [`StoreError::UnknownSource`].
+    pub fn set_query_policy(
+        &self,
+        workspace_id: &WorkspaceId,
+        policy: &QueryPolicy,
+    ) -> Result<(), StoreError> {
+        policy
+            .check()
+            .map_err(|reason| StoreError::InvalidQueryPolicy { reason })?;
+        let limit = |value: u64| {
+            i64::try_from(value).map_err(|_| StoreError::InvalidQueryPolicy {
+                reason: format!("the query policy limit {value} is too large to keep"),
+            })
+        };
+        let max_rows = limit(policy.max_rows)?;
+        let max_result_bytes = limit(policy.max_result_bytes)?;
+        let statement_timeout_ms = limit(policy.statement_timeout_ms)?;
+        let allowed = policy.allowed_source_ids.as_ref().map(|ids| {
+            Value::from(
+                ids.iter()
+                    .map(|id| Value::from(id.as_str()))
+                    .collect::<Vec<_>>(),
+            )
+            .to_string()
+        });
+        self.write_unsequenced(|transaction, path| {
+            require_workspace(transaction, path, workspace_id)?;
+            for id in policy.allowed_source_ids.iter().flatten() {
+                let source = require_source(transaction, path, id)?;
+                if source.workspace_id != *workspace_id {
+                    // A source of another workspace is not told apart from
+                    // an unknown one.
+                    return Err(StoreError::UnknownSource { id: id.clone() });
+                }
+            }
+            transaction
+                .execute(
+                    "INSERT INTO workspace_query_policies (workspace_id, max_rows, \
+                     max_result_bytes, statement_timeout_ms, allowed_source_ids, updated_at) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
+                     ON CONFLICT (workspace_id) DO UPDATE SET max_rows = excluded.max_rows, \
+                     max_result_bytes = excluded.max_result_bytes, \
+                     statement_timeout_ms = excluded.statement_timeout_ms, \
+                     allowed_source_ids = excluded.allowed_source_ids, \
+                     updated_at = excluded.updated_at",
+                    params![
+                        workspace_id.as_str(),
+                        max_rows,
+                        max_result_bytes,
+                        statement_timeout_ms,
+                        allowed,
+                        unix_millis()
+                    ],
+                )
+                .map_err(at(path, "record the query policy"))?;
+            Ok(())
+        })
+    }
+
+    /// Removes the query policy of the workspace `workspace_id`, so it runs
+    /// under the default policy again, and answers whether it had one; see
+    /// "Query policies" in the module documentation.
+    pub fn reset_query_policy(&self, workspace_id: &WorkspaceId) -> Result<bool, StoreError> {
+        self.write_unsequenced(|transaction, path| {
+            require_workspace(transaction, path, workspace_id)?;
+            let removed = transaction
+                .execute(
+                    "DELETE FROM workspace_query_policies WHERE workspace_id = ?1",
+                    [workspace_id.as_str()],
+                )
+                .map_err(at(path, "remove the query policy"))?;
+            Ok(removed > 0)
+        })
     }
 
     /// The response a keyed write stored under `key` for the request
@@ -2562,6 +2678,50 @@ fn require_source(
     .into_iter()
     .next()
     .ok_or_else(|| StoreError::UnknownSource { id: id.clone() })
+}
+
+/// The query policy of the workspace `workspace_id`, if it has one.
+fn read_query_policy(
+    connection: &Connection,
+    path: &Path,
+    workspace_id: &WorkspaceId,
+) -> Result<Option<QueryPolicy>, StoreError> {
+    let row: Option<(i64, i64, i64, Option<String>)> = connection
+        .query_row(
+            "SELECT max_rows, max_result_bytes, statement_timeout_ms, allowed_source_ids \
+             FROM workspace_query_policies WHERE workspace_id = ?1",
+            [workspace_id.as_str()],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .optional()
+        .map_err(at(path, "read the query policy"))?;
+    let Some((max_rows, max_result_bytes, statement_timeout_ms, allowed)) = row else {
+        return Ok(None);
+    };
+    let allowed_source_ids = allowed
+        .map(|text| {
+            let ids: Vec<String> = serde_json::from_str(&text).map_err(|error| {
+                corrupt(
+                    path,
+                    format!(
+                        "the query policy of workspace {workspace_id} has allowed sources \
+                         that are not a JSON array of IDs: {error}"
+                    ),
+                )
+            })?;
+            ids.iter().map(|id| stored_id(path, id)).collect()
+        })
+        .transpose()?;
+    Ok(Some(QueryPolicy {
+        max_rows: stored_count(path, "a query policy's row limit", max_rows)?,
+        max_result_bytes: stored_count(path, "a query policy's byte limit", max_result_bytes)?,
+        statement_timeout_ms: stored_count(
+            path,
+            "a query policy's statement timeout",
+            statement_timeout_ms,
+        )?,
+        allowed_source_ids,
+    }))
 }
 
 const EVENT_COLUMNS: &str = "id, workspace_id, seq, kind, subject_id, payload, recorded_at";

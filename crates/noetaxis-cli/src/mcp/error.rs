@@ -4,8 +4,9 @@
 //! structured content, and the JSON text of its one text block, is
 //! `{"error":{"code":<CODE>,"message":<MESSAGE>}}`.
 //! `code` is stable: the wire code of the daemon's refusal when the daemon
-//! refused the request, such as `unknown_source`, `source_not_discovered` or
-//! `source_unavailable`, the same protocol code for what the server refuses
+//! refused the request, such as `unknown_source`, `source_not_discovered`,
+//! `source_unavailable` or `policy_denied` for a request the workspace's
+//! query policy does not allow, the same protocol code for what the server refuses
 //! itself as the daemon would (`unknown_source` for a source of another
 //! workspace, `internal` for a bug), or one of this module's codes for a
 //! failure only the server has.
@@ -142,6 +143,15 @@ mod tests {
             "the source shop has no recorded discovery",
         )));
         assert_eq!(error.code(), "source_not_discovered");
+        let denied = ToolError::from(ClientError::Refused(ErrorBody::new(
+            ErrorCode::PolicyDenied,
+            "the query policy of workspace ws_x does not allow source src_x",
+        )));
+        assert_eq!(denied.code(), "policy_denied");
+        assert_eq!(
+            denied.message(),
+            "the query policy of workspace ws_x does not allow source src_x"
+        );
     }
 
     #[test]

@@ -1,10 +1,11 @@
 //! Opening the workspace store: every migration step applied and recorded
 //! on a fresh database, none on a reopen, the missing steps of an older
-//! database, a version 1, a version 2, a version 3, a version 4 and a
-//! version 5 store with data migrated to the current version with their
-//! data intact, the table set, the shape of the sources, queries, artifacts
-//! and devices tables, the connection settings, the file modes, and the
-//! refusal of a newer or foreign database with its bytes unchanged.
+//! database, a version 1, a version 2, a version 3, a version 4, a version
+//! 5 and a version 6 store with data migrated to the current version with
+//! their data intact, the table set, the shape of the sources, queries,
+//! artifacts, devices and query policy tables, the connection settings, the
+//! file modes, and the refusal of a newer or foreign database with its
+//! bytes unchanged.
 //!
 //! Older, newer and foreign databases are built by hand with `rusqlite`.
 //! Every path a test creates lives in its own directory under
@@ -19,6 +20,7 @@ use std::path::{Path, PathBuf};
 use noetaxis_daemon::id::{
     ArtifactId, BlockId, EventId, QueryId, SessionId, SourceId, WorkspaceId,
 };
+use noetaxis_daemon::policy::QueryPolicy;
 use noetaxis_daemon::store::{
     BUSY_TIMEOUT, BlockConfig, BlockLifecycle, Committed, DATABASE_FILE, EventKind, ExecutionState,
     JOURNAL_SIZE_LIMIT_BYTES, KeyedWrite, MIGRATIONS, NewSource, Query, SCHEMA_VERSION,
@@ -160,10 +162,10 @@ fn an_older_database_is_migrated_forward() {
 }
 
 #[test]
-fn the_store_is_at_version_6_with_keys_sources_queries_device_secret_hashes_and_attributions_by_step()
+fn the_store_is_at_version_7_with_keys_sources_queries_device_secret_hashes_attributions_and_query_policies_by_step()
  {
-    assert_eq!(SCHEMA_VERSION, 6);
-    assert_eq!(all_versions(), [1, 2, 3, 4, 5, 6]);
+    assert_eq!(SCHEMA_VERSION, 7);
+    assert_eq!(all_versions(), [1, 2, 3, 4, 5, 6, 7]);
     assert!(!MIGRATIONS[0].sql.contains("idempotency_keys"));
     assert!(MIGRATIONS[1].sql.contains("CREATE TABLE idempotency_keys"));
     assert!(!MIGRATIONS[1].sql.contains("sources"));
@@ -187,6 +189,16 @@ fn the_store_is_at_version_6_with_keys_sources_queries_device_secret_hashes_and_
         MIGRATIONS[5]
             .sql
             .contains("ALTER TABLE artifacts ADD COLUMN attribution")
+    );
+    assert!(
+        MIGRATIONS[..6]
+            .iter()
+            .all(|step| !step.sql.contains("workspace_query_policies"))
+    );
+    assert!(
+        MIGRATIONS[6]
+            .sql
+            .contains("CREATE TABLE workspace_query_policies")
     );
 }
 
@@ -1004,7 +1016,7 @@ fn a_version_5_store_with_data_is_migrated_to_version_6_and_its_queries_and_arti
 
     let store = Store::open(&dir).unwrap();
     assert_eq!(versions(&store), all_versions());
-    assert_eq!(store.schema_version().unwrap(), 6);
+    assert_eq!(store.schema_version().unwrap(), i64::from(SCHEMA_VERSION));
     let applied = store.applied_migrations().unwrap();
     assert_eq!(
         applied[..5]
@@ -1031,6 +1043,175 @@ fn a_version_5_store_with_data_is_migrated_to_version_6_and_its_queries_and_arti
         Store::recorded_artifacts(&dir.join(DATABASE_FILE)).unwrap(),
         [kept_artifact]
     );
+}
+
+#[test]
+fn a_version_6_store_with_data_is_migrated_to_version_7_and_its_workspaces_run_under_the_default_policy()
+ {
+    let dir = scratch("version-6-data");
+    let path = older_database(&dir, 6);
+    let workspace = WorkspaceId::mint().unwrap();
+    let source = SourceId::mint().unwrap();
+    let connection = Connection::open(&path).unwrap();
+    for (id, kind) in [(workspace.as_str(), "ws"), (source.as_str(), "src")] {
+        connection
+            .execute(
+                "INSERT INTO minted_ids (id, kind, minted_at) VALUES (?1, ?2, 10)",
+                [id, kind],
+            )
+            .unwrap();
+    }
+    connection
+        .execute_batch(&format!(
+            "INSERT INTO workspaces (id, name, created_at, updated_at, last_seq) \
+             VALUES ('{workspace}', 'kept', 10, 10, 4);
+             INSERT INTO sources (id, workspace_id, name, kind, location, credential, \
+             created_at, updated_at) VALUES ('{source}', '{workspace}', 'warehouse', 'sqlite', \
+             '/data/w.sqlite3', NULL, 12, 12);"
+        ))
+        .unwrap();
+    drop(connection);
+
+    let store = Store::open(&dir).unwrap();
+    assert_eq!(versions(&store), all_versions());
+    assert_eq!(store.schema_version().unwrap(), 7);
+    let applied = store.applied_migrations().unwrap();
+    assert_eq!(
+        applied[..6]
+            .iter()
+            .map(|step| step.applied_at)
+            .collect::<Vec<_>>(),
+        [1, 2, 3, 4, 5, 6],
+        "the recorded steps are kept"
+    );
+    assert!(applied[6].applied_at > 7, "{:?}", applied[6]);
+
+    // The workspace has no policy of its own, so it runs under the default.
+    assert_eq!(store.query_policy(&workspace).unwrap(), None);
+    let kept = store.workspace(&workspace).unwrap();
+    assert_eq!((kept.name.as_str(), kept.last_seq), ("kept", 4));
+
+    // A policy set on the migrated store is read back, records no event and
+    // moves no sequence; resetting it brings the default back.
+    let policy = QueryPolicy {
+        max_rows: 3,
+        max_result_bytes: 65_536,
+        statement_timeout_ms: 250,
+        allowed_source_ids: Some(vec![source.clone()]),
+    };
+    store.set_query_policy(&workspace, &policy).unwrap();
+    assert_eq!(store.query_policy(&workspace).unwrap(), Some(policy));
+    assert_eq!(store.workspace(&workspace).unwrap().last_seq, 4);
+    assert!(store.events(&workspace).unwrap().is_empty());
+    assert!(store.reset_query_policy(&workspace).unwrap());
+    assert!(!store.reset_query_policy(&workspace).unwrap());
+    assert_eq!(store.query_policy(&workspace).unwrap(), None);
+}
+
+#[test]
+fn the_query_policies_table_holds_one_bounded_policy_per_workspace() {
+    let dir = scratch("query-policies-shape");
+    let store = Store::open(&dir).unwrap();
+    let workspace = store.create_workspace("policed").unwrap().record.id;
+    let other = store.create_workspace("other").unwrap().record.id;
+    let foreign = store
+        .register_source(
+            &other,
+            &NewSource {
+                name: "foreign".to_owned(),
+                kind: SourceKind::Sqlite,
+                location: "/data/f.sqlite3".to_owned(),
+                credential: None,
+            },
+        )
+        .unwrap()
+        .record
+        .id;
+    let connection = Connection::open(dir.join(DATABASE_FILE)).unwrap();
+    assert_eq!(
+        columns(&connection, "workspace_query_policies"),
+        expected_columns(&[
+            ("workspace_id", "TEXT", true),
+            ("max_rows", "INTEGER", true),
+            ("max_result_bytes", "INTEGER", true),
+            ("statement_timeout_ms", "INTEGER", true),
+            ("allowed_source_ids", "TEXT", false),
+            ("updated_at", "INTEGER", true),
+        ])
+    );
+
+    // Each limit is at least 1, and the allowed sources are NULL or a JSON
+    // array; a workspace has one row at most.
+    let insert = |limits: (i64, i64, i64), allowed: Option<&str>| {
+        connection.execute(
+            "INSERT INTO workspace_query_policies (workspace_id, max_rows, max_result_bytes, \
+             statement_timeout_ms, allowed_source_ids, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, 1)",
+            rusqlite::params![workspace.as_str(), limits.0, limits.1, limits.2, allowed],
+        )
+    };
+    for (limits, allowed) in [
+        ((0, 65_536, 1), None),
+        ((1, 0, 1), None),
+        ((1, 65_536, 0), None),
+        ((1, 65_536, 1), Some("not json")),
+        ((1, 65_536, 1), Some(r#"{"src": 1}"#)),
+    ] {
+        assert!(insert(limits, allowed).is_err(), "{limits:?} {allowed:?}");
+    }
+    insert((1, 65_536, 1), Some("[]")).unwrap();
+    assert!(insert((2, 65_536, 1), None).is_err());
+    drop(connection);
+    assert_eq!(
+        store.query_policy(&workspace).unwrap(),
+        Some(QueryPolicy {
+            max_rows: 1,
+            max_result_bytes: 65_536,
+            statement_timeout_ms: 1,
+            allowed_source_ids: Some(Vec::new()),
+        })
+    );
+
+    // The store refuses a policy outside its bounds, a source of another
+    // workspace and an unknown workspace, and keeps the policy it had.
+    let kept = store.query_policy(&workspace).unwrap();
+    for (refused, expected) in [
+        (
+            store.set_query_policy(
+                &workspace,
+                &QueryPolicy {
+                    max_result_bytes: 1024,
+                    ..QueryPolicy::DEFAULT
+                },
+            ),
+            "the max_result_bytes of a query policy is from 65536",
+        ),
+        (
+            store.set_query_policy(
+                &workspace,
+                &QueryPolicy {
+                    allowed_source_ids: Some(vec![foreign.clone()]),
+                    ..QueryPolicy::DEFAULT
+                },
+            ),
+            "no source has the ID",
+        ),
+        (
+            store.set_query_policy(&WorkspaceId::mint().unwrap(), &QueryPolicy::DEFAULT),
+            "no workspace has the ID",
+        ),
+    ] {
+        let error = refused.unwrap_err();
+        assert!(error.to_string().starts_with(expected), "{error}");
+    }
+    assert!(matches!(
+        store.reset_query_policy(&WorkspaceId::mint().unwrap()),
+        Err(StoreError::UnknownWorkspace { .. })
+    ));
+    assert!(matches!(
+        store.query_policy(&WorkspaceId::mint().unwrap()),
+        Err(StoreError::UnknownWorkspace { .. })
+    ));
+    assert_eq!(store.query_policy(&workspace).unwrap(), kept);
 }
 
 #[test]
@@ -1400,6 +1581,7 @@ fn every_entity_table_exists_after_migration() {
             "schema_migrations",
             "sessions",
             "sources",
+            "workspace_query_policies",
             "workspaces",
         ]
     );

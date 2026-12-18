@@ -58,6 +58,10 @@ pub const SNAPSHOT_PATH: &str = "/v1/workspaces/{workspace_id}/snapshot";
 /// The event stream of a workspace, `GET` with a WebSocket upgrade.
 pub const EVENTS_PATH: &str = "/v1/workspaces/{workspace_id}/events";
 
+/// The query policy of a workspace's agent queries, `GET` shows the policy
+/// in effect; no operation of the protocol changes it.
+pub const QUERY_POLICY_PATH: &str = "/v1/workspaces/{workspace_id}/query-policy";
+
 /// Closing a session, `POST`.
 pub const CLOSE_SESSION_PATH: &str = "/v1/sessions/{session_id}/close";
 
@@ -178,6 +182,11 @@ pub fn snapshot_path(workspace_id: &str) -> String {
 /// [`EVENTS_PATH`] for `workspace_id`.
 pub fn events_path(workspace_id: &str) -> String {
     EVENTS_PATH.replace("{workspace_id}", workspace_id)
+}
+
+/// [`QUERY_POLICY_PATH`] for `workspace_id`.
+pub fn query_policy_path(workspace_id: &str) -> String {
+    QUERY_POLICY_PATH.replace("{workspace_id}", workspace_id)
 }
 
 /// [`CLOSE_SESSION_PATH`] for `session_id`.
@@ -302,6 +311,7 @@ mod tests {
             SESSIONS_PATH,
             SNAPSHOT_PATH,
             EVENTS_PATH,
+            QUERY_POLICY_PATH,
             CLOSE_SESSION_PATH,
             ATTACH_SESSION_PATH,
             DETACH_SESSION_PATH,
@@ -331,6 +341,10 @@ mod tests {
         assert_eq!(sessions_path("ws_a"), "/v1/workspaces/ws_a/sessions");
         assert_eq!(snapshot_path("ws_a"), "/v1/workspaces/ws_a/snapshot");
         assert_eq!(events_path("ws_a"), "/v1/workspaces/ws_a/events");
+        assert_eq!(
+            query_policy_path("ws_a"),
+            "/v1/workspaces/ws_a/query-policy"
+        );
         assert_eq!(close_session_path("ses_b"), "/v1/sessions/ses_b/close");
         assert_eq!(attach_session_path("ses_b"), "/v1/sessions/ses_b/attach");
         assert_eq!(detach_session_path("ses_b"), "/v1/sessions/ses_b/detach");

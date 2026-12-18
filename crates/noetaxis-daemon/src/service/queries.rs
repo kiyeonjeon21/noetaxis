@@ -81,9 +81,18 @@
 //! policy.
 //!
 //! The request is checked as the creation of an SQL block is, and decided
-//! by the query policy ([`QueryPolicy::decide`]) before anything is
-//! written; see the `policy` module for what it allows and the limits it
-//! answers.
+//! by the query policy of its workspace ([`QueryPolicy::decide`]) before
+//! anything is written; see the `policy` module for what it allows and the
+//! limits it answers.
+//! The policy is read from the store at each request, after the key was
+//! looked up, so a change applies to the next request without a restart,
+//! and a replayed request is answered as it was the first time, whatever
+//! the policy says now; a workspace without a policy of its own runs under
+//! the default policy.
+//! A refusal, `policy_denied` for a source the policy does not allow,
+//! writes nothing and stores no key.
+//! [`Service::show_query_policy`] answers the policy in effect; no
+//! operation of the protocol changes it.
 //! The block takes the policy's statement timeout and no row limit, and
 //! the driver writes the artifact within the policy's caps, so a long
 //! result is kept up to the cap and completes with `truncated` true.
@@ -100,6 +109,8 @@
 //! in the payload of every event of the query; the fingerprint of the
 //! request holds the principal, so a key one principal used is refused to
 //! another as reused.
+//!
+//! [`QueryPolicy::decide`]: crate::policy::QueryPolicy::decide
 //!
 //! # Shutting down
 //!
@@ -137,7 +148,8 @@ use noetaxis_protocol::{
     self as protocol, AGENT_ATTRIBUTION, AgentQueryRequest, AgentQueryResponse, ArtifactColumn,
     ArtifactExecution, ArtifactSource, Attribution, CancelQueryResponse, ClientLabel,
     CreateSqlBlockRequest, CreateSqlBlockResponse, ErrorBody, ErrorCode, ExecuteBlockResponse,
-    IdempotencyKey, Principal, REPORTED_BY_CLIENT, ReportedClient, ShowQueryResponse,
+    IdempotencyKey, Principal, REPORTED_BY_CLIENT, ReportedClient, ShowQueryPolicyResponse,
+    ShowQueryResponse,
 };
 use serde_json::{Value, json};
 use tokio::sync::watch;
@@ -153,7 +165,6 @@ use crate::artifact::{
 };
 use crate::execution::{Execution, ExecutionCancel, ExecutionHost, QueryRequest};
 use crate::id::{BlockId, QueryId};
-use crate::policy::QueryPolicy;
 use crate::secret::Resolver;
 use crate::store::{
     self, BlockConfig, BlockLimits, Committed, ExecutionState as QueryState, KeyedWrite,
@@ -468,8 +479,21 @@ impl Service {
                 }
                 let workspace_id = store.session(&session).map_err(store_error)?.workspace_id;
                 let registered = store.source(&source).map_err(store_error)?;
-                let allowed =
-                    QueryPolicy::DEFAULT.decide(&workspace_id, &registered, daemon_caps)?;
+                let policy = store
+                    .query_policy(&workspace_id)
+                    .map_err(store_error)?
+                    .unwrap_or_default();
+                let allowed = policy
+                    .decide(&workspace_id, &registered, daemon_caps)
+                    .inspect_err(|refusal| {
+                        if refusal.code == ErrorCode::PolicyDenied {
+                            tracing::info!(
+                                workspace_id = %workspace_id,
+                                source_id = %registered.id,
+                                "agent query denied by the query policy"
+                            );
+                        }
+                    })?;
                 let attribution = super::to_value(&Attribution {
                     kind: AGENT_ATTRIBUTION.to_owned(),
                     principal,
@@ -525,6 +549,26 @@ impl Service {
             );
         }
         self.answer(&written)
+    }
+
+    /// The query policy the agent queries of the workspace `workspace_id`
+    /// run under: the one set for it, or the default policy; see "Agent
+    /// queries" in the module documentation.
+    pub async fn show_query_policy(
+        &self,
+        workspace_id: &str,
+    ) -> Result<ShowQueryPolicyResponse, ErrorBody> {
+        let id = super::parse_workspace_id(workspace_id)?;
+        self.blocking(move |store| {
+            let stored = store.query_policy(&id).map_err(store_error)?;
+            let is_default = stored.is_none();
+            Ok(ShowQueryPolicyResponse {
+                workspace_id: id.as_str().to_owned(),
+                policy: stored.unwrap_or_default().to_protocol(),
+                is_default,
+            })
+        })
+        .await
     }
 
     /// Runs `query` of a block with `limits` on `source` in a driver of its

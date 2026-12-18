@@ -900,6 +900,41 @@ pub struct AgentQueryResponse {
     pub seq: u64,
 }
 
+/// The query policy of a workspace's agent queries: the bounds every agent
+/// query of the workspace runs within and the sources it may read.
+///
+/// The rows and bytes cap the query's artifact, which keeps the first rows
+/// with `truncated` true; the timeout fails a statement that runs longer
+/// with `statement_timeout`; a source outside `allowed_source_ids` is
+/// refused with `policy_denied` before anything is written.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueryPolicy {
+    /// The most rows the artifact of one agent query keeps.
+    pub max_rows: u64,
+    /// The most bytes the artifact file of one agent query takes.
+    pub max_result_bytes: u64,
+    /// How long the statement of one agent query may run, in milliseconds.
+    pub statement_timeout_ms: u64,
+    /// The `src_` IDs of the sources an agent query may read; null for
+    /// every source of the workspace.
+    #[serde(default)]
+    pub allowed_source_ids: Option<Vec<String>>,
+}
+
+/// The answer to showing a workspace's query policy: the policy its agent
+/// queries run under.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShowQueryPolicyResponse {
+    /// The workspace.
+    pub workspace_id: String,
+    /// The policy in effect: the one an administrator set, or the daemon's
+    /// defaults when none was set.
+    pub policy: QueryPolicy,
+    /// Whether the policy is the daemon's defaults, as no administrator set
+    /// one for the workspace.
+    pub is_default: bool,
+}
+
 /// The answer to executing an SQL block.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExecuteBlockResponse {
@@ -1787,6 +1822,36 @@ mod tests {
             serde_json::from_value(json!({"type": "agent_credential", "id": "x"})).unwrap();
         assert_eq!(principal, Principal::Unknown);
         assert_eq!((AGENT_ATTRIBUTION, REPORTED_BY_CLIENT), ("agent", "client"));
+    }
+
+    #[test]
+    fn query_policy_bodies_round_trip_and_ignore_unknown_fields() {
+        let policy = json!({
+            "max_rows": 10_000,
+            "max_result_bytes": 16_777_216,
+            "statement_timeout_ms": 30_000,
+            "allowed_source_ids": ["src_01jfz8m7r1n5c2h3k4p5q6r7sb"],
+        });
+        parses_ignoring_unknown_fields::<QueryPolicy>(policy.clone());
+        parses_ignoring_unknown_fields::<ShowQueryPolicyResponse>(json!({
+            "workspace_id": "ws_01jfz8m7r1n5c2h3k4p5q6r7s8",
+            "policy": policy,
+            "is_default": false,
+        }));
+        let mut every_source = policy;
+        every_source["allowed_source_ids"] = Value::Null;
+        parses_ignoring_unknown_fields::<ShowQueryPolicyResponse>(json!({
+            "workspace_id": "ws_01jfz8m7r1n5c2h3k4p5q6r7s8",
+            "policy": every_source,
+            "is_default": true,
+        }));
+        let older: QueryPolicy = serde_json::from_value(json!({
+            "max_rows": 1,
+            "max_result_bytes": 65_536,
+            "statement_timeout_ms": 1,
+        }))
+        .unwrap();
+        assert_eq!(older.allowed_source_ids, None);
     }
 
     fn device(revoked_at: Option<i64>) -> Value {

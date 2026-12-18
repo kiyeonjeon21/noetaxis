@@ -23,14 +23,14 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
-use clap::{CommandFactory, Parser, Subcommand};
+use clap::{ArgGroup, CommandFactory, Parser, Subcommand};
 use noetaxis_daemon::artifact::{
     self, ArtifactDir, Caps, MAX_BYTES_VAR, MAX_ROWS_VAR, SweepReport, WORKSPACE_QUOTA_VAR,
 };
 use noetaxis_daemon::control::{self, Command};
 use noetaxis_daemon::execution::{ExecutionHost, Limits};
 use noetaxis_daemon::export;
-use noetaxis_daemon::id::{DeviceId, SessionId, WorkspaceId};
+use noetaxis_daemon::id::{DeviceId, SessionId, SourceId, WorkspaceId};
 use noetaxis_daemon::local_auth::{self, LocalToken};
 use noetaxis_daemon::logging::{self, LOG_LEVEL_VAR, LogLevel, Redactor};
 use noetaxis_daemon::secret::{self, BackendKind, Resolver, SECRET_BACKEND_VAR};
@@ -305,6 +305,81 @@ enum WorkspaceCommand {
     Show {
         /// The workspace ID.
         id: String,
+    },
+    /// Shows, sets and resets the query policy of a workspace's agent
+    /// queries.
+    ///
+    /// Every agent query of the workspace runs under it: its artifact keeps
+    /// at most max_rows rows and max_result_bytes bytes, the lower of these
+    /// and the daemon's own artifact caps, and is marked truncated when the
+    /// result had more; its statement fails with statement_timeout after
+    /// statement_timeout_ms milliseconds; and a source outside the allowed
+    /// sources is refused with policy_denied before anything is written. A
+    /// workspace without a policy of its own runs under the defaults, 10000
+    /// rows, 16777216 bytes, 30000 ms and every source of the workspace.
+    /// These commands work on the store, also while a daemon runs on it,
+    /// whose next agent query takes the change; no request of the session
+    /// protocol changes a policy. Each prints the policy in effect
+    /// afterwards: `policy <WORKSPACE_ID> origin=<default|workspace>
+    /// max_rows=<N> max_result_bytes=<N> statement_timeout_ms=<N>
+    /// sources=<all|none|SOURCE_ID,...>`.
+    #[command(subcommand)]
+    Policy(PolicyCommand),
+}
+
+#[derive(Debug, Subcommand)]
+enum PolicyCommand {
+    /// Prints the query policy in effect for a workspace.
+    Show {
+        /// The workspace ID.
+        workspace_id: String,
+    },
+    /// Sets the limits given, keeping every other limit of the policy in
+    /// effect, and prints the new policy.
+    ///
+    /// At least one flag is required. max_result_bytes is at least 65536,
+    /// and statement_timeout_ms at most 86400000 (one day). Each
+    /// --allow-source names a source of the workspace; together they
+    /// replace the allowed sources.
+    #[command(group(
+        ArgGroup::new("change")
+            .required(true)
+            .multiple(true)
+            .args([
+                "max_rows",
+                "max_result_bytes",
+                "statement_timeout_ms",
+                "allow_source",
+                "allow_all_sources",
+            ])
+    ))]
+    Set {
+        /// The workspace ID.
+        workspace_id: String,
+        /// The most rows the artifact of one agent query keeps.
+        #[arg(long, value_name = "N")]
+        max_rows: Option<NonZeroU64>,
+        /// The most bytes the artifact file of one agent query takes.
+        #[arg(long, value_name = "BYTES")]
+        max_result_bytes: Option<NonZeroU64>,
+        /// How long the statement of one agent query may run, in
+        /// milliseconds.
+        #[arg(long, value_name = "MS")]
+        statement_timeout_ms: Option<NonZeroU64>,
+        /// A source agent queries may read, `src_...`; repeat it for each
+        /// source. Only the sources named are allowed.
+        #[arg(long, value_name = "SOURCE_ID", conflicts_with = "allow_all_sources")]
+        allow_source: Vec<String>,
+        /// Allows every source of the workspace, including those registered
+        /// later.
+        #[arg(long)]
+        allow_all_sources: bool,
+    },
+    /// Removes the workspace's own policy, so its agent queries run under
+    /// the defaults again, and prints the policy in effect.
+    Reset {
+        /// The workspace ID.
+        workspace_id: String,
     },
 }
 
@@ -792,7 +867,57 @@ fn workspace(store: &Store, command: WorkspaceCommand) -> Result<(), Failure> {
                     .chain(events.iter().map(control::event_line)),
             )
         }
+        WorkspaceCommand::Policy(command) => policy(store, command),
     }
+}
+
+fn policy(store: &Store, command: PolicyCommand) -> Result<(), Failure> {
+    let workspace_id = match &command {
+        PolicyCommand::Show { workspace_id }
+        | PolicyCommand::Set { workspace_id, .. }
+        | PolicyCommand::Reset { workspace_id } => WorkspaceId::parse(workspace_id)?,
+    };
+    match command {
+        PolicyCommand::Show { .. } => {}
+        PolicyCommand::Set {
+            max_rows,
+            max_result_bytes,
+            statement_timeout_ms,
+            allow_source,
+            allow_all_sources,
+            ..
+        } => {
+            let mut policy = store.query_policy(&workspace_id)?.unwrap_or_default();
+            if let Some(max_rows) = max_rows {
+                policy.max_rows = max_rows.get();
+            }
+            if let Some(max_result_bytes) = max_result_bytes {
+                policy.max_result_bytes = max_result_bytes.get();
+            }
+            if let Some(statement_timeout_ms) = statement_timeout_ms {
+                policy.statement_timeout_ms = statement_timeout_ms.get();
+            }
+            if allow_all_sources {
+                policy.allowed_source_ids = None;
+            } else if !allow_source.is_empty() {
+                let mut allowed: Vec<SourceId> = Vec::new();
+                for text in &allow_source {
+                    let id = SourceId::parse(text)?;
+                    if !allowed.contains(&id) {
+                        allowed.push(id);
+                    }
+                }
+                policy.allowed_source_ids = Some(allowed);
+            }
+            store.set_query_policy(&workspace_id, &policy)?;
+        }
+        PolicyCommand::Reset { .. } => {
+            store.reset_query_policy(&workspace_id)?;
+        }
+    }
+    let stored = store.query_policy(&workspace_id)?;
+    let is_default = stored.is_none();
+    print(&stored.unwrap_or_default().line(&workspace_id, is_default))
 }
 
 fn session(store: &Store, command: SessionCommand) -> Result<(), Failure> {

@@ -9,8 +9,8 @@
 //! in [`knowledge`], reading the schema, the semantic model and the verified
 //! knowledge of a discovered source, resolving terms and validating a
 //! statement without running it, in [`queries`], creating SQL blocks,
-//! executing them, running agent queries and showing and cancelling their
-//! queries, in
+//! executing them, running agent queries under the workspace's query
+//! policy, showing that policy and showing and cancelling their queries, in
 //! [`artifacts`], showing, paging and
 //! deleting the artifacts that completed queries keep, and, in [`devices`],
 //! enrolling, listing, revoking and authenticating the devices of the
@@ -807,6 +807,7 @@ fn store_error(error: StoreError) -> ErrorBody {
         StoreError::UnknownQuery { .. } => ErrorCode::UnknownQuery,
         StoreError::UnknownArtifact { .. } => ErrorCode::UnknownArtifact,
         StoreError::QuotaExceeded { .. } => ErrorCode::QuotaExceeded,
+        StoreError::InvalidQueryPolicy { .. } => ErrorCode::InvalidRequest,
         StoreError::EmptyDeviceName => ErrorCode::InvalidRequest,
         StoreError::EnrollmentTokenInvalid => ErrorCode::EnrollmentTokenInvalid,
         StoreError::EnrollmentTokenUsed { .. } => ErrorCode::EnrollmentTokenUsed,

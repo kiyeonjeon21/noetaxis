@@ -83,6 +83,10 @@ pub enum ErrorCode {
     /// Keeping the result would take the workspace's artifacts past its
     /// storage quota.
     QuotaExceeded,
+    /// The workspace's query policy does not allow the request, such as an
+    /// agent query of a source outside the policy's allowed sources; nothing
+    /// was written.
+    PolicyDenied,
     /// The daemon is stopping and accepts no new work.
     ShuttingDown,
     /// The enrollment token is not one the daemon issued: malformed, unknown
@@ -110,7 +114,7 @@ pub enum ErrorCode {
 
 impl ErrorCode {
     /// Every code this crate knows, in declaration order.
-    pub const KNOWN: [Self; 32] = [
+    pub const KNOWN: [Self; 33] = [
         Self::Unauthenticated,
         Self::UnsupportedVersion,
         Self::InvalidRequest,
@@ -136,6 +140,7 @@ impl ErrorCode {
         Self::StatementTimeout,
         Self::QueryFailed,
         Self::QuotaExceeded,
+        Self::PolicyDenied,
         Self::ShuttingDown,
         Self::EnrollmentTokenInvalid,
         Self::EnrollmentTokenUsed,
@@ -173,6 +178,7 @@ impl ErrorCode {
             Self::StatementTimeout => "statement_timeout",
             Self::QueryFailed => "query_failed",
             Self::QuotaExceeded => "quota_exceeded",
+            Self::PolicyDenied => "policy_denied",
             Self::ShuttingDown => "shutting_down",
             Self::EnrollmentTokenInvalid => "enrollment_token_invalid",
             Self::EnrollmentTokenUsed => "enrollment_token_used",
@@ -195,7 +201,8 @@ impl ErrorCode {
     /// The HTTP status the daemon answers this code with.
     ///
     /// `unauthenticated`, the three enrollment token codes and
-    /// `device_revoked` are 401; `unknown_device` is 404.
+    /// `device_revoked` are 401; `policy_denied` is 403; `unknown_device` is
+    /// 404.
     pub fn http_status(&self) -> u16 {
         match self {
             Self::Unauthenticated
@@ -203,6 +210,7 @@ impl ErrorCode {
             | Self::EnrollmentTokenUsed
             | Self::EnrollmentTokenExpired
             | Self::DeviceRevoked => 401,
+            Self::PolicyDenied => 403,
             Self::UnsupportedVersion
             | Self::InvalidRequest
             | Self::MissingIdempotencyKey
@@ -381,6 +389,7 @@ mod tests {
         assert_eq!(ErrorCode::StatementTimeout.http_status(), 422);
         assert_eq!(ErrorCode::QueryFailed.http_status(), 422);
         assert_eq!(ErrorCode::QuotaExceeded.http_status(), 507);
+        assert_eq!(ErrorCode::PolicyDenied.http_status(), 403);
         assert_eq!(ErrorCode::ShuttingDown.http_status(), 503);
         assert_eq!(ErrorCode::EnrollmentTokenInvalid.http_status(), 401);
         assert_eq!(ErrorCode::EnrollmentTokenUsed.http_status(), 401);
@@ -421,6 +430,7 @@ mod tests {
             (ErrorCode::StatementTimeout, "statement_timeout"),
             (ErrorCode::QueryFailed, "query_failed"),
             (ErrorCode::QuotaExceeded, "quota_exceeded"),
+            (ErrorCode::PolicyDenied, "policy_denied"),
             (ErrorCode::ShuttingDown, "shutting_down"),
         ] {
             assert!(ErrorCode::KNOWN.contains(&code));
