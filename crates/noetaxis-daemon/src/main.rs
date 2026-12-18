@@ -37,7 +37,7 @@ use noetaxis_daemon::secret::{self, BackendKind, Resolver, SECRET_BACKEND_VAR};
 use noetaxis_daemon::service::{
     DEFAULT_EVENT_RETENTION, DEFAULT_TERMINAL_SCROLLBACK_BYTES, EVENT_BUFFER, EVENT_BUFFER_VAR,
     EVENT_RETENTION_VAR, QueryHost, Resumed, Service, SourceHost, Swept,
-    TERMINAL_SCROLLBACK_BYTES_VAR,
+    TERMINAL_SCROLLBACK_BYTES_VAR, terminals,
 };
 use noetaxis_daemon::state_dir::{self, Environment, Platform, StateDirLock};
 use noetaxis_daemon::store::Store;
@@ -81,7 +81,10 @@ enum Commands {
     ///
     /// It creates and locks the state directory, opens and migrates the
     /// store, records every query a killed daemon left queued or running as
-    /// interrupted (it never runs one again), denies by its timeout every
+    /// interrupted (it never runs one again), records every terminal a
+    /// killed daemon left running as interrupted (it starts no process for
+    /// it and signals none), removes every file of the terminals directory
+    /// that no terminal names, denies by its timeout every
     /// pending approval whose deadline passed while no daemon ran (every
     /// other one stays pending until its deadline, and none is approved),
     /// removes every file of the artifacts directory that no artifact record
@@ -96,9 +99,12 @@ enum Commands {
     ///
     /// On SIGTERM or SIGINT it stops gracefully: it refuses new work with
     /// shutting_down and stops listening, records every running or queued
-    /// query as interrupted, leaves every pending approval pending, sends
-    /// each event stream every committed event and closes it with the reason
-    /// going_away, removes the listen-address and local-token files, and
+    /// query as interrupted, persists the screen of every running terminal,
+    /// kills and reaps its process and records it as interrupted, closing
+    /// its output streams with the reason going_away, leaves every pending
+    /// approval pending, sends each event stream every committed event and
+    /// closes it with the reason going_away, removes the listen-address and
+    /// local-token files, and
     /// exits with status 0; a second signal during the shutdown changes
     /// nothing. While it runs, it also reads one
     /// command per line on stdin (`workspace create <NAME>`, `workspace
@@ -727,6 +733,22 @@ fn run(state_dir: &Path, settings: &Settings) -> Result<(), Failure> {
             "unfinished queries recorded as interrupted"
         );
     }
+    // No terminal runs in this process yet either: every one still recorded
+    // running was left by a daemon that was killed, and nothing starts its
+    // process again or signals the process ID it had.
+    let recovered = terminals::recover(&store, state_dir)?;
+    if recovered.interrupted > 0 {
+        tracing::info!(
+            terminals = recovered.interrupted,
+            "running terminals recorded as interrupted"
+        );
+    }
+    if recovered.swept > 0 {
+        tracing::info!(
+            files = recovered.swept,
+            "terminal files no terminal names removed"
+        );
+    }
     let backend = secret::open(settings.secret_backend, state_dir)?;
     tracing::info!(
         backend = settings.secret_backend.as_str(),
@@ -816,6 +838,7 @@ fn run(state_dir: &Path, settings: &Settings) -> Result<(), Failure> {
         let report = stopping.shut_down().await;
         tracing::info!(
             cancelled = report.cancelled,
+            terminals = report.terminals,
             work_ended = report.work_ended,
             streams_closed = report.streams_closed,
             "service shut down"

@@ -44,6 +44,9 @@
 //! A test of terminals includes `terminals.rs` beside this file, which
 //! creates terminals, follows their output streams and waits for their
 //! states and persisted screens.
+//! A test of terminal leaks includes `processes.rs` beside this file, which
+//! counts a daemon's open descriptors and reads the state, parent and
+//! children of processes from outside the daemon.
 
 use std::fs;
 use std::io::{BufRead, BufReader, Read};

@@ -46,7 +46,11 @@
 //!
 //! # Creating
 //!
-//! A creation ([`Service::create_terminal`]) checks its request first: a
+//! A creation ([`Service::create_terminal`]) is admitted work
+//! ([`Service::admit`]), refused with `shutting_down` once the daemon stops,
+//! and its ticket goes to the owner of the terminal it starts (see "The
+//! owner of a terminal").
+//! It checks its request first: a
 //! command, a size within the protocol's bounds, a working directory that
 //! is absolute (absent, the daemon's `HOME`), environment names that are
 //! not empty and hold no `=` or NUL character, named once and never
@@ -75,8 +79,12 @@
 //!
 //! Each live terminal has one task that holds its host ([`Owner`]): it
 //! waits for the process to end, serves the snapshot, status, follow,
-//! resize and signal requests of the service in the order they come, and
-//! persists the screen (see "Persistence").
+//! resize and signal requests of the service in the order they come,
+//! persists the screen (see "Persistence"), and watches the service's
+//! phase, to stop the terminal when the daemon shuts down (see "Stopping
+//! and restarting").
+//! It holds the admission of the creation that started it until it
+//! recorded the terminal's end, so the shutdown waits for it.
 //! Input does not go through it: it is written with the PTY writer of the
 //! terminal's [`Input`], so a write the process leaves unread holds back
 //! neither the wait for its end nor a snapshot.
@@ -150,7 +158,9 @@
 //! replay ring, ends the stream with [`OutputEnd::ResnapshotRequired`]
 //! before any chunk still queued, never with a gap.
 //! Once the output ended and the terminal's end is recorded, the stream
-//! yields every chunk still queued and then [`OutputEnd::Ended`].
+//! yields every chunk still queued and then [`OutputEnd::Ended`], unless
+//! the shutdown ended the terminal, when it ends with
+//! [`OutputEnd::GoingAway`] instead.
 //! When the service goes away on shutdown, the stream ends with
 //! [`OutputEnd::GoingAway`].
 //! A terminal that is no longer live retains no output: it is followed only
@@ -160,7 +170,8 @@
 //!
 //! While a terminal runs, its owner persists its screen at most once every
 //! [`PERSIST_INTERVAL`], and only when its output offset or its size moved
-//! since the last time; it persists again when the process ended.
+//! since the last time; it persists again when the process ended, by itself
+//! or killed by the shutdown.
 //! The screen of the terminal `<BLOCK_ID>` is the file
 //! `<state-dir>/terminals/<BLOCK_ID>/screen` ([`TERMINALS_DIR`],
 //! [`SCREEN_FILE`]), in directories created 0700, written with mode 0600
@@ -185,8 +196,44 @@
 //! The status of a terminal answers the output offset of its last persisted
 //! screen, `persisted_offset`.
 //!
+//! # Stopping and restarting
+//!
+//! No terminal outlives the daemon that runs it, and nothing starts a
+//! terminal's process again.
+//!
+//! When the daemon stops gracefully ([`Service::shut_down`]), the owner of
+//! each live terminal sees the phase move to `ShuttingDown` and stops
+//! waiting for the process: it kills it with `SIGKILL` and reaps it, waits
+//! up to [`OUTPUT_END_GRACE`] for the rest of its output, persists the
+//! final screen, records the terminal `interrupted` with the reason
+//! `daemon_shutdown`, the status it reaped and its final output offset and
+//! one `terminal.interrupted` event, raises the advanced signal after the
+//! commit, ends the terminal's output streams with
+//! [`OutputEnd::GoingAway`], and closes the PTY, all before the shutdown's
+//! work deadline, since it holds an admission the shutdown waits for.
+//!
+//! When the daemon starts, before it listens, [`recover`] records each
+//! terminal still recorded `running`, which a daemon that was killed left,
+//! `interrupted` with the reason `daemon_restart`, no exit status, the
+//! output offset of its persisted screen (0 without one) as its final
+//! offset and one `terminal.interrupted` event
+//! ([`Store::interrupt_running_terminals`]); it starts no process and
+//! signals no process ID it may have known, which another process may have
+//! taken since.
+//! The process of a killed daemon normally ended when its PTY closed with
+//! the daemon, by the `SIGHUP` the system sends; one that ignores `SIGHUP`
+//! outlives it, which the daemon cannot prevent once it is killed.
+//! [`recover`] then sweeps the terminals directory: every entry that names
+//! no terminal of the store is removed, and so is the temporary screen file
+//! a stop during a write left in a terminal's directory, so the files of
+//! terminals stay within their bound.
+//! From then on, an interrupted terminal's snapshot is its persisted screen
+//! (see "Snapshots"), and input, resizes and signals are refused with
+//! `terminal_not_running`.
+//!
 //! [`ApprovalPolicy::decide`]: crate::policy::ApprovalPolicy::decide
 //! [`TERMINALS_DIR`]: crate::state_dir::TERMINALS_DIR
+//! [`Store::interrupt_running_terminals`]: crate::store::Store::interrupt_running_terminals
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
@@ -216,8 +263,8 @@ use tokio::time::{self, MissedTickBehavior};
 use super::approvals::policy_principal;
 use super::sources::reference;
 use super::{
-    Lifecycle, Phase, Service, Signals, canonical_json, event_seq, internal, lock, parse_response,
-    parse_session_id, render, store_error, to_value,
+    Admitted, Lifecycle, Phase, Service, Signals, canonical_json, event_seq, internal, lock,
+    parse_response, parse_session_id, render, store_error, to_value,
 };
 use crate::id::{BlockId, WorkspaceId};
 use crate::policy::{ActionKind, Outcome};
@@ -225,6 +272,7 @@ use crate::secret::SecretRef;
 use crate::state_dir::{self, FILE_MODE, TERMINALS_DIR};
 use crate::store::{
     self, KeyedWrite, NewTerminal, SessionState, Store, StoreError, TerminalExitStatus,
+    TerminalInterruption,
 };
 use crate::terminal::emulator::{Output, OutputError, OutputPosition, Subscription};
 use crate::terminal::pty::{Exit, PtyCommand, PtyError, PtyWriter, Signal};
@@ -332,6 +380,10 @@ impl Registry {
 
     fn remove(&self, id: &BlockId) {
         lock(&self.0).remove(id);
+    }
+
+    fn len(&self) -> usize {
+        lock(&self.0).len()
     }
 }
 
@@ -589,6 +641,118 @@ impl ScreenFiles {
         }
         Ok(Some((meta, Snapshot::from_bytes(bytes))))
     }
+
+    /// Removes every entry of the terminals directory that names no
+    /// terminal of `store`, and the temporary screen file left in the
+    /// directory of one that does, and answers how many it removed; it
+    /// blocks.
+    fn sweep(&self, store: &Store) -> Result<usize, RecoveryError> {
+        let mut named = HashSet::new();
+        for workspace in store.workspaces()? {
+            for terminal in store.terminals(&workspace.id)? {
+                named.insert(terminal.id.as_str().to_owned());
+            }
+        }
+        let failed = |path: &Path| {
+            let path = path.to_owned();
+            move |source| RecoveryError::Sweep { path, source }
+        };
+        let entries = match fs::read_dir(&self.dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
+            Err(source) => {
+                return Err(RecoveryError::Sweep {
+                    path: self.dir.clone(),
+                    source,
+                });
+            }
+        };
+        let mut removed = 0;
+        for entry in entries {
+            let entry = entry.map_err(failed(&self.dir))?;
+            let path = entry.path();
+            let kind = entry.file_type().map_err(failed(&path))?;
+            let recorded = entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| named.contains(name));
+            if recorded && kind.is_dir() {
+                let temporary = path.join(SCREEN_TEMP_FILE);
+                match fs::remove_file(&temporary) {
+                    Ok(()) => removed += 1,
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(source) => {
+                        return Err(RecoveryError::Sweep {
+                            path: temporary,
+                            source,
+                        });
+                    }
+                }
+                continue;
+            }
+            let removal = if kind.is_dir() {
+                fs::remove_dir_all(&path)
+            } else {
+                fs::remove_file(&path)
+            };
+            removal.map_err(failed(&path))?;
+            removed += 1;
+        }
+        Ok(removed)
+    }
+}
+
+/// What [`recover`] did when the daemon started.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Recovered {
+    /// How many terminals still recorded `running` it recorded
+    /// `interrupted`.
+    pub interrupted: usize,
+    /// How many entries of the terminals directory it removed: the
+    /// directories and files that name no terminal, and the temporary
+    /// screen files a stop left behind.
+    pub swept: usize,
+}
+
+/// Why [`recover`] failed.
+#[derive(Debug, thiserror::Error)]
+pub enum RecoveryError {
+    /// The store failed.
+    #[error(transparent)]
+    Store(#[from] StoreError),
+    /// An entry of the terminals directory could not be read or removed.
+    #[error("cannot sweep {}: {source}", path.display())]
+    Sweep {
+        /// The entry.
+        path: PathBuf,
+        /// What failed.
+        source: io::Error,
+    },
+}
+
+/// Recovers the terminals of the state directory `state_dir` when the
+/// daemon starts, before anything is served; see "Stopping and restarting"
+/// in the module documentation.
+///
+/// It blocks.
+pub fn recover(store: &Store, state_dir: &Path) -> Result<Recovered, RecoveryError> {
+    let files = ScreenFiles {
+        dir: state_dir.join(TERMINALS_DIR),
+    };
+    let interrupted = store.interrupt_running_terminals(|terminal| {
+        match files.meta(&terminal.id) {
+            Ok(meta) => meta.map_or(0, |meta| meta.output_offset),
+            Err(error) => {
+                tracing::warn!(terminal_id = %terminal.id, error = %error, "cannot read the persisted screen of the terminal");
+                0
+            }
+        }
+    })?;
+    let swept = files.sweep(store)?;
+    Ok(Recovered {
+        interrupted: interrupted.len(),
+        swept,
+    })
 }
 
 /// The two header lines of a screen file.
@@ -638,6 +802,9 @@ impl Service {
         }));
         let key = key.as_str().to_owned();
         let plan = Plan::check(request, self.terminals.scrollback_cap)?;
+        // Taken before anything starts, so a terminal recorded here has an
+        // owner the shutdown waits for.
+        let admitted = self.admit()?;
 
         let checked = {
             let (key, fingerprint, session) = (key.clone(), fingerprint.clone(), session.clone());
@@ -714,15 +881,16 @@ impl Service {
                     workspace_id = %record.workspace_id,
                     "terminal created"
                 );
-                self.start_owner(host, record);
+                self.start_owner(host, record, admitted);
             }
         }
         self.answer(&written)
     }
 
     /// Registers the live terminal `record`, whose process `host` runs, and
-    /// starts its owner.
-    fn start_owner(&self, host: TerminalHost, record: &store::Terminal) {
+    /// starts its owner, which holds `admitted` until it recorded the
+    /// terminal's end.
+    fn start_owner(&self, host: TerminalHost, record: &store::Terminal, admitted: Admitted) {
         let (commands, receiver) = mpsc::channel(COMMANDS);
         let live = Arc::new(Live {
             id: record.id.clone(),
@@ -748,8 +916,15 @@ impl Service {
             registry: self.terminals.registry.clone(),
             files: self.terminals.files.clone(),
             persisted: None,
+            phase: self.lifecycle.phase.subscribe(),
+            _admitted: admitted,
         };
         tokio::spawn(owner.run());
+    }
+
+    /// How many terminals are live; [`Service::shut_down`] stops each.
+    pub(super) fn live_terminals(&self) -> usize {
+        self.terminals.registry.len()
     }
 
     /// The terminal `terminal_id` as it stands.
@@ -1314,18 +1489,71 @@ struct Owner {
     files: ScreenFiles,
     /// The output offset and size of the last screen persisted.
     persisted: Option<(Offset, Size)>,
+    /// The phase of the service, watched for its shutdown.
+    phase: watch::Receiver<Phase>,
+    /// Held until the terminal's end is recorded, so the shutdown waits for
+    /// it.
+    _admitted: Admitted,
+}
+
+/// Why the owner of a terminal stopped waiting for its process.
+enum Stop {
+    /// The process ended by itself or by a signal a client sent.
+    Exited,
+    /// The service is shutting down.
+    ShuttingDown,
+}
+
+impl Stop {
+    /// The end the output streams are told when the store did not record
+    /// one, the output having ended at `total`.
+    fn unrecorded(&self, total: Offset) -> TerminalEnded {
+        let (state, reason) = match self {
+            Self::Exited => (TerminalState::Exited, TerminalExitReason::ProcessExited),
+            Self::ShuttingDown => (
+                TerminalState::Interrupted,
+                TerminalExitReason::DaemonShutdown,
+            ),
+        };
+        TerminalEnded {
+            state,
+            exit_status: None,
+            exit_reason: Some(reason),
+            output_offset: total,
+        }
+    }
+}
+
+/// The end of a terminal its owner records.
+enum Ending {
+    /// The process ended like this.
+    Exited(Exit),
+    /// The shutdown killed the process, which was reaped like this, if it
+    /// was.
+    Interrupted(Option<Exit>),
+}
+
+/// The store's status of a process that ended like `exit`.
+fn exit_status(exit: Exit) -> TerminalExitStatus {
+    match exit {
+        Exit::Code(code) => TerminalExitStatus::Code(code),
+        Exit::Signal(signal) => TerminalExitStatus::Signal(signal),
+    }
 }
 
 impl Owner {
     async fn run(mut self) {
         let mut persist = time::interval(PERSIST_INTERVAL);
         persist.set_missed_tick_behavior(MissedTickBehavior::Delay);
-        let exit = loop {
+        let (stop, exit) = loop {
             tokio::select! {
                 Some(command) = self.commands.recv() => {
                     self.serve(command, &TerminalState::Running).await;
                 }
-                exit = self.host.wait() => break exit,
+                exit = self.host.wait() => break (Stop::Exited, exit),
+                () = Lifecycle::reached(&mut self.phase, Phase::ShuttingDown) => {
+                    break (Stop::ShuttingDown, self.kill().await);
+                }
                 _ = persist.tick() => self.persist().await,
             }
         };
@@ -1342,19 +1570,22 @@ impl Owner {
         self.persisted = None;
         self.persist().await;
         let total = self.host.output_position().total;
-        let ended = match exit {
-            Ok(exit) => self.record_exit(exit, total).await,
+        let exit = match exit {
+            Ok(exit) => Some(exit),
             Err(error) => {
                 tracing::warn!(terminal_id = %id, error = %error, "cannot reap the terminal's process");
                 None
             }
         };
-        let ended = ended.unwrap_or(TerminalEnded {
-            state: TerminalState::Exited,
-            exit_status: None,
-            exit_reason: Some(TerminalExitReason::ProcessExited),
-            output_offset: total,
-        });
+        let ending = match stop {
+            Stop::Exited => exit.map(Ending::Exited),
+            Stop::ShuttingDown => Some(Ending::Interrupted(exit)),
+        };
+        let recorded = match ending {
+            Some(ending) => self.record_end(ending, total).await,
+            None => None,
+        };
+        let ended = recorded.unwrap_or_else(|| stop.unrecorded(total));
         let state = ended.state.clone();
         self.live.end.send_replace(Some(ended));
         self.registry.remove(&id);
@@ -1370,23 +1601,40 @@ impl Owner {
         }
     }
 
-    /// Records that the process ended with `exit` after writing `total`
-    /// bytes, raises the advanced signal after the commit, and answers the
-    /// end the store holds.
-    async fn record_exit(&self, exit: Exit, total: Offset) -> Option<TerminalEnded> {
-        let status = match exit {
-            Exit::Code(code) => TerminalExitStatus::Code(code),
-            Exit::Signal(signal) => TerminalExitStatus::Signal(signal),
-        };
+    /// Kills the process with `SIGKILL` for the shutdown and reaps it.
+    async fn kill(&mut self) -> Result<Exit, TerminalError> {
+        if let Err(error) = self.host.signal(Signal::Kill) {
+            // The reap below still answers how the process ended.
+            tracing::warn!(terminal_id = %self.live.id, error = %error, "cannot kill the terminal's process");
+        }
+        self.host.wait().await
+    }
+
+    /// Records the end `ending` after the process wrote `total` bytes,
+    /// raises the advanced signal after the commit, and answers the end the
+    /// store holds.
+    async fn record_end(&self, ending: Ending, total: Offset) -> Option<TerminalEnded> {
         let store = Arc::clone(&self.store);
         let id = self.live.id.clone();
-        let written = task::spawn_blocking(move || match store.exit_terminal(&id, status, total) {
-            Ok(committed) => Ok((committed.record, committed.event)),
-            // Something else ended it first, such as a stop of the daemon.
-            Err(StoreError::TerminalNotRunning { .. }) => {
-                store.terminal(&id).map(|record| (record, None))
+        let written = task::spawn_blocking(move || {
+            let committed = match ending {
+                Ending::Exited(exit) => store.exit_terminal(&id, exit_status(exit), total),
+                Ending::Interrupted(exit) => store.interrupt_terminal(
+                    &id,
+                    TerminalInterruption::DaemonShutdown {
+                        exit_status: exit.map(exit_status),
+                    },
+                    total,
+                ),
+            };
+            match committed {
+                Ok(committed) => Ok((committed.record, committed.event)),
+                // Something else ended it first.
+                Err(StoreError::TerminalNotRunning { .. }) => {
+                    store.terminal(&id).map(|record| (record, None))
+                }
+                Err(error) => Err(error),
             }
-            Err(error) => Err(error),
         })
         .await;
         match written {
@@ -1795,13 +2043,16 @@ impl OutputFeeder {
     }
 
     /// The end once the output ended: the terminal's end, once its owner
-    /// recorded it.
+    /// recorded it, or [`OutputEnd::GoingAway`] when the shutdown ended it.
     async fn end(&mut self) -> OutputEnd {
         let mut end = self.live.end.subscribe();
         tokio::select! {
             biased;
             () = Lifecycle::reached(&mut self.phase, Phase::GoingAway) => OutputEnd::GoingAway,
             ended = end.wait_for(Option::is_some) => match ended.as_deref() {
+                Ok(Some(ended)) if ended.exit_reason == Some(TerminalExitReason::DaemonShutdown) => {
+                    OutputEnd::GoingAway
+                }
                 Ok(Some(ended)) => OutputEnd::Ended(ended.clone()),
                 _ => OutputEnd::Failed(internal(
                     "the terminal's owner stopped without recording its end".to_owned(),

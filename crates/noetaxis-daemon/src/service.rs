@@ -70,10 +70,11 @@
 //! [`Phase::Serving`], then [`Phase::ShuttingDown`], then
 //! [`Phase::GoingAway`].
 //! Work is admitted only while it serves: the transport takes an
-//! [`Admitted`] ticket with [`Service::admit`] for each mutating request, and
-//! each query's driver holds one until its query reached a terminal state;
-//! once the service stops serving, [`Service::admit`] refuses with
-//! [`ErrorCode::ShuttingDown`].
+//! [`Admitted`] ticket with [`Service::admit`] for each mutating request,
+//! each query's driver holds one until its query reached a terminal state,
+//! and the owner of each live terminal holds one until it recorded the
+//! terminal's end; once the service stops serving, [`Service::admit`]
+//! refuses with [`ErrorCode::ShuttingDown`].
 //! Each event stream and each terminal output stream holds a [`Streaming`]
 //! ticket from [`Service::open_stream`] until its close is written.
 //!
@@ -86,13 +87,18 @@
 //!    driver, which also watches the phase, records its query `interrupted`
 //!    at once, without waiting for the engine's thread to end; the timeout
 //!    of each pending approval, which watches the phase too, ends without
-//!    settling it, so the approval stays pending;
+//!    settling it, so the approval stays pending; the owner of each live
+//!    terminal, which watches the phase too, kills its process, reaps it,
+//!    persists its final screen, records the terminal `interrupted` with the
+//!    reason `daemon_shutdown` and the status it reaped, ends its output
+//!    streams with [`OutputEnd::GoingAway`] and closes its PTY (see
+//!    "Stopping and restarting" in [`terminals`]);
 //! 3. waits, for at most [`SHUTDOWN_WORK_DEADLINE`], until no admitted work
-//!    remains;
+//!    remains, the owners of the terminals included;
 //! 4. moves to [`Phase::GoingAway`]: each subscription sends every event
 //!    committed up to then, the `interrupted` ones included, and ends with
 //!    [`StreamEnd::GoingAway`], which the transport closes with the reason
-//!    `going_away`;
+//!    `going_away`, as it closes each terminal output stream;
 //! 5. waits, for at most [`SHUTDOWN_STREAM_DEADLINE`], until every stream
 //!    wrote its close.
 
@@ -181,6 +187,8 @@ pub enum Phase {
 pub struct ShutDown {
     /// How many live executions it cancelled.
     pub cancelled: usize,
+    /// How many terminals were live when it began, each of which it stops.
+    pub terminals: usize,
     /// Whether every admitted work ended within [`SHUTDOWN_WORK_DEADLINE`].
     pub work_ended: bool,
     /// Whether every event stream wrote its close within
@@ -440,7 +448,8 @@ impl Service {
     }
 
     /// Stops the service gracefully: refuses new work, records every live
-    /// query `interrupted`, sends the event streams what is committed and
+    /// query and every live terminal `interrupted`, the terminal's process
+    /// killed and reaped, sends the event streams what is committed and
     /// closes them; see "Shutting down" in the module documentation.
     ///
     /// A second call finds the work already stopped and waits only for what
@@ -454,12 +463,15 @@ impl Service {
             moves
         });
         let cancelled = self.queries.stop_all();
+        // The owner of each live terminal watches the phase and stops it.
+        let terminals = self.live_terminals();
         let work_ended = Lifecycle::drained(&self.lifecycle.work, SHUTDOWN_WORK_DEADLINE).await;
         self.lifecycle.phase.send_replace(Phase::GoingAway);
         let streams_closed =
             Lifecycle::drained(&self.lifecycle.streams, SHUTDOWN_STREAM_DEADLINE).await;
         ShutDown {
             cancelled,
+            terminals,
             work_ended,
             streams_closed,
         }
