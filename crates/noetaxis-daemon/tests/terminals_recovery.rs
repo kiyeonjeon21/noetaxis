@@ -311,16 +311,16 @@ fn served_interrupted(
     );
 }
 
-/// After `kill -9` of the daemon, a terminal
-/// that was running a full-screen program is, at the next start,
-/// `interrupted` exactly once with the reason `daemon_restart` and no exit
-/// status, its block `interrupted` with one `terminal.interrupted` event;
-/// its snapshot is the screen the test saw persisted before the kill, cell
-/// for cell; input, resize and signal are refused; no process is started
-/// for it; the files no terminal names are swept; and a second restart adds
-/// no event.
-///
+/// Cross-device case: `kill -9` restart with a running terminal.
 /// Section 9 label: state recovery.
+///
+/// After `kill -9` of the daemon, a terminal that was running a full-screen
+/// program is, at the next start, `interrupted` exactly once with the reason
+/// `daemon_restart` and no exit status, its block `interrupted` with one
+/// `terminal.interrupted` event; its snapshot is the screen the test saw
+/// persisted before the kill, cell for cell; input, resize and signal are
+/// refused; no process is started for it; the files no terminal names are
+/// swept; and a second restart adds no event.
 #[test]
 fn kill_9_of_the_daemon_leaves_a_running_terminal_interrupted_once_with_its_persisted_screen() {
     let dir = scratch("kill-9");
@@ -388,16 +388,17 @@ fn kill_9_of_the_daemon_leaves_a_running_terminal_interrupted_once_with_its_pers
     );
 }
 
-/// After a graceful stop of the daemon
-/// (SIGTERM), a terminal that was running a full-screen program is
-/// `interrupted` exactly once with the reason `daemon_shutdown` and the
-/// status of the `SIGKILL` the daemon reaped, its block `interrupted` with
-/// one `terminal.interrupted` event, and the stream that followed it closed
-/// going away; at the next start its snapshot is the final screen, cell for
-/// cell; input, resize and signal are refused; no process is started for
-/// it; and a second restart adds no event.
-///
+/// Cross-device case: graceful restart with a running terminal.
 /// Section 9 label: state recovery.
+///
+/// After a graceful stop of the daemon (SIGTERM), a terminal that was
+/// running a full-screen program is `interrupted` exactly once with the
+/// reason `daemon_shutdown` and the status of the `SIGKILL` the daemon
+/// reaped, its block `interrupted` with one `terminal.interrupted` event,
+/// and the stream that followed it closed going away; at the next start its
+/// snapshot is the final screen, cell for cell; input, resize and signal are
+/// refused; no process is started for it; and a second restart adds no
+/// event.
 #[test]
 fn a_graceful_stop_leaves_a_running_terminal_interrupted_once_with_its_final_screen() {
     let dir = scratch("graceful");
@@ -470,11 +471,12 @@ fn warm_up(daemon: &Daemon, session_id: &str, work: &Path) {
     );
 }
 
-/// A terminal whose process exits and is reaped
-/// leaves no process behind, not even a zombie, and the daemon's descriptor
-/// count, which its running terminal raised, falls back to its baseline.
-///
+/// Cross-device case: no zombie or leaked descriptor after a process exit.
 /// Section 9 label: continuation of running work.
+///
+/// A terminal whose process exits and is reaped leaves no process behind,
+/// not even a zombie, and the daemon's descriptor count, which its running
+/// terminal raised, falls back to its baseline.
 #[test]
 fn a_reaped_terminal_leaves_no_zombie_and_no_descriptor() {
     let dir = scratch("reaped");
@@ -568,12 +570,13 @@ fn serves_without_descriptors(daemon: &Daemon, id: &str, work: &Path) {
     );
 }
 
-/// A graceful stop of the daemon with a running
-/// terminal kills and reaps its process before the daemon exits, so no
-/// process is left, not even a zombie, and the restarted daemon serves the
-/// interrupted terminal with its descriptor count back at its baseline.
-///
+/// Cross-device case: no zombie or leaked descriptor after a graceful stop.
 /// Section 9 label: state recovery.
+///
+/// A graceful stop of the daemon with a running terminal kills and reaps its
+/// process before the daemon exits, so no process is left, not even a
+/// zombie, and the restarted daemon serves the interrupted terminal with its
+/// descriptor count back at its baseline.
 #[test]
 fn a_graceful_stop_with_a_running_terminal_leaves_no_zombie_and_no_descriptor() {
     let dir = scratch("graceful-leaks");
@@ -608,12 +611,13 @@ fn a_graceful_stop_with_a_running_terminal_leaves_no_zombie_and_no_descriptor() 
     serves_without_descriptors(&daemon, &terminal.id, &dir.join("work"));
 }
 
-/// After `kill -9` of the daemon and a
-/// restart, the process of the terminal that was running is gone, not even
-/// a zombie, the restarted daemon has no child, and it serves the
-/// interrupted terminal with its descriptor count back at its baseline.
-///
+/// Cross-device case: no zombie or leaked descriptor after `kill -9` and a restart.
 /// Section 9 label: state recovery.
+///
+/// After `kill -9` of the daemon and a restart, the process of the terminal
+/// that was running is gone, not even a zombie, the restarted daemon has no
+/// child, and it serves the interrupted terminal with its descriptor count
+/// back at its baseline.
 #[test]
 fn kill_9_and_a_restart_leave_no_zombie_and_no_descriptor() {
     let dir = scratch("kill-9-leaks");

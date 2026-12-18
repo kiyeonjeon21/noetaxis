@@ -205,6 +205,19 @@ jobs:
       # restored cell for cell, and tests/terminal_leaks.rs, no zombie and no leaked
       # file descriptor after a reap, a shutdown or a drop. They are the Linux
       # evidence of that ADR; they need neither the PostgreSQL service nor noetaxisd.
+      # The Test step also runs the terminal block tests against a real noetaxisd
+      # (docs/decisions/0040-persistent-terminal-blocks.md, "CI"): the daemon's
+      # tests/terminals.rs (the exact screen after a disconnect, identical bytes on
+      # two clients, a snapshot plus the stream from its offset, resize, input
+      # arbitration, exit, bounded scrollback and output that never becomes a
+      # result), tests/terminals_remote.rs (an enrolled device over TLS, the
+      # terminal input grant and the environment allowlist with its marker scan),
+      # tests/terminals_recovery.rs (kill -9 and graceful restarts, and no zombie or
+      # leaked descriptor), and the CLI's tests/daemon_terminal.rs, which drives
+      # noetaxis daemon terminal against the sibling noetaxisd. They are ordinary
+      # tests of the workspace, run by `cargo test --workspace` with no step or job
+      # of their own, and compile neither DuckDB nor libghostty-vt again; they need
+      # no PostgreSQL service.
       # The CLI's module mcp, the stdio MCP server of `noetaxis mcp` on rmcp
       # (docs/decisions/0031-mcp-server-placement-and-transport.md), is part of the
       # CLI's binary, so the Lint step also lints it and its tests: the end-to-end

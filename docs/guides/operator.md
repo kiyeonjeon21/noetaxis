@@ -1,7 +1,7 @@
 # Operator guide
 
 This guide runs the noetaxis daemon, `noetaxisd`, on one machine and works with it through the `noetaxis daemon` client, locally and from an enrolled device.
-It goes in the order an operator needs it: build, choose a state directory, start, work, enroll a device, point an agent at the MCP server, answer its approvals, back up, stop and restart.
+It goes in the order an operator needs it: build, choose a state directory, start, work, enroll a device, work in a Terminal block, point an agent at the MCP server, run Codex in a Terminal block, answer an agent's approvals, back up, stop and restart.
 Each command below takes its subcommands and flags from the `--help` of its binary, and `noetaxisd --help`, `noetaxisd run --help` and `noetaxis daemon --help` say more than this guide does.
 IDs in angle brackets, such as `<WORKSPACE_ID>`, stand for the IDs your daemon prints.
 The wire protocol is specified in [the protocol specification](../protocol/v1.md), and what the daemon defends against is in [the threat model](../security/threat-model.md).
@@ -281,9 +281,134 @@ ok <DEVICE_ID>
 Granting a device that holds the grant keeps its first grant and prints the same line, and revoking a grant the device does not hold changes nothing; an unknown device ID is an error with status 1.
 Revoking the device takes the grant with it.
 The commands work on the store, also while the daemon runs, and no request of the session protocol changes a grant.
-This milestone stores, shows and decides the grant; terminal blocks, which enforce it on real terminal input, come in a later milestone.
+The daemon reads the grant at every terminal request, so a grant or a revoke applies to the device's next request without a restart; "Work in a Terminal block" below shows what it allows.
 
 [ADR 0025](../decisions/0025-remote-transport-and-device-authentication.md) records the remote transport and the device authentication.
+
+## Work in a Terminal block
+
+A Terminal block is a process `noetaxisd` runs on a pseudo-terminal of its own, such as a shell, an editor or an agent's command line.
+It keeps running when no client is attached, every attached client sees the same output, and a client that attaches later, on this machine or on an enrolled device, sees the exact screen it shows now, a full-screen program's included.
+Its ID is the `blk_` ID of its block.
+[ADR 0040](../decisions/0040-persistent-terminal-blocks.md) records how it works, and `noetaxis daemon terminal --help` lists every command and line.
+
+### Open one
+
+Create a terminal in an open session, with the program and its arguments after `--`:
+
+```bash
+target/release/noetaxis daemon --state-dir <STATE_DIR> terminal create <SESSION_ID> --env PATH --env HOME --rows 40 --cols 120 -- /bin/sh
+```
+
+```text
+idempotency-key <KEY>
+ok <TERMINAL_ID> seq=<N>
+terminal <TERMINAL_ID> state=running exit=- reason=- size=40x120 output_offset=0 persisted_offset=- dropped_output_bytes=0 scrollback_rows=0 session=<SESSION_ID> command=/bin/sh
+```
+
+The process gets no variable of the daemon's environment but those you name, and `TERM=xterm-256color`, so name at least `PATH` and `HOME` for a shell.
+`--env NAME` passes the daemon's own value, `--env NAME=VALUE` a value of yours; the daemon records the names, never the values.
+A name a registered source reads its password from (`--password-env`) is refused with `invalid_request`, so a terminal never receives a source password from the daemon.
+`--cwd <DIR>` chooses the directory it starts in, by default the home directory of the user the daemon runs as, and `--rows` and `--cols` its size, 24 by 80 by default.
+A program the daemon cannot start is refused with `terminal_spawn_failed`, and nothing is recorded.
+
+### Attach, detach and reattach
+
+`attach` repaints your terminal with the block's current screen, then shows its output as it comes:
+
+```bash
+target/release/noetaxis daemon --state-dir <STATE_DIR> terminal attach <TERMINAL_ID>
+```
+
+When stdin and stdout are a terminal, `attach` puts it in raw mode and sends every keystroke, Ctrl-C included, to the block; Ctrl-] detaches.
+Detaching, closing the window or losing the network never stops the process: it goes on, and its screen with it.
+`--read-only` only watches, and `--fit` resizes the block to your terminal first.
+A client that falls too far behind the output is told to take a new snapshot, which `attach` does by itself, repainting the screen with no byte lost or repeated.
+If `attach` is killed and leaves your terminal in raw mode, `stty sane` or `reset` restores it.
+
+From an enrolled device, attach with its credential file instead of `--state-dir`, and you see the same screen:
+
+```bash
+target/release/noetaxis daemon --device <DEVICE_FILE> terminal attach <TERMINAL_ID>
+```
+
+To read the screen without attaching, take a snapshot; `--styles` prints the colors and attributes, and `--scrollback <N>` up to N rows of history above the screen:
+
+```bash
+target/release/noetaxis daemon --state-dir <STATE_DIR> terminal snapshot <TERMINAL_ID>
+```
+
+```text
+screen <TERMINAL_ID> state=running output_offset=<N> rows=40 cols=120 cursor=2,8 alternate=false history=0
+sh-3.2$ printf "hello from the block\n"
+hello from the block
+sh-3.2$
+```
+
+The header is followed by every row of the screen, 40 here, the empty ones as empty lines.
+`output_offset` counts the bytes the process wrote up to the screen shown; a client that follows the output from it sees every later byte exactly once.
+`snapshot <WORKSPACE_ID>` lists the block as `block <TERMINAL_ID> terminal <running|exited|interrupted> version=<V>`.
+
+### Type, resize and signal
+
+Without attaching, `input` types text, `--escapes` turning `\r` into the Enter key, and `signal` sends `interrupt`, `terminate`, `hangup` or `kill`:
+
+```bash
+target/release/noetaxis daemon --state-dir <STATE_DIR> terminal input --escapes <TERMINAL_ID> 'ls\r'
+target/release/noetaxis daemon --state-dir <STATE_DIR> terminal resize <TERMINAL_ID> 50 160
+target/release/noetaxis daemon --state-dir <STATE_DIR> terminal signal <TERMINAL_ID> interrupt
+```
+
+```text
+idempotency-key <KEY>
+ok <TERMINAL_ID> written=3
+ok <TERMINAL_ID> seq=<N>
+terminal <TERMINAL_ID> state=running exit=- reason=- size=50x160 ...
+idempotency-key <KEY>
+ok <TERMINAL_ID>
+terminal <TERMINAL_ID> state=running exit=- reason=- size=50x160 ...
+```
+
+Every client that may type does: no client holds the keyboard, and the daemon writes each request whole, in the order they arrive, never mixed with another's.
+A terminal has one size for all its clients, the last one any client set; the process sees `SIGWINCH` and the new size, and a resize to the size it has prints `ok <TERMINAL_ID> unchanged`.
+When the process ends, by itself or by a signal, `show` prints its exit status, such as `state=exited exit=code:0 reason=process_exited` or `exit=signal:15`, its last screen stays readable with `snapshot`, and input, resize and signal are refused with `terminal_not_running`; nothing starts it again, so create a new terminal to run the command again.
+`noetaxis daemon follow <WORKSPACE_ID>` prints the `terminal.resized`, `terminal.exited` and `terminal.interrupted` events; no event ever holds a byte of the output or of the input.
+
+### Input from an enrolled device
+
+An enrolled device may show, snapshot and attach to every terminal, but it may create a terminal, type, resize or send a signal only while it holds the terminal input grant ("The terminal input grant" above):
+
+```bash
+target/release/noetaxisd --state-dir <STATE_DIR> device grant-terminal-input <DEVICE_ID>
+```
+
+Without the grant each of those is refused, and `attach` ends at the first keystroke:
+
+```text
+error: policy_denied: device <DEVICE_ID> holds no terminal input grant
+```
+
+A device that holds the grant runs programs as the daemon's user on the daemon's machine, with everything that user may read and change, the state directory included, so grant it only to a device you would trust with a shell there ([the threat model](../security/threat-model.md), "Remote command execution").
+
+### Scrollback
+
+Each terminal keeps at most a cap of history in bytes, 4 MiB unless `noetaxisd run --terminal-scrollback-bytes <BYTES>`, or the `NOETAXIS_TERMINAL_SCROLLBACK_BYTES` variable, sets another; `terminal create --scrollback-bytes <BYTES>` lowers it for one terminal.
+The cap bounds the rows of history the daemon's emulator keeps and the output it holds in memory to replay to a client that follows from an earlier offset; older history is dropped, the newest kept.
+The terminal's line tells what it holds: `dropped_output_bytes` is the output no longer held for replay and `scrollback_rows` the rows of history kept.
+Its saved screen in the state directory, `terminals/<TERMINAL_ID>/screen`, stays within the cap plus 4 MiB plus 32 bytes per cell of the screen, the bound ADR 0040 states.
+
+### What a restart does to a terminal
+
+No terminal outlives the daemon, and nothing starts one again.
+While a terminal runs, the daemon saves its screen at most every half second, and `persisted_offset` is the offset of the screen saved last.
+A graceful stop kills each running terminal's process, saves its final screen and records it `interrupted` with `reason=daemon_shutdown`; after `kill -9` of the daemon, the next start records it `interrupted` with `reason=daemon_restart` and the screen it saved last, which may miss the last half second of output.
+
+```text
+terminal <TERMINAL_ID> state=interrupted exit=signal:9 reason=daemon_shutdown size=12x60 output_offset=91 persisted_offset=91 dropped_output_bytes=91 scrollback_rows=0 session=<SESSION_ID> command=/bin/sh
+```
+
+`snapshot` still prints that screen, and input, resize and signal are refused with `terminal_not_running`.
+After `kill -9`, a process that ignores `SIGHUP` can outlive the daemon, and the restarted daemon does not signal it, since its process ID may belong to another process by then; find and end it yourself.
 
 ## Point an agent at the MCP server
 
@@ -342,6 +467,46 @@ target/release/noetaxis mcp --state-dir <STATE_DIR> --workspace <WORKSPACE_ID> -
 
 Each tool call opens its own connection to the daemon, so after a restart of the daemon on the same state directory the next call succeeds without restarting the agent; a call made while the daemon is down is the tool error `daemon_unreachable`.
 The server's identity toward the daemon is that of the local token's owner or of the enrolled device, with the bound workspace and session, never the name the agent reports ([ADR 0032](../decisions/0032-mcp-agent-identity-and-attribution.md)); [ADR 0031](../decisions/0031-mcp-server-placement-and-transport.md) records why it serves stdio and not Streamable HTTP.
+
+## Run Codex in a Terminal block
+
+This section runs the Codex CLI in a Terminal block with `noetaxis mcp` as an MCP server for that run only, so every client sees the agent's terminal and the agent reaches the workspace through the MCP tools.
+It was written from the help of the installed Codex CLI 0.177.3 (`codex --version` prints `codex-cli 0.177.3`), read with `codex --help`, `codex mcp --help` and `codex mcp list --help` on 2026-12-19; another version may differ, so read its help first.
+It never adds a server with the `add` subcommand of `codex mcp`, which writes Codex's own configuration, and no step of it writes a file under `~/.codex/`.
+
+The per-run mechanism is the `-c, --config <key=value>` option of `codex`, which its help describes as "Deprecated. Override a legacy configuration key." and documents with "Use dotted paths for nested keys. Values are parsed as TOML or, if parsing fails, as literal strings."
+The help labels it deprecated and prefers "a dedicated flag or set the key in `config.toml`"; no dedicated flag for an MCP server appears in that help, and setting the key in `config.toml` would change the global configuration, so this guide uses `-c` and a later Codex may drop it.
+The help's other layering option, `-p, --profile`, layers `$CODEX_HOME/<name>.config.toml`, a file in Codex's own home directory, so it is not used here.
+The key names, `mcp_servers.<NAME>.command` and `mcp_servers.<NAME>.args`, are not in the help: they were confirmed with `codex mcp list -c ...` of 0.177.3, which lists the server for that one invocation, while `codex mcp get noetaxis` without the options answers `No MCP server named 'noetaxis' found.`
+
+Discover the sources and create the session as "Point an agent at the MCP server" above says, then create the terminal, with `<CODEX>` the absolute path `command -v codex` prints:
+
+```bash
+target/release/noetaxis daemon --state-dir <STATE_DIR> terminal create <SESSION_ID> --cwd <PROJECT_DIR> --env PATH --env HOME --rows 40 --cols 120 -- \
+  <CODEX> \
+  -c 'mcp_servers.noetaxis.command="<REPOSITORY>/target/release/noetaxis"' \
+  -c 'mcp_servers.noetaxis.args=["mcp","--state-dir","<STATE_DIR>","--workspace","<WORKSPACE_ID>","--session","<SESSION_ID>"]'
+```
+
+`--env PATH --env HOME` give Codex the daemon's values of the two variables a program started from a shell expects; the installed `codex` 0.177.3 is a script that `/usr/bin/env` starts with `node`, so it needs `PATH`.
+Give the absolute paths of `noetaxis` and the state directory, since Codex starts the server from its own working directory, and name the workspace and session the agent should work in.
+Then attach to the terminal, here or from an enrolled device that holds the terminal input grant, and work with Codex as in any terminal:
+
+```bash
+target/release/noetaxis daemon --state-dir <STATE_DIR> terminal attach <TERMINAL_ID>
+```
+
+To check the server before starting a session, run the same command with `mcp list` before the `-c` options instead of an interactive Codex: the terminal prints a table that lists `noetaxis` with its command and arguments, and its snapshot keeps it after the process exits.
+
+To confirm that the global Codex configuration is unchanged, compare its digest before and after the run and look the server up without the options:
+
+```bash
+shasum -a 256 ~/.codex/config.toml
+codex mcp get noetaxis
+```
+
+The digest is the same before and after, and `codex mcp get noetaxis` answers `Error: No MCP server named 'noetaxis' found.`, unless you configured a server of that name yourself; a `CODEX_HOME` of your own moves the file there.
+Ending the terminal ends the server with it, and nothing of it remains in Codex's configuration or in your shell's.
 
 ## Answer an agent's approvals
 
@@ -497,7 +662,7 @@ Send SIGTERM or SIGINT to `noetaxisd run`, such as Ctrl-C in its terminal:
 kill -TERM <PID>
 ```
 
-It stops gracefully and exits with status 0: it refuses new work with `shutting_down`, records every queued or running query as `interrupted`, leaves every pending approval pending, neither approved nor denied, sends each open event stream every committed event and closes it with the reason `going_away`, and removes its `listen-address`, `local-token` and `remote-address` files.
+It stops gracefully and exits with status 0: it refuses new work with `shutting_down`, records every queued or running query as `interrupted`, kills the process of every running terminal and records the terminal `interrupted` with its final screen, leaves every pending approval pending, neither approved nor denied, sends each open event stream every committed event and closes it with the reason `going_away`, and removes its `listen-address`, `local-token` and `remote-address` files.
 A client following the stream sees the close as one line that names where to resume:
 
 ```text
@@ -513,7 +678,8 @@ Before its readiness line it:
 
 - records every query left `queued` or `running` as `interrupted`, with one `query.interrupted` event each, and never runs it again;
 - denies, by its timeout, every pending approval whose `expires` time passed while no daemon ran, with `decided_by=timeout` and one `approval.denied` event each, and leaves the graph unchanged;
-- removes every file of its artifact storage that no artifact record points at.
+- records every terminal a killed daemon left `running` as `interrupted`, with `reason=daemon_restart`, one `terminal.interrupted` event each and the screen it saved last, and starts no process for it;
+- removes every file of its artifact storage that no artifact record points at, and every file of `terminals/` that no terminal names.
 
 ```bash
 target/release/noetaxis daemon --state-dir <STATE_DIR> query show <QUERY_ID>

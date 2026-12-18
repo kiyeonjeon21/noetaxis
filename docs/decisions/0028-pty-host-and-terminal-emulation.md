@@ -1,6 +1,6 @@
 # ADR 0028: PTY host and terminal emulation
 
-Status: Accepted (2026-12-18)
+Status: Accepted (2026-12-18), amended by 0040
 
 ## Context
 
@@ -100,6 +100,7 @@ The module `terminal` keeps the concerns of section 17 apart; the fourth, render
 - **Terminal events.**
   libghostty-vt queues what the output asks of its host, such as the answer to a device attributes query, a bell or a new title.
   The terminal's thread drains and drops them after each chunk; writing the answers back to the PTY is left to the milestone that attaches clients.
+  [ADR 0040](0040-persistent-terminal-blocks.md) now writes the answers (`Event::PtyWrite`) back to the PTY and drops only the other events.
 
 The module documentation of `crates/noetaxis-daemon/src/terminal.rs` and its three submodules is the specification of this behavior.
 
@@ -185,12 +186,14 @@ A snapshot's format is opaque to this repository and unstable across releases, i
 - The `ghostty-vt-sys` README says "macOS is the only supported runtime in this release; the others build in CI" (`ghostty-vt-sys-0.9.0+ghostty-vt.1.0.1/README.md`, line 100); on Linux the evidence is this repository's own tests in the native `linux/arm64` container and in CI.
 - A local `linux/amd64` container under Rosetta on Apple Silicon could not build libghostty-vt: Zig's build runner stopped with `rosetta error: bss_size overflow` and the build script reported `zig build failed with status signal: 5 (SIGTRAP)`; this is an emulator limitation, and the x86_64 Linux evidence is CI's.
 - Terminal events are dropped, so a program that waits for the answer to a device attributes query waits until a later milestone writes the answers back.
+  Resolved by [ADR 0040](0040-persistent-terminal-blocks.md): the answers are written back to the PTY.
 - A snapshot taken while more than 64 KiB of one escape sequence is unfinished fails until the sequence ends.
 - Windows is not supported: the module uses Unix PTYs, signals and exit statuses.
 - The spawn lock covers the module's own spawns only: a fork elsewhere in the process while a PTY is being opened could still inherit its controlling side.
   The daemon forks nowhere else today; code that adds a fork must take the same lock or open its descriptors with `O_CLOEXEC` in one call.
   No test reproduces the race, whose window is two system calls; the lock is shown by reading the code.
 - Nothing is persisted: terminals, snapshots and output live in the daemon process, and no screen survives a restart.
+  Resolved by [ADR 0040](0040-persistent-terminal-blocks.md): each terminal's screen is persisted in the state directory with the libghostty-vt version that wrote it, and a screen of another version is refused as unreadable.
 
 ## Reversibility
 
@@ -199,6 +202,7 @@ Switching emulators is not reversible this way, and decision 9 of the evaluation
 The PTY crate is used in `terminal/pty.rs` only.
 Raising Zig is a change of the CI step and of AGENTS.md, made together with the `ghostty-vt` upgrade that needs it.
 No snapshot is stored anywhere yet, so the snapshot format can change freely until a milestone persists snapshots.
+Since [ADR 0040](0040-persistent-terminal-blocks.md) persists them with the libghostty-vt version, a change of the format makes the screens of ended terminals unreadable, not wrong.
 
 ## Evidence
 

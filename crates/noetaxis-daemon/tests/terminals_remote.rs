@@ -154,15 +154,16 @@ fn events(state_dir: &Path, workspace_id: &str) -> Vec<(String, String)> {
         .collect()
 }
 
-/// A full-screen program draws a styled screen while a
-/// local client follows it; once that client disconnected, an enrolled
-/// device attaches over TLS, and the snapshot it takes is the program's
-/// screen cell for cell, with every style, the cursor and the alternate
-/// screen flag, while the process still runs; the device then follows the
-/// output from the snapshot's offset to the program's end, and a restarted
-/// daemon still serves the final screen.
-///
+/// Cross-device case: exact screen after disconnect, on an enrolled device over TLS.
 /// Section 9 label: state recovery.
+///
+/// A full-screen program draws a styled screen while a local client follows
+/// it; once that client disconnected, an enrolled device attaches over TLS,
+/// and the snapshot it takes is the program's screen cell for cell, with
+/// every style, the cursor and the alternate screen flag, while the process
+/// still runs; the device then follows the output from the snapshot's offset
+/// to the program's end, and a restarted daemon still serves the final
+/// screen.
 #[test]
 fn a_device_restores_the_exact_screen_after_the_first_client_disconnected() {
     let dir = scratch("exact-screen");
@@ -268,16 +269,17 @@ fn a_device_restores_the_exact_screen_after_the_first_client_disconnected() {
     assert_eq!(screen_rows(&last.screen)[..2], ["go", "bye"]);
 }
 
-/// An enrolled device without the terminal
-/// input grant reads, snapshots and follows a terminal but cannot write to
-/// it, resize it, signal it or create one, each refused with
-/// `policy_denied` and nothing reaching the process or the store; with the
-/// grant from `noetaxisd device grant-terminal-input` its input reaches the
-/// process and it may resize and create; after `revoke-terminal-input` it is
-/// refused again; the local owner's input is accepted throughout; and the
-/// output stream of the device closes once the device is revoked.
-///
+/// Cross-device case: remote input grant.
 /// Section 9 label: continuation of running work.
+///
+/// An enrolled device without the terminal input grant reads, snapshots and
+/// follows a terminal but cannot write to it, resize it, signal it or create
+/// one, each refused with `policy_denied` and nothing reaching the process
+/// or the store; with the grant from `noetaxisd device grant-terminal-input`
+/// its input reaches the process and it may resize and create; after
+/// `revoke-terminal-input` it is refused again; the local owner's input is
+/// accepted throughout; and the output stream of the device closes once the
+/// device is revoked.
 #[test]
 fn terminal_input_from_a_device_follows_its_grant() {
     let dir = scratch("grant");
@@ -445,17 +447,17 @@ const SOURCE_VARIABLE: &str = "NOETAXIS_TERMINAL_TEST_PASSWORD";
 /// A variable of the daemon's environment a terminal may be given by name.
 const VISIBLE_VARIABLE: &str = "NOETAXIS_TERMINAL_TEST_VISIBLE";
 
-/// A daemon whose environment holds a marker
-/// in a variable a registered source reads its password from starts a
-/// terminal, created by a granted device, whose process prints its whole
-/// environment: it holds only the variables the creation named and `TERM`,
-/// a creation naming the source's variable is refused, and neither the
-/// marker nor the local token appears in the process's output, in any file
-/// of the state directory, the terminal's files included, in any event or
-/// in any line of the daemon's log at `trace`; each scan is first shown to
-/// find a planted marker.
-///
+/// Cross-device case: environment allowlist.
 /// Section 9 label: continuation of running work.
+///
+/// A daemon whose environment holds a marker in a variable a registered
+/// source reads its password from starts a terminal, created by a granted
+/// device, whose process prints its whole environment: it holds only the
+/// variables the creation named and `TERM`, a creation naming the source's
+/// variable is refused, and neither the marker nor the local token appears
+/// in the process's output, in any file of the state directory, the
+/// terminal's files included, in any event or in any line of the daemon's
+/// log at `trace`; each scan is first shown to find a planted marker.
 #[test]
 fn a_terminals_environment_holds_only_the_named_variables_and_no_secret() {
     let dir = scratch("environment");

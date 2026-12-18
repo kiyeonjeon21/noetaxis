@@ -121,13 +121,14 @@ fn events(state_dir: &Path, workspace_id: &str) -> Vec<(String, String)> {
         .collect()
 }
 
-/// A full-screen program draws a styled screen while a
-/// first client follows it; once that client disconnected, a second one
-/// attaches and the snapshot it takes is the program's screen cell for
-/// cell, with every style, the cursor and the alternate screen flag, while
-/// the process still runs and has not redrawn.
-///
+/// Cross-device case: exact screen after disconnect.
 /// Section 9 label: state recovery.
+///
+/// A full-screen program draws a styled screen while a first client follows
+/// it; once that client disconnected, a second one attaches and the snapshot
+/// it takes is the program's screen cell for cell, with every style, the
+/// cursor and the alternate screen flag, while the process still runs and
+/// has not redrawn.
 #[test]
 fn a_second_client_restores_the_exact_screen_after_the_first_disconnected() {
     let dir = scratch("exact-screen");
@@ -185,11 +186,12 @@ fn a_second_client_restores_the_exact_screen_after_the_first_disconnected() {
     assert_eq!(now.output_offset, reached);
 }
 
-/// Two clients attached to one terminal from
-/// its first byte receive identical byte sequences at identical offsets,
-/// the whole output the terminal reports.
-///
+/// Cross-device case: identical output on two clients.
 /// Section 9 label: continuation of running work.
+///
+/// Two clients attached to one terminal from its first byte receive
+/// identical byte sequences at identical offsets, the whole output the
+/// terminal reports.
 #[test]
 fn two_attached_clients_receive_identical_bytes() {
     let dir = scratch("identical");
@@ -267,12 +269,13 @@ fn apply_plain(
     (screen, (row, col))
 }
 
-/// A snapshot taken while the program prints, followed from
-/// the snapshot's offset, yields every later byte exactly once, the bytes a
-/// reader from the first byte saw after that offset, and the snapshot's
-/// screen with them is the terminal's screen at the end.
-///
+/// Cross-device case: snapshot plus stream.
 /// Section 9 label: state recovery.
+///
+/// A snapshot taken while the program prints, followed from the snapshot's
+/// offset, yields every later byte exactly once, the bytes a reader from the
+/// first byte saw after that offset, and the snapshot's screen with them is
+/// the terminal's screen at the end.
 #[test]
 fn a_snapshot_taken_mid_output_and_the_stream_from_its_offset_end_at_the_terminals_screen() {
     let dir = scratch("snapshot-stream");
@@ -336,12 +339,12 @@ fn a_snapshot_taken_mid_output_and_the_stream_from_its_offset_end_at_the_termina
 /// client reads again: more than the client's queue and the sockets hold.
 const UNREAD_BYTES: u64 = 24 * 1024 * 1024;
 
-/// A client that stops reading while the program prints
-/// fast is told to take a new snapshot, after the bytes it was sent, with
-/// no gap; the terminal goes on, and a new snapshot and a stream from its
-/// offset follow it again.
-///
+/// Cross-device case: slow terminal client.
 /// Section 9 label: state recovery.
+///
+/// A client that stops reading while the program prints fast is told to take
+/// a new snapshot, after the bytes it was sent, with no gap; the terminal
+/// goes on, and a new snapshot and a stream from its offset follow it again.
 #[test]
 fn a_client_that_does_not_keep_up_is_told_to_take_a_new_snapshot() {
     let dir = scratch("slow");
@@ -394,12 +397,13 @@ fn a_client_that_does_not_keep_up_is_told_to_take_a_new_snapshot() {
 const WINCH: &str = "trap 'printf \"winch[%s]\\n\" \"$(stty size)\"' WINCH; \
      read go; printf 'ready\\n'; while :; do read line; done";
 
-/// A resize makes the process itself observe
-/// `SIGWINCH` and read the new size from its terminal, records one
-/// `terminal.resized` event, and the next snapshot has the new rows and
-/// columns; a resize to the same size changes nothing.
-///
+/// Cross-device case: resize.
 /// Section 9 label: continuation of running work.
+///
+/// A resize makes the process itself observe `SIGWINCH` and read the new
+/// size from its terminal, records one `terminal.resized` event, and the
+/// next snapshot has the new rows and columns; a resize to the same size
+/// changes nothing.
 #[test]
 fn a_resize_reaches_the_process_and_the_next_snapshot() {
     let dir = scratch("resize");
@@ -460,12 +464,12 @@ fn a_resize_reaches_the_process_and_the_next_snapshot() {
     assert_eq!(refused.code, ErrorCode::InvalidRequest);
 }
 
-/// When two clients ask for different sizes,
-/// the last resize the daemon accepted is the terminal's size, in its
-/// record, in its snapshot and as the process reads it, also when the two
-/// race.
-///
+/// Cross-device case: resize from two clients.
 /// Section 9 label: continuation of running work.
+///
+/// When two clients ask for different sizes, the last resize the daemon
+/// accepted is the terminal's size, in its record, in its snapshot and as
+/// the process reads it, also when the two race.
 #[test]
 fn the_last_resize_of_two_clients_wins() {
     let dir = scratch("last-resize");
@@ -537,12 +541,12 @@ fn the_last_resize_of_two_clients_wins() {
 /// How many input requests each client sends in the input test.
 const REQUESTS: usize = 20;
 
-/// Two clients that send input at once each
-/// have every request written whole, its lines together and in its order,
-/// never mixed with the other's, and every request arrives once, a retried
-/// one too.
-///
+/// Cross-device case: input arbitration.
 /// Section 9 label: continuation of running work.
+///
+/// Two clients that send input at once each have every request written
+/// whole, its lines together and in its order, never mixed with the other's,
+/// and every request arrives once, a retried one too.
 #[test]
 fn two_clients_inputs_each_arrive_whole() {
     let dir = scratch("input");
@@ -625,14 +629,15 @@ fn two_clients_inputs_each_arrive_whole() {
     assert_eq!(next, [REQUESTS, REQUESTS]);
 }
 
-/// A process that exits with a code, and one a client's
-/// signal ends, each leaves `running` with its exit status and the reason
-/// `process_exited` in its record and one `terminal.exited` event, its
-/// block `exited`, its output stream sends the rest and `ended`, its final
-/// screen stays readable, and later input, resize and signal are refused
-/// with `terminal_not_running`.
-///
+/// Cross-device case: process exit.
 /// Section 9 label: state recovery.
+///
+/// A process that exits with a code, and one a client's signal ends, each
+/// leaves `running` with its exit status and the reason `process_exited` in
+/// its record and one `terminal.exited` event, its block `exited`, its
+/// output stream sends the rest and `ended`, its final screen stays
+/// readable, and later input, resize and signal are refused with
+/// `terminal_not_running`.
 #[test]
 fn an_exit_by_code_and_by_signal_is_recorded_and_the_final_screen_stays_readable() {
     let dir = scratch("exit");
@@ -797,13 +802,13 @@ const SMALL_CAP: u64 = 65_536;
 /// How many lines the scrollback test prints.
 const SCROLLBACK_LINES: u64 = 20_000;
 
-/// With a small scrollback cap set by `noetaxisd run`, a
-/// program printing far more than the cap keeps the newest history and
-/// drops the oldest, the terminal's status reads the drop record, and the
-/// terminal's files in the state directory stay within the documented
-/// bound.
-///
+/// Cross-device case: bounded scrollback.
 /// Section 9 label: state recovery.
+///
+/// With a small scrollback cap set by `noetaxisd run`, a program printing
+/// far more than the cap keeps the newest history and drops the oldest, the
+/// terminal's status reads the drop record, and the terminal's files in the
+/// state directory stay within the documented bound.
 #[test]
 fn a_small_scrollback_cap_keeps_the_newest_history_and_bounds_the_files() {
     let dir = scratch("scrollback");
@@ -882,13 +887,14 @@ fn a_small_scrollback_cap_keeps_the_newest_history_and_bounds_the_files() {
     );
 }
 
-/// A terminal that prints text shaped like a
-/// query result, an event of the stream, an artifact and an approval, with
-/// escape sequences among them, makes no query, artifact, Table block,
-/// approval or event but the terminal's own, and none of its output reaches
-/// the daemon's stdout or log.
-///
+/// Cross-device case: terminal output is never a structured result.
 /// Section 9 label: continuation of running work.
+///
+/// A terminal that prints text shaped like a query result, an event of the
+/// stream, an artifact and an approval, with escape sequences among them,
+/// makes no query, artifact, Table block, approval or event but the
+/// terminal's own, and none of its output reaches the daemon's stdout or
+/// log.
 #[test]
 fn output_shaped_like_results_and_events_creates_nothing_but_terminal_events() {
     let dir = scratch("never-structured");

@@ -166,7 +166,7 @@ fn an_older_database_is_migrated_forward() {
 }
 
 #[test]
-fn the_store_is_at_version_8_with_keys_sources_queries_device_secret_hashes_attributions_query_policies_and_approvals_by_step()
+fn the_store_is_at_version_9_with_keys_sources_queries_device_secret_hashes_attributions_query_policies_approvals_and_terminals_by_step()
  {
     assert_eq!(SCHEMA_VERSION, 9);
     assert_eq!(all_versions(), [1, 2, 3, 4, 5, 6, 7, 8, 9]);

@@ -33,3 +33,32 @@ That a committed transaction survives a host power loss is not verified, on eith
 
 `cargo test -p noetaxis-daemon --test cross_device` runs the cases of `cross_device.rs` alone.
 The end-to-end companion of this suite is the vertical slice test, `crates/noetaxis-cli/tests/daemon_slice.rs`, which drives two `noetaxis daemon` clients, one local and one enrolled device over TLS, against one `noetaxisd`.
+
+## Terminal blocks
+
+The persistent Terminal blocks of Phase 5 ([ADR 0040](decisions/0040-persistent-terminal-blocks.md)) add the cases below, with the same two labels and under the same rules: each test starts its own `noetaxisd`, drives terminals over the protocol on the local listener or, for an enrolled device, on the TLS remote listener, and waits on output offsets, screens, states, events and exits, never on a fixed sleep.
+The documentation comment of each test names its case after `Cross-device case:` and its label after `Section 9 label:`.
+
+| Case | Test file | Test function | Label |
+| --- | --- | --- | --- |
+| Exact screen after disconnect | `crates/noetaxis-daemon/tests/terminals.rs` | `a_second_client_restores_the_exact_screen_after_the_first_disconnected` | state recovery |
+| Exact screen after disconnect, on an enrolled device over TLS | `crates/noetaxis-daemon/tests/terminals_remote.rs` | `a_device_restores_the_exact_screen_after_the_first_client_disconnected` | state recovery |
+| Identical output on two clients | `crates/noetaxis-daemon/tests/terminals.rs` | `two_attached_clients_receive_identical_bytes` | continuation of running work |
+| Snapshot plus stream | `crates/noetaxis-daemon/tests/terminals.rs` | `a_snapshot_taken_mid_output_and_the_stream_from_its_offset_end_at_the_terminals_screen` | state recovery |
+| Slow terminal client | `crates/noetaxis-daemon/tests/terminals.rs` | `a_client_that_does_not_keep_up_is_told_to_take_a_new_snapshot` | state recovery |
+| Resize | `crates/noetaxis-daemon/tests/terminals.rs` | `a_resize_reaches_the_process_and_the_next_snapshot` | continuation of running work |
+| Resize from two clients | `crates/noetaxis-daemon/tests/terminals.rs` | `the_last_resize_of_two_clients_wins` | continuation of running work |
+| Input arbitration | `crates/noetaxis-daemon/tests/terminals.rs` | `two_clients_inputs_each_arrive_whole` | continuation of running work |
+| Bounded scrollback | `crates/noetaxis-daemon/tests/terminals.rs` | `a_small_scrollback_cap_keeps_the_newest_history_and_bounds_the_files` | state recovery |
+| Process exit | `crates/noetaxis-daemon/tests/terminals.rs` | `an_exit_by_code_and_by_signal_is_recorded_and_the_final_screen_stays_readable` | state recovery |
+| Terminal output is never a structured result | `crates/noetaxis-daemon/tests/terminals.rs` | `output_shaped_like_results_and_events_creates_nothing_but_terminal_events` | continuation of running work |
+| `kill -9` restart with a running terminal | `crates/noetaxis-daemon/tests/terminals_recovery.rs` | `kill_9_of_the_daemon_leaves_a_running_terminal_interrupted_once_with_its_persisted_screen` | state recovery |
+| Graceful restart with a running terminal | `crates/noetaxis-daemon/tests/terminals_recovery.rs` | `a_graceful_stop_leaves_a_running_terminal_interrupted_once_with_its_final_screen` | state recovery |
+| No zombie or leaked descriptor after a process exit | `crates/noetaxis-daemon/tests/terminals_recovery.rs` | `a_reaped_terminal_leaves_no_zombie_and_no_descriptor` | continuation of running work |
+| No zombie or leaked descriptor after a graceful stop | `crates/noetaxis-daemon/tests/terminals_recovery.rs` | `a_graceful_stop_with_a_running_terminal_leaves_no_zombie_and_no_descriptor` | state recovery |
+| No zombie or leaked descriptor after `kill -9` and a restart | `crates/noetaxis-daemon/tests/terminals_recovery.rs` | `kill_9_and_a_restart_leave_no_zombie_and_no_descriptor` | state recovery |
+| Remote input grant | `crates/noetaxis-daemon/tests/terminals_remote.rs` | `terminal_input_from_a_device_follows_its_grant` | continuation of running work |
+| Environment allowlist | `crates/noetaxis-daemon/tests/terminals_remote.rs` | `a_terminals_environment_holds_only_the_named_variables_and_no_secret` | continuation of running work |
+
+The CLI's companion is `crates/noetaxis-cli/tests/daemon_terminal.rs`, whose `a_snapshot_prints_the_full_screen_a_program_drew_after_its_attached_client_ended` prints with `noetaxis daemon terminal snapshot`, as a local client and as an enrolled device, the screen a full-screen program drew after the client attached to it ended.
+`cargo test -p noetaxis-daemon --test terminals --test terminals_remote --test terminals_recovery` runs the terminal cases alone.

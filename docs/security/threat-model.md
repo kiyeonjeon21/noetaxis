@@ -3,6 +3,7 @@
 This document lists what `noetaxisd` and its clients defend against at the end of the remote access milestone of Phase 4, how, and with which test, and what they leave open.
 It covers the eight threats of the list in [the master prompt](../master-prompt.md), section 21, "Threat modeling", that remote access raises: unauthorized device access, stolen device, credential theft, replay, remote command execution, artifact leakage, resource exhaustion and SQL policy bypass.
 The other three of that list, compromised agents, malicious database content and untrusted drivers, belong to later milestones; of those, the agent query and approval milestones of Phase 5 cover only what their tests mitigate, in "Agent queries and prompt injection" and "Approvals and correction proposals" at the end, and untrusted drivers are not covered here.
+The terminal block milestone of Phase 5 adds the one protocol operation that runs a process, so "Remote command execution" below states what it allows and what bounds it ([ADR 0040](../decisions/0040-persistent-terminal-blocks.md)).
 [ADR 0019](../decisions/0019-local-transport-and-local-authentication.md) records the local transport and its token, [ADR 0025](../decisions/0025-remote-transport-and-device-authentication.md) the remote transport and device authentication, [ADR 0021](../decisions/0021-credentials-and-secret-storage.md) the source credentials, [ADR 0023](../decisions/0023-artifact-storage-and-portable-export.md) the artifacts and [ADR 0024](../decisions/0024-execution-states-recovery-and-shutdown.md) the execution of queries; [docs/protocol/v1.md](../protocol/v1.md) is the wire contract.
 
 ## Scope and assumptions
@@ -15,6 +16,7 @@ The system is one `noetaxisd` on one machine, its state directory, the `noetaxis
 - The network between a device and the remote listener is hostile: an attacker can read, drop, change and inject traffic, and can connect to the remote listener from anywhere it is reachable, the loopback address of the daemon's machine included.
 - The channel the owner uses to hand an enrollment payload to a device, such as a message to oneself or a copy between one's own terminals, is trusted for the payload's short lifetime.
 - An enrolled device is trusted as much as a local client, apart from the device operations; there are no per-device or per-workspace permissions in Phase 4.
+  Since the terminal block milestone of Phase 5, one per-device permission exists: a device drives a terminal, creating one, sending input, resizing or signalling it, only while it holds the terminal input grant ("Remote command execution").
 
 ## How the tests are cited
 
@@ -157,9 +159,16 @@ Not mitigated in Phase 4:
 
 An attacker, or an enrolled device, makes the daemon run a command, a program or code of its choosing on the daemon's machine.
 
-Mitigation in Phase 4:
+Mitigation in Phase 4 and in the terminal block milestone of Phase 5:
 
-- The protocol has no operation that runs a process, a shell or a terminal, loads code or writes a file the client names: a client registers sources, runs SQL blocks read-only, reads and deletes artifacts and follows events, and every other path is `not_found`.
+- The one protocol operation that runs a process is the creation of a terminal block, `POST /v1/sessions/{session_id}/terminals`, which runs the command the client names on a pseudo-terminal of the daemon ([ADR 0040](../decisions/0040-persistent-terminal-blocks.md)); input, resize and signal then drive that process.
+  No other operation runs a process or a shell, loads code or writes a file the client names: a client registers sources, runs SQL blocks read-only, reads and deletes artifacts and follows events, and every other path is `not_found`.
+- The local owner may drive terminals; an enrolled device may create a terminal, send it input, resize it or signal it only while it holds the terminal input grant, which only `noetaxisd device grant-terminal-input <DEVICE_ID>` on the daemon's machine gives and `revoke-terminal-input` or revoking the device takes away.
+  The daemon decides each such request with `ApprovalPolicy::decide` for `ActionKind::TerminalInput`, reading the grant from its store at every request, and refuses a device without it with `policy_denied` before anything is written to the process, started or recorded; no protocol operation changes a grant.
+  Showing a terminal, taking its snapshot and following its output need no grant.
+- The process of a terminal gets an allowlisted environment: the daemon clears its environment and passes only the variables the creation names, with their given values or the daemon's own, and `TERM`; a creation naming a variable that a registered source reads its password from is refused with `invalid_request`.
+  So the daemon's own secrets in its environment, a source password referenced by variable among them, do not reach the process, its output, the terminal's files, an event or the log, and the store keeps only the names.
+- Terminal output never becomes a structured result: no query, artifact, block, approval or event is made from what a process prints.
 - The only statements a client sends are SQL, run read-only within the limits of "SQL policy bypass" below; DuckDB runs contained, with external access, extension installs and loads and setting changes refused, so a statement can neither read another file nor write one.
 - The administrative commands, which change devices and the store directly, run only on the daemon's machine with access to the state directory; an enrolled device cannot reach them or the device operations.
 - The daemon is written in Rust without `unsafe` code of its own, and parses every request body as a typed JSON message.
@@ -169,11 +178,20 @@ Tests:
 - `crates/noetaxis-daemon/tests/remote.rs`: `device_operations_are_split_between_the_listeners` and `every_bad_credential_is_refused_from_loopback_for_a_request_and_for_the_upgrade`.
 - `crates/noetaxis-daemon/tests/queries.rs`: `write_statements_end_failed_read_only_and_change_neither_the_source_nor_the_artifacts` and `the_new_routes_refuse_bad_requests_and_clients_without_the_local_token`.
 - `crates/noetaxis-core/tests/sqlite_query.rs`: `statements_that_change_files_or_the_connection_are_refused`; `crates/noetaxis-core/tests/duckdb_containment.rs`: `containment_other_file_is_not_readable` and `containment_attach_is_refused`; unit test `duckdb::tests::engine_refuses_copy_and_export` in `crates/noetaxis-core/src`.
+- `crates/noetaxis-daemon/tests/terminals_remote.rs`: `terminal_input_from_a_device_follows_its_grant`, which shows a device without the grant refused with `policy_denied` for input, resize, signal and creation with nothing reaching the process or the store, its input reaching the process after `noetaxisd device grant-terminal-input`, refused again after `revoke-terminal-input`, and the local owner's input accepted throughout; and `a_terminals_environment_holds_only_the_named_variables_and_no_secret`, which plants a marker in the daemon's environment under a source's password reference and finds neither it nor the local token in the process's output, any event or any log line at `trace`, the marker in no file of the state directory, the terminal's files included, and the token in no file but the token file, each scan first shown to find a planted marker.
+- `crates/noetaxis-daemon/tests/terminals.rs`: `output_shaped_like_results_and_events_creates_nothing_but_terminal_events`.
+- `crates/noetaxis-cli/tests/daemon_terminal.rs`: `a_snapshot_prints_the_full_screen_a_program_drew_after_its_attached_client_ended`, whose device without the grant has its input and creation refused with `policy_denied`.
+- Unit tests: `service::terminals::tests::the_environment_holds_only_the_given_names_and_term` and `service::terminals::tests::a_variable_a_source_reads_its_password_from_is_never_given` in `crates/noetaxis-daemon/src`.
 
 Not mitigated in Phase 4:
 
 - A PostgreSQL source runs as the role its registration names, and what that role may do beyond writing, such as calling a function with effects outside the database, is limited by the role's privileges and the server's read-only transaction, not by the daemon.
 - An enrolled device can register as a source any database file, or file or directory of a source kind's extension, that the daemon's user can read outside the daemon's state directory, which no source may resolve into ("Credential theft"), and any PostgreSQL server the daemon's machine can reach, and query it; there is no allowlist of locations.
+- A device that holds the terminal input grant has host execution: it runs any program as the daemon's user on the daemon's machine, with that user's privileges, and that program can read and change every file the user can, the state directory's files included, the store, the TLS key, the local token and the file backend's secret items among them.
+  The environment allowlist keeps the daemon's own environment out of the process; it does not protect the state directory's files, which the source containment of "Credential theft" guards only against sources.
+  Grant it only to a device trusted as much as a shell on the daemon's machine.
+- The local owner, and any process of the owner's user, can run any program through a terminal, as it can without one.
+- A process that ignores `SIGHUP` outlives a daemon killed with `kill -9`, and the restarted daemon does not signal it, since its process ID may belong to another process by then (ADR 0040, "Limitations").
 
 ## Artifact leakage
 

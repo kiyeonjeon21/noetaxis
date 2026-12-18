@@ -32,7 +32,7 @@ Upstream facts in these records come from [technology-evaluation.md](../architec
 | [0025](0025-remote-transport-and-device-authentication.md) | Remote transport and device authentication | Accepted (2026-12-17) |
 | [0026](0026-retire-the-typescript-oracle.md) | Retire the TypeScript oracle | Accepted (2026-12-18) |
 | [0027](0027-phase-5-crate-boundary.md) | Phase 5 crate boundary | Accepted (2026-12-18) |
-| [0028](0028-pty-host-and-terminal-emulation.md) | PTY host and terminal emulation | Accepted (2026-12-18) |
+| [0028](0028-pty-host-and-terminal-emulation.md) | PTY host and terminal emulation | Accepted (2026-12-18), amended by 0040 |
 | [0029](0029-rust-version-1-96.md) | Workspace rust-version 1.96 | Accepted (2026-12-18) |
 | [0030](0030-protocol-read-operations-for-discovery.md) | Protocol read operations for discovery | Accepted (2026-12-18) |
 | [0031](0031-mcp-server-placement-and-transport.md) | MCP server placement and transport | Accepted (2026-12-18) |
@@ -44,6 +44,7 @@ Upstream facts in these records come from [technology-evaluation.md](../architec
 | [0037](0037-query-policy-engine.md) | The query policy engine | Accepted (2026-12-18) |
 | [0038](0038-mcp-query-tools.md) | MCP query tools | Accepted (2026-12-18) |
 | [0039](0039-policy-and-approvals.md) | Policy and approvals | Accepted (2026-12-19) |
+| [0040](0040-persistent-terminal-blocks.md) | Persistent terminal blocks | Accepted (2026-12-19), amends 0028 |
 
 A status names the records that amend a record and the records it amends, as its `Status:` line does.
 The notes of 2026-12-18 under the status of [0005](0005-sqlite-wal-persistence.md), [0006](0006-workspace-session-block-identity.md) and [0013](0013-data-context-graph-model-and-storage.md) say which Phase 4 records validated, completed or amended them.
@@ -98,3 +99,16 @@ Each decision the milestone that adds approvals and semantic correction proposal
 | The correction proposal's path to the single decision path of the graph | [0039](0039-policy-and-approvals.md), through [0014](0014-knowledge-status-and-revision-semantics.md) and the order of [0022](0022-workspace-graph-location.md) |
 | The Claude Code allow list and the terminal input grant | [0039](0039-policy-and-approvals.md) |
 | The protocol change, additive to version 1 | [0039](0039-policy-and-approvals.md), following [0036](0036-agent-query-operation-is-additive-to-protocol-version-1.md) |
+
+## Phase 5 terminal block decision topics
+
+Each decision the milestone that adds persistent Terminal blocks asks a record for, and the record that decides it:
+
+| Topic | Records |
+| --- | --- |
+| The snapshot and output stream transport, and the output offset a snapshot carries so snapshot plus stream has no gap and no duplicate | [0040](0040-persistent-terminal-blocks.md) |
+| The wire form of a snapshot and what "exact screen" means | [0040](0040-persistent-terminal-blocks.md), beside the `Screen` of [0028](0028-pty-host-and-terminal-emulation.md) |
+| Input arbitration between clients, resize precedence and the remote input grant | [0040](0040-persistent-terminal-blocks.md), enforcing the grant of [0039](0039-policy-and-approvals.md) |
+| The scrollback caps, the drop record and the environment allowlist | [0040](0040-persistent-terminal-blocks.md) |
+| Persistence cadence and restart behavior | [0040](0040-persistent-terminal-blocks.md), following [0024](0024-execution-states-recovery-and-shutdown.md) |
+| The protocol change, additive to version 1 | [0040](0040-persistent-terminal-blocks.md), following [0036](0036-agent-query-operation-is-additive-to-protocol-version-1.md) |
