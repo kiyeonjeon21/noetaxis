@@ -146,15 +146,30 @@ The `rust` job of `.github/workflows/ci.yml` gets one step, `Install Zig`, after
 It downloads `https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz`, checks the sha256 `3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a` that `https://ziglang.org/download/index.json` lists for it (read on 2026-12-18), unpacks it under `$RUNNER_TEMP`, appends its directory to `$GITHUB_PATH` and prints `zig version`.
 It uses no third-party action and no cache, and the job keeps its name and its 30-minute timeout.
 The existing `Lint` step builds the binding and lints the module and its tests, and the existing `Test` step runs `tests/terminal.rs` and `tests/terminal_leaks.rs` through `cargo test --workspace`; they need neither the PostgreSQL service nor `noetaxisd`.
-The `Test` step should not build libghostty-vt again: with `CARGO_BUILD_TARGET` set, `cargo test --no-run` right after `cargo clippy --all-targets` reused the `ghostty-vt-sys` build script run of the clippy build, linking the same output directory without running the script again, in a throwaway project on macOS on 2026-12-18.
+The `Test` step does not build libghostty-vt again: with `CARGO_BUILD_TARGET` set, `cargo test` after `cargo clippy --all-targets` reuses the `ghostty-vt-sys` build script run of the clippy build.
+In the CI run below, the `Test` step's log goes from `Compiling ghostty-vt-sys` to `Compiling ghostty-vt` in 2 seconds and from `Compiling libduckdb-sys` to `Compiling duckdb` in under one, where the `Lint` step spent minutes, so neither C++ nor Zig ran twice; the same check passed earlier in a throwaway project on macOS.
 The `rust-duckdb-only` job builds only `noetaxis-core`, which never depends on the binding, so it installs no Zig and is unchanged.
 Neither job compiles DuckDB a second time: the daemon's features are still unified with the CLI's in the workspace steps ([ADR 0016](0016-daemon-crate-boundary-and-process-model.md), "CI").
 
 **Timing record.**
 The last figures this repository records are those of the first CI run with the daemon, on pull request #34 at commit 5ad627b: the `rust` job took 16 min 55 s, its `Lint` step 10 min 27 s and its `Test` step 4 min 32 s (ADR 0016, "CI").
-The milestone's specification gives about 13.5 minutes per job at commit 915a162 as the latest figure; no record of that run is in the repository, and it was not read in this milestone.
-The durations of the `rust` job and of its `Lint` and `Test` steps with the terminal module are not yet measured: the measurement comes from the first CI run of the branch that adds the module, and this section records the run, its commit, the job and step durations and their difference from the figures above once that run exists.
-Until then, the evidence of the added cost is local and only indicative: building libghostty-vt from source with Zig took 1 min 48 s of wall clock for a whole throwaway project on a 10-core Apple M5, and a cold `cargo test -p noetaxis-daemon --test terminal --test terminal_leaks --no-run` in a native `linux/arm64` container, DuckDB's C++ and the Zig build included, took 406 s.
+The latest run before this module is that of pull request #35 at commit 915a162 (run 50140141349, 2026-12-17): the `rust` job took 13 min 27 s, its `Lint` step 8 min 2 s and its `Test` step 3 min 51 s, and the `rust-duckdb-only` job 13 min 26 s.
+
+The first run with the terminal module is that of pull request #36 at commit fe34ce1 (run 50234795558, 2026-12-18, `ubuntu-latest`), and it passed:
+
+| Job or step | 915a162 | fe34ce1 | Difference |
+| --- | --- | --- | --- |
+| `rust` job | 13 min 27 s | 17 min 22 s | +3 min 55 s |
+| `Install Zig` | none | 5 s | +5 s |
+| `Lint` | 8 min 2 s | 11 min 17 s | +3 min 15 s |
+| `Test` | 3 min 51 s | 4 min 10 s | +19 s |
+| `rust-duckdb-only` job | 13 min 26 s | 13 min 5 s | none; the job does not build the module |
+
+Nearly all of the added time is the `Lint` step, the first that builds libghostty-vt from source with Zig; in its log the `ghostty-vt-sys` unit starts at 05:48:27 and the daemon is checked at 05:58:18, beside DuckDB's C++ compile, so the two builds overlap and the log alone does not split the time between them.
+Both jobs stay within their 30-minute timeout, the `rust` job with about 12.5 minutes to spare.
+Each job compiles DuckDB once and the `rust` job builds libghostty-vt once, as the `Test` step's log above shows.
+A single run on a shared runner is one sample; the difference between the two runs of the `rust-duckdb-only` job, which builds the same thing, shows about 20 seconds of noise.
+The local figures recorded before the run, 1 min 48 s for the Zig build of a throwaway project on a 10-core Apple M5 and 406 s for a cold `cargo test -p noetaxis-daemon --test terminal --test terminal_leaks --no-run` in a native `linux/arm64` container, are superseded by it.
 
 ## Trade-offs
 
@@ -169,7 +184,6 @@ A snapshot's format is opaque to this repository and unstable across releases, i
 
 - The `ghostty-vt-sys` README says "macOS is the only supported runtime in this release; the others build in CI" (`ghostty-vt-sys-0.9.0+ghostty-vt.1.0.1/README.md`, line 100); on Linux the evidence is this repository's own tests in the native `linux/arm64` container and in CI.
 - A local `linux/amd64` container under Rosetta on Apple Silicon could not build libghostty-vt: Zig's build runner stopped with `rosetta error: bss_size overflow` and the build script reported `zig build failed with status signal: 5 (SIGTRAP)`; this is an emulator limitation, and the x86_64 Linux evidence is CI's.
-- The CI duration with the terminal module is not measured yet; see "CI".
 - Terminal events are dropped, so a program that waits for the answer to a device attributes query waits until a later milestone writes the answers back.
 - A snapshot taken while more than 64 KiB of one escape sequence is unfinished fails until the sequence ends.
 - Windows is not supported: the module uses Unix PTYs, signals and exit statuses.
@@ -207,7 +221,7 @@ Runs:
 - macOS 26.7.1, Apple M5, Rust 1.100.1, 2026-12-18: the command above passed three times in a row, and six copies of each test binary at once, repeated 20 times, passed every time.
 - Native `linux/arm64` container `rust:1.100.1-bookworm`, kernel 7.0.14-linuxkit, `/bin/sh` being `dash`, 2026-12-18: libghostty-vt built from the vt-1.0.1 source tarball with the checked Zig 0.17.1, and the command passed three times in a row, 7 and 2 tests each time, before the two leak tests became one.
   This is supporting evidence; the Linux record is the CI run of "CI".
-- CI on `ubuntu-latest`: not yet run; see "CI".
+- CI on `ubuntu-latest` (x86_64), pull request #36 at commit fe34ce1, run 50234795558, 2026-12-18: the `rust` job passed, with Zig 0.17.1 installed and checked, libghostty-vt built from source, and the `Test` step running `tests/terminal.rs` (7 tests) and `tests/terminal_leaks.rs` (1 test), all ok, beside the rest of the workspace.
 
 Crate sources, relative to `~/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/` and read on 2026-12-18:
 

@@ -44,11 +44,13 @@ jobs:
     # (docs/decisions/0016-daemon-crate-boundary-and-process-model.md, "CI").
     # The workspace steps also build the daemon's terminal module, whose emulator
     # binding, ghostty-vt, builds libghostty-vt from source with Zig on Linux (the
-    # Install Zig step below). The milestone's specification gives about 13.5
-    # minutes per job at commit 915a162 as the latest figure, which this repository
-    # does not record; the last figures it records are those of 5ad627b above. The
-    # Lint, Test and job times with the terminal module are not yet measured: the
-    # measurement comes from the first CI run of the branch that adds it, and
+    # Install Zig step below). Measured on pull request #36 at commit fe34ce1 (run
+    # 50234795558, 2026-12-18), the first run with the terminal module: the job took
+    # 17 min 22 s, its Lint step 11 min 17 s and its Test step 4 min 10 s, against
+    # 13 min 27 s, 8 min 2 s and 3 min 51 s at 915a162 (run 50140141349), so about
+    # 4 minutes more, nearly all in the Lint step that builds libghostty-vt; the
+    # Install Zig step took 5 s. Both DuckDB and libghostty-vt were compiled once:
+    # the Test step reused the Lint step's build of each.
     # docs/decisions/0028-pty-host-and-terminal-emulation.md, "CI", records it.
     timeout-minutes: 30
 
@@ -100,9 +102,10 @@ jobs:
       # installs the Zig release AGENTS.md pins, 0.17.1, from ziglang.org, checks
       # the sha256 that https://ziglang.org/download/index.json lists for it, and
       # puts it on the PATH of the later steps, before the Lint step, the first
-      # that builds the binding. With CARGO_BUILD_TARGET set, the Test step should
-      # reuse the library the Lint step built, as it reuses DuckDB's: cargo test
-      # after cargo clippy reused the binding's build script run in a local check.
+      # that builds the binding. With CARGO_BUILD_TARGET set, the Test step reuses
+      # the library the Lint step built, as it reuses DuckDB's: in run 50234795558
+      # the Test step went from ghostty-vt-sys to ghostty-vt in 2 s, with no Zig
+      # build between them.
       # The core-only steps below and the rust-duckdb-only job build only
       # noetaxis-core, which never depends on the binding, so that job installs no
       # Zig.
