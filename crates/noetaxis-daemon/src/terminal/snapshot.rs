@@ -27,11 +27,22 @@
 //! restored terminal is compared with the live one, or with a screen written
 //! by hand, with `==`.
 //!
+//! # Scrollback
+//!
+//! [`Scrollback`] is how many rows of history the active screen keeps above
+//! its active area, and the text of the newest of them, as many as the
+//! caller asked for: the cells of each row read through the binding's
+//! history points (`Point::History`, row 0 the oldest), the spacer cells of
+//! wide characters skipped, a cell with no text read as a space and the
+//! spaces at the end of a row removed.
+//! It holds no style: the history is for reading back, the screen for
+//! drawing.
+//!
 //! Decoding is CPU work on the calling thread: a caller on a runtime worker
 //! restores a large snapshot with `spawn_blocking`.
 
 use ghostty_vt::Terminal;
-use ghostty_vt::screen::Screen as ActiveScreen;
+use ghostty_vt::screen::{CellWide, GridRef, Screen as ActiveScreen};
 use ghostty_vt::snapshot::{Decoder, encode};
 use ghostty_vt::style::{Style, StyleColor, Underline};
 use ghostty_vt::terminal::{Point, PointCoordinate};
@@ -220,11 +231,79 @@ impl Screen {
     }
 }
 
+/// The scrollback of a terminal: how many rows it keeps, and the text of the
+/// newest of them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Scrollback {
+    /// How many rows of history the active screen keeps.
+    pub rows: usize,
+    /// The text of the newest rows, at most as many as asked for, the
+    /// oldest of them first, each without its trailing spaces.
+    pub text: Vec<String>,
+}
+
+impl Scrollback {
+    /// Reads how many history rows `terminal` keeps and the text of the
+    /// newest `max_rows` of them.
+    pub(crate) fn read(terminal: &Terminal, max_rows: usize) -> Result<Self, SnapshotError> {
+        let read = |what| move |source| SnapshotError::Read { what, source };
+        let rows = terminal
+            .scrollback_rows()
+            .map_err(read("scrollback rows"))?;
+        let cols = terminal.cols().map_err(read("columns"))?;
+        let mut text = Vec::with_capacity(rows.min(max_rows));
+        for y in rows.saturating_sub(max_rows)..rows {
+            let y = u32::try_from(y).map_err(|_| SnapshotError::Read {
+                what: "scrollback row",
+                source: ghostty_vt::Error::InvalidValue,
+            })?;
+            text.push(read_history_row(terminal, y, cols)?);
+        }
+        Ok(Self { rows, text })
+    }
+}
+
+/// Reads the text of row `y` of the history.
+fn read_history_row(terminal: &Terminal, y: u32, cols: u16) -> Result<String, SnapshotError> {
+    let read = |what| move |source| SnapshotError::Read { what, source };
+    let mut row = String::new();
+    for x in 0..cols {
+        let grid = terminal
+            .grid_ref(Point::History(PointCoordinate { x, y }))
+            .map_err(read("scrollback cell"))?;
+        let wide = grid
+            .cell()
+            .and_then(|cell| cell.wide())
+            .map_err(read("scrollback cell width"))?;
+        if matches!(wide, CellWide::SpacerTail | CellWide::SpacerHead) {
+            continue;
+        }
+        let text = read_text(&grid).map_err(read("scrollback cell text"))?;
+        if text.is_empty() {
+            row.push(' ');
+        } else {
+            row.push_str(&text);
+        }
+    }
+    row.truncate(row.trim_end_matches(' ').len());
+    Ok(row)
+}
+
 /// Reads the cell at column `x` and row `y` of the active area.
 fn read_cell(terminal: &Terminal, x: u16, y: u16) -> Result<Cell, SnapshotError> {
     let read = |what| move |source| SnapshotError::Read { what, source };
     let point = Point::Active(PointCoordinate { x, y: u32::from(y) });
     let grid = terminal.grid_ref(point).map_err(read("cell"))?;
+    let text = read_text(&grid).map_err(read("cell text"))?;
+    let style = grid.style().map_err(read("cell style"))?;
+    Ok(Cell {
+        text,
+        style: style.into(),
+    })
+}
+
+/// Reads a cell's grapheme cluster.
+fn read_text(grid: &GridRef<'_>) -> Result<String, ghostty_vt::Error> {
     let mut code_points = vec!['\0'; GRAPHEME_CODE_POINTS];
     let len = match grid.graphemes(&mut code_points) {
         Err(ghostty_vt::Error::OutOfSpace { required }) => {
@@ -232,11 +311,6 @@ fn read_cell(terminal: &Terminal, x: u16, y: u16) -> Result<Cell, SnapshotError>
             grid.graphemes(&mut code_points)
         }
         read_once => read_once,
-    }
-    .map_err(read("cell text"))?;
-    let style = grid.style().map_err(read("cell style"))?;
-    Ok(Cell {
-        text: code_points.into_iter().take(len).collect(),
-        style: style.into(),
-    })
+    }?;
+    Ok(code_points.into_iter().take(len).collect())
 }

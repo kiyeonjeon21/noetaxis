@@ -32,7 +32,7 @@ use rustix::process::{Pid, test_kill_process};
 use tokio::runtime::Builder;
 use tokio::time::{Instant, sleep};
 
-use terminal_support::{DEADLINE, SIZE, exit, read_until, sh};
+use terminal_support::{DEADLINE, SIZE, exit, read_until, sh, spawn};
 
 /// Held by each test from before its runtime is built until after it is
 /// dropped.
@@ -68,14 +68,14 @@ async fn eventually(what: &str, mut condition: impl FnMut() -> bool) {
 /// Spawns, reaps and shuts down one child, so the descriptors tokio keeps
 /// after its first child are open before the baseline is taken.
 async fn warm_up() {
-    let mut host = TerminalHost::spawn(sh("exit 0", SIZE)).await.unwrap();
+    let mut host = spawn(sh("exit 0", SIZE)).await;
     assert_eq!(exit(&mut host).await, Exit::Code(0));
     host.shutdown().await.unwrap();
 }
 
 /// A running child that printed `ready`, and its process ID.
 async fn running() -> (TerminalHost, u32) {
-    let mut host = TerminalHost::spawn(sh(RUNNING, SIZE)).await.unwrap();
+    let host = spawn(sh(RUNNING, SIZE)).await;
     let mut output = host.subscribe().unwrap();
     host.write(b"go\n").await.unwrap();
     read_until(&mut output, b"ready").await;
@@ -96,9 +96,7 @@ async fn nothing_left(pid: u32, baseline: usize) {
 
 /// A child that exits on its own and is reaped.
 async fn exited_and_reaped(baseline: usize) {
-    let mut host = TerminalHost::spawn(sh("read go; printf 'done\\n'; exit 3", SIZE))
-        .await
-        .unwrap();
+    let mut host = spawn(sh("read go; printf 'done\\n'; exit 3", SIZE)).await;
     let pid = host.pid();
     assert!(descriptors() > baseline, "the PTY is open");
     let mut output = host.subscribe().unwrap();
