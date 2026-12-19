@@ -336,7 +336,7 @@ Mitigation in Phase 5:
 - A write or several statements fail `read_only` under any policy, whatever text asked for them.
 - What agents and programs print is data: each line of Claude Code's output becomes a bounded, flagged transcript item that starts, decides and writes nothing else, and a terminal's output never becomes a query, an artifact, a block, an approval or an event.
 - Every agent query, permission request and decision is an event every attached client sees, with the principal that asked and the one that decided, so the owner sees what an agent did and who allowed it.
-- In the hand run of the operator guide with Claude Code 2.1.353, an Agent block's `Write` and `Bash` calls each waited for an approval that an enrolled device decided: the approved `Write` ran, and the denied `Bash` call did not ([the operator guide](../guides/operator.md), "Answer its tool permissions from a device").
+- In the hand run of the operator guide with Claude Code 2.1.353, two `Bash` calls of an Agent block, `mkdir first-dir` and `mkdir second-dir`, each waited for an approval that an enrolled device decided: the approved call ran and made its directory, and the denied call did not ([the operator guide](../guides/operator.md), "Answer its tool permissions from a device").
 
 Tests:
 
