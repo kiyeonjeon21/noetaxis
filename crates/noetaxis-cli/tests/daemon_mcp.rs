@@ -923,6 +923,24 @@ fn daemon_errors_are_tool_errors_and_a_later_call_succeeds() {
 }
 
 #[test]
+fn a_server_whose_stdin_closes_before_the_handshake_exits_with_status_0_and_writes_nothing() {
+    let Some(binary) = noetaxisd(SUITE) else {
+        return;
+    };
+    let dir = scratch("noetaxis-cli-daemon-mcp", "closed-stdin");
+    let daemon = Daemon::start(&binary, &dir.join("state"), &[]);
+    let (workspace_id, session_id) = daemon.workspace("sales");
+
+    // The operator guide's check by hand, `noetaxis mcp ... </dev/null`: a
+    // binding the startup check accepts, then a stdin that ends before any
+    // MCP message, is a clean end of input.
+    let output = mcp_output(&daemon.mcp_args(&workspace_id, &session_id));
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+}
+
+#[test]
 fn a_workspace_or_session_that_is_not_open_is_refused_at_startup() {
     let Some(binary) = noetaxisd(SUITE) else {
         return;

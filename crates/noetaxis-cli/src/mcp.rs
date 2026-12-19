@@ -70,7 +70,7 @@ use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, Implementation, ListToolsResult,
     PaginatedRequestParams, ServerCapabilities, ServerConfig,
 };
-use rmcp::service::RequestContext;
+use rmcp::service::{RequestContext, ServerInitializeError};
 use rmcp::{ErrorData, RoleServer, ServerHandler};
 
 use crate::Failure;
@@ -299,15 +299,22 @@ pub fn run(args: McpArgs) -> Result<(), Failure> {
 
 /// Checks the binding, then serves MCP on stdin and stdout until stdin
 /// closes.
+///
+/// A stdin that closes before the client's initialize request, such as
+/// `</dev/null` when an operator tries the server by hand, is the end of
+/// input like any other and exits with status 0, writing nothing.
 async fn serve(binding: Binding) -> Result<(), Failure> {
     binding.check().await?;
-    let running = rmcp::serve_server(Server { binding }, rmcp::transport::stdio())
-        .await
-        .map_err(|error| {
-            ClientError::Local(format!(
+    let running = match rmcp::serve_server(Server { binding }, rmcp::transport::stdio()).await {
+        Ok(running) => running,
+        Err(ServerInitializeError::ConnectionClosed(_)) => return Ok(()),
+        Err(error) => {
+            return Err(ClientError::Local(format!(
                 "the MCP client did not complete the handshake: {error}"
             ))
-        })?;
+            .into());
+        }
+    };
     running
         .waiting()
         .await
