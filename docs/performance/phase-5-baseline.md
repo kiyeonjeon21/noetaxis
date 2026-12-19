@@ -11,13 +11,13 @@ Every value below is copied from the output of one run of `scripts/perf-baseline
 
 | Measurement | Value | Unit | Method | Runs |
 | --- | --- | --- | --- | --- |
-| query latency through the MCP tool | 16.00 | ms | On the daemon, workspace, session, registered source and SQL of the protocol and CLI lines, one `noetaxis mcp --state-dir <DIR> --workspace <ID> --session <ID>` child, driven over a pair of FIFOs with newline-delimited JSON-RPC, answers `initialize` and receives `notifications/initialized` once, before any timed run; a run is the time from writing one `tools/call` of `execute_query`, with an idempotency key of its own, to reading its response line; median | 10 runs |
-| query latency through the protocol | 27.84 | ms | As in the Phase 4 record: `noetaxis daemon query run <BLOCK_ID>`, then `noetaxis daemon query show <QUERY_ID>` until it prints `completed`, then `noetaxis daemon artifact page <ARTIFACT_ID>`, each a new client process; median | 10 runs |
-| query latency through the CLI | 8.47 | ms | As in the Phase 4 record: `noetaxis query <SOURCE> <SQL>` on the same source and SQL, one new process; median | 10 runs |
-| terminal echo latency | 8.74 | ms | A terminal block runs `/bin/sh -c '/bin/stty raw -echo && printf ... && exec /bin/cat'`, so the echo is the bytes `cat` writes back, and one `noetaxis daemon terminal attach --read-only <ID>` child follows it with its stdout on a FIFO; a run is the time from right before `noetaxis daemon terminal input --escapes <ID> '<echo-N>\n'`, one new client process, to reading the line of the attach stream that holds `<echo-N>`; median, after one untimed run | 10 runs |
+| query latency through the MCP tool | 15.61 | ms | On the daemon, workspace, session, registered source and SQL of the protocol and CLI lines, one `noetaxis mcp --state-dir <DIR> --workspace <ID> --session <ID>` child, driven over a pair of FIFOs with newline-delimited JSON-RPC, answers `initialize` and receives `notifications/initialized` once, before any timed run; a run is the time from writing one `tools/call` of `execute_query`, with an idempotency key of its own, to reading its response line; median | 10 runs |
+| query latency through the protocol | 27.49 | ms | As in the Phase 4 record: `noetaxis daemon query run <BLOCK_ID>`, then `noetaxis daemon query show <QUERY_ID>` until it prints `completed`, then `noetaxis daemon artifact page <ARTIFACT_ID>`, each a new client process; median | 10 runs |
+| query latency through the CLI | 8.37 | ms | As in the Phase 4 record: `noetaxis query <SOURCE> <SQL>` on the same source and SQL, one new process; median | 10 runs |
+| terminal echo latency | 8.48 | ms | A terminal block runs `/bin/sh -c '/bin/stty raw -echo && printf ... && exec /bin/cat'`, so the echo is the bytes `cat` writes back, and one `noetaxis daemon terminal attach --read-only <ID>` child follows it with its stdout on a FIFO; a run is the time from right before `noetaxis daemon terminal input --escapes <ID> '<echo-N>\n'`, one new client process, to reading the line of the attach stream that holds `<echo-N>`; median, after one untimed run | 10 runs |
 | terminal snapshot size | 10928 | bytes | `wc -c` of the output of `noetaxis daemon terminal snapshot --styles <ID>` for a terminal block of 50 rows and 200 columns on its alternate screen, every cell of every row drawn by a `/bin/sh` printf loop, each row in a foreground color | 1 |
-| terminal snapshot time | 11.94 | ms | The time of the same `noetaxis daemon terminal snapshot --styles <ID>`, one new client process; median | 10 runs |
-| idle resident memory with one terminal and one Agent block | 18672 | KiB | `ps -o rss= -p <PID>` of a daemon started with `--claude-code <STAND_IN>` on a new state directory, with one workspace, one session, one terminal block running `/bin/cat` (24 rows, 80 columns) and one Agent block whose first turn the stand-in completed, read once the block is idle; median | 10 starts |
+| terminal snapshot time | 12.09 | ms | The time of the same `noetaxis daemon terminal snapshot --styles <ID>`, one new client process; median | 10 runs |
+| idle resident memory with one terminal and one Agent block | 18640 | KiB | `ps -o rss= -p <PID>` of a daemon started with `--claude-code <STAND_IN>` on a new state directory, with one workspace, one session, one terminal block running `/bin/cat` (24 rows, 80 columns) and one Agent block whose first turn the stand-in completed, read once the block is idle; median | 10 starts |
 | release binary size of noetaxisd | 85294640 | bytes | `wc -c` of `target/release/noetaxisd` | 1 |
 | release binary size of noetaxis | 81821840 | bytes | `wc -c` of `target/release/noetaxis` | 1 |
 
@@ -44,18 +44,19 @@ The clock is Perl's `Time::HiRes`, read in microseconds from one Perl process ov
 Medians of an even number of runs are the mean of the two middle values, rounded down to a microsecond.
 
 The timings vary from run to run, and more so on a loaded machine.
-Three more runs of the same command right after the recorded one printed MCP tool latencies of 15.76, 15.48 and 15.97 ms, echo latencies of 8.55, 8.97 and 8.75 ms, snapshot times of 11.88, 12.07 and 11.81 ms and idle memories with one terminal and one Agent block of 18720, 18720 and 18696 KiB, so a difference of a few milliseconds or a few dozen KiB between two measurements says nothing on its own.
+Three more runs of the same command right after the recorded one printed MCP tool latencies of 15.62, 15.72 and 15.67 ms, echo latencies of 8.49, 9.33 and 8.96 ms, snapshot times of 11.85, 12.78 and 12.27 ms and idle memories with one terminal and one Agent block of 18648, 18664 and 18672 KiB, so a difference of a few milliseconds or a few dozen KiB between two measurements says nothing on its own.
 
 ## How it was measured
 
-- Commit measured: `3f5e6ddc058db7bdf4ed48a0ad341d2dbaeebcdd`.
-  The first Phase 5 measurement was taken at `1b420444b8680b505085b0e75f7f5fe9f4c3b4d1`; commit `81675c9`, which fixed the two terminal tests CI run 50431577897 failed, changed `crates/noetaxis-daemon/src`, `Cargo.toml` and `Cargo.lock` after it, so the record was measured again at this commit, the first after that fix, and every value here is from the new run.
+- Commit measured: `9cb0f4d4a5881ffff044ee8badb13ee2d0d57cf5`.
+  The first Phase 5 measurement was taken at `1b420444b8680b505085b0e75f7f5fe9f4c3b4d1` and the second at `3f5e6ddc058db7bdf4ed48a0ad341d2dbaeebcdd`, after commit `81675c9` had changed `crates/noetaxis-daemon/src`, `Cargo.toml` and `Cargo.lock`.
+  Commit `9cb0f4d`, which reports an interrupt the PostgreSQL driver read past as the timeout or cancel it was (CI run 50463302541), changed `crates/noetaxis-core/src` after that, so the record was measured again at this commit, and every value here is from the new run.
   The working tree was clean at that commit, as `git rev-parse HEAD` and `git status --short` printed it right before the run.
 - Date: 2026-12-19.
 - Machine: macOS 26.7.1 (build 25G241), `uname -sm` printed `Darwin arm64`; CPU `Apple M5` with 10 cores (`sysctl -n machdep.cpu.brand_string hw.ncpu`); memory 34359738368 bytes, 32 GiB (`sysctl -n hw.memsize`); `rustc 1.100.1 (20ddd0171 2026-11-25)`.
-  `uptime` printed the load averages 3.70, 12.68 and 18.74 over 1, 5 and 15 minutes right before the run, and 3.56, 12.50 and 18.64 right after it; the higher 5- and 15-minute averages are the release build, the test runs and a Linux container that ended before it, the run waited until the 1-minute average was below 4, no other build or test ran during it, and the busiest process, `ps -Ao pcpu,comm -r` printed after the build and before the run, was a virtual machine of `Virtualization.framework` at 22% of one core.
+  `uptime` printed the load averages 3.91, 6.13 and 5.83 over 1, 5 and 15 minutes right before the run, and 3.62, 5.99 and 5.79 right after it; the higher 5- and 15-minute averages are the release build and the test runs that ended before it, the run waited until the 1-minute average was below 4, and no other build or test ran during it.
 - Build: `cargo build --release -p noetaxis-daemon -p noetaxis-cli`, with the default release profile, which the workspace manifest does not change.
-  Run at the measured commit right before the measurement, it found both binaries up to date with the sources of that commit and rebuilt nothing.
+  Run at the measured commit right before the measurement, it rebuilt both binaries from the sources of that commit.
 - Command, run from the repository root right after that build:
 
   ```sh
@@ -66,18 +67,18 @@ Three more runs of the same command right after the recorded one printed MCP too
   The run exited 0, left no `noetaxisd` process running and no file outside `target/`, and printed:
 
   ```text
-  startup time to ready: 25.45 ms (median of 10 starts)
-  idle resident memory: 15472 KiB (median of 10 starts)
+  startup time to ready: 22.67 ms (median of 10 starts)
+  idle resident memory: 15496 KiB (median of 10 starts)
   release binary size of noetaxisd: 85294640 bytes
-  query latency through the protocol: 27.84 ms (median of 10 runs)
-  query latency through the CLI: 8.47 ms (median of 10 runs)
-  protocol minus CLI latency: 19.36 ms (difference of the medians of 10 runs)
+  query latency through the protocol: 27.49 ms (median of 10 runs)
+  query latency through the CLI: 8.37 ms (median of 10 runs)
+  protocol minus CLI latency: 19.11 ms (difference of the medians of 10 runs)
   clock overhead: 0.02 ms (median of 10 readings)
-  query latency through the MCP tool: 16.00 ms (median of 10 runs, server started once)
-  terminal echo latency: 8.74 ms (median of 10 runs)
+  query latency through the MCP tool: 15.61 ms (median of 10 runs, server started once)
+  terminal echo latency: 8.48 ms (median of 10 runs)
   terminal snapshot size: 10928 bytes (50x200 alternate screen, every cell drawn, --styles)
-  terminal snapshot time: 11.94 ms (median of 10 runs)
-  idle resident memory with one terminal and one Agent block: 18672 KiB (median of 10 starts, Claude Code stand-in)
+  terminal snapshot time: 12.09 ms (median of 10 runs)
+  idle resident memory with one terminal and one Agent block: 18640 KiB (median of 10 starts, Claude Code stand-in)
   release binary size of noetaxis: 81821840 bytes
   ```
 
