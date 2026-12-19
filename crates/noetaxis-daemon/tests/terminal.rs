@@ -581,8 +581,18 @@ async fn a_child_has_only_the_environment_working_directory_and_descriptors_it_w
     assert_eq!(exit(&mut ls).await, Exit::Code(0));
     let printed = read_to_end(&mut ls.subscribe_from(0).unwrap()).await;
     let on_the_pty = descriptor_list(&String::from_utf8(printed).unwrap(), "\r\n");
-    let alone = std::process::Command::new("/bin/ls")
-        .args(["-1", "/dev/fd/"])
+    // The reference runs outside the PTY spawn path, so it can inherit a
+    // PTY another test of this binary is opening at that moment, before the
+    // descriptor is marked close-on-exec. Its shell closes every descriptor
+    // above 2 before it runs `ls`, so the reference has exactly the standard
+    // streams however the tests are scheduled.
+    let alone = std::process::Command::new("/bin/bash")
+        .args([
+            "-c",
+            "for fd in /dev/fd/*; do n=${fd##*/}; \
+             if [ \"$n\" -gt 2 ]; then eval \"exec $n>&-\"; fi; done; \
+             exec /bin/ls -1 /dev/fd/",
+        ])
         .env_clear()
         .stdin(std::process::Stdio::null())
         .output()
