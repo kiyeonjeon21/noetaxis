@@ -691,14 +691,22 @@ fn a_client_that_stops_reading_is_disconnected_as_slow_while_others_keep_up_and_
 #[test]
 fn a_reading_client_replaying_more_than_the_buffer_under_a_writer_reaches_live_events() {
     // The backlog's renames carry 64 KiB names, so its replay fills the
-    // sockets and the queue of 8 events; the writer's names are short, so
-    // the live events cost the follower little to read.
+    // sockets and the queue of BUFFER events; the writer's names are short,
+    // so the live events cost the follower little to read.
+    const BUFFER: u64 = 8;
     const BACKLOG: u64 = 48;
     const NAME_BYTES: usize = 64 * 1024;
     const LIVE: u64 = 200;
+    /// What the follower tells the writer.
+    enum Progress {
+        /// The follower received the event with this sequence number.
+        Received(u64),
+        /// The follower has received enough; the writer stops.
+        Stop,
+    }
     let dir = scratch("backlog-then-live");
     let daemon = Daemon::start_with(&dir.join("state"), |command| {
-        command.env("NOETAXIS_EVENT_BUFFER", "8");
+        command.env("NOETAXIS_EVENT_BUFFER", BUFFER.to_string());
     });
     let mut client = daemon.client();
     let id = create_workspace(&mut client, "workspace", "backlog");
@@ -712,27 +720,47 @@ fn a_reading_client_replaying_more_than_the_buffer_under_a_writer_reaches_live_e
 
     // A writer commits renames from before the follower subscribes until
     // the follower has received LIVE events past its replay.
+    // After its first commit, it commits the next one only while the
+    // follower has received all but fewer than BUFFER of its events, as the
+    // follower reports them.
+    // So however the threads are scheduled, the queue never holds BUFFER
+    // events committed after the catch-up, which would rightly end the
+    // stream as a slow consumer, while the writer still commits during the
+    // end of the replay and after it.
     let (started, writer_started) = mpsc::channel();
-    let (stop, stopped) = mpsc::channel::<()>();
+    let (progress, follower_progress) = mpsc::channel();
     let writer = {
         let (address, authorization) = (daemon.address(), bearer(daemon.token()));
         let id = id.clone();
         thread::spawn(move || {
             let mut client = Client::connect(address, Some(&authorization));
-            let mut last = 0;
-            for index in 0.. {
+            let mut last = rename(&mut client, "live-0", &id, "live-0");
+            started.send(()).unwrap();
+            let mut received = 1;
+            'writing: for index in 1.. {
+                loop {
+                    let reported = if last - received < BUFFER {
+                        match follower_progress.try_recv() {
+                            Ok(reported) => reported,
+                            Err(mpsc::TryRecvError::Empty) => break,
+                            Err(mpsc::TryRecvError::Disconnected) => {
+                                panic!("the follower is gone")
+                            }
+                        }
+                    } else {
+                        follower_progress.recv_timeout(DEADLINE).unwrap()
+                    };
+                    match reported {
+                        Progress::Received(seq) => received = seq,
+                        Progress::Stop => break 'writing,
+                    }
+                }
                 last = rename(
                     &mut client,
                     &format!("live-{index}"),
                     &id,
                     &format!("live-{index}"),
                 );
-                if index == 0 {
-                    started.send(()).unwrap();
-                }
-                if stopped.try_recv().is_ok() {
-                    break;
-                }
             }
             last
         })
@@ -746,14 +774,23 @@ fn a_reading_client_replaying_more_than_the_buffer_under_a_writer_reaches_live_e
         Received::Message(ServerMessage::Event(frame)) => {
             assert_eq!(frame.event.seq, received + 1);
             received = frame.event.seq;
+            // Once the writer stopped, nobody reads the report.
+            let _ = progress.send(Progress::Received(received));
             received
         }
         other => panic!("expected event {}, got {other:?}", received + 1),
     };
-    while next(&mut follower) < subscribed.latest_seq + LIVE {}
-    stop.send(()).unwrap();
+    let mut seen = 1;
+    while seen < subscribed.latest_seq + LIVE {
+        seen = next(&mut follower);
+    }
+    progress.send(Progress::Stop).unwrap();
+    // The writer may have committed nothing past the last event the
+    // follower received.
     let last = writer.join().unwrap();
-    while next(&mut follower) < last {}
+    while seen < last {
+        seen = next(&mut follower);
+    }
 
     // Still live: the next commit is the next event.
     let after = rename(&mut client, "after", &id, "after");
