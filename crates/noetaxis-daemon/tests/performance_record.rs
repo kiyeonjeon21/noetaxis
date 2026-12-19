@@ -1,15 +1,19 @@
-//! Checks the Phase 4 performance baseline record,
-//! `docs/performance/phase-4-baseline.md`, against the script that takes it,
+//! Checks the Phase 4 and Phase 5 performance baseline records,
+//! `docs/performance/phase-4-baseline.md` and
+//! `docs/performance/phase-5-baseline.md`, against the script that takes them,
 //! `scripts/perf-baseline.sh`, so neither can drop a measurement the other
 //! still names.
 //!
-//! The test asserts no measured value: the record is a baseline, not a target.
+//! The tests assert no measured value: the records are baselines, not targets.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 
 /// The Phase 4 record, relative to the repository root.
 const RECORD: &str = "docs/performance/phase-4-baseline.md";
+
+/// The Phase 5 record, relative to the repository root.
+const PHASE_5_RECORD: &str = "docs/performance/phase-5-baseline.md";
 
 /// The script, relative to the repository root.
 const SCRIPT: &str = "scripts/perf-baseline.sh";
@@ -111,12 +115,22 @@ fn record_problems(path: &str, labels: &[&str]) -> Vec<String> {
     if !record.contains(SCRIPT) {
         problems.push(format!("{path} does not name {SCRIPT}"));
     }
-    for label in labels {
-        if !record.contains(&format!("{label}: ")) {
-            problems.push(format!("{path} does not name `{label}: `"));
-        }
+    for label in unnamed_labels(&record, labels) {
+        problems.push(format!("{path} does not name `{label}: `"));
     }
     problems
+}
+
+/// The labels of `labels` that `record` does not hold as the start of a
+/// printed line, `<label>: `, so a label that is only the prefix of another,
+/// such as `release binary size of noetaxis` of the `noetaxisd` one, is not
+/// taken as named.
+fn unnamed_labels<'a>(record: &str, labels: &[&'a str]) -> Vec<&'a str> {
+    labels
+        .iter()
+        .filter(|label| !record.contains(&format!("{label}: ")))
+        .copied()
+        .collect()
 }
 
 #[test]
@@ -125,6 +139,27 @@ fn the_performance_baseline_record_names_its_commit_its_script_and_every_measure
     let mut problems = label_problems(&read(SCRIPT));
     problems.extend(record_problems(RECORD, &PHASE_4_LABELS));
     assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+#[test]
+fn the_phase_5_baseline_record_names_its_commit_its_script_and_every_label_the_script_prints() {
+    let script = read(SCRIPT);
+    let mut problems = label_problems(&script);
+    problems.extend(record_problems(PHASE_5_RECORD, &printed_labels(&script)));
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+#[test]
+fn a_label_is_named_only_as_the_start_of_a_printed_line() {
+    let record = "release binary size of noetaxisd: 1 bytes\nterminal echo latency: 1 ms\n";
+    assert_eq!(
+        unnamed_labels(
+            record,
+            &["terminal echo latency", "release binary size of noetaxis"]
+        ),
+        ["release binary size of noetaxis"]
+    );
+    assert!(unnamed_labels(record, &["release binary size of noetaxisd"]).is_empty());
 }
 
 #[test]
