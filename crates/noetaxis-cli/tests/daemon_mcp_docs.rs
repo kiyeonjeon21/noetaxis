@@ -61,7 +61,7 @@ use std::time::{Duration, Instant};
 use agent_support::{FakeClaude, create_agent};
 use mcp_support::{
     DEADLINE, Daemon, Mcp, csv_dir, failure, mcp_output, noetaxis, noetaxisd, repository, scratch,
-    sqlite_file, success,
+    sqlite_file, success, text,
 };
 use rmcp::model::Tool;
 use rmcp::service::ServiceError;
@@ -851,9 +851,12 @@ fn every_example_call_answers_a_result_with_the_documented_fields() {
                 });
                 let result = mcp.call(tool, arguments(&block.value, &pairs));
                 let answer = if tool == PERMISSION_PROMPT {
-                    // Claude Code's shape, never a tool error.
+                    // Claude Code's shape, never a tool error: one text
+                    // block and no structured content, which Claude Code
+                    // would refuse.
                     assert_eq!(result.is_error, Some(false), "{result:?}");
-                    result.structured_content.clone().unwrap()
+                    assert_eq!(result.structured_content, None, "{result:?}");
+                    serde_json::from_str::<Value>(&text(&result)).unwrap()
                 } else {
                     success(&result)
                 };

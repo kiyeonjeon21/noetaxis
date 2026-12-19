@@ -965,6 +965,7 @@ The daemon appends the outcome to the block's transcript once the approval is se
 ```
 
 Caps: the answer is the one Claude Code reads from a permission prompt tool, not a bounded result: it has no items and no `truncated`, and an allow holds the tool's input whole, as Claude Code sent it, so the bytes cap does not apply to it.
+The answer is the JSON text of the result's one text content, and the result has no structured content, which Claude Code 2.1.353 refuses in a permission answer.
 The daemon keeps at most 16384 bytes of the input's JSON text in the transcript and the approval, flagged when it was cut.
 
 | Field | Type | Meaning |

@@ -136,6 +136,7 @@ It is the result's structured content and, as the same compact JSON text, its on
 It holds the fields that say what it answers, such as `source_id` and `revision`, one array of items, such as `tables`, `relationships` or the `rows` of a query result, and the boolean `truncated`, which every successful result carries.
 The result of `propose_semantic_correction` answers one outcome and has no array of items, so its `truncated` is always false.
 The answer of `permission_prompt` is the one exception: it has the shape Claude Code reads from a permission prompt tool, without `truncated`, and the caps do not apply to it ("Agent blocks").
+It is only the JSON text of its one text content, with no structured content, since Claude Code 2.1.353 refuses a permission answer that has any, with "Permission prompt tool returned an invalid result".
 
 ### Caps and `truncated`
 
@@ -336,7 +337,7 @@ Each JSON block of these documents follows a marker comment that says what it is
 
 - `<!-- schema: TOOL -->`: the exact input schema the server declares for the tool `TOOL`;
 - `<!-- example-call: TOOL -->`: the `params` of a `tools/call` request, the tool's `name` and its `arguments`;
-- `<!-- example-result: TOOL -->`: the structured content of a successful result of that tool, with `truncated`, or for `permission_prompt` with `behavior`;
+- `<!-- example-result: TOOL -->`: the structured content of a successful result of that tool, with `truncated`, or for `permission_prompt` the JSON of its one text content, with `behavior`;
 - `<!-- example-error -->`: the structured content of a failed tool call, of which there may be several;
 - `<!-- example-config -->`: an agent's MCP server configuration.
 

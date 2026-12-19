@@ -67,8 +67,8 @@ use std::path::PathBuf;
 use clap::Args;
 use noetaxis_protocol::{ClientLabel, ErrorCode, SessionState};
 use rmcp::model::{
-    CallToolRequestParams, CallToolResponse, CallToolResult, Implementation, ListToolsResult,
-    PaginatedRequestParams, ServerCapabilities, ServerConfig,
+    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
+    ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerConfig,
 };
 use rmcp::service::{RequestContext, ServerInitializeError};
 use rmcp::{ErrorData, RoleServer, ServerHandler};
@@ -257,6 +257,11 @@ impl ServerHandler for Server {
             .client_info()
             .and_then(|info| client_label(&info.name, &info.version));
         match tools::call(&self.binding, &request.name, request.arguments, client).await {
+            // Claude Code reads a permission answer from one text block and
+            // refuses one that also has structured content.
+            Some(Ok(value)) if request.name == tools::PERMISSION_PROMPT => {
+                Ok(CallToolResult::success(vec![ContentBlock::text(value.to_string())]).into())
+            }
             Some(Ok(value)) => Ok(CallToolResult::structured(value).into()),
             Some(Err(error)) => Ok(error.into_result().into()),
             None => Err(ErrorData::invalid_params(

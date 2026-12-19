@@ -29,7 +29,9 @@
 //! - `<PATH>.mcp` gets one JSON line per MCP tool call of a `permission` or
 //!   `mcp_call` step: `invocation`, `tool`, `arguments` and `response`, the
 //!   JSON-RPC `result` or `error` of the call, and for a `permission` step
-//!   also `answer`, the JSON its text content holds.
+//!   also `answer`, the JSON its text content holds, or null when the
+//!   result is not what Claude Code 2.1.353 takes from a permission prompt
+//!   tool: one text block and no structured content.
 //! - `<PATH>.mcp-stderr` gets the standard error of the MCP servers it
 //!   starts.
 //!
@@ -195,10 +197,7 @@ impl<F: Fn(&str) -> PathBuf> Player<'_, F> {
         if let Some(arguments) = step.get("permission") {
             let (_, tool) = self.permission_tool()?;
             let response = self.mcp()?.call(&tool, arguments)?;
-            let answer = response["result"]["content"][0]["text"]
-                .as_str()
-                .and_then(|text| serde_json::from_str::<Value>(text).ok())
-                .unwrap_or(Value::Null);
+            let answer = permission_answer(&response["result"]).unwrap_or(Value::Null);
             return self.record(&tool, arguments, &response, Some(answer));
         }
         if let Some(call) = step.get("mcp_call") {
@@ -370,6 +369,25 @@ impl McpClient {
         drop(stdin);
         let _ = child.wait();
     }
+}
+
+/// The answer Claude Code 2.1.353 takes from the result of its permission
+/// prompt tool: the JSON of its one text block, when the result has no
+/// structured content. Claude Code refuses any other result with
+/// "Permission prompt tool returned an invalid result. Expected a single
+/// text block param with type="text" and a string text value.", as the
+/// M7 hand run recorded.
+fn permission_answer(result: &Value) -> Option<Value> {
+    if result.get("structuredContent").is_some() {
+        return None;
+    }
+    let [block] = result["content"].as_array()?.as_slice() else {
+        return None;
+    };
+    if block["type"] != "text" {
+        return None;
+    }
+    serde_json::from_str(block["text"].as_str()?).ok()
 }
 
 /// Records this start in `path` and answers its 1-based number: the

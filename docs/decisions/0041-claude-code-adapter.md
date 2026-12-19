@@ -128,6 +128,7 @@ The sources are the capture of 2.1.353 in `crates/noetaxis-daemon/tests/fixtures
 The run-local MCP configuration names one stdio server, `noetaxis`, that runs `<noetaxis> mcp --state-dir <STATE_DIR> --workspace <WORKSPACE_ID> --session <SESSION_ID> --agent-block <BLOCK_ID>`.
 Bound to a block, `noetaxis mcp` declares one more tool, `permission_prompt`, which `--permission-prompt-tool mcp__noetaxis__permission_prompt` names to Claude Code.
 Its input is `tool_name`, `input` and `tool_use_id`, and it answers one text block holding `{"behavior":"allow","updatedInput":<INPUT>}`, the input unchanged, or `{"behavior":"deny","message":<WHY>}`, the shape https://code.claude.com/docs/en/errors documents under "Permission prompt tool returned an invalid result".
+The result has no structured content: the M7 hand run with Claude Code 2.1.353 showed that it refuses a permission answer that also carries structured content, with "Permission prompt tool returned an invalid result. Expected a single text block param with type="text" and a string text value.", and the fake Claude Code of the tests refuses it alike.
 The adapter passes no `--permission-prompts`, whose default `host` sends the prompts to the `--permission-prompt-tool` tool (`claude --help` 2.1.353).
 
 The tool sends the request to `POST /v1/agent-blocks/{block_id}/permission-requests` with the idempotency key `permission-<BLOCK_ID>-<TOOL_USE_ID>`.

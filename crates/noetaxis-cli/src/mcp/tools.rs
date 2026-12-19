@@ -45,8 +45,9 @@
 //! tool: it takes `tool_name`, `input` and `tool_use_id`, other fields being
 //! ignored, and answers one text block holding
 //! `{"behavior":"allow","updatedInput":<INPUT>}`, the input it was given
-//! unchanged, or `{"behavior":"deny","message":<WHY>}`, which is also its
-//! structured content.
+//! unchanged, or `{"behavior":"deny","message":<WHY>}`, and no structured
+//! content, since Claude Code 2.1.353 refuses a permission answer that has
+//! any as "Permission prompt tool returned an invalid result".
 //! It sends the request to the daemon as a permission request of the bound
 //! block, with the idempotency key `permission-<BLOCK_ID>-<TOOL_USE_ID>`,
 //! and the daemon decides it by the tool's name and the workspace's
@@ -148,7 +149,7 @@ const PROPOSE_SEMANTIC_CORRECTION: &str = "propose_semantic_correction";
 /// Answers Claude Code's permission request for a tool of the bound Agent
 /// block; the name the daemon's Agent block arguments give
 /// `--permission-prompt-tool`, after the server's prefix.
-const PERMISSION_PROMPT: &str = "permission_prompt";
+pub(crate) const PERMISSION_PROMPT: &str = "permission_prompt";
 
 /// The most rows of the preview `execute_query` answers, and of a page of
 /// `inspect_artifact` without `limit`; `--max-items` and `--max-bytes` can
