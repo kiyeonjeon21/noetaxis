@@ -1,0 +1,151 @@
+name: Release
+
+# A release is the workspace version in Cargo.toml: when a push to main carries
+# a version that has no tag v<version> yet, this workflow builds both binaries
+# for every target below, tags that commit and publishes a GitHub release whose
+# notes are the version's section of CHANGELOG.md. Any other push to main only
+# checks the version and its notes. A pull request that changes this file runs
+# the builds without publishing, so a broken build is seen before it merges.
+# The site (site/index.html) links each archive by name under
+# releases/latest/download/, and crates/noetaxis-cli/tests/site.rs checks that
+# it names exactly the targets below. AGENTS.md, "Release", is the procedure.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/release.yml']
+  workflow_dispatch:
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      publish: ${{ steps.version.outputs.publish }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Read the version and its notes
+        id: version
+        run: |
+          version=$(awk '/^\[workspace\.package\]/{in_package=1; next} /^\[/{in_package=0} in_package && $1 == "version" {gsub(/"/, "", $3); print $3; exit}' Cargo.toml)
+          if [ -z "$version" ]; then
+            echo "::error::no version in [workspace.package] of Cargo.toml"
+            exit 1
+          fi
+          bash scripts/release-notes.sh "$version" > "$RUNNER_TEMP/notes.md"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          if [ "$GITHUB_EVENT_NAME" != "pull_request" ] && [ "$GITHUB_REF" = "refs/heads/main" ] \
+            && [ -z "$(git ls-remote --tags origin "refs/tags/v$version")" ]; then
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+            echo "v$version has no tag yet: it is built and published."
+          else
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+            echo "Nothing to publish for v$version."
+          fi
+
+  build:
+    needs: version
+    if: needs.version.outputs.publish == 'true' || github.event_name == 'pull_request'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Ubuntu 22.04 links against glibc 2.35, so the Linux builds also run
+          # on distributions older than the latest runner image.
+          - target: x86_64-unknown-linux-gnu
+            runner: ubuntu-22.04
+            zig: zig-x86_64-linux-0.17.1
+            zig_sha256: 3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a
+          - target: aarch64-unknown-linux-gnu
+            runner: ubuntu-22.04-arm
+            zig: zig-aarch64-linux-0.17.1
+            zig_sha256: a1546d5646eb184437918d6635ca6b762a0e889eac09cef720ee7a1ed3fe7795
+          # On macOS the terminal emulator library is a prebuilt download and
+          # needs no Zig (docs/decisions/0028-pty-host-and-terminal-emulation.md).
+          - target: aarch64-apple-darwin
+            runner: macos-15
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Setup Rust
+        run: |
+          rustup toolchain install
+          rustc --version
+          test "$(rustc -vV | sed -n 's/^host: //p')" = "${{ matrix.target }}"
+
+      - name: Install Zig
+        if: matrix.zig != ''
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/zig.tar.xz" "https://ziglang.org/download/0.17.1/${{ matrix.zig }}.tar.xz"
+          echo "${{ matrix.zig_sha256 }}  $RUNNER_TEMP/zig.tar.xz" | sha256sum -c -
+          tar -xJf "$RUNNER_TEMP/zig.tar.xz" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/${{ matrix.zig }}" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/${{ matrix.zig }}/zig" version
+
+      - name: Build
+        run: cargo build --release --locked -p noetaxis-cli -p noetaxis-daemon
+
+      - name: Package
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          name="noetaxis-${{ matrix.target }}"
+          mkdir "$name"
+          cp target/release/noetaxis target/release/noetaxisd LICENSE README.md CHANGELOG.md "$name/"
+          test "$("$name/noetaxis" --version)" = "noetaxis $VERSION"
+          test "$("$name/noetaxisd" --version)" = "noetaxisd $VERSION"
+          tar -czf "$name.tar.gz" "$name"
+          ls -l "$name.tar.gz"
+
+      - name: Upload
+        uses: actions/upload-artifact@v7
+        with:
+          name: noetaxis-${{ matrix.target }}
+          path: noetaxis-${{ matrix.target }}.tar.gz
+          if-no-files-found: error
+
+  publish:
+    needs: [version, build]
+    if: needs.version.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Download
+        uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          bash scripts/release-notes.sh "$VERSION" > "$RUNNER_TEMP/notes.md"
+          cd dist
+          sha256sum noetaxis-*.tar.gz > SHA256SUMS
+          cat SHA256SUMS
+          gh release create "v$VERSION" noetaxis-*.tar.gz SHA256SUMS \
+            --target "$GITHUB_SHA" \
+            --title "Noetaxis $VERSION" \
+            --notes-file "$RUNNER_TEMP/notes.md"

@@ -1,11 +1,11 @@
-//! Import check: the `.datactx` folders the TypeScript oracle (QueryPad)
+//! Import check: the `.datactx` folders the TypeScript oracle
 //! wrote, imported by the `noetaxis` binary into graph files.
 //!
 //! This is the port of `test/parity/datactx-import.test.ts`, which ran the
 //! oracle's `inspect` live.
-//! The folders are the committed `tests/fixtures/querypad-final/`, captured
+//! The folders are the committed `tests/fixtures/typescript-final/`, captured
 //! from the oracle's own code at commit
-//! 01473a87b16403848faa530d65523ca6307c5927 (tag `querypad-final`) and never
+//! 01473a87b16403848faa530d65523ca6307c5927 (tag `typescript-final`) and never
 //! regenerated; its README says exactly how each was produced.
 //!
 //! Each test copies a captured folder as `<tmp>/<dataset>/.datactx/`, with the
@@ -63,7 +63,10 @@ use serde_json::{Number, Value, json};
 const ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
 
 /// The captured oracle output.
-const CAPTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/querypad-final");
+const CAPTURE: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/fixtures/typescript-final"
+);
 
 /// Who the decisions of an imported verdicts.json are recorded by.
 const VERDICTS_RECORDER: &str = "import:verdicts.json";
@@ -115,7 +118,7 @@ fn path_arg(path: &Path) -> &str {
 /// A fresh, empty directory named `name` under `CARGO_TARGET_TMPDIR`.
 fn scratch(name: &str) -> PathBuf {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
-        .join("querypad-import")
+        .join("typescript-import")
         .join(name);
     if dir.exists() {
         fs::remove_dir_all(&dir).unwrap();
@@ -554,7 +557,7 @@ fn verdicts_and_the_committed_glossary_on_evals_dataset_hard_become_decisions_an
         .unwrap_or_else(|| panic!("relationships.json still lists the accepted {accepted_key}"));
 
     // Not in the TypeScript check, which ran inspect live: the curated
-    // capture is the uncurated one, which querypad_parity.rs compares with
+    // capture is the uncurated one, which typescript_parity.rs compares with
     // the Rust output, with the rejected relationship removed and nothing
     // else changed, so an edit of either capture fails here.
     let without_generated_at = |tables: &Value| -> Value {

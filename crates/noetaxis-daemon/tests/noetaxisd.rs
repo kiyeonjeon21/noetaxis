@@ -98,7 +98,10 @@ fn help_lists_the_commands_and_documents_the_state_directory_on_stdout() {
 
 #[test]
 fn version_prints_name_and_workspace_version_on_stdout() {
-    assert_eq!(success(&["--version"]), "noetaxisd 0.1.0\n");
+    assert_eq!(
+        success(&["--version"]),
+        format!("noetaxisd {}\n", env!("CARGO_PKG_VERSION"))
+    );
 }
 
 #[test]

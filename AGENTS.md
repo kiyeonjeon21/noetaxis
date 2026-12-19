@@ -2,7 +2,7 @@
 
 ## Product direction
 
-This repository is **Noetaxis** (renamed from QueryPad on 2026-12-15): a Rust-powered, local-first, agent-native data workspace with persistent sessions that macOS, iOS and iPadOS clients reattach to.
+This repository is **Noetaxis**: a Rust-powered, local-first, agent-native data workspace with persistent sessions that macOS, iOS and iPadOS clients reattach to.
 The vision is `docs/master-prompt.md`; the plan and its status are `ROADMAP.md`.
 
 The Rust workspace under `crates/` is the only implementation, and it holds Phases 1 to 5.
@@ -36,15 +36,15 @@ It recorded [docs/performance/phase-5-baseline.md](docs/performance/phase-5-base
 
 ### The retired TypeScript implementation
 
-The TypeScript implementation, named QueryPad, was the reference implementation and migration oracle of the Rust core until [ADR 0026](docs/decisions/0026-retire-the-typescript-oracle.md) retired it.
-Its last source is at the tag [`querypad-final`](https://github.com/kiyeonjeon21/noetaxis/tree/querypad-final).
+The TypeScript implementation that preceded the Rust one was the reference implementation and migration oracle of the Rust core until [ADR 0026](docs/decisions/0026-retire-the-typescript-oracle.md) retired it.
+Its last source is at the tag [`typescript-final`](https://github.com/kiyeonjeon21/noetaxis/tree/typescript-final).
 
 - "The oracle" in this file, in the documents and in code comments means that implementation at that tag, and a path such as `src/core/discovery/signals.ts` or `test/glossary.test.ts` is a path at that tag.
-- Its captured output in `crates/noetaxis-cli/tests/fixtures/querypad-final/` is frozen: never edit or regenerate it.
+- Its captured output in `crates/noetaxis-cli/tests/fixtures/typescript-final/` is frozen: never edit or regenerate it.
   When Rust output changes on purpose, change the test's expectation or its recorded differences, and say why.
 - Its agent loop, embeddings, `enrich`, `explain`, OKF export and MySQL support are not ported yet; read them at the tag before building their Rust counterparts.
   Its MCP server has a Rust successor, `noetaxis mcp`, whose tools are its own design ([ADR 0033](docs/decisions/0033-mcp-read-tools-and-output-bounds.md), [ADR 0038](docs/decisions/0038-mcp-query-tools.md)) and not a port; `execute_query` is the counterpart of the oracle's `run_sql`, and its `query_metric`, `sample_table` and `describe_dataset` have no counterpart yet.
-- `docs/history/querypad-roadmap.md` holds its measured history.
+- `docs/history/typescript-roadmap.md` holds its measured history.
   The numbers there are previously reported, not current.
 
 ## Rust workspace
@@ -962,16 +962,16 @@ After any change under `crates/` that can change a result, measure both again an
 Three test files of `crates/noetaxis-cli/tests/` compare the built `noetaxis` with output captured from the oracle; they run offline in `cargo test --workspace`, and on their own with:
 
 ```sh
-cargo test -p noetaxis-cli --test querypad_parity --test querypad_import --test querypad_acceptance
+cargo test -p noetaxis-cli --test typescript_parity --test typescript_import --test typescript_acceptance
 ```
 
-- `querypad_parity.rs` compares `schema`, `query`, `profile`, `discover` and `model` on the data files of `fixtures/data`, `evals/dataset` and `evals/dataset-hard` with the oracle's tables, rows, column profiles, relationships and semantic model.
+- `typescript_parity.rs` compares `schema`, `query`, `profile`, `discover` and `model` on the data files of `fixtures/data`, `evals/dataset` and `evals/dataset-hard` with the oracle's tables, rows, column profiles, relationships and semantic model.
   Every tolerated difference is an entry of its registry with a reason; each comparison names the entries it must hit, so an entry cannot go stale.
   Add an entry only when the difference is deliberate.
-- `querypad_import.rs` imports the captured `.datactx` folders with `graph import-datactx` and checks the relationships, entities, provenance, verdicts as decisions and glossary terms that `graph show` and `graph export` give, and that no import changes the folder.
-- `querypad_acceptance.rs` follows the whole Phase 3 scenario on `evals/dataset-hard`: profile, discover into a graph, accept and reject, discover again, compare with the import of the captured folder that holds the same two decisions, and round-trip both graphs through `graph export` and `graph import` with the same bytes.
+- `typescript_import.rs` imports the captured `.datactx` folders with `graph import-datactx` and checks the relationships, entities, provenance, verdicts as decisions and glossary terms that `graph show` and `graph export` give, and that no import changes the folder.
+- `typescript_acceptance.rs` follows the whole Phase 3 scenario on `evals/dataset-hard`: profile, discover into a graph, accept and reject, discover again, compare with the import of the captured folder that holds the same two decisions, and round-trip both graphs through `graph export` and `graph import` with the same bytes.
 
-`crates/noetaxis-cli/tests/fixtures/querypad-final/README.md` says what each captured file is and how it was made.
+`crates/noetaxis-cli/tests/fixtures/typescript-final/README.md` says what each captured file is and how it was made.
 
 ## The `.datactx` format
 
@@ -988,10 +988,19 @@ A glossary entry may name a column that became a measure rather than a dimension
 - `evals/cases/agent.json` and `agent-hard.json` are the cases of the agent evaluation, which has no Rust counterpart until Phase 5.
 - A failing case is either a real defect or a wrong case. **Do not tune the engine to turn a case green** -
   fix the defect or fix the case, and say which.
-- The rules that kept the agent evaluation and its grounding A/B comparison valid, value-based grading, a control arm with a mechanically translated prompt, identical budgets in both arms, and no number quoted without its configuration, are in the "Evals" section of `AGENTS.md` at the tag [`querypad-final`](https://github.com/kiyeonjeon21/noetaxis/tree/querypad-final); carry them over when Phase 5 ports that suite.
+- The rules that kept the agent evaluation and its grounding A/B comparison valid, value-based grading, a control arm with a mechanically translated prompt, identical budgets in both arms, and no number quoted without its configuration, are in the "Evals" section of `AGENTS.md` at the tag [`typescript-final`](https://github.com/kiyeonjeon21/noetaxis/tree/typescript-final); carry them over when Phase 5 ports that suite.
 
 ## Release
 
-- `CHANGELOG.md` tracks the releases of the retired QueryPad CLI and is never edited by hand.
-- Noetaxis is not published anywhere yet; how it is distributed is decided in `ROADMAP.md`.
+A release is the workspace `version` in `Cargo.toml`, and one is published for each phase that merges into `main`, and for a fix that users need before the next phase.
+
+- A release pull request raises `version` in `[workspace.package]`, commits the `Cargo.lock` that the next build writes, and adds a `## <version>` section at the top of `CHANGELOG.md` with what users will notice.
+  `CHANGELOG.md` changes only in a release pull request, and only by adding that section.
+- When the merge reaches `main`, `.github/workflows/release.yml` sees a version without a tag, builds `noetaxis` and `noetaxisd` for `aarch64-apple-darwin`, `x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu`, checks that each prints that version, and publishes the release `v<version>` at that commit with the archives, `SHA256SUMS` and the notes `scripts/release-notes.sh` takes from `CHANGELOG.md`.
+  Nothing else tags a release; a failed build is rerun from the Actions tab, and publishes once it passes.
+- The workflow runs its builds without publishing on a pull request that changes it.
+- `crates/noetaxis-cli/tests/release.rs` fails when `CHANGELOG.md` has no notes for the workspace version or when its newest section is another version.
+- The site, `site/index.html`, is published at https://noetaxis.dev by `.github/workflows/site.yml` whenever a merge changes it.
+  `crates/noetaxis-cli/tests/site.rs` fails when its terminal example no longer prints what the built `noetaxis` prints in `fixtures/data`, when a phase of `ROADMAP.md` is not on it under its status, when its Rust version is not `rust-version`, or when its download links are not the targets `release.yml` builds.
+  So a pull request that delivers a phase, changes the example's commands or adds a target updates the page in the same change.
 - Do not commit demo video artifacts or `.datactx/` folders.

@@ -1,6 +1,6 @@
 # ADR 0026: Retire the TypeScript oracle
 
-Status: Accepted (2026-12-18)
+Status: Accepted (2026-12-18); amended 2026-12-19, when the tag `querypad-final` was renamed `typescript-final` and the captured folder and the three ported tests were renamed with it, their contents unchanged
 
 ## Context
 
@@ -33,10 +33,10 @@ This is the chosen option.
 ## Choice
 
 The TypeScript implementation and its tooling are removed from `main`: `src/`, `test/`, the npm, TypeScript, tsup and ESLint files, the version check script with the Codex hook that ran it, and the `verify` and `parity` CI jobs.
-Its last source is at the tag [`querypad-final`](https://github.com/kiyeonjeon21/noetaxis/tree/querypad-final), as the retired browser app is at `web-final`.
+Its last source is at the tag [`typescript-final`](https://github.com/kiyeonjeon21/noetaxis/tree/typescript-final), as the retired browser app is at `web-final`.
 
-Before the removal, the oracle ran once more, at commit 01473a87b16403848faa530d65523ca6307c5927, on the three datasets, and its output is committed in `crates/noetaxis-cli/tests/fixtures/querypad-final/`, whose README says how each file was made.
-`querypad_parity.rs`, `querypad_import.rs` and `querypad_acceptance.rs` in `crates/noetaxis-cli/tests/` port the three parity files and compare the built binary with that output.
+Before the removal, the oracle ran once more, at commit 01473a87b16403848faa530d65523ca6307c5927, on the three datasets, and its output is committed in `crates/noetaxis-cli/tests/fixtures/typescript-final/`, whose README says how each file was made.
+`typescript_parity.rs`, `typescript_import.rs` and `typescript_acceptance.rs` in `crates/noetaxis-cli/tests/` port the three parity files and compare the built binary with that output.
 The captured files are never edited or regenerated.
 
 These stay, because Rust code and tests use them: `evals/`, `fixtures/`, the `.datactx` import of [ADR 0015](0015-datactx-import-and-portable-graph-export.md) and the format document it follows.
@@ -61,5 +61,5 @@ Nothing is lost: the tag holds the whole implementation with its tests, and rest
 
 ## Evidence
 
-- `crates/noetaxis-cli/tests/querypad_parity.rs`, `querypad_import.rs` and `querypad_acceptance.rs`: the ported comparisons.
+- `crates/noetaxis-cli/tests/typescript_parity.rs`, `typescript_import.rs` and `typescript_acceptance.rs`: the ported comparisons.
 - The commit that adds them keeps the oracle, so the TypeScript parity tests and their ports run on the same code there.
