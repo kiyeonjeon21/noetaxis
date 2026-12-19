@@ -279,6 +279,8 @@ They run in the `Test` step of the `rust` job of `.github/workflows/ci.yml`, `ca
 The `rust` and `rust-duckdb-only` jobs keep their names and their 30-minute timeouts, and the milestone adds no dependency, so nothing compiles twice.
 The last recorded `rust` job took 17 min 22 s (ADR 0028, run 50234795558, before the MCP, agent query, approval and terminal block milestones).
 The job's timing with these tests is to be read from the first CI run that contains them, and is not claimed here.
+No CI run contains them at the end of Phase 5: they were committed after 531006a, the last commit of the Phase 5 branch pushed before its ship step.
+Still to be read from the first run after that step: the duration of the `rust` job and of its `Lint` and `Test` steps, with the run ID and the commit, to be recorded here and in the comment on the `rust` job of `.github/workflows/ci.yml`.
 
 ## Trade-offs
 

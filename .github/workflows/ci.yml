@@ -52,6 +52,15 @@ jobs:
     # Install Zig step took 5 s. Both DuckDB and libghostty-vt were compiled once:
     # the Test step reused the Lint step's build of each.
     # docs/decisions/0028-pty-host-and-terminal-emulation.md, "CI", records it.
+    # No recorded run holds the later Phase 5 tests yet: the terminal block tests
+    # (ADR 0040), the Agent block tests (ADR 0041) and the closing tests of Phase 5
+    # (tests/terminal_marker.rs) were committed after 531006a, the last commit of
+    # the Phase 5 branch pushed so far, so no CI run contains them, and no number
+    # is claimed for them. Still to be read from the first run after the branch is
+    # pushed: the duration of this job and of its Lint and Test steps with every
+    # Phase 5 test, recorded here with its run ID and commit and in the "CI"
+    # sections of docs/decisions/0040-persistent-terminal-blocks.md and
+    # docs/decisions/0041-claude-code-adapter.md.
     timeout-minutes: 30
 
     env:
@@ -238,6 +247,19 @@ jobs:
       # daemon_mcp_docs.rs and daemon_mcp_marker.rs, the dependency check
       # tests/mcp_boundary.rs and the daemon's tests/discovery_reads.rs,
       # agent_queries.rs and agent_policy.rs.
+      # The closing milestone of Phase 5 adds one test file, the daemon's
+      # tests/terminal_marker.rs, which looks for a source password from the
+      # daemon's environment, one stored in the file secret backend, an enrolled
+      # device's secret and the local token on every surface of a full-screen
+      # terminal: answers, snapshots of both listeners and of a restarted daemon,
+      # output streams, the screen file, events and logs. It needs no PostgreSQL
+      # service. The documentation checks of the daemon, tests/threat_model.rs,
+      # tests/capability_matrix.rs and tests/performance_record.rs, cover Phase 5
+      # too: the threat model's Phase 5 sections, every Phase 5 row of
+      # docs/capability-matrix.md, and docs/performance/phase-5-baseline.md against
+      # the labels scripts/perf-baseline.sh prints. No CI step runs
+      # scripts/perf-baseline.sh or scripts/daemon-stress.sh: the first measures,
+      # the second runs the daemon tests many times at once, and neither gates.
       - name: Lint
         run: cargo clippy --all-targets -- -D warnings
 

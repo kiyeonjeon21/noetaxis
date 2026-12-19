@@ -42,7 +42,7 @@ const PHASE_5: &str = "ROADMAP Phase 5";
 
 /// How many Phase 5 rows the matrix has at least: fewer than the Phase 5
 /// capabilities the matrix lists, one row each.
-const MIN_PHASE_5_ROWS: usize = 20;
+const MIN_PHASE_5_ROWS: usize = 28;
 
 /// How a backticked test file starts: the directory of a crate under
 /// `crates/`.

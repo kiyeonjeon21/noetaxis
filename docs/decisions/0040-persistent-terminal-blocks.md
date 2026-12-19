@@ -226,10 +226,13 @@ A terminal prints as one line, `terminal <ID> state=<STATE> exit=<code:N|signal:
 
 The new tests are ordinary tests of the workspace: the daemon's `tests/terminals.rs`, `tests/terminals_remote.rs` and `tests/terminals_recovery.rs`, and the CLI's `tests/daemon_terminal.rs`.
 They run in the `Test` step of the `rust` job of `.github/workflows/ci.yml`, `cargo test --workspace`, with no new step and no new job; none is ignored or compiled out on Linux, and they need no PostgreSQL service.
+The closing milestone of Phase 5 adds the daemon's `tests/terminal_marker.rs`, the secret marker test of terminal blocks, which runs in the same step the same way and needs no PostgreSQL service either.
 The `rust` and `rust-duckdb-only` jobs keep their names and their 30-minute timeouts.
 They add no dependency, so the `Test` step compiles DuckDB and libghostty-vt no second time: it still reuses the `Lint` step's build of both under `CARGO_BUILD_TARGET`, as ADR 0028, "CI", recorded.
 The last recorded `rust` job took 17 min 22 s (ADR 0028, run 50234795558, before the MCP, agent query and approval milestones).
 The job's timing with these tests is to be read from the first CI run that contains them, and is not claimed here.
+No CI run contains them at the end of Phase 5: they were committed after 531006a, the last commit of the Phase 5 branch pushed before its ship step.
+Still to be read from the first run after that step: the duration of the `rust` job and of its `Lint` and `Test` steps, with the run ID and the commit, to be recorded here and in the comment on the `rust` job of `.github/workflows/ci.yml`.
 
 ## Trade-offs
 

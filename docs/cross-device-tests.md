@@ -36,7 +36,7 @@ The end-to-end companion of this suite is the vertical slice test, `crates/noeta
 
 ## Terminal blocks
 
-The persistent Terminal blocks of Phase 5 ([ADR 0040](decisions/0040-persistent-terminal-blocks.md)) add the cases below, with the same two labels and under the same rules: each test starts its own `noetaxisd`, drives terminals over the protocol on the local listener or, for an enrolled device, on the TLS remote listener, and waits on output offsets, screens, states, events and exits, never on a fixed sleep.
+The persistent Terminal blocks Phase 5 delivered ([ADR 0040](decisions/0040-persistent-terminal-blocks.md)) add the cases below, with the same two labels and under the same rules: each test starts its own `noetaxisd`, drives terminals over the protocol on the local listener or, for an enrolled device, on the TLS remote listener, and waits on output offsets, screens, states, events and exits, never on a fixed sleep.
 The documentation comment of each test names its case after `Cross-device case:` and its label after `Section 9 label:`.
 
 | Case | Test file | Test function | Label |
@@ -64,10 +64,11 @@ The documentation comment of each test names its case after `Cross-device case:`
 
 The CLI's companion is `crates/noetaxis-cli/tests/daemon_terminal.rs`, whose `a_snapshot_prints_the_full_screen_a_program_drew_after_its_attached_client_ended` prints with `noetaxis daemon terminal snapshot`, as a local client and as an enrolled device, the screen a full-screen program drew after the client attached to it ended.
 `cargo test -p noetaxis-daemon --test terminals --test terminals_remote --test terminals_recovery` runs the terminal cases alone.
+The secret marker test of terminal blocks, `the_passwords_the_device_secret_and_the_local_token_reach_no_terminal_surface` in `crates/noetaxis-daemon/tests/terminal_marker.rs`, drives a full-screen terminal from an enrolled device, follows it from the device and the local owner, restarts the daemon, and scans every surface of the terminal for a source password, the device's secret and the local token; it is no case of section 9, and [docs/security/threat-model.md](security/threat-model.md), "The surfaces of Phase 5, and the test that scans each", maps it.
 
 ## Agent blocks
 
-The Agent blocks of Phase 5 ([ADR 0041](decisions/0041-claude-code-adapter.md)) add the cases below, with the same two labels and under the same rules: each test starts its own `noetaxisd`, whose Claude Code is the fake executable of `crates/noetaxis-daemon/examples/fake_claude.rs`, drives Agent blocks over the protocol on the local listener or, for an enrolled device, on the TLS remote listener, and waits on events, responses, recorded starts of the fake and exits, never on a fixed sleep.
+The Agent blocks Phase 5 delivered ([ADR 0041](decisions/0041-claude-code-adapter.md)) add the cases below, with the same two labels and under the same rules: each test starts its own `noetaxisd`, whose Claude Code is the fake executable of `crates/noetaxis-daemon/examples/fake_claude.rs`, drives Agent blocks over the protocol on the local listener or, for an enrolled device, on the TLS remote listener, and waits on events, responses, recorded starts of the fake and exits, never on a fixed sleep.
 The tests of `crates/noetaxis-cli/tests/` also launch the real `noetaxis mcp` that the block's run-local MCP configuration names, as Claude Code does, so a permission request or a query travels through that server.
 The two recovery tests name their case after `Cross-device case:` and their label after `Section 9 label:` in their documentation comment.
 
@@ -89,3 +90,6 @@ The two recovery tests name their case after `Cross-device case:` and their labe
 
 The CLI's companion is `crates/noetaxis-cli/tests/daemon_agent.rs`, whose `agent_blocks_are_created_messaged_resumed_shown_and_followed_as_an_enrolled_device` drives a block with `noetaxis daemon agent` as an enrolled device over TLS, and `agent_blocks_are_created_messaged_resumed_shown_and_followed_as_a_local_client` as a local client.
 `cargo build -p noetaxis-daemon --example fake_claude && cargo test -p noetaxis-daemon --test agent_replay --test agents --test agents_recovery` runs the daemon's cases alone, the build first since selecting test targets does not build the fake; the CLI's need the sibling `noetaxisd` and the built fake, so build both with `cargo test --workspace --no-run`, which also builds the fake example, and then run `cargo test --workspace --test daemon_agent --test daemon_agent_permissions`, and the marker test with `bash scripts/postgres-fixture.sh run cargo test --workspace --test daemon_agent_marker`.
+
+With the terminal and Agent block cases, the cross-device cases of Phase 5 are complete.
+The hand run of its last milestone repeated the device's approval and denial of an Agent block's permissions and the reattachment of a full-screen terminal from the device, with the installed Claude Code 2.1.353 instead of the fake, following [docs/guides/operator.md](guides/operator.md); no automated test runs the real Claude Code.
