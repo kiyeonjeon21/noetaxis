@@ -30,7 +30,7 @@ Upstream facts in these records come from [technology-evaluation.md](../architec
 | [0023](0023-artifact-storage-and-portable-export.md) | Artifact storage and portable export | Accepted (2026-12-17) |
 | [0024](0024-execution-states-recovery-and-shutdown.md) | Execution states, recovery and shutdown | Accepted (2026-12-17), amends 0018 and 0020, amended in the remote access milestone (2026-12-17) |
 | [0025](0025-remote-transport-and-device-authentication.md) | Remote transport and device authentication | Accepted (2026-12-17) |
-| [0026](0026-retire-the-typescript-oracle.md) | Retire the TypeScript oracle | Accepted (2026-12-18) |
+| [0026](0026-retire-the-typescript-oracle.md) | Retire the TypeScript oracle | Accepted (2026-12-18), amended 2026-12-19 |
 | [0027](0027-phase-5-crate-boundary.md) | Phase 5 crate boundary | Accepted (2026-12-18) |
 | [0028](0028-pty-host-and-terminal-emulation.md) | PTY host and terminal emulation | Accepted (2026-12-18), amended by 0040 |
 | [0029](0029-rust-version-1-96.md) | Workspace rust-version 1.96 | Accepted (2026-12-18) |

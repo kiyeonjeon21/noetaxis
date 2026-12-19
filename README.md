@@ -10,7 +10,7 @@ Noetaxis answers those questions first, keeps the answers as persistent, verifia
 
 ## Status
 
-Noetaxis is a pre-release, built from source.
+Noetaxis is pre-1.0: download a build of the [latest release](https://github.com/kiyeonjeon21/noetaxis/releases/latest) for macOS on Apple silicon or Linux on x86_64 or ARM64, or build it from source.
 The macOS, iOS and iPadOS clients are planned, and the agent and terminal integration is delivered, with an MCP server through which an agent discovers data, runs read-only queries and proposes corrections a person approves, with persistent terminal blocks, and with Agent blocks that run Claude Code on the daemon's machine; see [ROADMAP.md](ROADMAP.md) for the phases and [docs/master-prompt.md](docs/master-prompt.md) for the full vision.
 
 The foundation (Phase 1), connectivity and execution (Phase 2) and data intelligence (Phase 3) are delivered, and the persistent daemon and session protocol (Phase 4) in [pull request #34](https://github.com/kiyeonjeon21/noetaxis/pull/34).
@@ -31,7 +31,7 @@ target/debug/noetaxis eval engine [OPTIONS]                            # the det
 target/debug/noetaxis graph show --graph <FILE>                        # what a graph file knows: its relationships and entities, with status, decision and confidence
 target/debug/noetaxis graph accept --graph <FILE> <KEY>                # record that a relationship of the graph is real
 target/debug/noetaxis graph reject --graph <FILE> <KEY>                # record that a relationship of the graph is wrong
-target/debug/noetaxis graph import-datactx [OPTIONS] --graph <FILE> <DIR>  # bring a .datactx folder written by `querypad inspect` into a graph file, its verdicts as decisions
+target/debug/noetaxis graph import-datactx [OPTIONS] --graph <FILE> <DIR>  # bring a .datactx folder written by the retired TypeScript CLI into a graph file, its verdicts as decisions
 target/debug/noetaxis graph export --graph <FILE>                      # the whole graph as one portable, versioned JSON document
 target/debug/noetaxis graph import --graph <FILE> <EXPORT>             # read such a document back into an empty graph file
 ```
@@ -62,8 +62,8 @@ No command writes to a source.
 What Noetaxis learns about a source is kept only in a graph file you name with `--graph <FILE>`, and without that flag nothing is stored.
 `discover --graph` records each run as a new revision of a Data Context Graph: one SQLite file, at the path you name, of tables, columns, relationships and entities, each with a status such as `inferred` or `approved`.
 `graph accept` and `graph reject` record your decision on one relationship, and later runs keep it, flagging it as stale when the data no longer supports it.
-`graph import-datactx` brings in what `querypad inspect` wrote into a `.datactx/` folder, and `graph export` and `graph import` move a whole graph, with its history, to another file without loss.
-An end-to-end acceptance test, `crates/noetaxis-cli/tests/querypad_acceptance.rs`, runs these steps on `evals/dataset-hard` with the built binary.
+`graph import-datactx` brings in a `.datactx/` folder that the retired TypeScript CLI wrote, and `graph export` and `graph import` move a whole graph, with its history, to another file without loss.
+An end-to-end acceptance test, `crates/noetaxis-cli/tests/typescript_acceptance.rs`, runs these steps on `evals/dataset-hard` with the built binary.
 [docs/capability-matrix.md](docs/capability-matrix.md) names the test behind each Rust capability, and the "Verification" section of [AGENTS.md](AGENTS.md#verification) lists the commands that run them.
 
 Phase 4 adds `noetaxisd`, the persistent execution host, and session protocol version 1, specified with an example of every message in [docs/protocol/](docs/protocol/README.md).
@@ -130,10 +130,10 @@ For every table, Noetaxis computes a statistical profile: row count, null percen
 It then identifies primary-key candidates (unique and non-null), prunes likely foreign-key pairs by name similarity and type compatibility, and runs a value-overlap query for each survivor.
 A confidence score blends four signals, value overlap (dominant), name similarity, type match and cardinality shape, and each foreign column keeps only its single strongest target, so overlapping integer id ranges do not produce false positives.
 
-## Coming from QueryPad
+## Coming from the TypeScript CLI
 
-Noetaxis is the successor of QueryPad, a TypeScript CLI and MCP server, and was renamed from it on 2026-12-15.
-That implementation is retired ([ADR 0026](docs/decisions/0026-retire-the-typescript-oracle.md)); its last source, with its documentation, is at the tag [`querypad-final`](https://github.com/kiyeonjeon21/noetaxis/tree/querypad-final).
+Noetaxis succeeds a TypeScript CLI and MCP server from the same repository.
+That implementation is retired ([ADR 0026](docs/decisions/0026-retire-the-typescript-oracle.md)); its last source, with its documentation, is at the tag [`typescript-final`](https://github.com/kiyeonjeon21/noetaxis/tree/typescript-final).
 Its `ask` agent, embeddings, `enrich`, `explain`, OKF export and MySQL support have no counterpart here yet, so install it from that tag if you need them.
 Its MCP server's successor is `noetaxis mcp`, whose tools are new: `execute_query` runs a read-only query as the old server's `run_sql` did, now recorded in the daemon's workspace, and nothing runs a metric as `query_metric` did yet.
 `noetaxis graph import-datactx` brings a `.datactx` folder it wrote, with your verdicts and glossary, into a graph file.
@@ -141,7 +141,9 @@ Its MCP server's successor is `noetaxis mcp`, whose tools are new: `execute_quer
 ## Releases
 
 Noetaxis is a local-first tool, not a hosted SaaS.
-Noetaxis has no release yet; the version numbers in [CHANGELOG.md](CHANGELOG.md) are those of QueryPad.
+Each [release](https://github.com/kiyeonjeon21/noetaxis/releases) has an archive with `noetaxis` and `noetaxisd` for `aarch64-apple-darwin`, `x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu`, a `SHA256SUMS` file, and its notes from [CHANGELOG.md](CHANGELOG.md).
+A release is published when a merge into `main` raises the version in `Cargo.toml`.
+The site, [noetaxis.dev](https://noetaxis.dev), is `site/index.html`, published on every merge that changes it.
 The retired browser app remains readable at the `web-final` tag.
 
 ## Contributing

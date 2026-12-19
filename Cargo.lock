@@ -1771,7 +1771,7 @@ dependencies = [
 
 [[package]]
 name = "noetaxis-cli"
-version = "0.1.0"
+version = "0.5.0"
 dependencies = [
  "arrow-ipc",
  "clap",
@@ -1798,7 +1798,7 @@ dependencies = [
 
 [[package]]
 name = "noetaxis-core"
-version = "0.1.0"
+version = "0.5.0"
 dependencies = [
  "arrow-array",
  "arrow-schema",
@@ -1817,7 +1817,7 @@ dependencies = [
 
 [[package]]
 name = "noetaxis-daemon"
-version = "0.1.0"
+version = "0.5.0"
 dependencies = [
  "arrow-ipc",
  "axum",
@@ -1851,7 +1851,7 @@ dependencies = [
 
 [[package]]
 name = "noetaxis-protocol"
-version = "0.1.0"
+version = "0.5.0"
 dependencies = [
  "serde",
  "serde_json",

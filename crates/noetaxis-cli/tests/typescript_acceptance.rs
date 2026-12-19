@@ -1,13 +1,13 @@
 //! End-to-end acceptance test: the whole Phase 3 scenario on
 //! `evals/dataset-hard`, run with the `noetaxis` binary and compared with the
-//! `.datactx` folder the TypeScript oracle (QueryPad) wrote for it.
+//! `.datactx` folder the TypeScript oracle wrote for it.
 //!
 //! This is the port of `test/parity/acceptance.test.ts`, which ran the
 //! oracle's `inspect` live.
 //! The oracle side is the committed folder
-//! `tests/fixtures/querypad-final/dataset-hard-curated/`, captured from the
+//! `tests/fixtures/typescript-final/dataset-hard-curated/`, captured from the
 //! oracle's own code at commit 01473a87b16403848faa530d65523ca6307c5927 (tag
-//! `querypad-final`) and never regenerated; its README says exactly how it
+//! `typescript-final`) and never regenerated; its README says exactly how it
 //! was produced.
 //!
 //! The sources are the top-level non-hidden regular files of
@@ -57,7 +57,7 @@ const ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
 /// The captured folder `inspect` wrote with the two verdicts.
 const CURATED: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/tests/fixtures/querypad-final/dataset-hard-curated"
+    "/tests/fixtures/typescript-final/dataset-hard-curated"
 );
 
 const DATASET: &str = "evals/dataset-hard";
@@ -83,7 +83,7 @@ fn path_arg(path: &Path) -> &str {
 /// A fresh, empty directory named `name` under `CARGO_TARGET_TMPDIR`.
 fn scratch(name: &str) -> PathBuf {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
-        .join("querypad-acceptance")
+        .join("typescript-acceptance")
         .join(name);
     if dir.exists() {
         fs::remove_dir_all(&dir).unwrap();

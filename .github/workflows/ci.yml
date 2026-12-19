@@ -197,11 +197,11 @@ jobs:
       # sibling noetaxisd, and with CI set it fails instead of skipping when either
       # is missing.
       # It also runs the comparison with the retired TypeScript implementation, on its
-      # output captured at the tag querypad-final: schema, query, profile, discover
+      # output captured at the tag typescript-final: schema, query, profile, discover
       # and model on fixtures/data, evals/dataset and evals/dataset-hard, the import
       # of the .datactx folders it wrote, and the end-to-end acceptance scenario
-      # (the CLI's tests/querypad_parity.rs, querypad_import.rs and
-      # querypad_acceptance.rs).
+      # (the CLI's tests/typescript_parity.rs, typescript_import.rs and
+      # typescript_acceptance.rs).
       # The daemon's terminal module, the PTY host and its libghostty-vt terminal
       # (docs/decisions/0028-pty-host-and-terminal-emulation.md), is part of the
       # daemon's library, so the Lint step also builds the ghostty-vt binding,

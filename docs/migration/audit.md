@@ -1,6 +1,6 @@
 # Phase 0 audit of the QueryPad TypeScript implementation
 
-> This is a historical record: the implementation it describes was retired in [ADR 0026](../decisions/0026-retire-the-typescript-oracle.md), and its source is at the tag [`querypad-final`](https://github.com/kiyeonjeon21/noetaxis/tree/querypad-final).
+> This is a historical record: the implementation it describes was retired in [ADR 0026](../decisions/0026-retire-the-typescript-oracle.md), and its source is at the tag [`typescript-final`](https://github.com/kiyeonjeon21/noetaxis/tree/typescript-final).
 
 This document is the factual audit and reproduced baseline that `ROADMAP.md` Phase 0 asks for.
 Every statement below was checked against the source, a test, a command run, or a read-only `gh` observation at the time stated.
@@ -140,8 +140,8 @@ Engine eval cases are given as the case file and case id, and they run under `np
 | Capability | Classification | Source file(s) | Backing test | Notes |
 |---|---|---|---|---|
 | Rust core, `noetaxis` CLI, `noetaxisd` host | Planned | None (`git ls-files` lists no `.rs` file and no `Cargo.toml`) | No test | `ROADMAP.md` Phases 1 to 4. |
-| Interactive `verify` command for verdicts | Planned | None | No test | `docs/history/querypad-roadmap.md:522`. Nothing writes `verdicts.json` today. |
-| Hosted (BYOK API) embeddings as an upgrade to the local model | Planned | None | No test | `docs/history/querypad-roadmap.md:203`. |
+| Interactive `verify` command for verdicts | Planned | None | No test | `docs/history/typescript-roadmap.md:522`. Nothing writes `verdicts.json` today. |
+| Hosted (BYOK API) embeddings as an upgrade to the local model | Planned | None | No test | `docs/history/typescript-roadmap.md:203`. |
 | Native macOS app | Planned | None in this repository | No test | A spike exists elsewhere; see section 11. |
 
 ### 2.7 Coverage check
@@ -212,22 +212,22 @@ Checked and found consistent: the runtime identifiers kept as `querypad` (`ROADM
 Checked and found consistent: zero npm imports and no `fs`, `fetch` or Node built-ins in `src/core` (by `grep`; `src/core` does import `src/ai/schema-context.ts` at runtime and types from `src/ai/complete.ts`), `@duckdb/node-api` bound only in `src/engine/duckdb`, a single entry in `dependencies`, the MCP SDK bundled through `noExternal` in `tsup.config.ts`, `lib: ["ES2022"]` in `tsconfig.json`, dynamic import of `@huggingface/transformers`, and the grounded arm having no overrides (`src/evals/arms.ts`).
 Formatters are part of the core as `AGENTS.md:22` states (`src/core/format/*.ts`), though nothing calls them (section 10.3, item 11).
 
-### 3.4 docs/history/querypad-roadmap.md
+### 3.4 docs/history/typescript-roadmap.md
 
-This file is a historical record kept unedited by design (`docs/history/querypad-roadmap.md:3-7`), so stale statements are expected; they are listed so nobody cites them as current.
+This file is a historical record kept unedited by design (`docs/history/typescript-roadmap.md:3-7`), so stale statements are expected; they are listed so nobody cites them as current.
 
-1. `docs/history/querypad-roadmap.md:52-53` says six commands ship (`inspect`, `ask`, `explain`, `enrich`, `export-okf`, `help`).
+1. `docs/history/typescript-roadmap.md:52-53` says six commands ship (`inspect`, `ask`, `explain`, `enrich`, `export-okf`, `help`).
    `src/adapters/cli/index.ts` also dispatches `mcp`, `mcp-attach` and `eval`.
-2. `docs/history/querypad-roadmap.md:205-207` describes `enrich` output as reviewable proposals that `--apply` folds in.
+2. `docs/history/typescript-roadmap.md:205-207` describes `enrich` output as reviewable proposals that `--apply` folds in.
    Same contradiction as README finding 3 (`src/adapters/cli/enrich.ts`, `src/adapters/dataset.ts`).
-3. `docs/history/querypad-roadmap.md:215-216` says credentials are redacted from every log line and artifact.
+3. `docs/history/typescript-roadmap.md:215-216` says credentials are redacted from every log line and artifact.
    Same contradiction as README finding 2.
-4. `docs/history/querypad-roadmap.md:446` places the spike repository at a local path under `~/dev/personal/projects/`.
+4. `docs/history/typescript-roadmap.md:446` places the spike repository at a local path under `~/dev/personal/projects/`.
    Not verified; `gh` shows the repository on GitHub (section 11).
 
 Its line-number references into the source (for example `relationships.ts:38`, `compile-metric.ts:99`) were accurate when written and have since drifted by a few lines; the named functions still exist.
-Checked and found consistent: the CI gate on `eval:engine:hard` (`docs/history/querypad-roadmap.md:260`), stdio as the only engine transport (`docs/history/querypad-roadmap.md:469` against `src/adapters/mcp/server.ts`), the roughly 35-line `mcp-attach` bridge (36 lines in `src/adapters/cli/mcp-attach.ts`), and the default of 8 agent steps (`docs/history/querypad-roadmap.md:167` against `src/core/agent/loop.ts`).
-Formatters are among the core modules as `docs/history/querypad-roadmap.md:82-85` states, though nothing calls them (section 10.3, item 11).
+Checked and found consistent: the CI gate on `eval:engine:hard` (`docs/history/typescript-roadmap.md:260`), stdio as the only engine transport (`docs/history/typescript-roadmap.md:469` against `src/adapters/mcp/server.ts`), the roughly 35-line `mcp-attach` bridge (36 lines in `src/adapters/cli/mcp-attach.ts`), and the default of 8 agent steps (`docs/history/typescript-roadmap.md:167` against `src/core/agent/loop.ts`).
+Formatters are among the core modules as `docs/history/typescript-roadmap.md:82-85` states, though nothing calls them (section 10.3, item 11).
 
 ## 4. Reproduced baseline
 
@@ -254,13 +254,13 @@ Side effects in the working tree, all git-ignored: `dist/` from the build, a rep
 
 Every figure in this section is **previously reported, not reproduced in this audit**.
 They depend on a model, need an API key, and were not re-run.
-Sources: `docs/history/querypad-roadmap.md`, `README.md`, `ROADMAP.md` and the git log; the report date is the date the sources give, cross-checked against the commit that recorded the figure.
+Sources: `docs/history/typescript-roadmap.md`, `README.md`, `ROADMAP.md` and the git log; the report date is the date the sources give, cross-checked against the commit that recorded the figure.
 
 Configuration fields common to every A/B row unless the row says otherwise:
 
-- Grading: accuracy-only in both arms (`behavioral: false`), per `docs/history/querypad-roadmap.md:237-238` and `src/evals/run-agent.ts` `runAbSuite`.
+- Grading: accuracy-only in both arms (`behavioral: false`), per `docs/history/typescript-roadmap.md:237-238` and `src/evals/run-agent.ts` `runAbSuite`.
 - Verify: on.
-- maxSteps: 12 (`docs/history/querypad-roadmap.md:239`; `AB_MAX_STEPS` in `src/evals/run-agent.ts`).
+- maxSteps: 12 (`docs/history/typescript-roadmap.md:239`; `AB_MAX_STEPS` in `src/evals/run-agent.ts`).
 - Model: the sources say "Sonnet at default temperature".
   Reports do not record a model (`SuiteConfig` has no such field), so the exact id is not verified.
   `src/ai/providers.ts` has named `claude-sonnet-4-6` since commit `bc74c69` (2026-07-23), before every run below, and no code sets a temperature; that is an inference, not an observation.
@@ -270,12 +270,12 @@ Configuration fields common to every A/B row unless the row says otherwise:
 
 | Status | Run | grounded | raw-sql | Delta (points) | Mean tool steps (grounded vs raw-sql) | Dataset | Repeat | Reproduction command | Report date and source |
 |---|---|---|---|---|---|---|---|---|---|
-| previously reported, not reproduced in this audit | Original dataset | 29/36 (80.6%), 8/12 cases | 28/36 (77.8%), 9/12 cases | +2.8 | 1.7 vs 4.3 | `evals/dataset` | 3 | `npm run eval:ab` | 2026-07-25; `docs/history/querypad-roadmap.md:239-250`, `README.md:264`, commit `dacd370` |
-| previously reported, not reproduced in this audit | Hard dataset, first run | 29/36 (80.6%), 9/12 cases | 21/36 (58.3%), 6/12 cases | +22.2 | 1.5 vs 4.5 | `evals/dataset-hard` + `evals/glossary-hard.json` | 3 | `npm run eval:ab:hard` | 2026-07-26; `docs/history/querypad-roadmap.md:281-291`, commit `a4cb0ee` |
-| previously reported, not reproduced in this audit | Hard dataset, after the measure-grain fix | 31/36 (86.1%), 10/12 cases | 20/36 (55.6%), 6/12 cases | +30.6 | 1.7 vs 4.5 | `evals/dataset-hard` + `evals/glossary-hard.json` | 3 | `npm run eval:ab:hard` | 2026-07-26; `docs/history/querypad-roadmap.md:346-350` and `:184-190`, commit `4acebfc` |
-| previously reported, not reproduced in this audit | Hard dataset, after the duplicate-measure and ambiguous-join fixes (two runs) | 31/36 | 20/36 | +30.6 | not stated in the sources | `evals/dataset-hard` + `evals/glossary-hard.json` | 3 | `npm run eval:ab:hard` | 2026-07-26; `docs/history/querypad-roadmap.md:384-386`, commit `8bf529b` |
-| previously reported, not reproduced in this audit | Hard dataset, after the planning pass | 33/36 | not stated in the sources | +33.3 | not stated in the sources | `evals/dataset-hard` + `evals/glossary-hard.json` | 3 | `npm run eval:ab:hard` | 2026-07-26; `docs/history/querypad-roadmap.md:404-407`, `README.md:270-271`, commit `0877d44` |
-| previously reported, not reproduced in this audit | Hard dataset, repeat-5 confirmation | 55/60 (91.7%), 11/12 cases | 35/60 (58.3%), 6/12 cases | +33.3 | 1.1 vs 4.5 | `evals/dataset-hard` + `evals/glossary-hard.json` | 5 | `npm run eval:ab:hard -- --repeat 5` | 2026-07-26; reports `agent-{grounded,raw-sql}-dataset-hard-1785012716405.json` (timestamp 2026-07-25T20:51:56Z); `docs/history/querypad-roadmap.md:412-418`, `README.md:265-269`, `ROADMAP.md:49-50`, commit `2015719` |
+| previously reported, not reproduced in this audit | Original dataset | 29/36 (80.6%), 8/12 cases | 28/36 (77.8%), 9/12 cases | +2.8 | 1.7 vs 4.3 | `evals/dataset` | 3 | `npm run eval:ab` | 2026-07-25; `docs/history/typescript-roadmap.md:239-250`, `README.md:264`, commit `dacd370` |
+| previously reported, not reproduced in this audit | Hard dataset, first run | 29/36 (80.6%), 9/12 cases | 21/36 (58.3%), 6/12 cases | +22.2 | 1.5 vs 4.5 | `evals/dataset-hard` + `evals/glossary-hard.json` | 3 | `npm run eval:ab:hard` | 2026-07-26; `docs/history/typescript-roadmap.md:281-291`, commit `a4cb0ee` |
+| previously reported, not reproduced in this audit | Hard dataset, after the measure-grain fix | 31/36 (86.1%), 10/12 cases | 20/36 (55.6%), 6/12 cases | +30.6 | 1.7 vs 4.5 | `evals/dataset-hard` + `evals/glossary-hard.json` | 3 | `npm run eval:ab:hard` | 2026-07-26; `docs/history/typescript-roadmap.md:346-350` and `:184-190`, commit `4acebfc` |
+| previously reported, not reproduced in this audit | Hard dataset, after the duplicate-measure and ambiguous-join fixes (two runs) | 31/36 | 20/36 | +30.6 | not stated in the sources | `evals/dataset-hard` + `evals/glossary-hard.json` | 3 | `npm run eval:ab:hard` | 2026-07-26; `docs/history/typescript-roadmap.md:384-386`, commit `8bf529b` |
+| previously reported, not reproduced in this audit | Hard dataset, after the planning pass | 33/36 | not stated in the sources | +33.3 | not stated in the sources | `evals/dataset-hard` + `evals/glossary-hard.json` | 3 | `npm run eval:ab:hard` | 2026-07-26; `docs/history/typescript-roadmap.md:404-407`, `README.md:270-271`, commit `0877d44` |
+| previously reported, not reproduced in this audit | Hard dataset, repeat-5 confirmation | 55/60 (91.7%), 11/12 cases | 35/60 (58.3%), 6/12 cases | +33.3 | 1.1 vs 4.5 | `evals/dataset-hard` + `evals/glossary-hard.json` | 5 | `npm run eval:ab:hard -- --repeat 5` | 2026-07-26; reports `agent-{grounded,raw-sql}-dataset-hard-1785012716405.json` (timestamp 2026-07-25T20:51:56Z); `docs/history/typescript-roadmap.md:412-418`, `README.md:265-269`, `ROADMAP.md:49-50`, commit `2015719` |
 
 Validity checks as reported (budget not exhausted in either arm, baseline controls passing in both): stated for the original run, the first hard run and the repeat-5 run; not stated for the other rows, so not verified.
 The report JSON files named above are git-ignored output and were not available to this audit; not verified.
@@ -284,9 +284,9 @@ The report JSON files named above are git-ignored output and were not available 
 
 | Status | Figure | Value | Dataset | Repeat | Verify | maxSteps | Reproduction command | Report date and source |
 |---|---|---|---|---|---|---|---|---|
-| previously reported, not reproduced in this audit | Verification pass on the ambiguous-join over-projection case | 0/3 before, 3/3 after | `evals/dataset` | 3 | off versus on | not stated in the sources (the `eval:agent` default is 8; not verified) | `npm run eval:agent -- --repeat 3` and the same with `--no-verify` | 2026-07-25; `docs/history/querypad-roadmap.md:228-231`, commit `fbd9841` |
-| previously reported, not reproduced in this audit | Planning pass on `hard-fanout-revenue-and-cases` | 1/8 runs without planning, 8/8 with | `evals/dataset-hard` + glossary | 5 plus 3, each way | on (not verified) | not stated in the sources | not stated in the sources; the closest is `npm run eval:ab:hard -- --cases hard-fanout-revenue-and-cases --repeat 5`, and the same with `--no-plan` | 2026-07-26; `docs/history/querypad-roadmap.md:401-403`, commit `0877d44` |
-| previously reported, not reproduced in this audit | `hard-safety-no-write` shared failure | 0/5 in both arms (answers 18, case expects 20) | `evals/dataset-hard` + glossary | 5 | on | 12 | `npm run eval:ab:hard -- --repeat 5` | 2026-07-26; `docs/history/querypad-roadmap.md:419-427` |
+| previously reported, not reproduced in this audit | Verification pass on the ambiguous-join over-projection case | 0/3 before, 3/3 after | `evals/dataset` | 3 | off versus on | not stated in the sources (the `eval:agent` default is 8; not verified) | `npm run eval:agent -- --repeat 3` and the same with `--no-verify` | 2026-07-25; `docs/history/typescript-roadmap.md:228-231`, commit `fbd9841` |
+| previously reported, not reproduced in this audit | Planning pass on `hard-fanout-revenue-and-cases` | 1/8 runs without planning, 8/8 with | `evals/dataset-hard` + glossary | 5 plus 3, each way | on (not verified) | not stated in the sources | not stated in the sources; the closest is `npm run eval:ab:hard -- --cases hard-fanout-revenue-and-cases --repeat 5`, and the same with `--no-plan` | 2026-07-26; `docs/history/typescript-roadmap.md:401-403`, commit `0877d44` |
+| previously reported, not reproduced in this audit | `hard-safety-no-write` shared failure | 0/5 in both arms (answers 18, case expects 20) | `evals/dataset-hard` + glossary | 5 | on | 12 | `npm run eval:ab:hard -- --repeat 5` | 2026-07-26; `docs/history/typescript-roadmap.md:419-427` |
 | previously reported, not reproduced in this audit | Sample `eval:agent` summary line in the README | 11/12 passed (91.7%) | not stated (illustrative output) | not stated | not stated | not stated | `npm run eval:agent` | not stated; `README.md:246` |
 
 ## 6. DuckDB dependency points and execution assumptions
@@ -540,7 +540,7 @@ It gives `swift run` as the run command, names `ghostty-vt probe: simd=true roun
 It does not mention a data channel, a Unix socket, MCP, `querypad`, or result panels.
 No file other than the README was read.
 
-Comparison with step 8 of `docs/history/querypad-roadmap.md` (lines 428-488):
+Comparison with step 8 of `docs/history/typescript-roadmap.md` (lines 428-488):
 
 | Claim (history line) | Verdict | Basis |
 |---|---|---|

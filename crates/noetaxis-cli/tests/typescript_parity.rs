@@ -1,11 +1,11 @@
 //! Parity check: the `noetaxis` binary against the output of the TypeScript
-//! oracle (QueryPad), captured once and committed.
+//! oracle, captured once and committed.
 //!
 //! This is the port of `test/parity/rust-parity.test.ts`, which ran the oracle
 //! live.
-//! The expected side is the committed folder `tests/fixtures/querypad-final/`,
+//! The expected side is the committed folder `tests/fixtures/typescript-final/`,
 //! captured from the oracle's own code at commit
-//! 01473a87b16403848faa530d65523ca6307c5927 (tag `querypad-final`) and never
+//! 01473a87b16403848faa530d65523ca6307c5927 (tag `typescript-final`) and never
 //! regenerated; its README says exactly how it was produced.
 //! The Rust side is the built binary, run from the repository root with
 //! repository-relative paths, so its output holds no machine-specific path.
@@ -79,7 +79,10 @@ use serde_json::{Number, Value};
 const ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
 
 /// The captured oracle output.
-const CAPTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/querypad-final");
+const CAPTURE: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/fixtures/typescript-final"
+);
 
 /// The CSV fixtures of `schema` and `query`, relative to the root.
 const FIXTURES: &str = "fixtures/data";

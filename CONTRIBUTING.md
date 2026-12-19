@@ -6,6 +6,7 @@ Thanks for your interest in contributing to Noetaxis!
 
 You need [rustup](https://rustup.rs), which installs the Rust version pinned in `rust-toolchain.toml`, and a C++ compiler, which builds the embedded DuckDB.
 On Linux you also need Zig 0.17.1, which builds the daemon's terminal emulator library; the "Zig" section of [AGENTS.md](AGENTS.md#zig) says how to install it.
+The tests also run `jq`, which the terminal example of the site pipes into (`crates/noetaxis-cli/tests/site.rs`).
 
 ```bash
 git clone https://github.com/kiyeonjeon21/noetaxis.git
@@ -55,7 +56,7 @@ The "Verification" section of [AGENTS.md](AGENTS.md#verification) lists every ch
 
 - Keep pull requests focused: one feature or fix each
 - Follow the existing code style and conventions
-- Do not edit [CHANGELOG.md](CHANGELOG.md) by hand
+- Leave [CHANGELOG.md](CHANGELOG.md) to release pull requests; the "Release" section of [AGENTS.md](AGENTS.md#release) says how one is made
 
 ## Reporting issues
 

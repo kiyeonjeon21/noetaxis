@@ -110,7 +110,7 @@ Connectors expose nothing new: no dialect interface, no new capability and no ne
 
 The statements use one common SQL subset: `COUNT(*)`, `COUNT(column)`, `COUNT(DISTINCT ...)`, `MIN`, `MAX`, `AVG`, `CAST(... AS VARCHAR)`, `GROUP BY`, `LEFT JOIN` of a derived table, `LIMIT`, and the oracle's `WHERE ... IS NOT NULL`, `CASE WHEN`, `DISTINCT` and `ORDER BY`.
 Every identifier is double-quoted with embedded double quotes doubled, as the oracle's `quoteIdent` does.
-A table is referenced with its schema, as `"main"."users"`, from the schema and table name that `discover` reports, because the Rust metadata model names every table by schema ([parity registry](https://github.com/kiyeonjeon21/noetaxis/blob/querypad-final/test/parity/rust-parity.test.ts), entry `schema-qualifier`).
+A table is referenced with its schema, as `"main"."users"`, from the schema and table name that `discover` reports, because the Rust metadata model names every table by schema ([parity registry](https://github.com/kiyeonjeon21/noetaxis/blob/typescript-final/test/parity/rust-parity.test.ts), entry `schema-qualifier`).
 
 The statements are those of the oracle, with these changes:
 
