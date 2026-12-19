@@ -1,6 +1,10 @@
 //! No zombie and no leaked file descriptor once a PTY host is done with its
 //! child: after the child exited and was reaped, and after the host was shut
 //! down or dropped while the child still ran, each case a test of its own.
+//! And no descriptor the process inherited without `FD_CLOEXEC` in a PTY
+//! child: the spawn marks every descriptor of the process from 3 up, so
+//! only a test that no other spawn runs beside can show the descriptor
+//! unmarked before its own spawn.
 //!
 //! This is a test binary of its own, so that no other test binary opens or
 //! closes descriptors in the process while they are counted.
@@ -22,12 +26,13 @@
 mod terminal_support;
 
 use std::fs;
+use std::os::fd::AsRawFd;
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use noetaxis_daemon::terminal::TerminalHost;
 use noetaxis_daemon::terminal::pty::{Exit, Signal};
-use rustix::io::Errno;
+use rustix::io::{Errno, FdFlags, dup, fcntl_getfd};
 use rustix::process::{Pid, test_kill_process};
 use tokio::runtime::Builder;
 use tokio::time::{Instant, sleep};
@@ -128,6 +133,43 @@ async fn dropped_while_running(baseline: usize) {
     nothing_left(pid, baseline).await;
 }
 
+/// A descriptor without `FD_CLOEXEC`, as one the daemon inherited from
+/// whatever started it, which the child must not keep.
+/// `dup` does not set the flag, and no other spawn runs beside this case to
+/// set it before the child's own spawn.
+async fn inherited_descriptor_not_kept(baseline: usize) {
+    let null = fs::File::open("/dev/null").unwrap();
+    let inherited = dup(&null).unwrap();
+    drop(null);
+    assert!(!fcntl_getfd(&inherited).unwrap().contains(FdFlags::CLOEXEC));
+    let number = inherited.as_raw_fd();
+    assert!(number > 2, "{number} is not a standard stream");
+
+    let script = format!(
+        "read go; if [ -e /dev/fd/{number} ]; then printf 'kept '; \
+         else printf 'closed '; fi; printf 'end\\n'; exit 0"
+    );
+    let mut host = spawn(sh(&script, SIZE)).await;
+    let pid = host.pid();
+    let mut output = host.subscribe().unwrap();
+    host.write(b"go\n").await.unwrap();
+    let printed = read_until(&mut output, b"end").await;
+    drop(output);
+    // The output starts with the terminal's echo of `go`.
+    let printed = String::from_utf8_lossy(&printed);
+    assert!(
+        printed.contains("closed end") && !printed.contains("kept"),
+        "descriptor {number} in the child: {printed:?}"
+    );
+    assert_eq!(exit(&mut host).await, Exit::Code(0));
+    assert_eq!(host.shutdown().await.unwrap(), Exit::Code(0));
+
+    // The spawn marked it `FD_CLOEXEC`, and left it open for its owner.
+    assert!(fcntl_getfd(&inherited).unwrap().contains(FdFlags::CLOEXEC));
+    drop(inherited);
+    nothing_left(pid, baseline).await;
+}
+
 /// Runs `case` with the descriptor baseline, alone in the process: under
 /// [`COUNTING`], on a runtime of its own that is built after the lock is
 /// taken and dropped before it is released.
@@ -157,4 +199,9 @@ fn no_zombie_and_no_descriptor_after_shutdown_while_the_child_ran() {
 #[test]
 fn no_zombie_and_no_descriptor_after_drop_while_the_child_ran() {
     alone(dropped_while_running);
+}
+
+#[test]
+fn a_descriptor_inherited_without_close_on_exec_does_not_reach_a_pty_child() {
+    alone(inherited_descriptor_not_kept);
 }

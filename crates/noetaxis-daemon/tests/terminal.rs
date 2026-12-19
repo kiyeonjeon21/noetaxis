@@ -544,13 +544,8 @@ async fn a_child_has_only_the_environment_working_directory_and_descriptors_it_w
     // The test process has variables of its own, which the child must not
     // see.
     assert!(std::env::var_os("PATH").is_some());
-    // And a descriptor without `FD_CLOEXEC`, as one the daemon inherited
-    // from whatever started it: `dup` does not set the flag. The child must
-    // not keep it, which the comparison with the reference below checks.
-    let null = fs::File::open("/dev/null").unwrap();
-    let inherited = rustix::io::dup(&null).unwrap();
-    let flags = rustix::io::fcntl_getfd(&inherited).unwrap();
-    assert!(!flags.contains(rustix::io::FdFlags::CLOEXEC));
+    // A descriptor the process inherited without `FD_CLOEXEC` is the case of
+    // `tests/terminal_leaks.rs`, where no other spawn marks it first.
 
     // Each child prints and ends before its reader subscribes: the replay
     // ring holds its whole output, which ends once the child was reaped.
@@ -609,9 +604,6 @@ async fn a_child_has_only_the_environment_working_directory_and_descriptors_it_w
     assert!(alone.is_superset(&BTreeSet::from([0, 1, 2])), "{alone:?}");
     assert_eq!(on_the_pty, alone, "the child's descriptors");
     ls.shutdown().await.unwrap();
-    // The spawn marked it `FD_CLOEXEC`, and left it open for its owner.
-    let flags = rustix::io::fcntl_getfd(&inherited).unwrap();
-    assert!(flags.contains(rustix::io::FdFlags::CLOEXEC));
 }
 
 /// The descriptor numbers `ls -1 /dev/fd/` printed, one per line.
