@@ -409,7 +409,9 @@ struct Interrupts<'a> {
 /// [`Error::ReadOnly`] carrying the SQLSTATE and the server's message, and a
 /// statement interrupted with SQLSTATE 57014 (`query_canceled`) is
 /// [`Error::Cancelled`], or [`Error::Timeout`] when the query has a statement
-/// timeout and [`timed_out`] tells that it fired; a missing privilege (SQLSTATE
+/// timeout and [`timed_out`] tells that it fired, and so is a refusal in a
+/// transaction an unseen interrupt aborted (see [`is_lost_interrupt`]); a
+/// missing privilege (SQLSTATE
 /// 42501, `insufficient_privilege`) is [`Error::PermissionDenied`] carrying the
 /// SQLSTATE and the server's message; an operation that does not apply to a
 /// type (see [`is_type_mismatch`]) is [`Error::TypeMismatch`], likewise; anything
@@ -417,15 +419,10 @@ struct Interrupts<'a> {
 /// (classes 53 and 54).
 fn query_error(cause: tokio_postgres::Error, interrupts: Interrupts<'_>) -> Error {
     if is_cancelled(&cause) {
-        let message = cause.as_db_error().map(|db| db.message());
-        return match interrupts.timeout {
-            Some(timeout)
-                if timed_out(message, interrupts.cancel_requested.load(Ordering::SeqCst)) =>
-            {
-                Error::Timeout { timeout }
-            }
-            _ => Error::Cancelled,
-        };
+        return interrupted(cause.as_db_error().map(|db| db.message()), interrupts);
+    }
+    if cause.code().is_some_and(is_lost_interrupt) {
+        return interrupted(None, interrupts);
     }
     if let Some(db) = cause.as_db_error()
         && *db.code() == SqlState::READ_ONLY_SQL_TRANSACTION
@@ -472,6 +469,39 @@ fn is_type_mismatch(code: &SqlState) -> bool {
 /// statement timeout interrupted the statement.
 fn is_cancelled(cause: &tokio_postgres::Error) -> bool {
     cause.code() == Some(&SqlState::QUERY_CANCELED)
+}
+
+/// The error of a statement that the statement timeout or a cancel request
+/// interrupted, with the server's `message` if it was seen: [`Error::Timeout`]
+/// when the query has a statement timeout and [`timed_out`] tells that it
+/// fired, else [`Error::Cancelled`].
+fn interrupted(message: Option<&str>, interrupts: Interrupts<'_>) -> Error {
+    match interrupts.timeout {
+        Some(timeout) if timed_out(message, interrupts.cancel_requested.load(Ordering::SeqCst)) => {
+            Error::Timeout { timeout }
+        }
+        _ => Error::Cancelled,
+    }
+}
+
+/// Whether `code` is the server's refusal of a statement in a transaction
+/// that an error the driver never read aborted (SQLSTATE 25P02,
+/// `in_failed_sql_transaction`), which only an interrupt can be.
+///
+/// A query's transaction holds only its own statements, and the driver
+/// returns the error of each but one the server raises after the last reply
+/// the driver waits for: `prepare` returns on the statement's description and
+/// `bind` on BindComplete, before the server has processed the Sync behind
+/// them (tokio-postgres 0.7.19, `src/prepare.rs`, lines 69 to 83, and
+/// `src/bind.rs`, lines 30 to 35), while a fetch reads up to ReadyForQuery
+/// (`src/query.rs`, line 358).
+/// The statement timeout or a cancel request that fires in that window
+/// aborts the transaction unseen, and the server refuses the next statement
+/// with 25P02, as CI run 50463302541 showed for the first fetch after `bind`
+/// under a 200 ms timeout.
+/// Every other error of a statement is the reply to that statement.
+fn is_lost_interrupt(code: &SqlState) -> bool {
+    *code == SqlState::IN_FAILED_SQL_TRANSACTION
 }
 
 /// Whether a statement interrupted with SQLSTATE 57014 and the server's
@@ -934,6 +964,56 @@ mod tests {
         assert!(!timed_out(translated, true));
         assert!(timed_out(None, false));
         assert!(!timed_out(None, true));
+    }
+
+    #[test]
+    fn only_a_refusal_in_a_failed_transaction_is_a_lost_interrupt() {
+        assert!(is_lost_interrupt(&SqlState::from_code("25P02")));
+        // A cancellation is read as itself; a read-only refusal, a
+        // serialization failure and a syntax error are other errors.
+        for code in ["57014", "25006", "40001", "42601"] {
+            assert!(!is_lost_interrupt(&SqlState::from_code(code)), "{code}");
+        }
+    }
+
+    #[test]
+    fn an_interrupt_is_a_timeout_only_with_a_timeout_and_without_a_cancel_request() {
+        let timeout = Duration::from_millis(200);
+        for (query_timeout, cancel_requested, message, expected) in [
+            (Some(timeout), false, None, Error::Timeout { timeout }),
+            (Some(timeout), true, None, Error::Cancelled),
+            (
+                Some(timeout),
+                true,
+                Some(STATEMENT_TIMEOUT_MESSAGE),
+                Error::Timeout { timeout },
+            ),
+            (
+                Some(timeout),
+                false,
+                Some(USER_REQUEST_MESSAGE),
+                Error::Cancelled,
+            ),
+            (None, false, None, Error::Cancelled),
+            (
+                None,
+                false,
+                Some(STATEMENT_TIMEOUT_MESSAGE),
+                Error::Cancelled,
+            ),
+        ] {
+            let requested = AtomicBool::new(cancel_requested);
+            let interrupts = Interrupts {
+                timeout: query_timeout,
+                cancel_requested: &requested,
+            };
+            let error = interrupted(message, interrupts);
+            assert_eq!(
+                format!("{error:?}"),
+                format!("{expected:?}"),
+                "{query_timeout:?} {cancel_requested} {message:?}"
+            );
+        }
     }
 
     #[test]

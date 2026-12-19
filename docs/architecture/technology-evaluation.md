@@ -1,7 +1,7 @@
 # Technology evaluation for the Noetaxis Rust core
 
 Status: research input for ADRs.
-All facts below were checked on 2026-12-15, except those of section 12, which were checked on 2026-12-17.
+All facts below were checked on 2026-12-15, except those of section 12, which were checked from 2026-12-17, those of sections 13 and 14, which were checked on 2026-12-18, and those of section 15, which were checked on 2026-12-19.
 Each section ends with a numbered source list, and every source entry carries its check date.
 Claims reference those sources as `[n]`.
 Where a fact could not be confirmed from a primary source, the text says "not verified".
@@ -408,6 +408,7 @@ Transports, per the README table [3]:
 Maturity caveat: 3.0.0 shipped 2026-07-28 and 14 minor releases followed by 2026-12-14, roughly one per week [1].
 The API surface moves quickly; pinning to a minor and reading release notes on each bump is warranted.
 The GitHub API reports the repository license as `NOASSERTION` [5], so the crates.io `Apache-2.0` value is the one recorded here.
+[Section 14](#14-phase-5-mcp-server-2026-12-18) records the version the workspace pins, 3.16.0, its features and what was verified of it.
 
 Sources:
 
@@ -901,6 +902,121 @@ Candidates the Phase 4 specification listed and Phase 4 does not use, beside tho
 Sources:
 
 12. `~/.cargo/registry/index/index.crates.io-1949cf8c6b5b557f/.cache/`, the entries of `tokio-macros`, `getrandom`, `rustls`, `tokio-rustls`, `rcgen` and `sha2` and of every other crate in the rows of this section, field `pubtime` of the locked version, the date crates.io published it (checked 2026-12-18)
+
+## 13. Phase 5: PTY host and terminal emulation (2026-12-18)
+
+The first Phase 5 milestone adds the module `terminal` of `noetaxis-daemon`, a PTY host and its libghostty-vt terminal; [ADR 0027](../decisions/0027-phase-5-crate-boundary.md) records where it lives, [ADR 0028](../decisions/0028-pty-host-and-terminal-emulation.md) how it works and why each crate below is used or rejected, and [ADR 0029](../decisions/0029-rust-version-1-96.md) the `rust-version` it raises.
+Decision 9 below, libghostty-vt only, stands: the emulator is libghostty-vt, and the two bindings below are two ways to reach it.
+
+| Candidate | Version | Released | License | MSRV | Used or rejected | Reason |
+| --- | --- | --- | --- | --- | --- | --- |
+| `ghostty-vt` (with `ghostty-vt-sys`) | 0.9.0+ghostty-vt.1.0.1 | 2026-11-14 [2] | Apache-2.0 [1] | 1.96 [1] | used, by the daemon only | Links the official libghostty-vt release vt-1.0.1, pinned with sha256 values: prebuilt on macOS with no Zig, built from the source tarball with Zig 0.17 on Linux; its `snapshot::encode` and `snapshot::Decoder` encode a terminal and rebuild a new one from the bytes alone. |
+| `libghostty-vt` (with `libghostty-vt-sys`) | 0.2.2 | 2026-09-28 [2] | MIT OR Apache-2.0 [1] | 1.90 [1] | rejected | Clones a Ghostty commit with git at build time and builds it with Zig on every platform; that commit refuses Zig 0.17.1 and Zig 0.15.2's build runner did not link on macOS 26.7.1; its safe API has no snapshot, serialize or decode function. |
+| `pty-process` (feature `async`) | 0.5.4 | 2026-10-19 [2] | MIT [1] | none published, edition 2024 [1] | used, by the daemon only | Opens a PTY, gives Tokio `AsyncRead` and `AsyncWrite` halves, resizes it, and spawns a `tokio::process::Child` as a session leader with the PTY as its controlling terminal, the `unsafe` `pre_exec` call staying inside the crate. It opens the controlling side without `O_CLOEXEC` and sets `FD_CLOEXEC` in a second call (`src/sys.rs`, lines 10 to 20), so the daemon serializes its spawns (ADR 0028). |
+| `close_fds` | 0.3.2 | 2021-06-05 [2] | MIT [1] | none published, edition 2018 [1] | used, by the daemon only | Its safe `CloseFdsBuilder::cloexecfrom` marks every descriptor from a number up `FD_CLOEXEC` without closing any, so a descriptor the daemon inherited never reaches a terminal's or an agent's child; safe Rust and `rustix` cannot reach a descriptor the code does not own (ADR 0028). No release since 2021-06-05: the function used is short, and on Linux it is one `close_range` call with `CLOSE_RANGE_CLOEXEC`, so it is kept small enough to replace. |
+| `portable-pty` | 0.9.0 | 2025-02-11 [2] | MIT [1] | none published [1] | rejected | Its reader and writer are blocking `std::io::Read` and `Write` trait objects, so each PTY would hold a thread under Tokio; no release since 2025-02-11 (section 9). |
+| `rustix` (feature `process`) | 1.1.6 | 2026-10-27 [2] | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT [1] | 1.65 [1] | used for signals only | Its safe `kill_process` sends `SIGHUP`, `SIGINT` and `SIGTERM`, which Tokio's `Child` cannot; rejected for spawning, which would need the `unsafe` `pre_exec` in this repository to give the child its controlling terminal. |
+| `nix` | 0.32.0 | 2026-11-14 [2] | MIT [1] | 1.69 [1] | rejected | `forkpty` is an `unsafe fn`, and `openpty` leaves the same `pre_exec` step to the caller. It is in `Cargo.lock` only through `zip`, a build dependency of `ghostty-vt-sys`, and no code of this repository names it. |
+| `alacritty_terminal` | 0.26.0 | 2026-04-06 [2] | Apache-2.0 [1] | 1.85.0 [1] | not used: the recorded fallback only | A terminal emulator other than libghostty-vt, which decision 9 excludes; it is the emulator to propose to the user if libghostty-vt stops being usable, and no manifest of this repository depends on it. |
+| `vte` | 0.15.0 | 2025-02-02 [2] | Apache-2.0 OR MIT [1] | 1.62.1 [1] | rejected | A VT parser that "doesn't assign meaning to the parsed data and is thus not itself sufficient for writing a terminal emulator" (`vte-0.15.0/src/lib.rs`, lines 3 to 5): no screen, cursor or scrollback, and no snapshot. |
+
+`ghostty-vt` and `ghostty-vt-sys` publish `rust-version = "1.96"`, the highest MSRV of any package in `Cargo.lock`, so the workspace `rust-version` rises from 1.89 to 1.96 (ADR 0029).
+The libghostty-vt library itself is MIT (section 10); the Rust binding over it is Apache-2.0.
+The binding brings `dirs` 6.0.0 into the daemon's normal build, and with it `option-ext` 0.2.0, licensed MPL-2.0 [1], a file-level copyleft license like `uniffi`'s in section 9; it is used unmodified.
+Its build script, which runs on the build host only, brings `ureq` 3.6.0 (rustls on Linux, `native-tls` on macOS and Windows), `zip` 9.10.0, `tar`, `flate2` and `sha2` 0.10.9, and `ureq` brings `webpki-root-certs` 1.0.12, licensed CDLA-Permissive-2.0 [1].
+ADR 0029 lists the MSRV of every package this milestone adds to `Cargo.lock`; none is above 1.96.
+This changes two facts the Phase 4 audit above records for its date: `rustix` is now in the daemon's normal build, and `nix` is now in `Cargo.lock`, as a build dependency of a build dependency.
+
+### Verified in this repository (2026-12-18)
+
+Crate source paths are relative to `~/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/`.
+Test names are tests of `noetaxis-daemon`, run with `cargo test -p noetaxis-daemon --test terminal --test terminal_leaks`.
+
+- `ghostty-vt-sys` pins libghostty-vt vt-1.0.1, commit `108cacb17ed8990840cd14abfce43d8ed8503ca1`, with the sha256 of the source tarball, the Zig package tarball, the XCFramework and the Windows archives (`ghostty-vt-sys-0.9.0+ghostty-vt.1.0.1/GHOSTTY.lock`); it links the prebuilt library on macOS, iOS and Windows GNU and builds from source with `zig build --system` elsewhere (`README.md`, lines 13 to 27; `build.rs`, lines 1 to 33), and refuses any Zig but 0.17.x (`build.rs`, lines 968 and 1006 to 1014).
+  On macOS the default build linked the prebuilt library without Zig, and `GHOSTTY_VT_FROM_SOURCE=1` with Zig 0.17.1 built it from source; in a native `linux/arm64` container the source build succeeded and both test files passed.
+- `snapshot::encode` (`ghostty-vt-0.9.0+ghostty-vt.1.0.1/src/snapshot.rs`, line 37) and `Decoder::new` with `decode` (lines 147 and 208) encode a terminal and rebuild a new one from the bytes alone; `snapshot_after_the_first_reader_left_restores_the_alternate_screen_cell_for_cell` restores an alternate-screen program's screen, every cell and the cursor, from the bytes of a snapshot taken after its first reader was dropped.
+- Encoding a terminal stopped inside an escape sequence needs continuation tracking (`src/snapshot.rs`, lines 7 to 9; `Terminal::set_continuation_max_bytes`, `src/terminal.rs`, line 803); `snapshot_while_the_output_stops_inside_an_escape_sequence` shows it encodes and restores with tracking on.
+- Every handle of `ghostty-vt` is neither `Send` nor `Sync` (`src/lib.rs`, lines 27 to 29), so the daemon keeps each terminal on a thread of its own (`crates/noetaxis-daemon/src/terminal/emulator.rs`).
+- `libghostty-vt-sys` 0.2.2 clones Ghostty at build time (`libghostty-vt-sys-0.2.2/build.rs`, lines 6, 7 and 357 to 394) and runs `zig build` (line 144); its build failed here with Zig 0.17.1 ("Your Zig version v0.17.1 does not meet the required build version of v0.15.2") and with Zig 0.15.2 (undefined libc symbols when linking Zig's build runner), and `libghostty-vt-0.2.2/src/` has no snapshot function (`src/screen.rs`, line 193, `TrackedGridRef::snapshot`, converts a grid reference).
+- `pty-process` spawns the child as a session leader with its controlling terminal (`pty-process-0.5.4/src/command.rs`, lines 178 to 192; `src/sys.rs`, lines 149 to 155) and gives async halves that resize (`src/pty.rs`, lines 62, 231, 250 and 255); `spawn_and_read_the_childs_output`, `write_reaches_the_child_which_echoes_it` and `resize_sends_sigwinch_and_the_child_reports_the_new_size`, where the child's own `WINCH` trap reports the new size, exercise it.
+- `rustix::process::kill_process` is safe (`rustix-1.1.6/src/process/kill.rs`, line 16); `signal_ends_the_child_with_a_signal_exit_status` ends a child with `SIGTERM` through it and reads the signal from its exit status, and `a_child_that_exits_on_its_own_is_reaped_with_its_exit_code` reads an exit code.
+- `no_zombie_and_no_descriptor_after_the_child_exited_and_was_reaped`, `no_zombie_and_no_descriptor_after_shutdown_while_the_child_ran` and `no_zombie_and_no_descriptor_after_drop_while_the_child_ran` check, one case each, that no process with the child's ID remains, running or defunct, and that the count of `/dev/fd` entries returns to its value from before the PTY was opened.
+- `close_fds::CloseFdsBuilder::cloexecfrom` is safe (`close_fds-0.3.2/src/closefds/mod.rs`, line 87), unlike its `closefrom` (line 118), and on Linux calls `close_range` with `CLOSE_RANGE_CLOEXEC` (`src/closefds/cloexec.rs`, lines 10 to 27); `a_descriptor_inherited_without_close_on_exec_does_not_reach_a_pty_child` (`tests/terminal_leaks.rs`) gives the test process a descriptor without `FD_CLOEXEC` and finds that the PTY child does not keep it (added 2026-12-19, after CI run 50431577897 found the gap).
+- `portable-pty-0.9.0/src/lib.rs`, lines 97, 102 and 138: the blocking reader, writer and `wait`.
+- `nix-0.32.0/src/pty.rs`, lines 256 and 351: `openpty` and the `unsafe fn forkpty`.
+- `vte-0.15.0/src/lib.rs`, lines 1 to 8: a parser that is not by itself a terminal emulator.
+
+Sources:
+
+1. `~/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/{ghostty-vt-0.9.0+ghostty-vt.1.0.1,ghostty-vt-sys-0.9.0+ghostty-vt.1.0.1,libghostty-vt-0.2.2,libghostty-vt-sys-0.2.2,pty-process-0.5.4,close_fds-0.3.2,portable-pty-0.9.0,rustix-1.1.6,nix-0.32.0,alacritty_terminal-0.26.0,vte-0.15.0}/Cargo.toml`, fields `license`, `rust-version` and `edition`, and `cargo metadata --format-version 1 --locked` for `option-ext` 0.2.0 and `webpki-root-certs` 1.0.12 (checked 2026-12-18)
+2. `~/.cargo/registry/index/index.crates.io-1949cf8c6b5b557f/.cache/`, the entry of each candidate, field `pubtime` of the version in the row (checked 2026-12-18)
+
+## 14. Phase 5: MCP server (2026-12-18)
+
+The MCP milestone adds `noetaxis mcp`, a stdio MCP server in the module `mcp` of `noetaxis-cli` that reaches the daemon only through `noetaxis-protocol` and the CLI's client; [ADR 0031](../decisions/0031-mcp-server-placement-and-transport.md) records its placement, transport and SDK, [ADR 0032](../decisions/0032-mcp-agent-identity-and-attribution.md) the identity of a connection, and [ADR 0033](../decisions/0033-mcp-read-tools-and-output-bounds.md) its tools and bounds.
+Section 7 above is the survey of `rmcp` made before; this section records the version pinned and what was verified of it.
+
+| Candidate | Version | Released | License | MSRV | Used or rejected | Reason |
+| --- | --- | --- | --- | --- | --- | --- |
+| `rmcp`, features `server` and `transport-io` | 3.16.0, pinned `~3.16` with `default-features = false` | 2026-12-17 [2] | Apache-2.0 [1] | 1.88 [1] | used, by the CLI only | The official Rust SDK of MCP (section 7): its `ServerHandler`, its stdio transport and its JSON-RPC framing and version negotiation. |
+| `rmcp`, feature `client` | 3.16.0 | 2026-12-17 [2] | Apache-2.0 [1] | 1.88 [1] | used, as a dev-dependency of the CLI only | The scripted client of the MCP tests, over the stdin and stdout of the `noetaxis mcp` child. |
+| `rmcp`, feature `macros` (`rmcp-macros`) | 3.16.0 | 2026-12-17 [2] | Apache-2.0 [1] | 1.88 [1] | not used | The handler is written by hand, so each input schema is written out as documented and no proc-macro crate is compiled (ADR 0031). |
+| `rmcp`, feature `transport-child-process` (`process-wrap`) | 3.16.0 | 2026-12-17 [2] | Apache-2.0 [1] | 1.88 [1] | not used | Its child is killed on drop from a spawned Tokio task; the tests own the child with `std::process` instead (ADR 0031). |
+| `rmcp`, feature `transport-streamable-http-server` | 3.16.0 | 2026-12-17 [2] | Apache-2.0 [1] | 1.88 [1] | not used | Streamable HTTP is decided against for now (ADR 0031). |
+| `schemars` (with `schemars_derive`) | 1.2.3 | 2026-10-12 [2] | MIT [1] | 1.74 [1] | in the CLI's build through rmcp's `server` feature | rmcp's `server` feature requires it (`Cargo.toml`, line 130); no code of this repository names it. |
+| `jsonschema`, `default-features = false` | 0.65.0 | 2026-12-07 [2] | MIT [1] | 1.85.0 [1] | used, as a dev-dependency of the CLI only | Validates every tool's input schema as a JSON Schema in the MCP tests; without its default features `resolve-http`, `resolve-file`, `tls-aws-lc-rs` and `idna`, so it compiles no HTTP client and no TLS (its `Cargo.toml`, `[features]`). |
+
+The highest MSRV of the packages the milestone adds to `Cargo.lock` is `uuid` 1.29.3's 1.89.0 [1], under the workspace `rust-version` of 1.96, which stays ([ADR 0029](../decisions/0029-rust-version-1-96.md)).
+`Cargo.lock` holds one version of `rmcp`.
+In the CLI's normal build rmcp brings `schemars`, `schemars_derive`, `serde_derive_internals`, `dyn-clone`, `ref-cast`, `ref-cast-impl`, `jiff`, `jiff-core`, `jiff-static`, `pastey`, `uuid`, `futures`, `futures-executor`, `futures-io`, `futures-macro`, `portable-atomic`, `portable-atomic-util`, `strum` 0.28, `strum_macros` 0.28, `unicode-general-category`, `foldhash` 0.2 and `tracing-attributes`, each licensed MIT, Apache-2.0, MIT OR Apache-2.0, Unlicense OR MIT (`jiff`) or Zlib (`foldhash`) [1].
+rmcp depends on `tracing` with its default features (`Cargo.toml`, line 1096), so a workspace build compiles `tracing` with its `attributes` feature, and `tracing-attributes` with it, for the daemon too; `cargo tree -p noetaxis-daemon -i tracing-attributes` finds no path, so the daemon's own build keeps the `std` feature only.
+`jsonschema` brings dev-only dependencies, among them `referencing`, `fancy-regex`, `fluent-uri`, `email_address`, `bytecount`, `micromap`, `uuid-simd` and `borrow-or-share`, licensed MIT, MIT OR Apache-2.0 or MIT-0 [1].
+
+### Verified in this repository (2026-12-18)
+
+Crate source paths are relative to `~/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/rmcp-3.16.0/`.
+Test names are tests of `noetaxis-cli`: the unit tests of `src/mcp/`, run with `cargo test --workspace --bin noetaxis -- mcp::`, and `tests/daemon_mcp.rs` and `tests/mcp_boundary.rs`, run with `cargo build --workspace` then `cargo test --workspace --test daemon_mcp --test mcp_boundary`.
+
+- Features (`Cargo.toml`): `default` is `base64`, `chrono`, `macros`, `server` and `skill-digest` (line 98), so the pin turns default features off; `server` is `transport-async-rw`, `schemars`, `pastey` and `uuid` (line 130); `transport-io` adds Tokio's `io-std` and `net` (line 169); `transport-async-rw` Tokio's `io-util` and `tokio-util`'s `codec` (line 159); `client` is `serde_path_to_error` and `tokio-stream` (line 88); `transport-child-process` adds Tokio's `process` and `process-wrap` (line 163); `transport-streamable-http-server` is a feature of its own (line 192); `rust-version` is 1.88 (line 14) and `license` Apache-2.0 (line 28).
+- `transport::stdio()` is Tokio's stdin and stdout (`src/transport/io.rs`, line 20), and a pending read of that stdin cannot be cancelled (lines 17 to 19), so `noetaxis mcp` shuts its runtime down without waiting for it; `the_server_completes_the_handshake_lists_its_tools_and_answers_every_tool` shows the server answering over its pipes and exiting with status 0 once its stdin closes, with every stdout line a JSON-RPC message.
+- A pair of an `AsyncRead` and an `AsyncWrite` is a transport (`src/transport/async_rw.rs`, line 27); the tests give rmcp's client the child's stdout and stdin as that pair (`tests/mcp_support/mod.rs`).
+- `serve_server` (`src/service/server.rs`, line 462) serves a `ServerHandler`; a `tools/call` request reaches its `call_tool` (`src/handler/server.rs`, line 302), whose documentation separates a tool error, `CallToolResult` with `isError: true`, from a JSON-RPC error (lines 631 to 658); the default `list_prompts` and `list_resources` answer method not found without the capability (lines 538 to 559).
+  `daemon_errors_are_tool_errors_and_a_later_call_succeeds` shows a refused call arriving as a tool error at the client and an unknown tool as a JSON-RPC error with code `-32602`.
+- `CallToolResult::structured` and `structured_error` set the value as structured content and its compact JSON text as the one text content, with `isError` false or true (`src/model.rs`, lines 4429 and 4456); `the_result_is_a_tool_error_with_one_error_object` and the tests' `success` and `failure` helpers check both forms.
+- The protocol revisions: `2024-11-05` to `2026-07-28` (`src/model.rs`, lines 169 to 173), every one of them supported by default (lines 204 to 210; `src/handler/server.rs`, lines 500 to 502), `2025-11-25` the newest with an `initialize` handshake (`src/model.rs`, line 201); the handshake of the tests negotiates `2025-11-25`.
+- The `initialize` handler keeps the client's `clientInfo` as the peer's information (`src/handler/server.rs`, line 434), which `noetaxis mcp` never reads (ADR 0032).
+- `TokioChildProcess` kills its child on drop from a task it spawns (`src/transport/child_process.rs`, lines 68 to 78) and puts it in a new process group (line 302); not used (ADR 0031).
+- `jsonschema` 0.65.0: `validator_for` and `meta::is_valid` (`jsonschema-0.65.0/src/lib.rs`, lines 1466 and 2203) check each declared input schema in `the_server_completes_the_handshake_lists_its_tools_and_answers_every_tool`.
+- The dependency boundary: `the_cli_reaches_rmcp_and_never_the_daemon` and `the_core_and_the_protocol_crate_never_reach_rmcp` in `tests/mcp_boundary.rs`, on the graph of `cargo metadata --locked`.
+
+Sources:
+
+1. `~/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/{rmcp-3.16.0,schemars-1.2.3,jsonschema-0.65.0}/Cargo.toml`, fields `license` and `rust-version`, and `cargo metadata --format-version 1 --locked` for the `license` and `rust_version` of every other package named here (checked 2026-12-18)
+2. `~/.cargo/registry/index/index.crates.io-1949cf8c6b5b557f/.cache/`, the entries of `rmcp`, `schemars` and `jsonschema`, field `pubtime` of the version in the row (checked 2026-12-18)
+
+## 15. Phase 5: Claude Code (2026-12-19)
+
+The Claude Code adapter milestone adds the daemon's module `agent`, which runs the installed Claude Code headless for Agent blocks; [ADR 0041](../decisions/0041-claude-code-adapter.md) records the interface, every flag with its source and the permission mechanism.
+Claude Code is not a dependency of any crate: it is an executable the user installs and logs in to, which the daemon runs as a child process and the tests replace with a fake.
+The milestone adds no crate and changes no version in `Cargo.lock`; the fake, `crates/noetaxis-daemon/examples/fake_claude.rs`, uses only the standard library and `serde_json`, already a dependency of the daemon.
+
+| Candidate | Version | Used or rejected | Reason |
+| --- | --- | --- | --- |
+| Claude Code, `claude -p` with stream-json input and output | 2.1.353 [1] | used, as a child process of the daemon | One JSON object per line in both directions, the session ID in its output, `--resume` to continue a session, `--mcp-config` with `--strict-mcp-config` for a run-local MCP server, and `--permission-prompt-tool` to route permission prompts to an MCP tool [1] [2]. |
+| Claude Code interactive, in a Terminal block | 2.1.353 | rejected for Agent blocks | Its output is a rendered screen, not structure, and terminal output never becomes a structured result ([ADR 0040](../decisions/0040-persistent-terminal-blocks.md)). |
+| The Claude Agent SDK | not evaluated further | rejected | A TypeScript or Python library: a second runtime for a Rust daemon. |
+
+### Verified in this repository (2026-12-19)
+
+- `claude --version` printed `2.1.353 (Claude Code)`, and `claude --help` lists `-p, --print`, `--input-format` with `stream-json`, `--output-format` with `stream-json`, `--verbose`, `--mcp-config`, `--strict-mcp-config`, `--permission-mode` with `manual` among its choices and `-r, --resume`, quoted in ADR 0041; `--permission-prompt-tool` has no entry of its own and is named only in the help of `--permission-prompts`.
+- `claude -p --input-format stream-json --output-format stream-json`, run without `--verbose` in a scratch directory, exited 1 with `Error: When using --print, --output-format=stream-json requires --verbose`.
+- One turn run through the adapter of `noetaxisd` on 2026-12-18 wrote the six stream-json lines of `crates/noetaxis-daemon/tests/fixtures/claude-code/transcript.jsonl`, whose README records the command line and the scrub; its `init` line named the MCP server of the run-local configuration as `connected`, and its `tool_result_meta` showed the Bash call accepted by the user's own settings without a permission prompt.
+- Tokio's `Command::process_group` (`tokio-1.54.2/src/process/mod.rs`, line 790) starts each turn's process as the leader of a new group, and rustix's safe `kill_process_group` (`rustix-1.1.6/src/process/kill.rs`, line 35) stops the group, both through features the daemon already enables.
+
+Sources:
+
+1. `claude --version` and `claude --help` of Claude Code 2.1.353, run on 2026-12-19
+2. https://code.claude.com/docs/en/cli-reference, https://code.claude.com/docs/en/headless, https://code.claude.com/docs/en/errors and https://code.claude.com/docs/en/env-vars (read 2026-12-19)
 
 ## Arrow version compatibility
 

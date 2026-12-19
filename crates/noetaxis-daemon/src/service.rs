@@ -6,11 +6,23 @@
 //! closing sessions, snapshots, attach and detach, in [`stream`], the
 //! subscriptions of the event stream, in [`sources`], registering,
 //! listing, showing, removing and discovering the sources of a workspace,
-//! in [`queries`], creating SQL blocks, executing them and showing and
-//! cancelling their queries, in [`artifacts`], showing, paging and
-//! deleting the artifacts that completed queries keep, and, in [`devices`],
+//! in [`knowledge`], reading the schema, the semantic model and the verified
+//! knowledge of a discovered source, resolving terms and validating a
+//! statement without running it, in [`queries`], creating SQL blocks,
+//! executing them, running agent queries under the workspace's query
+//! policy, showing that policy and showing and cancelling their queries, in
+//! [`artifacts`], showing, paging and
+//! deleting the artifacts that completed queries keep, in [`devices`],
 //! enrolling, listing, revoking and authenticating the devices of the
-//! remote listener.
+//! remote listener, in [`approvals`], proposing semantic corrections,
+//! listing, showing and deciding their approvals, showing the approval
+//! policy and denying an approval no one decided in time, in
+//! [`terminals`], creating terminal blocks, showing them, taking snapshots
+//! of their screens, following their output, and sending them input,
+//! resizes and signals, and, in [`agents`], creating Agent blocks, showing
+//! them, sending them messages, resuming them, reading their transcripts
+//! and deciding the tool permissions Claude Code asks for, each turn a
+//! Claude Code process the service drives to its end.
 //! It takes and returns the types of `noetaxis-protocol` and refuses with
 //! its structured [`ErrorBody`]; the transport only carries them.
 //!
@@ -47,8 +59,11 @@
 //! process committed for it and wakes its watchers when it rises
 //! ([`Service::watch_advanced`]).
 //! It is raised after a commit, never before, by every mutation of this
-//! service, by the driver of each query after each of its transitions, and
-//! by the control lines of `noetaxisd run` ([`Service::advanced`]); it
+//! service, by the driver of each query after each of its transitions, by
+//! the timeout of each approval that denies it, by the owner of each
+//! terminal that records its end, by the driver of each Agent block's turn
+//! after each line it records, and by the control lines of
+//! `noetaxisd run` ([`Service::advanced`]); it
 //! carries no event, so a watcher reads the events from the store, where
 //! they already are.
 //! The feeders of [`stream`] are its watchers.
@@ -59,12 +74,15 @@
 //! [`Phase::Serving`], then [`Phase::ShuttingDown`], then
 //! [`Phase::GoingAway`].
 //! Work is admitted only while it serves: the transport takes an
-//! [`Admitted`] ticket with [`Service::admit`] for each mutating request, and
-//! each query's driver holds one until its query reached a terminal state;
-//! once the service stops serving, [`Service::admit`] refuses with
-//! [`ErrorCode::ShuttingDown`].
-//! Each event stream holds a [`Streaming`] ticket from
-//! [`Service::open_stream`] until its close is written.
+//! [`Admitted`] ticket with [`Service::admit`] for each mutating request,
+//! each query's driver holds one until its query reached a terminal state,
+//! the owner of each live terminal holds one until it recorded the
+//! terminal's end, and the driver of each Agent block's turn holds one until
+//! it recorded the turn's end; once the service stops serving,
+//! [`Service::admit`]
+//! refuses with [`ErrorCode::ShuttingDown`].
+//! Each event stream and each terminal output stream holds a [`Streaming`]
+//! ticket from [`Service::open_stream`] until its close is written.
 //!
 //! [`Service::shut_down`], run once on SIGTERM or SIGINT, then:
 //!
@@ -73,21 +91,37 @@
 //!    HTTP connections to close once their request is answered;
 //! 2. cancels every live execution with the stop reason shutdown; each
 //!    driver, which also watches the phase, records its query `interrupted`
-//!    at once, without waiting for the engine's thread to end;
+//!    at once, without waiting for the engine's thread to end; the timeout
+//!    of each pending approval, which watches the phase too, ends without
+//!    settling it, so the approval stays pending; the owner of each live
+//!    terminal, which watches the phase too, kills its process, reaps it,
+//!    persists its final screen, records the terminal `interrupted` with the
+//!    reason `daemon_shutdown` and the status it reaped, ends its output
+//!    streams with [`OutputEnd::GoingAway`] and closes its PTY (see
+//!    "Stopping and restarting" in [`terminals`]); and the driver of each
+//!    Agent block's turn, which watches the phase too, kills its Claude Code
+//!    process with its process group, reaps it and records the block
+//!    `interrupted` with the reason `daemon_shutdown` (see "Stopping and
+//!    restarting" in [`agents`]);
 //! 3. waits, for at most [`SHUTDOWN_WORK_DEADLINE`], until no admitted work
-//!    remains;
+//!    remains, the owners of the terminals and the drivers of the turns
+//!    included;
 //! 4. moves to [`Phase::GoingAway`]: each subscription sends every event
 //!    committed up to then, the `interrupted` ones included, and ends with
 //!    [`StreamEnd::GoingAway`], which the transport closes with the reason
-//!    `going_away`;
+//!    `going_away`, as it closes each terminal output stream;
 //! 5. waits, for at most [`SHUTDOWN_STREAM_DEADLINE`], until every stream
 //!    wrote its close.
 
+pub mod agents;
+pub mod approvals;
 pub mod artifacts;
 pub mod devices;
+pub mod knowledge;
 pub mod queries;
 pub mod sources;
 pub mod stream;
+pub mod terminals;
 
 use std::collections::{HashMap, HashSet};
 use std::future::pending;
@@ -112,11 +146,16 @@ use tokio::{task, time};
 use crate::id::{SessionId, WorkspaceId};
 use crate::store::{self, Committed, KeyedWrite, SessionState, Store, StoreError};
 
+pub use approvals::Resumed;
 pub use queries::{QueryHost, RETENTION};
 pub use sources::{ITEM_PREFIX, PrepareError, SourceHost, Swept};
 pub use stream::{
     DEFAULT_EVENT_RETENTION, EVENT_BUFFER, EVENT_BUFFER_VAR, EVENT_RETENTION_VAR,
     EXTERNAL_COMMIT_CHECK, Next, StreamEnd, SubscribeAnswer, Subscription,
+};
+pub use terminals::{
+    DEFAULT_SCROLLBACK_BYTES as DEFAULT_TERMINAL_SCROLLBACK_BYTES, FollowAnswer, OutputEnd,
+    OutputNext, OutputStream, SCROLLBACK_BYTES_VAR as TERMINAL_SCROLLBACK_BYTES_VAR,
 };
 
 /// The session operations of the protocol over one store.
@@ -130,6 +169,9 @@ pub struct Service {
     queries: QueryHost,
     lifecycle: Lifecycle,
     revocations: devices::Revocations,
+    settling: approvals::Settling,
+    terminals: terminals::Terminals,
+    agents: agents::Agents,
 }
 
 /// How long [`Service::shut_down`] waits for the admitted work, the drivers
@@ -158,6 +200,11 @@ pub enum Phase {
 pub struct ShutDown {
     /// How many live executions it cancelled.
     pub cancelled: usize,
+    /// How many terminals were live when it began, each of which it stops.
+    pub terminals: usize,
+    /// How many Agent blocks ran a turn when it began, each of which it
+    /// stops.
+    pub agent_turns: usize,
     /// Whether every admitted work ended within [`SHUTDOWN_WORK_DEADLINE`].
     pub work_ended: bool,
     /// Whether every event stream wrote its close within
@@ -325,9 +372,15 @@ impl Drop for ClientConnection {
 impl Service {
     /// The service over `store`, whose sources open, keep their secrets and
     /// record their graphs through `sources`, whose queries run and keep
-    /// their artifacts through `queries`, and whose subscriptions queue at
-    /// most [`EVENT_BUFFER`] events.
+    /// their artifacts through `queries`, whose subscriptions queue at most
+    /// [`EVENT_BUFFER`] events, and whose terminals keep at most
+    /// [`DEFAULT_TERMINAL_SCROLLBACK_BYTES`] of history each and persist
+    /// their screens in the state directory of `sources`, and whose Agent
+    /// blocks run the default executables of [`crate::agent`] in that state
+    /// directory.
     pub fn new(store: Arc<Store>, sources: SourceHost, queries: QueryHost) -> Self {
+        let terminals = terminals::Terminals::new(&sources.state_dir());
+        let agents = agents::Agents::new(&sources.state_dir());
         Self {
             store,
             advanced: Signals::default(),
@@ -337,6 +390,9 @@ impl Service {
             queries,
             lifecycle: Lifecycle::default(),
             revocations: devices::Revocations::default(),
+            settling: approvals::Settling::default(),
+            terminals,
+            agents,
         }
     }
 
@@ -397,7 +453,8 @@ impl Service {
         })
     }
 
-    /// A ticket for one event stream, held until its close is written.
+    /// A ticket for one event stream or terminal output stream, held until
+    /// its close is written.
     pub fn open_stream(&self) -> Streaming {
         let streams = &self.lifecycle.streams;
         streams.send_modify(|count| *count = count.saturating_add(1));
@@ -411,8 +468,10 @@ impl Service {
     }
 
     /// Stops the service gracefully: refuses new work, records every live
-    /// query `interrupted`, sends the event streams what is committed and
-    /// closes them; see "Shutting down" in the module documentation.
+    /// query, every live terminal and every Agent block whose turn runs
+    /// `interrupted`, the terminal's and the turn's process killed and
+    /// reaped, sends the event streams what is committed and closes them;
+    /// see "Shutting down" in the module documentation.
     ///
     /// A second call finds the work already stopped and waits only for what
     /// is left.
@@ -425,12 +484,18 @@ impl Service {
             moves
         });
         let cancelled = self.queries.stop_all();
+        // The owner of each live terminal and the driver of each turn watch
+        // the phase and stop them.
+        let terminals = self.live_terminals();
+        let agent_turns = self.live_agent_turns();
         let work_ended = Lifecycle::drained(&self.lifecycle.work, SHUTDOWN_WORK_DEADLINE).await;
         self.lifecycle.phase.send_replace(Phase::GoingAway);
         let streams_closed =
             Lifecycle::drained(&self.lifecycle.streams, SHUTDOWN_STREAM_DEADLINE).await;
         ShutDown {
             cancelled,
+            terminals,
+            agent_turns,
             work_ended,
             streams_closed,
         }
@@ -709,22 +774,22 @@ pub fn protocol_event(event: &store::Event) -> protocol::Event {
 /// The protocol form of a store snapshot, or [`ErrorCode::Internal`] when
 /// the JSON the store keeps for an artifact is not of its shape.
 pub fn protocol_snapshot(snapshot: &store::Snapshot) -> Result<protocol::Snapshot, ErrorBody> {
-    let sql_blocks: HashMap<&str, &str> = snapshot
+    let queries: HashMap<&str, &store::Query> = snapshot
         .queries
         .iter()
-        .map(|query| (query.id.as_str(), query.block_id.as_str()))
+        .map(|query| (query.id.as_str(), query))
         .collect();
     let artifacts = snapshot
         .artifacts
         .iter()
         .map(|artifact| {
-            let sql_block = sql_blocks.get(artifact.query_id.as_str()).ok_or_else(|| {
+            let query = queries.get(artifact.query_id.as_str()).ok_or_else(|| {
                 internal(format!(
                     "artifact {} names query {}, which is not in its workspace",
                     artifact.id, artifact.query_id
                 ))
             })?;
-            artifacts::protocol_artifact(artifact, sql_block)
+            artifacts::protocol_artifact(artifact, query)
         })
         .collect::<Result<_, _>>()?;
     Ok(protocol::Snapshot {
@@ -741,7 +806,7 @@ pub fn protocol_snapshot(snapshot: &store::Snapshot) -> Result<protocol::Snapsho
             .queries
             .iter()
             .map(queries::protocol_query)
-            .collect(),
+            .collect::<Result<_, _>>()?,
         artifacts,
     })
 }
@@ -802,11 +867,22 @@ fn store_error(error: StoreError) -> ErrorBody {
         StoreError::UnknownQuery { .. } => ErrorCode::UnknownQuery,
         StoreError::UnknownArtifact { .. } => ErrorCode::UnknownArtifact,
         StoreError::QuotaExceeded { .. } => ErrorCode::QuotaExceeded,
+        StoreError::InvalidQueryPolicy { .. } => ErrorCode::InvalidRequest,
+        StoreError::InvalidApprovalPolicy { .. } => ErrorCode::InvalidRequest,
+        StoreError::UnknownApproval { .. } => ErrorCode::UnknownApproval,
         StoreError::EmptyDeviceName => ErrorCode::InvalidRequest,
         StoreError::EnrollmentTokenInvalid => ErrorCode::EnrollmentTokenInvalid,
         StoreError::EnrollmentTokenUsed { .. } => ErrorCode::EnrollmentTokenUsed,
         StoreError::EnrollmentTokenExpired { .. } => ErrorCode::EnrollmentTokenExpired,
         StoreError::UnknownDevice { .. } => ErrorCode::UnknownDevice,
+        StoreError::UnknownTerminal { .. } => ErrorCode::UnknownTerminal,
+        StoreError::TerminalNotRunning { .. } => ErrorCode::TerminalNotRunning,
+        StoreError::InvalidTerminal { .. } => ErrorCode::InvalidRequest,
+        StoreError::UnknownAgent { .. } => ErrorCode::UnknownAgentBlock,
+        StoreError::AgentBusy { .. } => ErrorCode::AgentBlockBusy,
+        StoreError::AgentNotResumable { .. } => ErrorCode::AgentBlockNotResumable,
+        StoreError::AgentNotRunning { .. } => ErrorCode::AgentBlockNotRunning,
+        StoreError::InvalidAgent { .. } => ErrorCode::InvalidRequest,
         _ => ErrorCode::Internal,
     };
     ErrorBody::new(code, error.to_string())
@@ -1055,6 +1131,76 @@ mod tests {
                     id: crate::id::DeviceId::mint().unwrap(),
                 },
                 ErrorCode::UnknownDevice,
+            ),
+            (
+                StoreError::UnknownApproval {
+                    id: crate::id::ApprovalId::mint().unwrap(),
+                },
+                ErrorCode::UnknownApproval,
+            ),
+            (
+                StoreError::InvalidApprovalPolicy {
+                    reason: "too long".to_owned(),
+                },
+                ErrorCode::InvalidRequest,
+            ),
+            (
+                StoreError::TimeoutNeverApproves {
+                    id: crate::id::ApprovalId::mint().unwrap(),
+                },
+                ErrorCode::Internal,
+            ),
+            (
+                StoreError::UnknownTerminal {
+                    id: crate::id::BlockId::mint().unwrap(),
+                },
+                ErrorCode::UnknownTerminal,
+            ),
+            (
+                StoreError::TerminalNotRunning {
+                    id: crate::id::BlockId::mint().unwrap(),
+                    state: store::TerminalState::Exited,
+                },
+                ErrorCode::TerminalNotRunning,
+            ),
+            (
+                StoreError::InvalidTerminal {
+                    reason: "no command".to_owned(),
+                },
+                ErrorCode::InvalidRequest,
+            ),
+            (
+                StoreError::UnknownAgent {
+                    id: crate::id::BlockId::mint().unwrap(),
+                },
+                ErrorCode::UnknownAgentBlock,
+            ),
+            (
+                StoreError::AgentBusy {
+                    id: crate::id::BlockId::mint().unwrap(),
+                },
+                ErrorCode::AgentBlockBusy,
+            ),
+            (
+                StoreError::AgentNotResumable {
+                    id: crate::id::BlockId::mint().unwrap(),
+                    state: store::AgentState::Idle,
+                    has_session: true,
+                },
+                ErrorCode::AgentBlockNotResumable,
+            ),
+            (
+                StoreError::AgentNotRunning {
+                    id: crate::id::BlockId::mint().unwrap(),
+                    state: store::AgentState::Failed,
+                },
+                ErrorCode::AgentBlockNotRunning,
+            ),
+            (
+                StoreError::InvalidAgent {
+                    reason: "too long".to_owned(),
+                },
+                ErrorCode::InvalidRequest,
             ),
         ] {
             assert_eq!(store_error(error).code, code);

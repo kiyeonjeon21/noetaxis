@@ -35,7 +35,15 @@
 //! Every write makes one state change and records exactly one event, except
 //! completing a query, which makes three (the query completes, its artifact
 //! is recorded and its Table block is created) and records their three
-//! events with consecutive sequence numbers ([`Committed::events`]).
+//! events with consecutive sequence numbers ([`Committed::events`]), and
+//! queueing an agent query, which makes two (its SQL block is created and
+//! its query queued) and records their two events the same way.
+//! Requesting and settling an approval are writes of this kind too, each
+//! with its one event (see "Approvals" below), and so are creating, resizing,
+//! ending and interrupting a terminal (see "Terminals" below).
+//! The writes of an Agent block record one event per change too, several
+//! in one transaction where they change several things at once, such as a
+//! turn's start with its user message (see "Agent blocks" below).
 //! The sequence number is read and written inside the immediate transaction,
 //! which holds SQLite's write lock, so it rises by one per event of a
 //! workspace across threads and across processes, and each workspace has its
@@ -45,11 +53,15 @@
 //! A write that fails at any point before its commit, its events included,
 //! rolls back as a whole.
 //! The device writes are the exception: devices belong to no workspace, so
-//! they record no event (see "Devices" below).
+//! they record no event (see "Devices" below); so are the query and
+//! approval policy writes, which are administrative (see "Query policies"
+//! below).
 //!
 //! A minted ID is drawn again when the ledger already holds it, and ledger
 //! rows are never deleted, so no ID is minted twice, not even the ID of a
 //! record that was deleted.
+//! Approval IDs are the exception: the `approvals` table, whose rows are
+//! never deleted, is their ledger (see "Approvals" below).
 //!
 //! # Keyed writes
 //!
@@ -64,10 +76,16 @@
 //! recording a discovery run on it ([`Store::register_source_keyed`],
 //! [`Store::remove_source_keyed`],
 //! [`Store::record_source_discovery_keyed`]).
-//! So do creating an SQL block, queueing a query, cancelling it and
-//! deleting an artifact ([`Store::create_block_keyed`],
-//! [`Store::start_query_keyed`], [`Store::cancel_query_keyed`],
-//! [`Store::delete_artifact_keyed`]).
+//! So do creating an SQL block, queueing a query, queueing an agent query
+//! with its SQL block, cancelling a query and deleting an artifact
+//! ([`Store::create_block_keyed`], [`Store::start_query_keyed`],
+//! [`Store::queue_agent_query_keyed`], [`Store::cancel_query_keyed`],
+//! [`Store::delete_artifact_keyed`]), requesting an approval
+//! ([`Store::request_approval_keyed`]), creating a terminal
+//! ([`Store::create_terminal_keyed`]), and creating an Agent block, starting
+//! its turn and recording its tool permission request
+//! ([`Store::create_agent_keyed`], [`Store::start_agent_turn_keyed`],
+//! [`Store::request_agent_permission_keyed`]).
 //! The store treats the fingerprint and the response as opaque text and
 //! compares fingerprints for equality only.
 //!
@@ -121,7 +139,59 @@
 //! without the write lock.
 //! The store keeps only the SHA-256 digest of a token and of a device's
 //! secret, and compares a presented one in constant time.
+//! Granting a device remote terminal input and revoking the grant are
+//! device writes too; a revoked device holds no grant.
 //! See the `devices` submodule for the writes, the refusals and the reads.
+//!
+//! # Approvals
+//!
+//! An approval waits for a person's decision: it is requested pending, with
+//! its `approval.requested` event, and settled exactly once, approved or
+//! denied, with its `approval.approved` or `approval.denied` event; a
+//! decision on a settled approval changes nothing and records no event.
+//! Approval rows are never deleted and a settled one is never changed.
+//! See the `approvals` submodule for the writes, the reads and the
+//! workspace's approval policy, an administrative write like the query
+//! policy.
+//!
+//! # Terminals
+//!
+//! A terminal block is the record of a process on a pseudo-terminal that the
+//! daemon runs, kept in a table of its own with the `blk_` ID of its block.
+//! It is created `running` with its block's `block.created` event, resized
+//! with one `terminal.resized` event each, and leaves `running` exactly once,
+//! to `exited` with one `terminal.exited` event or to `interrupted` with one
+//! `terminal.interrupted` event; a terminal that left `running` is never
+//! changed again.
+//! The store never holds a terminal's output.
+//! See the `terminals` submodule for the states, the writes and the reads.
+//!
+//! # Agent blocks
+//!
+//! An Agent block is the record of a Claude Code session that the daemon
+//! runs headless, kept in a table of its own with the `blk_` ID of its
+//! block, and its transcript, whose items are appended with an index of
+//! their own and never changed.
+//! It is created `running` with its block's `block.created` event and its
+//! first user message; each turn ends exactly once, `idle` or `failed` with
+//! one `agent.turn_ended` event or `interrupted` with one `agent.interrupted`
+//! event, and only a message or a resume starts the next one.
+//! The approval of a Claude Code tool permission belongs to its Agent
+//! block, and an agent query its MCP server made names it as its origin.
+//! See the `agents` submodule for the states, the transcripts, the writes
+//! and the reads.
+//!
+//! # Query policies
+//!
+//! A workspace has at most one query policy, the bounds of its agent
+//! queries ([`QueryPolicy`]); without one it runs under the default policy.
+//! Setting and resetting it ([`Store::set_query_policy`],
+//! [`Store::reset_query_policy`]) are administrative writes: each is one
+//! `BEGIN IMMEDIATE` transaction that advances no sequence and records no
+//! event, like a device write, and a refused one changes nothing.
+//! A policy is refused unless it passes [`QueryPolicy::check`] and every
+//! source it allows is a source of its workspace.
+//! [`Store::query_policy`] reads it.
 //!
 //! # Retention
 //!
@@ -155,10 +225,11 @@
 //! Every read runs in one read transaction of the read-only connection, so it
 //! sees one committed state and never waits for a write.
 //!
-//! [`Store::snapshot`] reads a workspace, its sessions, blocks, sources,
-//! queries and artifacts in one read transaction, so they are the state right after the
-//! event numbered by the workspace's `last_seq`, which is the snapshot's
-//! sequence number ([`Snapshot::seq`]).
+//! [`Store::snapshot`] reads a workspace, its sessions, blocks, terminal
+//! and Agent blocks included, sources, queries and artifacts in one read
+//! transaction, so they are the state right after the event numbered by the
+//! workspace's `last_seq`, which is the snapshot's sequence number
+//! ([`Snapshot::seq`]).
 //! [`Store::events_after`] reads, in one read transaction, the events after
 //! a cursor in order with the oldest retained and the latest sequence
 //! number, or answers [`EventsAfter::TooOld`] when retention deleted events
@@ -172,10 +243,13 @@
 //! [`Store::recorded_artifacts`] reads the artifacts such a copy records
 //! without writing to it, for the portable export (`crate::export`).
 
+mod agents;
+mod approvals;
 mod devices;
 mod migrations;
 mod queries;
 mod records;
+mod terminals;
 
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
@@ -193,20 +267,33 @@ use rusqlite::{
 };
 use serde_json::{Value, json};
 
+pub use agents::{
+    Agent, AgentInterruption, AgentItems, AgentPermission, AgentPermissionDecision, AgentState,
+    AgentStateReason, AgentTranscriptPage, AgentTurnStart, MAX_AGENT_ENTRY_BYTES,
+    MAX_AGENT_NAME_BYTES, NewAgent, NewAgentPermission, NewAgentTurn,
+};
+pub use approvals::{
+    Approval, ApprovalDecider, ApprovalState, NewApproval, SettleOutcome, Settlement,
+};
 pub use devices::{Device, DeviceVerdict, EnrolledDevice, IssuedEnrollmentToken};
 pub use migrations::{MIGRATIONS, Migration, SCHEMA_VERSION};
 pub use records::{
-    Artifact, Block, BlockConfig, BlockLifecycle, BlockLimits, BlockType, Committed, Event,
-    EventKind, EventsAfter, ExecutionState, KeyedWrite, NewArtifact, NewSource, Query,
-    QueryCompletion, QueryError, Session, SessionState, Snapshot, Source, SourceDiscovery,
-    SourceKind, SqlBlock, TableBlock, TableColumn, Workspace,
+    AgentQuery, Artifact, Block, BlockConfig, BlockLifecycle, BlockLimits, BlockType, Committed,
+    Event, EventKind, EventsAfter, ExecutionState, KeyedWrite, NewAgentQuery, NewArtifact,
+    NewSource, Query, QueryCompletion, QueryError, Session, SessionState, Snapshot, Source,
+    SourceDiscovery, SourceKind, SqlBlock, TableBlock, TableColumn, TerminalBlock, Workspace,
 };
 pub(crate) use records::{engine_from_name, engine_name};
+pub use terminals::{
+    NewTerminal, Terminal, TerminalExitReason, TerminalExitStatus, TerminalInterruption,
+    TerminalSize, TerminalState,
+};
 
 use crate::id::{
-    self, ArtifactId, BlockId, DeviceId, EnrollmentTokenId, EventId, IdError, IdKind, QueryId,
-    SessionId, SourceId, WorkspaceId,
+    self, ApprovalId, ArtifactId, BlockId, DeviceId, EnrollmentTokenId, EventId, IdError, IdKind,
+    QueryId, SessionId, SourceId, WorkspaceId,
 };
+use crate::policy::QueryPolicy;
 use crate::state_dir::{self, StateDirError};
 
 /// The name of the database file in the state directory.
@@ -321,6 +408,13 @@ pub enum StoreError {
     MintExhausted {
         /// The kind of ID.
         kind: IdKind,
+        /// How many IDs were drawn.
+        attempts: u32,
+    },
+
+    /// Every ID drawn for a new approval was already an approval's.
+    #[error("cannot mint a new approval ID: {attempts} drawn IDs were all minted before")]
+    ApprovalIdExhausted {
         /// How many IDs were drawn.
         attempts: u32,
     },
@@ -456,6 +550,111 @@ pub enum StoreError {
         workspace: WorkspaceId,
         /// The name that is taken.
         name: String,
+    },
+
+    /// A query policy is outside the bounds of a policy; nothing was
+    /// changed.
+    #[error("{reason}")]
+    InvalidQueryPolicy {
+        /// Which limit is outside its bounds, and its bounds.
+        reason: String,
+    },
+
+    /// An approval policy is outside the bounds of a policy; nothing was
+    /// changed.
+    #[error("{reason}")]
+    InvalidApprovalPolicy {
+        /// Which setting is outside its bounds, and its bounds.
+        reason: String,
+    },
+
+    /// No approval has the ID.
+    #[error("no approval has the ID {id}")]
+    UnknownApproval {
+        /// The ID that was asked for.
+        id: ApprovalId,
+    },
+
+    /// An approval was to be approved with its timeout as the decider; the
+    /// timeout only ever denies, so nothing was changed.
+    #[error("the timeout of approval {id} only ever denies it")]
+    TimeoutNeverApproves {
+        /// The approval.
+        id: ApprovalId,
+    },
+
+    /// No terminal has the ID.
+    #[error("no terminal has the ID {id}")]
+    UnknownTerminal {
+        /// The ID that was asked for.
+        id: BlockId,
+    },
+
+    /// A terminal that left `running` was to be resized or ended; nothing
+    /// was changed.
+    #[error("terminal {id} is {state}, not running")]
+    TerminalNotRunning {
+        /// The terminal.
+        id: BlockId,
+        /// The state it is in.
+        state: TerminalState,
+    },
+
+    /// A terminal, a size or an exit status the store does not record;
+    /// nothing was changed.
+    #[error("{reason}")]
+    InvalidTerminal {
+        /// What is wrong with it.
+        reason: String,
+    },
+
+    /// No Agent block has the ID.
+    #[error("no Agent block has the ID {id}")]
+    UnknownAgent {
+        /// The ID that was asked for.
+        id: BlockId,
+    },
+
+    /// A turn was to start on an Agent block that runs one; nothing was
+    /// changed.
+    #[error("Agent block {id} runs a turn; send the message when it ends")]
+    AgentBusy {
+        /// The Agent block.
+        id: BlockId,
+    },
+
+    /// A resume was asked of an Agent block that is `idle` or has no
+    /// recorded Claude Code session; nothing was changed.
+    #[error(
+        "Agent block {id} is {state}{}; {}",
+        if *has_session { "" } else { " without a recorded Claude Code session" },
+        if *state == AgentState::Idle { "send it a message" } else { "send it a message to start a new session" }
+    )]
+    AgentNotResumable {
+        /// The Agent block.
+        id: BlockId,
+        /// The state it is in.
+        state: AgentState,
+        /// Whether it has a recorded Claude Code session ID.
+        has_session: bool,
+    },
+
+    /// Claude Code's output, a turn's end or a permission request was to be
+    /// recorded for an Agent block that runs no turn; nothing was changed.
+    #[error("Agent block {id} runs no turn; it is {state}")]
+    AgentNotRunning {
+        /// The Agent block.
+        id: BlockId,
+        /// The state it is in.
+        state: AgentState,
+    },
+
+    /// An Agent block, a transcript entry, a session ID or a permission
+    /// request the store does not record; nothing was changed.
+    #[error("{reason}")]
+    InvalidAgent {
+        /// What is wrong with it.
+        reason: String,
     },
 
     /// A device name is empty.
@@ -928,12 +1127,32 @@ impl Store {
     /// `workspace_id`, and records its [`EventKind::BlockCreated`] event.
     ///
     /// The block starts [`BlockLifecycle::Draft`] at version 1.
+    /// A terminal configuration is refused with
+    /// [`StoreError::InvalidTerminal`]: a terminal block is recorded with
+    /// its process by [`Store::create_terminal_keyed`]; and an Agent
+    /// configuration with [`StoreError::InvalidAgent`]: an Agent block is
+    /// recorded with its first turn by [`Store::create_agent_keyed`].
     pub fn create_block(
         &self,
         workspace_id: &WorkspaceId,
         session_id: &SessionId,
         config: BlockConfig,
     ) -> Result<Committed<Block>, StoreError> {
+        match config {
+            BlockConfig::Terminal(_) => {
+                return Err(StoreError::InvalidTerminal {
+                    reason: "a terminal block is created with its process, as a terminal"
+                        .to_owned(),
+                });
+            }
+            BlockConfig::Agent => {
+                return Err(StoreError::InvalidAgent {
+                    reason: "an Agent block is created with its first message, as an Agent block"
+                        .to_owned(),
+                });
+            }
+            BlockConfig::Sql(_) | BlockConfig::Table(_) => {}
+        }
         self.write(|transaction, path| {
             require_workspace(transaction, path, workspace_id)?;
             require_open_session(transaction, path, workspace_id, session_id)?;
@@ -946,7 +1165,7 @@ impl Store {
                 BlockLifecycle::Draft,
                 unix_millis(),
             )?;
-            let event = record_block_created(transaction, path, &block)?;
+            let event = record_block_created(transaction, path, &block, None)?;
             Ok(Committed::one(block, event))
         })
     }
@@ -1043,8 +1262,9 @@ impl Store {
         })
     }
 
-    /// Every block of the workspace `workspace_id`, in the order they were
-    /// created.
+    /// Every SQL and Table block of the workspace `workspace_id`, in the
+    /// order they were created; its terminal blocks are read with
+    /// [`Store::terminals`] and its Agent blocks with [`Store::agents`].
     pub fn blocks(&self, workspace_id: &WorkspaceId) -> Result<Vec<Block>, StoreError> {
         self.read(|connection, path| {
             require_workspace(connection, path, workspace_id)?;
@@ -1160,6 +1380,100 @@ impl Store {
         self.read(|connection, path| require_source(connection, path, id))
     }
 
+    /// The query policy set for the workspace `workspace_id`, or `None` when
+    /// it has none and runs under the default policy; see "Query policies"
+    /// in the module documentation.
+    pub fn query_policy(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> Result<Option<QueryPolicy>, StoreError> {
+        self.read(|connection, path| {
+            require_workspace(connection, path, workspace_id)?;
+            read_query_policy(connection, path, workspace_id)
+        })
+    }
+
+    /// Sets the query policy of the workspace `workspace_id` to `policy`,
+    /// replacing the one it had; see "Query policies" in the module
+    /// documentation.
+    ///
+    /// A policy outside its bounds is refused with
+    /// [`StoreError::InvalidQueryPolicy`], and one that allows a source of
+    /// another workspace or an unknown one with [`StoreError::UnknownSource`].
+    pub fn set_query_policy(
+        &self,
+        workspace_id: &WorkspaceId,
+        policy: &QueryPolicy,
+    ) -> Result<(), StoreError> {
+        policy
+            .check()
+            .map_err(|reason| StoreError::InvalidQueryPolicy { reason })?;
+        let limit = |value: u64| {
+            i64::try_from(value).map_err(|_| StoreError::InvalidQueryPolicy {
+                reason: format!("the query policy limit {value} is too large to keep"),
+            })
+        };
+        let max_rows = limit(policy.max_rows)?;
+        let max_result_bytes = limit(policy.max_result_bytes)?;
+        let statement_timeout_ms = limit(policy.statement_timeout_ms)?;
+        let allowed = policy.allowed_source_ids.as_ref().map(|ids| {
+            Value::from(
+                ids.iter()
+                    .map(|id| Value::from(id.as_str()))
+                    .collect::<Vec<_>>(),
+            )
+            .to_string()
+        });
+        self.write_unsequenced(|transaction, path| {
+            require_workspace(transaction, path, workspace_id)?;
+            for id in policy.allowed_source_ids.iter().flatten() {
+                let source = require_source(transaction, path, id)?;
+                if source.workspace_id != *workspace_id {
+                    // A source of another workspace is not told apart from
+                    // an unknown one.
+                    return Err(StoreError::UnknownSource { id: id.clone() });
+                }
+            }
+            transaction
+                .execute(
+                    "INSERT INTO workspace_query_policies (workspace_id, max_rows, \
+                     max_result_bytes, statement_timeout_ms, allowed_source_ids, updated_at) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
+                     ON CONFLICT (workspace_id) DO UPDATE SET max_rows = excluded.max_rows, \
+                     max_result_bytes = excluded.max_result_bytes, \
+                     statement_timeout_ms = excluded.statement_timeout_ms, \
+                     allowed_source_ids = excluded.allowed_source_ids, \
+                     updated_at = excluded.updated_at",
+                    params![
+                        workspace_id.as_str(),
+                        max_rows,
+                        max_result_bytes,
+                        statement_timeout_ms,
+                        allowed,
+                        unix_millis()
+                    ],
+                )
+                .map_err(at(path, "record the query policy"))?;
+            Ok(())
+        })
+    }
+
+    /// Removes the query policy of the workspace `workspace_id`, so it runs
+    /// under the default policy again, and answers whether it had one; see
+    /// "Query policies" in the module documentation.
+    pub fn reset_query_policy(&self, workspace_id: &WorkspaceId) -> Result<bool, StoreError> {
+        self.write_unsequenced(|transaction, path| {
+            require_workspace(transaction, path, workspace_id)?;
+            let removed = transaction
+                .execute(
+                    "DELETE FROM workspace_query_policies WHERE workspace_id = ?1",
+                    [workspace_id.as_str()],
+                )
+                .map_err(at(path, "remove the query policy"))?;
+            Ok(removed > 0)
+        })
+    }
+
     /// The response a keyed write stored under `key` for the request
     /// `fingerprint`, or `None` when no write stored the key.
     ///
@@ -1176,15 +1490,16 @@ impl Store {
         self.read(|connection, path| stored_response(connection, path, key, fingerprint))
     }
 
-    /// The workspace `workspace_id` with its sessions, blocks, sources,
-    /// queries and artifacts, read in one read transaction; its `last_seq`
-    /// is the sequence number the snapshot reflects.
+    /// The workspace `workspace_id` with its sessions, blocks, its terminal
+    /// and Agent blocks among them, sources, queries and artifacts, read in
+    /// one read transaction; its `last_seq` is the sequence number the
+    /// snapshot reflects.
     pub fn snapshot(&self, workspace_id: &WorkspaceId) -> Result<Snapshot, StoreError> {
         self.read(|connection, path| {
             Ok(Snapshot {
                 workspace: require_workspace(connection, path, workspace_id)?,
                 sessions: list_sessions(connection, path, workspace_id)?,
-                blocks: list_blocks(connection, path, workspace_id)?,
+                blocks: terminals::list_all_blocks(connection, path, workspace_id)?,
                 sources: list_sources(connection, path, workspace_id)?,
                 queries: queries::list_queries(connection, path, workspace_id)?,
                 artifacts: queries::list_artifacts(connection, path, Some(workspace_id))?,
@@ -1250,7 +1565,8 @@ impl Store {
         })
     }
 
-    /// The block `id`.
+    /// The SQL or Table block `id`; a terminal block is read with
+    /// [`Store::terminal`] and an Agent block with [`Store::agent`].
     pub fn block(&self, id: &BlockId) -> Result<Block, StoreError> {
         self.read(|connection, path| require_block(connection, path, id))
     }
@@ -1346,7 +1662,7 @@ impl Store {
         if found > i64::from(SCHEMA_VERSION) {
             return Err(newer_version(database, found));
         }
-        queries::list_artifacts(&transaction, database, None)
+        queries::list_recorded_artifacts(&transaction, database, found)
     }
 
     /// Sets, or clears with `None`, the [`BeforeCommit`] check every write
@@ -2118,11 +2434,13 @@ fn insert_block(
     })
 }
 
-/// Inserts the [`EventKind::BlockCreated`] event of the new `block`.
+/// Inserts the [`EventKind::BlockCreated`] event of the new `block`, with
+/// the `attribution` of the agent query it belongs to, if any.
 fn record_block_created(
     transaction: &Connection,
     path: &Path,
     block: &Block,
+    attribution: Option<&Value>,
 ) -> Result<Event, StoreError> {
     record_event(
         transaction,
@@ -2130,14 +2448,27 @@ fn record_block_created(
         &block.workspace_id,
         EventKind::BlockCreated,
         block.id.as_str(),
-        json!({
-            "session_id": block.session_id.as_str(),
-            "block_type": block.block_type().as_str(),
-            "lifecycle": block.lifecycle.as_str(),
-            "version": block.version,
-        }),
+        attributed(
+            json!({
+                "session_id": block.session_id.as_str(),
+                "block_type": block.block_type().as_str(),
+                "lifecycle": block.lifecycle.as_str(),
+                "version": block.version,
+            }),
+            attribution,
+        ),
         block.created_at,
     )
+}
+
+/// `payload` with the field `attribution` set to `attribution` when one is
+/// given, for an event of an agent query, and as it is otherwise, so the
+/// events of every other request do not have the field.
+fn attributed(mut payload: Value, attribution: Option<&Value>) -> Value {
+    if let (Some(attribution), Some(object)) = (attribution, payload.as_object_mut()) {
+        object.insert("attribution".to_owned(), attribution.clone());
+    }
+    payload
 }
 
 /// Every session of the workspace `workspace_id`, in the order they were
@@ -2544,6 +2875,50 @@ fn require_source(
     .into_iter()
     .next()
     .ok_or_else(|| StoreError::UnknownSource { id: id.clone() })
+}
+
+/// The query policy of the workspace `workspace_id`, if it has one.
+fn read_query_policy(
+    connection: &Connection,
+    path: &Path,
+    workspace_id: &WorkspaceId,
+) -> Result<Option<QueryPolicy>, StoreError> {
+    let row: Option<(i64, i64, i64, Option<String>)> = connection
+        .query_row(
+            "SELECT max_rows, max_result_bytes, statement_timeout_ms, allowed_source_ids \
+             FROM workspace_query_policies WHERE workspace_id = ?1",
+            [workspace_id.as_str()],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .optional()
+        .map_err(at(path, "read the query policy"))?;
+    let Some((max_rows, max_result_bytes, statement_timeout_ms, allowed)) = row else {
+        return Ok(None);
+    };
+    let allowed_source_ids = allowed
+        .map(|text| {
+            let ids: Vec<String> = serde_json::from_str(&text).map_err(|error| {
+                corrupt(
+                    path,
+                    format!(
+                        "the query policy of workspace {workspace_id} has allowed sources \
+                         that are not a JSON array of IDs: {error}"
+                    ),
+                )
+            })?;
+            ids.iter().map(|id| stored_id(path, id)).collect()
+        })
+        .transpose()?;
+    Ok(Some(QueryPolicy {
+        max_rows: stored_count(path, "a query policy's row limit", max_rows)?,
+        max_result_bytes: stored_count(path, "a query policy's byte limit", max_result_bytes)?,
+        statement_timeout_ms: stored_count(
+            path,
+            "a query policy's statement timeout",
+            statement_timeout_ms,
+        )?,
+        allowed_source_ids,
+    }))
 }
 
 const EVENT_COLUMNS: &str = "id, workspace_id, seq, kind, subject_id, payload, recorded_at";

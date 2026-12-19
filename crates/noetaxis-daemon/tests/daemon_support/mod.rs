@@ -38,6 +38,19 @@
 //! A test of the remote listener includes `remote.rs` beside this file,
 //! which starts the daemon with `--remote-listen` and reads the remote line
 //! the daemon prints before its readiness line from [`Daemon`]'s preamble.
+//! A test of approvals includes `approvals.rs` beside this file, a client
+//! with a discovered source that proposes corrections, reads approvals and
+//! reads the state of the source's graph a decision may change.
+//! A test of terminals includes `terminals.rs` beside this file, which
+//! creates terminals, follows their output streams and waits for their
+//! states and persisted screens.
+//! A test of Agent blocks includes `agents.rs` beside this file, which runs
+//! the daemon with the fake Claude Code of `examples/fake_claude.rs`,
+//! creates Agent blocks, sends them messages and follows their turns'
+//! events.
+//! A test of terminal leaks includes `processes.rs` beside this file, which
+//! counts a daemon's open descriptors and reads the state, parent and
+//! children of processes from outside the daemon.
 
 use std::fs;
 use std::io::{BufRead, BufReader, Read};
@@ -110,6 +123,9 @@ impl Daemon {
             .env_remove("NOETAXIS_ARTIFACT_MAX_ROWS")
             .env_remove("NOETAXIS_ARTIFACT_MAX_BYTES")
             .env_remove("NOETAXIS_WORKSPACE_QUOTA_BYTES")
+            .env_remove("NOETAXIS_TERMINAL_SCROLLBACK_BYTES")
+            .env_remove("NOETAXIS_CLAUDE_CODE")
+            .env_remove("NOETAXIS_EXECUTABLE")
             .env("NOETAXIS_SECRET_BACKEND", "file")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())

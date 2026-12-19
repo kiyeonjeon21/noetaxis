@@ -20,10 +20,44 @@
 //! a completion recording its three events atomically, the artifact quota,
 //! artifact deletion freeing it, startup interruption of queued and running
 //! queries only, keyed replays, and the queries and artifacts of a snapshot.
+//! Agent queries: the SQL block and its queued query written in one keyed
+//! transaction with two attributed events, the attribution on every later
+//! event of the query and copied to its artifact, a replay and a reused key
+//! changing nothing, a failure before the commit leaving neither, and no
+//! attribution on the events of any other query.
 //! An SQL block follows its most recent query: an older query that ends in
 //! any terminal state after a newer one was queued leaves the block, its
 //! version and the lifecycle its event reports to the newer one, also when
 //! startup recovery interrupts two unfinished queries of one block.
+//! Approvals: requested pending with their one event in one keyed
+//! transaction, settled once with their one event, the same decision again
+//! answered with the same record and no event, a different one refused as a
+//! conflict, an unknown ID, the timeout never approving, a failure before
+//! the commit leaving neither the change nor its event, an open session and
+//! a block of its workspace required, and every approval read back with its
+//! decision after a reopen.
+//! Terminals: created `running` once per key in an open session with their
+//! block's one `block.created` event, an invalid terminal, an unknown or
+//! closed session and an unknown ID refused, one event per resize and none
+//! for the same size, one event for the end, every change of an ended
+//! terminal refused with the record and the event log unchanged, a running
+//! terminal interrupted exactly once, by a graceful stop or by the restart
+//! that finds it running, and the terminal blocks of a snapshot among the
+//! other blocks in creation order.
+//! Agent blocks: created `running` once per key in an open session with
+//! their block's `block.created` and their first message in one
+//! transaction, an invalid block, an unknown or closed session and an
+//! unknown ID refused, one event per transcript item at the next index, the
+//! entries other writes record and texts past their caps refused, a cut
+//! text flagged, a session ID recorded once, a turn ended exactly once with
+//! its result or without, a busy block and a resume without a session or of
+//! an idle block refused, a running block interrupted exactly once, by a
+//! graceful stop or by the restart that finds it running, with its
+//! transcript kept, bounded transcript pages, a tool permission recorded
+//! with the policy's outcome or with an approval of its block in one keyed
+//! transaction and its outcome recorded once when the approval settles, and
+//! an agent query that names its origin Agent block in its query, its
+//! artifact and its artifact's event.
 //!
 //! Deleted and corrupted records are made by hand with `rusqlite`, since the
 //! store offers no delete.
@@ -39,12 +73,25 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 
 use noetaxis_core::Engine;
-use noetaxis_daemon::id::{ArtifactId, BlockId, QueryId, SessionId, SourceId, WorkspaceId};
+use noetaxis_daemon::id::{
+    ApprovalId, ArtifactId, BlockId, DeviceId, QueryId, SessionId, SourceId, WorkspaceId,
+};
 use noetaxis_daemon::store::{
-    Artifact, Block, BlockConfig, BlockLifecycle, BlockLimits, BlockType, Committed, DATABASE_FILE,
-    Event, EventKind, EventsAfter, ExecutionState, KeyedWrite, NewArtifact, NewSource, Query,
-    QueryError, Session, SessionState, Snapshot, Source, SourceDiscovery, SourceKind, SqlBlock,
-    Store, StoreError, TableBlock, TableColumn, Workspace,
+    Agent, AgentInterruption, AgentPermission, AgentPermissionDecision, AgentQuery, AgentState,
+    AgentStateReason, AgentTurnStart, Approval, ApprovalDecider, ApprovalState, Artifact, Block,
+    BlockConfig, BlockLifecycle, BlockLimits, BlockType, Committed, DATABASE_FILE, Event,
+    EventKind, EventsAfter, ExecutionState, KeyedWrite, MAX_AGENT_NAME_BYTES, NewAgent,
+    NewAgentPermission, NewAgentQuery, NewAgentTurn, NewApproval, NewArtifact, NewSource,
+    NewTerminal, Query, QueryError, Session, SessionState, SettleOutcome, Settlement, Snapshot,
+    Source, SourceDiscovery, SourceKind, SqlBlock, Store, StoreError, TableBlock, TableColumn,
+    Terminal, TerminalBlock, TerminalExitReason, TerminalExitStatus, TerminalInterruption,
+    TerminalSize, TerminalState, Workspace,
+};
+use noetaxis_protocol::{
+    AgentPermissionOutcome, AgentTranscriptEntry, AgentTranscriptItem, AgentTurnOutcome,
+    AgentTurnResult, BoundedText, InvalidLineReason, MAX_AGENT_EXCERPT_BYTES,
+    MAX_AGENT_MESSAGE_BYTES, MAX_AGENT_TOOL_INPUT_BYTES, MAX_AGENT_TOOL_RESULT_BYTES,
+    MAX_TRANSCRIPT_PAGE_ITEMS, Principal,
 };
 use rusqlite::Connection;
 use serde_json::json;
@@ -423,6 +470,9 @@ fn blocks_keep_their_type_and_id_and_advance_their_version_only_on_a_change() {
         let changed_config = match &config {
             BlockConfig::Sql(_) => sql_config("SELECT 2"),
             BlockConfig::Table(_) => table_config(4),
+            BlockConfig::Terminal(_) | BlockConfig::Agent => {
+                panic!("a terminal or Agent block is not created here")
+            }
         };
         let changed = store
             .update_block_config(&block.id, changed_config.clone())
@@ -1280,6 +1330,30 @@ fn project_events(events: &[Event]) -> Projection {
                     .unwrap();
                 block.2 = event.payload["block_version"].as_u64().unwrap();
             }
+            // A snapshot holds no approvals: they are read through their
+            // list.
+            EventKind::ApprovalRequested
+            | EventKind::ApprovalApproved
+            | EventKind::ApprovalDenied => {}
+            // A terminal's end and an Agent block's turn move its block as
+            // the event says; a resize, a transcript item and a recorded
+            // session leave it.
+            EventKind::TerminalExited
+            | EventKind::TerminalInterrupted
+            | EventKind::AgentTurnStarted
+            | EventKind::AgentTurnEnded
+            | EventKind::AgentInterrupted => {
+                let block = projection
+                    .blocks
+                    .iter_mut()
+                    .find(|(id, _, _)| *id == event.subject_id)
+                    .unwrap();
+                block.1 = BlockLifecycle::parse(&text("block_lifecycle")).unwrap();
+                block.2 = event.payload["block_version"].as_u64().unwrap();
+            }
+            EventKind::TerminalResized
+            | EventKind::AgentItemAppended
+            | EventKind::AgentSessionRecorded => {}
         }
     }
     projection
@@ -1319,6 +1393,42 @@ fn a_snapshot_is_the_state_at_its_sequence_number_while_a_writer_commits() {
                         store
                             .set_block_state(&block.id, BlockLifecycle::Running)
                             .unwrap();
+                        let terminal = create_terminal(
+                            &store,
+                            session,
+                            &new_terminal("/bin/sh"),
+                            &format!("terminal-{round}"),
+                        )
+                        .record;
+                        store
+                            .resize_terminal(
+                                &terminal.id,
+                                TerminalSize {
+                                    rows: 40,
+                                    cols: 100,
+                                },
+                            )
+                            .unwrap();
+                        if round % 8 == 2 {
+                            store
+                                .exit_terminal(&terminal.id, TerminalExitStatus::Code(0), 0)
+                                .unwrap();
+                        }
+                        let agent = create_agent(
+                            &store,
+                            session,
+                            "How many rows?",
+                            &format!("agent-{round}"),
+                        )
+                        .record;
+                        store
+                            .append_agent_items(&agent.id, &output_entries()[..2])
+                            .unwrap();
+                        if round % 8 == 2 {
+                            store
+                                .finish_agent_turn(&agent.id, &success("done"))
+                                .unwrap();
+                        }
                     }
                     _ => {
                         store.close_session(&open.remove(0)).unwrap();
@@ -1346,7 +1456,31 @@ fn a_snapshot_is_the_state_at_its_sequence_number_while_a_writer_commits() {
     assert_eq!(last.seq(), u64::try_from(events.len()).unwrap());
     assert_eq!(last.workspace, store.workspace(&id).unwrap());
     assert_eq!(last.sessions, store.sessions(&id).unwrap());
-    assert_eq!(last.blocks, store.blocks(&id).unwrap());
+    let (agent_blocks, blocks): (Vec<Block>, Vec<Block>) = last
+        .blocks
+        .iter()
+        .cloned()
+        .partition(|block| block.block_type() == BlockType::Agent);
+    let agents: Vec<Block> = store
+        .agents(&id)
+        .unwrap()
+        .iter()
+        .map(Agent::block)
+        .collect();
+    assert_eq!(agent_blocks, agents);
+    assert_eq!(agents.len(), 20);
+    let (terminal_blocks, blocks): (Vec<Block>, Vec<Block>) = blocks
+        .into_iter()
+        .partition(|block| block.block_type() == BlockType::Terminal);
+    assert_eq!(blocks, store.blocks(&id).unwrap());
+    let terminals: Vec<Block> = store
+        .terminals(&id)
+        .unwrap()
+        .iter()
+        .map(Terminal::block)
+        .collect();
+    assert_eq!(terminal_blocks, terminals);
+    assert_eq!(terminals.len(), 20);
     assert_eq!(last.sources, store.sources(&id).unwrap());
     for snapshot in &snapshots {
         let seq = usize::try_from(snapshot.seq()).unwrap();
@@ -3308,4 +3442,3005 @@ fn recovery_interrupts_two_unfinished_queries_of_one_block_and_leaves_it_to_the_
     assert_block_stands(&setup, &one.id, BlockLifecycle::Completed, one_version);
     assert_eq!(store.query(&completed.id).unwrap(), completed);
     assert!(store.interrupt_unfinished().unwrap().is_empty());
+}
+
+/// The response the tests store for a keyed agent query.
+fn render_agent_query(committed: &Committed<AgentQuery>) -> Result<String, String> {
+    Ok(json!({
+        "block_id": committed.record.block.id.as_str(),
+        "query_id": committed.record.query.id.as_str(),
+        "seq": committed.event.as_ref().map(|event| event.seq),
+    })
+    .to_string())
+}
+
+#[test]
+fn an_agent_query_is_written_with_its_block_in_one_keyed_transaction_and_attributed_throughout() {
+    let dir = scratch("agent-query");
+    let setup = query_setup(&dir);
+    let store = &setup.store;
+    let attribution = json!({
+        "kind": "agent",
+        "principal": {"type": "local_owner"},
+        "workspace_id": setup.workspace.id.as_str(),
+        "session_id": setup.session.id.as_str(),
+        "client": null,
+    });
+    let sql = || sql_on(&setup.source.id, "SELECT id FROM users");
+    let last_seq = store.workspace(&setup.workspace.id).unwrap().last_seq;
+
+    // A failure at the commit leaves neither the block nor the query.
+    let before = dump(&dir);
+    let ledger_before = ledger(&dir);
+    store
+        .set_before_commit(Some(Box::new(|_: &Connection| {
+            Err("injected failure".to_owned())
+        })))
+        .unwrap();
+    assert!(matches!(
+        store.queue_agent_query_keyed(
+            &setup.session.id,
+            NewAgentQuery {
+                sql: sql(),
+                route: Some(Engine::Sqlite),
+                attribution: attribution.clone(),
+                origin_block_id: None,
+            },
+            "key-agent",
+            "agent",
+            render_agent_query,
+        ),
+        Err(StoreError::RolledBack { .. })
+    ));
+    assert!(dump(&dir) == before, "a failed agent query left a change");
+    assert_eq!(ledger(&dir), ledger_before);
+    store.set_before_commit(None).unwrap();
+
+    let (committed, response) = applied(
+        store
+            .queue_agent_query_keyed(
+                &setup.session.id,
+                NewAgentQuery {
+                    sql: sql(),
+                    route: Some(Engine::Sqlite),
+                    attribution: attribution.clone(),
+                    origin_block_id: None,
+                },
+                "key-agent",
+                "agent",
+                render_agent_query,
+            )
+            .unwrap(),
+    );
+    let AgentQuery { block, query } = &committed.record;
+    assert_eq!(seqs(&committed.events), [last_seq + 1, last_seq + 2]);
+    assert_eq!(committed.event.as_ref(), committed.events.last());
+    assert_eq!(
+        committed
+            .events
+            .iter()
+            .map(|event| (event.kind, event.subject_id.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            (EventKind::BlockCreated, block.id.as_str()),
+            (EventKind::QueryQueued, query.id.as_str()),
+        ]
+    );
+    assert_eq!(
+        committed.events[0].payload,
+        json!({
+            "session_id": setup.session.id.as_str(),
+            "block_type": "sql",
+            "lifecycle": "draft",
+            "version": 1,
+            "attribution": attribution,
+        })
+    );
+    assert_eq!(
+        committed.events[1].payload,
+        json!({
+            "block_id": block.id.as_str(),
+            "session_id": setup.session.id.as_str(),
+            "state": "queued",
+            "block_lifecycle": "queued",
+            "block_version": 2,
+            "attribution": attribution,
+        })
+    );
+    assert_eq!(
+        (block.lifecycle, block.version),
+        (BlockLifecycle::Queued, 2)
+    );
+    assert_eq!(store.block(&block.id).unwrap(), *block);
+    assert_eq!(query.block_id, block.id);
+    assert_eq!(query.state, ExecutionState::Queued);
+    assert_eq!(query.attribution.as_ref(), Some(&attribution));
+    assert_eq!(store.query(&query.id).unwrap(), *query);
+
+    // A replay answers the stored response and changes nothing; the key
+    // with another request is refused.
+    let after = dump(&dir);
+    assert_eq!(
+        replayed(
+            store
+                .queue_agent_query_keyed(
+                    &setup.session.id,
+                    NewAgentQuery {
+                        sql: sql(),
+                        route: Some(Engine::Sqlite),
+                        attribution: attribution.clone(),
+                        origin_block_id: None,
+                    },
+                    "key-agent",
+                    "agent",
+                    render_agent_query,
+                )
+                .unwrap()
+        ),
+        response
+    );
+    assert!(matches!(
+        store.queue_agent_query_keyed(
+            &setup.session.id,
+            NewAgentQuery {
+                sql: sql(),
+                route: Some(Engine::Sqlite),
+                attribution: attribution.clone(),
+                origin_block_id: None,
+            },
+            "key-agent",
+            "another agent",
+            render_agent_query,
+        ),
+        Err(StoreError::IdempotencyKeyReused { .. })
+    ));
+    assert!(
+        dump(&dir) == after,
+        "a replay or a reused key left a change"
+    );
+
+    // Every later event of the query carries the attribution, and the
+    // artifact keeps a copy of it.
+    let running = store
+        .transition_query(&query.id, ExecutionState::Running, None)
+        .unwrap();
+    assert_eq!(running.event.unwrap().payload["attribution"], attribution);
+    let completed = store
+        .complete_query(&query.id, new_artifact(&query.id, 100), None)
+        .unwrap();
+    for event in &completed.events {
+        assert_eq!(event.payload["attribution"], attribution, "{event:?}");
+    }
+    assert_eq!(
+        completed.record.artifact.attribution.as_ref(),
+        Some(&attribution)
+    );
+    assert_eq!(
+        store
+            .artifact(&completed.record.artifact.id)
+            .unwrap()
+            .attribution
+            .as_ref(),
+        Some(&attribution)
+    );
+    let failed = applied(
+        store
+            .queue_agent_query_keyed(
+                &setup.session.id,
+                NewAgentQuery {
+                    sql: sql(),
+                    route: Some(Engine::Sqlite),
+                    attribution: attribution.clone(),
+                    origin_block_id: None,
+                },
+                "key-agent-failed",
+                "agent failed",
+                render_agent_query,
+            )
+            .unwrap(),
+    )
+    .0
+    .record
+    .query;
+    let refused = store
+        .transition_query(
+            &failed.id,
+            ExecutionState::Failed,
+            Some(QueryError {
+                code: "read_only".to_owned(),
+                message: "the statement writes".to_owned(),
+            }),
+        )
+        .unwrap();
+    let payload = refused.event.unwrap().payload;
+    assert_eq!(payload["attribution"], attribution);
+    assert_eq!(payload["error_code"], "read_only");
+
+    // A query of a client's execute request has no attribution, and none of
+    // its events has the field.
+    let plain = query_in(store, &setup.block.id, ExecutionState::Completed);
+    assert_eq!(plain.attribution, None);
+    let plain_artifact = plain.artifact_id.unwrap();
+    assert_eq!(store.artifact(&plain_artifact).unwrap().attribution, None);
+    let attributed: Vec<String> = store
+        .events(&setup.workspace.id)
+        .unwrap()
+        .into_iter()
+        .filter(|event| event.payload.get("attribution").is_some())
+        .map(|event| event.subject_id)
+        .collect();
+    let agent_subjects: HashSet<String> = [
+        block.id.as_str(),
+        query.id.as_str(),
+        completed.record.artifact.id.as_str(),
+        completed.record.table_block.id.as_str(),
+        failed.block_id.as_str(),
+        failed.id.as_str(),
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    assert!(
+        attributed
+            .iter()
+            .all(|subject| agent_subjects.contains(subject)),
+        "{attributed:?}"
+    );
+    assert_eq!(attributed.len(), 9);
+}
+
+#[test]
+fn an_agent_query_needs_an_open_session_and_a_source_of_its_workspace() {
+    let dir = scratch("agent-query-refused");
+    let setup = query_setup(&dir);
+    let store = &setup.store;
+    let attribution = json!({"kind": "agent", "principal": {"type": "local_owner"}});
+    let other = store.create_workspace("other").unwrap().record;
+    let foreign = store
+        .register_source(&other.id, &new_source("foreign", SourceKind::Sqlite))
+        .unwrap()
+        .record;
+    let before = dump(&dir);
+    assert!(matches!(
+        store.queue_agent_query_keyed(
+            &setup.session.id,
+            NewAgentQuery {
+                sql: sql_on(&foreign.id, "SELECT 1"),
+                route: Some(Engine::Sqlite),
+                attribution: attribution.clone(),
+                origin_block_id: None,
+            },
+            "key-foreign",
+            "foreign",
+            render_agent_query,
+        ),
+        Err(StoreError::UnknownSource { id }) if id == foreign.id
+    ));
+    store.close_session(&setup.session.id).unwrap();
+    let closed = dump(&dir);
+    assert!(matches!(
+        store.queue_agent_query_keyed(
+            &setup.session.id,
+            NewAgentQuery {
+                sql: sql_on(&setup.source.id, "SELECT 1"),
+                route: Some(Engine::Sqlite),
+                attribution: attribution.clone(),
+                origin_block_id: None,
+            },
+            "key-closed",
+            "closed",
+            render_agent_query,
+        ),
+        Err(StoreError::SessionClosed { .. })
+    ));
+    assert!(dump(&dir) == closed, "a refused agent query left a change");
+    assert!(before != closed);
+}
+
+/// The response the tests store for a keyed approval request.
+fn render_approval(committed: &Committed<Approval>) -> Result<String, String> {
+    Ok(json!({
+        "id": committed.record.id.as_str(),
+        "seq": committed.event.as_ref().map(|event| event.seq),
+    })
+    .to_string())
+}
+
+/// A semantic correction requested by the local owner, waiting `timeout_ms`.
+fn correction(timeout_ms: u64) -> NewApproval {
+    NewApproval {
+        requester: json!({
+            "kind": "agent",
+            "principal": {"type": "local_owner"},
+            "client": null,
+        }),
+        block_id: None,
+        action: json!({
+            "kind": "semantic_correction",
+            "source_id": "src_01jfz8m7r1n5c2h3k4p5q6r7sb",
+            "relationship_key": "payments.user_id->users.id",
+            "verdict": "accepted",
+            "reason": null,
+        }),
+        timeout_ms,
+    }
+}
+
+/// Requests `new` in `session` under `key`, which must make the write.
+fn request(
+    store: &Store,
+    session: &SessionId,
+    new: &NewApproval,
+    key: &str,
+) -> Committed<Approval> {
+    applied(
+        store
+            .request_approval_keyed(session, new, key, key, render_approval)
+            .unwrap(),
+    )
+    .0
+}
+
+/// The approval a settle moved, with its one event.
+fn settled(outcome: SettleOutcome) -> Committed<Approval> {
+    match outcome {
+        SettleOutcome::Settled(committed) => committed,
+        other => panic!("expected Settled, got {other:?}"),
+    }
+}
+
+#[test]
+fn an_approval_is_requested_pending_with_its_one_event_and_a_retry_records_neither_again() {
+    let dir = scratch("approval-request");
+    let store = Store::open(&dir).unwrap();
+    let workspace = store.create_workspace("w").unwrap().record;
+    let session = store.create_session(&workspace.id).unwrap().record;
+
+    let (requested, response) = applied(
+        store
+            .request_approval_keyed(
+                &session.id,
+                &correction(300_000),
+                "key-1",
+                "f",
+                render_approval,
+            )
+            .unwrap(),
+    );
+    let approval = &requested.record;
+    assert!(approval.id.as_str().starts_with("apr_"), "{}", approval.id);
+    assert_eq!(approval.workspace_id, workspace.id);
+    assert_eq!(approval.session_id, session.id);
+    assert_eq!(approval.state, ApprovalState::Pending);
+    assert_eq!(approval.action_kind, "semantic_correction");
+    assert_eq!(approval.action, correction(300_000).action);
+    assert_eq!(approval.requester, correction(300_000).requester);
+    assert_eq!(approval.block_id, None);
+    assert_eq!(approval.decided_by, None);
+    assert_eq!(approval.decided_at, None);
+    assert_eq!(approval.expires_at, approval.requested_at + 300_000);
+
+    // One event, the next of the workspace's sequence, with the approval as
+    // it was requested.
+    assert_eq!(requested.events.len(), 1);
+    let event = requested.event.clone().unwrap();
+    assert_eq!(event.kind, EventKind::ApprovalRequested);
+    assert_eq!(event.seq, 3);
+    assert_eq!(event.subject_id, approval.id.as_str());
+    assert_eq!(event.payload, json!({ "approval": approval.to_value() }));
+    assert_eq!(event.payload["approval"]["state"], "pending");
+    assert_eq!(event.recorded_at, approval.requested_at);
+    assert_eq!(store.events(&workspace.id).unwrap().last(), Some(&event));
+
+    // A retry of the key returns the stored response and records nothing.
+    assert_eq!(
+        replayed(
+            store
+                .request_approval_keyed(
+                    &session.id,
+                    &correction(300_000),
+                    "key-1",
+                    "f",
+                    render_approval
+                )
+                .unwrap()
+        ),
+        response
+    );
+    assert!(matches!(
+        store.request_approval_keyed(
+            &session.id,
+            &correction(1_000),
+            "key-1",
+            "g",
+            render_approval
+        ),
+        Err(StoreError::IdempotencyKeyReused { .. })
+    ));
+    assert_eq!(seqs(&store.events(&workspace.id).unwrap()), one_to(3));
+    assert_eq!(
+        store.approvals(&workspace.id, false).unwrap(),
+        std::slice::from_ref(approval)
+    );
+    assert_eq!(store.approval(&approval.id).unwrap(), *approval);
+}
+
+#[test]
+fn an_approval_settles_once_and_a_repeat_or_another_decision_changes_nothing() {
+    let dir = scratch("approval-settle");
+    let store = Store::open(&dir).unwrap();
+    let workspace = store.create_workspace("w").unwrap().record;
+    let session = store.create_session(&workspace.id).unwrap().record;
+    let approved = request(&store, &session.id, &correction(300_000), "key-approved").record;
+    let denied = request(&store, &session.id, &correction(300_000), "key-denied").record;
+    let device = ApprovalDecider::Device {
+        device_id: DeviceId::mint().unwrap(),
+    };
+    let at = approved.requested_at + 5;
+
+    let first = settled(
+        store
+            .settle_approval(&approved.id, Settlement::Approved, &device, at)
+            .unwrap(),
+    );
+    assert_eq!(first.record.state, ApprovalState::Approved);
+    assert_eq!(first.record.decided_by.as_ref(), Some(&device));
+    assert_eq!(first.record.decided_at, Some(at));
+    assert_eq!(
+        first.record,
+        Approval {
+            state: ApprovalState::Approved,
+            decided_by: Some(device.clone()),
+            decided_at: Some(at),
+            ..approved.clone()
+        }
+    );
+    let event = first.event.clone().unwrap();
+    assert_eq!(first.events.len(), 1);
+    assert_eq!(event.kind, EventKind::ApprovalApproved);
+    assert_eq!(event.seq, 5);
+    assert_eq!(event.subject_id, approved.id.as_str());
+    assert_eq!(event.recorded_at, at);
+    assert_eq!(
+        event.payload,
+        json!({ "approval": first.record.to_value() })
+    );
+    assert_eq!(event.payload["approval"]["decided_by"]["kind"], "device");
+
+    let denial = settled(
+        store
+            .settle_approval(
+                &denied.id,
+                Settlement::Denied,
+                &ApprovalDecider::LocalOwner,
+                at,
+            )
+            .unwrap(),
+    );
+    assert_eq!(
+        denial.event.as_ref().unwrap().kind,
+        EventKind::ApprovalDenied
+    );
+    assert_eq!(denial.event.as_ref().unwrap().seq, 6);
+    let events = store.events(&workspace.id).unwrap();
+    assert_eq!(seqs(&events), one_to(6));
+
+    // The same decision again, by anyone, answers the settled approval as it
+    // stands and records no event.
+    for decider in [&device, &ApprovalDecider::LocalOwner] {
+        assert_eq!(
+            store
+                .settle_approval(&approved.id, Settlement::Approved, decider, at + 10)
+                .unwrap(),
+            SettleOutcome::AlreadySame(first.record.clone())
+        );
+    }
+    assert_eq!(
+        store
+            .settle_approval(
+                &denied.id,
+                Settlement::Denied,
+                &ApprovalDecider::Timeout,
+                at + 10
+            )
+            .unwrap(),
+        SettleOutcome::AlreadySame(denial.record.clone())
+    );
+    // Another decision is a conflict, with the approval as it stands.
+    assert_eq!(
+        store
+            .settle_approval(
+                &approved.id,
+                Settlement::Denied,
+                &ApprovalDecider::Timeout,
+                at + 10
+            )
+            .unwrap(),
+        SettleOutcome::Conflict(first.record.clone())
+    );
+    assert_eq!(
+        store
+            .settle_approval(&denied.id, Settlement::Approved, &device, at + 10)
+            .unwrap(),
+        SettleOutcome::Conflict(denial.record.clone())
+    );
+    // An unknown approval is neither.
+    assert_eq!(
+        store
+            .settle_approval(
+                &ApprovalId::mint().unwrap(),
+                Settlement::Denied,
+                &ApprovalDecider::LocalOwner,
+                at
+            )
+            .unwrap(),
+        SettleOutcome::Unknown
+    );
+    assert!(matches!(
+        store.approval(&ApprovalId::mint().unwrap()),
+        Err(StoreError::UnknownApproval { .. })
+    ));
+
+    assert_eq!(store.events(&workspace.id).unwrap(), events);
+    assert_eq!(
+        store.approvals(&workspace.id, false).unwrap(),
+        [first.record, denial.record]
+    );
+    assert!(store.approvals(&workspace.id, true).unwrap().is_empty());
+    assert!(store.pending_approvals().unwrap().is_empty());
+}
+
+#[test]
+fn the_timeout_never_approves() {
+    let dir = scratch("approval-timeout");
+    let store = Store::open(&dir).unwrap();
+    let workspace = store.create_workspace("w").unwrap().record;
+    let session = store.create_session(&workspace.id).unwrap().record;
+    let pending = request(&store, &session.id, &correction(100), "key").record;
+    let before = dump(&dir);
+    assert!(matches!(
+        store.settle_approval(
+            &pending.id,
+            Settlement::Approved,
+            &ApprovalDecider::Timeout,
+            pending.expires_at
+        ),
+        Err(StoreError::TimeoutNeverApproves { id }) if id == pending.id
+    ));
+    assert!(dump(&dir) == before, "a refused settle left a change");
+
+    let denied = settled(
+        store
+            .settle_approval(
+                &pending.id,
+                Settlement::Denied,
+                &ApprovalDecider::Timeout,
+                pending.expires_at,
+            )
+            .unwrap(),
+    );
+    assert_eq!(denied.record.decided_by, Some(ApprovalDecider::Timeout));
+    assert_eq!(denied.record.decided_at, Some(pending.expires_at));
+    assert_eq!(
+        denied.event.unwrap().payload["approval"]["decided_by"],
+        json!({"kind": "timeout"})
+    );
+}
+
+#[test]
+fn an_approval_write_failed_before_its_commit_leaves_neither_the_change_nor_its_event() {
+    let dir = scratch("approval-atomic");
+    let store = Store::open(&dir).unwrap();
+    let workspace = store.create_workspace("w").unwrap().record;
+    let session = store.create_session(&workspace.id).unwrap().record;
+    let pending = request(&store, &session.id, &correction(300_000), "key-kept").record;
+    let before = dump(&dir);
+
+    // The check sees, inside the transaction, the approval rows and the
+    // events the write just made, and then fails the write.
+    let counts = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = std::sync::Arc::clone(&counts);
+    store
+        .set_before_commit(Some(Box::new(move |transaction: &Connection| {
+            let count = |sql: &str| {
+                transaction
+                    .query_row(sql, [], |row| row.get::<_, i64>(0))
+                    .map_err(|error| error.to_string())
+            };
+            seen.lock().unwrap().push((
+                count("SELECT count(*) FROM approvals WHERE state = 'pending'")?,
+                count("SELECT count(*) FROM events WHERE kind LIKE 'approval.%'")?,
+            ));
+            Err("injected failure".to_owned())
+        })))
+        .unwrap();
+    let failures = [
+        store
+            .request_approval_keyed(
+                &session.id,
+                &correction(300_000),
+                "key-new",
+                "f",
+                render_approval,
+            )
+            .unwrap_err(),
+        store
+            .settle_approval(
+                &pending.id,
+                Settlement::Approved,
+                &ApprovalDecider::LocalOwner,
+                pending.requested_at + 1,
+            )
+            .unwrap_err(),
+    ];
+    for error in &failures {
+        match error {
+            StoreError::RolledBack { reason, .. } => assert_eq!(reason, "injected failure"),
+            other => panic!("expected RolledBack, got {other:?}"),
+        }
+    }
+    // The request saw two pending approvals and two requested events; the
+    // settle saw none pending and one more event.
+    assert_eq!(*counts.lock().unwrap(), [(2, 2), (0, 2)]);
+    assert!(
+        dump(&dir) == before,
+        "a failed approval write left a change"
+    );
+    assert_eq!(store.approval(&pending.id).unwrap(), pending);
+
+    // Without the check, the same writes are made.
+    store.set_before_commit(None).unwrap();
+    request(&store, &session.id, &correction(300_000), "key-new");
+    settled(
+        store
+            .settle_approval(
+                &pending.id,
+                Settlement::Approved,
+                &ApprovalDecider::LocalOwner,
+                pending.requested_at + 1,
+            )
+            .unwrap(),
+    );
+    assert_eq!(seqs(&store.events(&workspace.id).unwrap()), one_to(5));
+}
+
+#[test]
+fn an_approval_needs_an_open_session_and_a_block_of_its_workspace() {
+    let dir = scratch("approval-refused");
+    let setup = query_setup(&dir);
+    let store = &setup.store;
+    let other = store.create_workspace("other").unwrap().record;
+    let other_session = store.create_session(&other.id).unwrap().record;
+    let foreign = applied(
+        store
+            .create_block_keyed(
+                &other_session.id,
+                sql_on(
+                    &store
+                        .register_source(&other.id, &new_source("foreign", SourceKind::Sqlite))
+                        .unwrap()
+                        .record
+                        .id,
+                    "SELECT 1",
+                ),
+                "key-foreign-block",
+                "foreign-block",
+                render_block,
+            )
+            .unwrap(),
+    )
+    .0
+    .record;
+    let before = dump(&dir);
+    let on_block = |block_id: &BlockId| NewApproval {
+        block_id: Some(block_id.clone()),
+        ..correction(300_000)
+    };
+    assert!(matches!(
+        store.request_approval_keyed(
+            &setup.session.id,
+            &on_block(&foreign.id),
+            "key-foreign",
+            "foreign",
+            render_approval,
+        ),
+        Err(StoreError::UnknownBlock { id }) if id == foreign.id
+    ));
+    assert!(matches!(
+        store.request_approval_keyed(
+            &SessionId::mint().unwrap(),
+            &correction(300_000),
+            "key-unknown",
+            "unknown",
+            render_approval,
+        ),
+        Err(StoreError::UnknownSession { .. })
+    ));
+    assert!(dump(&dir) == before, "a refused approval left a change");
+
+    // A block of the session's workspace is kept with the approval.
+    let on_own = request(
+        store,
+        &setup.session.id,
+        &on_block(&setup.block.id),
+        "key-own",
+    );
+    assert_eq!(on_own.record.block_id.as_ref(), Some(&setup.block.id));
+    assert_eq!(
+        on_own.event.unwrap().payload["approval"]["block_id"],
+        setup.block.id.as_str()
+    );
+
+    store.close_session(&setup.session.id).unwrap();
+    let closed = dump(&dir);
+    assert!(matches!(
+        store.request_approval_keyed(
+            &setup.session.id,
+            &correction(300_000),
+            "key-closed",
+            "closed",
+            render_approval,
+        ),
+        Err(StoreError::SessionClosed { .. })
+    ));
+    assert!(dump(&dir) == closed, "a refused approval left a change");
+}
+
+#[test]
+fn approvals_and_their_decisions_are_read_back_after_a_reopen() {
+    let dir = scratch("approval-reopen");
+    let (workspace, settled_approval, pending, events) = {
+        let store = Store::open(&dir).unwrap();
+        let workspace = store.create_workspace("w").unwrap().record;
+        let session = store.create_session(&workspace.id).unwrap().record;
+        let first = request(&store, &session.id, &correction(300_000), "key-first").record;
+        let pending = request(&store, &session.id, &correction(100_000), "key-pending").record;
+        let settled_approval = settled(
+            store
+                .settle_approval(
+                    &first.id,
+                    Settlement::Denied,
+                    &ApprovalDecider::LocalOwner,
+                    first.requested_at + 3,
+                )
+                .unwrap(),
+        )
+        .record;
+        let events = store.events(&workspace.id).unwrap();
+        (workspace.id, settled_approval, pending, events)
+    };
+
+    let store = Store::open(&dir).unwrap();
+    assert_eq!(
+        store.approval(&settled_approval.id).unwrap(),
+        settled_approval
+    );
+    assert_eq!(store.approval(&pending.id).unwrap(), pending);
+    assert_eq!(
+        store.approvals(&workspace, false).unwrap(),
+        [settled_approval.clone(), pending.clone()]
+    );
+    assert_eq!(
+        store.approvals(&workspace, true).unwrap(),
+        std::slice::from_ref(&pending)
+    );
+    assert_eq!(
+        store.pending_approvals().unwrap(),
+        std::slice::from_ref(&pending)
+    );
+    // The requested and decided events keep their sequence numbers.
+    assert_eq!(store.events(&workspace).unwrap(), events);
+    let kinds: Vec<(u64, EventKind)> = events.iter().map(|event| (event.seq, event.kind)).collect();
+    assert_eq!(
+        kinds,
+        [
+            (1, EventKind::WorkspaceCreated),
+            (2, EventKind::SessionCreated),
+            (3, EventKind::ApprovalRequested),
+            (4, EventKind::ApprovalRequested),
+            (5, EventKind::ApprovalDenied),
+        ]
+    );
+    // The pending one can still be decided once.
+    let approved = settled(
+        store
+            .settle_approval(
+                &pending.id,
+                Settlement::Approved,
+                &ApprovalDecider::LocalOwner,
+                pending.requested_at + 9,
+            )
+            .unwrap(),
+    );
+    assert_eq!(approved.event.unwrap().seq, 6);
+    assert!(store.pending_approvals().unwrap().is_empty());
+    assert!(matches!(
+        store.approvals(&WorkspaceId::mint().unwrap(), false),
+        Err(StoreError::UnknownWorkspace { .. })
+    ));
+}
+
+#[test]
+fn pending_approvals_of_every_workspace_are_listed_by_expiry() {
+    let dir = scratch("approval-pending");
+    let store = Store::open(&dir).unwrap();
+    let first = store.create_workspace("first").unwrap().record;
+    let second = store.create_workspace("second").unwrap().record;
+    let first_session = store.create_session(&first.id).unwrap().record;
+    let second_session = store.create_session(&second.id).unwrap().record;
+    let late = request(
+        &store,
+        &first_session.id,
+        &correction(3_600_000),
+        "key-late",
+    )
+    .record;
+    let soon = request(&store, &second_session.id, &correction(1_000), "key-soon").record;
+    let middle = request(&store, &first_session.id, &correction(60_000), "key-middle").record;
+    assert_eq!(
+        store.pending_approvals().unwrap(),
+        [soon.clone(), middle.clone(), late.clone()]
+    );
+    assert_eq!(
+        store.approvals(&first.id, true).unwrap(),
+        [late.clone(), middle.clone()]
+    );
+    assert_eq!(store.approvals(&second.id, true).unwrap(), [soon]);
+}
+
+/// A terminal to record: a shell at 24 by 80 with a 4 KiB scrollback cap.
+fn new_terminal(command: &str) -> NewTerminal {
+    NewTerminal {
+        command: command.to_owned(),
+        args: vec!["-c".to_owned(), "top".to_owned()],
+        working_directory: "/home/ada".to_owned(),
+        env_names: vec!["PATH".to_owned(), "LANG".to_owned()],
+        size: TerminalSize { rows: 24, cols: 80 },
+        scrollback_max_bytes: 4096,
+    }
+}
+
+/// The response the tests store for a keyed terminal write.
+fn render_terminal(committed: &Committed<Terminal>) -> Result<String, String> {
+    Ok(json!({
+        "id": committed.record.id.as_str(),
+        "state": committed.record.state.as_str(),
+        "seq": committed.event.as_ref().map(|event| event.seq),
+    })
+    .to_string())
+}
+
+/// Records `terminal` in `session` under `key` and answers what it
+/// committed.
+fn create_terminal(
+    store: &Store,
+    session: &SessionId,
+    terminal: &NewTerminal,
+    key: &str,
+) -> Committed<Terminal> {
+    applied(
+        store
+            .create_terminal_keyed(session, terminal, key, "fingerprint", render_terminal)
+            .unwrap(),
+    )
+    .0
+}
+
+#[test]
+fn a_terminal_is_created_once_per_key_in_an_open_session_with_its_block_created_event() {
+    let dir = scratch("terminal-create");
+    let store = Store::open(&dir).unwrap();
+    let workspace = store.create_workspace("w").unwrap().record;
+    let session = store.create_session(&workspace.id).unwrap().record;
+    let terminal = new_terminal("/bin/sh");
+
+    let (created, response) = applied(
+        store
+            .create_terminal_keyed(&session.id, &terminal, "key-1", "fp-1", render_terminal)
+            .unwrap(),
+    );
+    let record = created.record.clone();
+    assert!(record.id.as_str().starts_with("blk_"));
+    assert!(ledger(&dir).contains(record.id.as_str()));
+    assert_eq!(
+        (
+            &record.workspace_id,
+            &record.session_id,
+            record.command.as_str(),
+            record.args.as_slice(),
+            record.working_directory.as_str(),
+            record.env_names.as_slice(),
+            record.size,
+            record.scrollback_max_bytes,
+        ),
+        (
+            &workspace.id,
+            &session.id,
+            "/bin/sh",
+            terminal.args.as_slice(),
+            "/home/ada",
+            terminal.env_names.as_slice(),
+            TerminalSize { rows: 24, cols: 80 },
+            4096,
+        )
+    );
+    assert_eq!(record.state, TerminalState::Running);
+    assert_eq!(
+        (
+            record.exit_status,
+            record.exit_reason,
+            record.final_output_offset,
+            record.ended_at,
+        ),
+        (None, None, None, None)
+    );
+    assert_eq!(record.version, 1);
+    assert_eq!(record.created_at, record.updated_at);
+    assert_eq!(created.events.len(), 1);
+    let event = created.event.clone().unwrap();
+    assert_eq!(event.kind, EventKind::BlockCreated);
+    assert_eq!(event.subject_id, record.id.as_str());
+    assert_eq!(event.seq, 3);
+    assert_eq!(
+        event.payload,
+        json!({
+            "session_id": session.id.as_str(),
+            "block_type": "terminal",
+            "lifecycle": "running",
+            "version": 1,
+        })
+    );
+    assert_eq!(store.terminal(&record.id).unwrap(), record);
+    assert_eq!(
+        store.terminals(&workspace.id).unwrap(),
+        std::slice::from_ref(&record)
+    );
+    // Its block is not one of the SQL and Table blocks.
+    assert!(store.blocks(&workspace.id).unwrap().is_empty());
+    assert!(matches!(
+        store.block(&record.id),
+        Err(StoreError::UnknownBlock { .. })
+    ));
+
+    // The same key and request records nothing again and answers the same
+    // response; another request under the key is refused.
+    let events = store.events(&workspace.id).unwrap();
+    assert_eq!(
+        replayed(
+            store
+                .create_terminal_keyed(&session.id, &terminal, "key-1", "fp-1", render_terminal)
+                .unwrap()
+        ),
+        response
+    );
+    assert!(matches!(
+        store.create_terminal_keyed(&session.id, &terminal, "key-1", "fp-2", render_terminal),
+        Err(StoreError::IdempotencyKeyReused { .. })
+    ));
+    assert_eq!(store.events(&workspace.id).unwrap(), events);
+    assert_eq!(
+        store.terminals(&workspace.id).unwrap(),
+        std::slice::from_ref(&record)
+    );
+
+    // A terminal the store does not record is refused, records nothing and
+    // stores no key.
+    let keys = stored_keys(&dir);
+    let mut invalid = Vec::new();
+    for change in [
+        |terminal: &mut NewTerminal| terminal.command.clear(),
+        |terminal: &mut NewTerminal| terminal.working_directory = "relative".to_owned(),
+        |terminal: &mut NewTerminal| terminal.size.rows = 0,
+        |terminal: &mut NewTerminal| terminal.size.cols = 0,
+        |terminal: &mut NewTerminal| terminal.env_names.push(String::new()),
+        |terminal: &mut NewTerminal| terminal.env_names.push("A=B".to_owned()),
+        |terminal: &mut NewTerminal| terminal.env_names.push("A\0".to_owned()),
+        |terminal: &mut NewTerminal| terminal.scrollback_max_bytes = u64::MAX,
+    ] {
+        let mut terminal = new_terminal("/bin/sh");
+        change(&mut terminal);
+        invalid.push(terminal);
+    }
+    for (index, terminal) in invalid.iter().enumerate() {
+        let refused = store.create_terminal_keyed(
+            &session.id,
+            terminal,
+            &format!("invalid-{index}"),
+            "fp",
+            render_terminal,
+        );
+        assert!(
+            matches!(refused, Err(StoreError::InvalidTerminal { .. })),
+            "{terminal:?}: {refused:?}"
+        );
+    }
+    // A terminal block is not created as a block.
+    let config = BlockConfig::Terminal(record.config());
+    assert!(matches!(
+        store.create_block(&workspace.id, &session.id, config),
+        Err(StoreError::InvalidTerminal { .. })
+    ));
+    // An unknown or closed session is refused.
+    assert!(matches!(
+        store.create_terminal_keyed(
+            &SessionId::mint().unwrap(),
+            &terminal,
+            "unknown-session",
+            "fp",
+            render_terminal
+        ),
+        Err(StoreError::UnknownSession { .. })
+    ));
+    store.close_session(&session.id).unwrap();
+    let events = store.events(&workspace.id).unwrap();
+    assert!(matches!(
+        store.create_terminal_keyed(&session.id, &terminal, "closed", "fp", render_terminal),
+        Err(StoreError::SessionClosed { .. })
+    ));
+    assert_eq!(store.events(&workspace.id).unwrap(), events);
+    assert_eq!(stored_keys(&dir), keys);
+    assert_eq!(store.terminals(&workspace.id).unwrap(), [record]);
+
+    // An ID that names no terminal is refused by every read and write.
+    let unknown = BlockId::mint().unwrap();
+    assert!(matches!(
+        store.terminal(&unknown),
+        Err(StoreError::UnknownTerminal { .. })
+    ));
+    assert!(matches!(
+        store.resize_terminal(&unknown, TerminalSize { rows: 1, cols: 1 }),
+        Err(StoreError::UnknownTerminal { .. })
+    ));
+    assert!(matches!(
+        store.exit_terminal(&unknown, TerminalExitStatus::Code(0), 0),
+        Err(StoreError::UnknownTerminal { .. })
+    ));
+    assert!(matches!(
+        store.interrupt_terminal(&unknown, TerminalInterruption::DaemonRestart, 0),
+        Err(StoreError::UnknownTerminal { .. })
+    ));
+    assert!(matches!(
+        store.terminals(&WorkspaceId::mint().unwrap()),
+        Err(StoreError::UnknownWorkspace { .. })
+    ));
+
+    // The key survives a reopen.
+    drop(store);
+    let store = Store::open(&dir).unwrap();
+    assert_eq!(
+        replayed(
+            store
+                .create_terminal_keyed(&session.id, &terminal, "key-1", "fp-1", render_terminal)
+                .unwrap()
+        ),
+        response
+    );
+}
+
+#[test]
+fn every_terminal_transition_records_exactly_one_event_and_an_ended_terminal_refuses_every_other() {
+    let dir = scratch("terminal-transitions");
+    let store = Store::open(&dir).unwrap();
+    let workspace = store.create_workspace("w").unwrap().record;
+    let session = store.create_session(&workspace.id).unwrap().record;
+    let created = create_terminal(&store, &session.id, &new_terminal("/bin/sh"), "a").record;
+
+    // A resize records one event and leaves the block's lifecycle and
+    // version; the size it has records none.
+    let resized = store
+        .resize_terminal(
+            &created.id,
+            TerminalSize {
+                rows: 50,
+                cols: 132,
+            },
+        )
+        .unwrap();
+    assert_eq!(resized.events.len(), 1);
+    let event = resized.event.clone().unwrap();
+    assert_eq!(
+        (event.kind, event.subject_id.as_str(), event.seq),
+        (EventKind::TerminalResized, created.id.as_str(), 4)
+    );
+    assert_eq!(event.payload, json!({"rows": 50, "cols": 132}));
+    assert_eq!(
+        resized.record.size,
+        TerminalSize {
+            rows: 50,
+            cols: 132
+        }
+    );
+    assert_eq!(
+        (resized.record.state, resized.record.version),
+        (TerminalState::Running, 1)
+    );
+    assert_eq!(store.terminal(&created.id).unwrap(), resized.record);
+    let same = store
+        .resize_terminal(
+            &created.id,
+            TerminalSize {
+                rows: 50,
+                cols: 132,
+            },
+        )
+        .unwrap();
+    assert_eq!((same.event, same.events.len()), (None, 0));
+    assert_eq!(same.record, resized.record);
+    // A size with no row or column is refused.
+    assert!(matches!(
+        store.resize_terminal(&created.id, TerminalSize { rows: 0, cols: 80 }),
+        Err(StoreError::InvalidTerminal { .. })
+    ));
+    // A signal number below 1 is refused.
+    assert!(matches!(
+        store.exit_terminal(&created.id, TerminalExitStatus::Signal(0), 1),
+        Err(StoreError::InvalidTerminal { .. })
+    ));
+    assert_eq!(store.terminal(&created.id).unwrap(), resized.record);
+
+    // The process ends by a signal: one event, the block `exited` at
+    // version 2.
+    let exited = store
+        .exit_terminal(&created.id, TerminalExitStatus::Signal(15), 20_480)
+        .unwrap();
+    assert_eq!(exited.events.len(), 1);
+    let record = exited.record.clone();
+    assert_eq!(record.state, TerminalState::Exited);
+    assert_eq!(record.exit_status, Some(TerminalExitStatus::Signal(15)));
+    assert_eq!(record.exit_reason, Some(TerminalExitReason::ProcessExited));
+    assert_eq!(record.final_output_offset, Some(20_480));
+    assert_eq!(record.version, 2);
+    assert_eq!(record.ended_at, Some(record.updated_at));
+    assert_eq!(record.block().lifecycle, BlockLifecycle::Exited);
+    let event = exited.event.clone().unwrap();
+    assert_eq!(
+        (event.kind, event.subject_id.as_str(), event.seq),
+        (EventKind::TerminalExited, created.id.as_str(), 5)
+    );
+    assert_eq!(
+        event.payload,
+        json!({
+            "state": "exited",
+            "exit_status": {"kind": "signal", "signal": 15},
+            "exit_reason": "process_exited",
+            "output_offset": 20_480,
+            "block_lifecycle": "exited",
+            "block_version": 2,
+        })
+    );
+    assert_eq!(store.terminal(&created.id).unwrap(), record);
+
+    // Every change of an ended terminal is refused and changes nothing.
+    let events = store.events(&workspace.id).unwrap();
+    let refusals = [
+        store.resize_terminal(&created.id, TerminalSize { rows: 10, cols: 10 }),
+        store.exit_terminal(&created.id, TerminalExitStatus::Code(0), 30_000),
+        store.interrupt_terminal(&created.id, TerminalInterruption::DaemonRestart, 30_000),
+        store.interrupt_terminal(
+            &created.id,
+            TerminalInterruption::DaemonShutdown {
+                exit_status: Some(TerminalExitStatus::Signal(9)),
+            },
+            30_000,
+        ),
+    ];
+    for refused in refusals {
+        match refused {
+            Err(StoreError::TerminalNotRunning { id, state }) => {
+                assert_eq!((id, state), (created.id.clone(), TerminalState::Exited));
+            }
+            other => panic!("expected TerminalNotRunning, got {other:?}"),
+        }
+    }
+    assert_eq!(store.events(&workspace.id).unwrap(), events);
+    assert_eq!(store.terminal(&created.id).unwrap(), record);
+
+    // A process that exits with a code records it the same way.
+    let coded = create_terminal(&store, &session.id, &new_terminal("make"), "b").record;
+    let exited = store
+        .exit_terminal(&coded.id, TerminalExitStatus::Code(2), 0)
+        .unwrap();
+    assert_eq!(
+        exited.event.unwrap().payload["exit_status"],
+        json!({"kind": "code", "code": 2})
+    );
+    assert_eq!(exited.record.exit_status, Some(TerminalExitStatus::Code(2)));
+
+    // One event per transition, with the next sequence number each.
+    let events = store.events(&workspace.id).unwrap();
+    assert_eq!(seqs(&events), one_to(7));
+    let kinds: Vec<EventKind> = events.iter().map(|event| event.kind).collect();
+    assert_eq!(
+        kinds,
+        [
+            EventKind::WorkspaceCreated,
+            EventKind::SessionCreated,
+            EventKind::BlockCreated,
+            EventKind::TerminalResized,
+            EventKind::TerminalExited,
+            EventKind::BlockCreated,
+            EventKind::TerminalExited,
+        ]
+    );
+}
+
+#[test]
+fn a_running_terminal_is_interrupted_exactly_once() {
+    let dir = scratch("terminal-interrupt");
+    let store = Store::open(&dir).unwrap();
+    let workspace = store.create_workspace("w").unwrap().record;
+    let session = store.create_session(&workspace.id).unwrap().record;
+    let other = store.create_workspace("other").unwrap().record;
+    let other_session = store.create_session(&other.id).unwrap().record;
+    let stopped = create_terminal(&store, &session.id, &new_terminal("a"), "a").record;
+    let left = create_terminal(&store, &session.id, &new_terminal("b"), "b").record;
+    let ended = create_terminal(&store, &session.id, &new_terminal("c"), "c").record;
+    let elsewhere = create_terminal(&store, &other_session.id, &new_terminal("d"), "d").record;
+    store
+        .exit_terminal(&ended.id, TerminalExitStatus::Code(0), 3)
+        .unwrap();
+
+    // A graceful stop records the status it reaped.
+    let shutdown = store
+        .interrupt_terminal(
+            &stopped.id,
+            TerminalInterruption::DaemonShutdown {
+                exit_status: Some(TerminalExitStatus::Signal(9)),
+            },
+            512,
+        )
+        .unwrap();
+    assert_eq!(shutdown.events.len(), 1);
+    assert_eq!(shutdown.record.state, TerminalState::Interrupted);
+    assert_eq!(
+        shutdown.record.exit_reason,
+        Some(TerminalExitReason::DaemonShutdown)
+    );
+    assert_eq!(
+        shutdown.record.block().lifecycle,
+        BlockLifecycle::Interrupted
+    );
+    let event = shutdown.event.unwrap();
+    assert_eq!(event.kind, EventKind::TerminalInterrupted);
+    assert_eq!(
+        event.payload,
+        json!({
+            "state": "interrupted",
+            "exit_status": {"kind": "signal", "signal": 9},
+            "exit_reason": "daemon_shutdown",
+            "output_offset": 512,
+            "block_lifecycle": "interrupted",
+            "block_version": 2,
+        })
+    );
+    match store.interrupt_terminal(&stopped.id, TerminalInterruption::DaemonRestart, 600) {
+        Err(StoreError::TerminalNotRunning { state, .. }) => {
+            assert_eq!(state, TerminalState::Interrupted);
+        }
+        other => panic!("expected TerminalNotRunning, got {other:?}"),
+    }
+
+    // A restart interrupts every terminal still running, in every
+    // workspace, with no status and the offset it is given, one event each.
+    drop(store);
+    let store = Store::open(&dir).unwrap();
+    let before = store.events(&workspace.id).unwrap();
+    let mut asked = Vec::new();
+    let interrupted = store
+        .interrupt_running_terminals(|terminal| {
+            asked.push(terminal.id.clone());
+            if terminal.id == left.id { 9_216 } else { 0 }
+        })
+        .unwrap();
+    assert_eq!(asked, [left.id.clone(), elsewhere.id.clone()]);
+    let ids: Vec<&BlockId> = interrupted
+        .iter()
+        .map(|committed| &committed.record.id)
+        .collect();
+    assert_eq!(ids, [&left.id, &elsewhere.id]);
+    for committed in &interrupted {
+        assert_eq!(committed.events.len(), 1);
+        assert_eq!(committed.record.state, TerminalState::Interrupted);
+        assert_eq!(committed.record.exit_status, None);
+        assert_eq!(
+            committed.record.exit_reason,
+            Some(TerminalExitReason::DaemonRestart)
+        );
+    }
+    assert_eq!(
+        interrupted[0].event.as_ref().unwrap().payload,
+        json!({
+            "state": "interrupted",
+            "exit_status": null,
+            "exit_reason": "daemon_restart",
+            "output_offset": 9_216,
+            "block_lifecycle": "interrupted",
+            "block_version": 2,
+        })
+    );
+    let after = store.events(&workspace.id).unwrap();
+    assert_eq!(after.len(), before.len() + 1);
+    assert_eq!(after.last().unwrap().kind, EventKind::TerminalInterrupted);
+    assert_eq!(after.last().unwrap().subject_id, left.id.as_str());
+    let elsewhere_events = store.events(&other.id).unwrap();
+    assert_eq!(
+        elsewhere_events.last().unwrap().kind,
+        EventKind::TerminalInterrupted
+    );
+
+    // A second call finds nothing to interrupt and changes nothing.
+    let all_events = (
+        store.events(&workspace.id).unwrap(),
+        store.events(&other.id).unwrap(),
+    );
+    let terminals = store.terminals(&workspace.id).unwrap();
+    let again = store
+        .interrupt_running_terminals(|terminal| panic!("{} is not running", terminal.id))
+        .unwrap();
+    assert!(again.is_empty());
+    assert_eq!(
+        (
+            store.events(&workspace.id).unwrap(),
+            store.events(&other.id).unwrap()
+        ),
+        all_events
+    );
+    assert_eq!(store.terminals(&workspace.id).unwrap(), terminals);
+    let states: Vec<(TerminalState, Option<TerminalExitReason>)> = terminals
+        .iter()
+        .map(|terminal| (terminal.state, terminal.exit_reason))
+        .collect();
+    assert_eq!(
+        states,
+        [
+            (
+                TerminalState::Interrupted,
+                Some(TerminalExitReason::DaemonShutdown)
+            ),
+            (
+                TerminalState::Interrupted,
+                Some(TerminalExitReason::DaemonRestart)
+            ),
+            (
+                TerminalState::Exited,
+                Some(TerminalExitReason::ProcessExited)
+            ),
+        ]
+    );
+}
+
+#[test]
+fn a_snapshot_lists_terminal_blocks_with_the_other_blocks_in_creation_order() {
+    let dir = scratch("terminal-snapshot");
+    let store = Store::open(&dir).unwrap();
+    let workspace = store.create_workspace("w").unwrap().record;
+    let session = store.create_session(&workspace.id).unwrap().record;
+    let earlier = store
+        .create_block(&workspace.id, &session.id, sql_config("SELECT 1"))
+        .unwrap()
+        .record;
+    let terminal = create_terminal(&store, &session.id, &new_terminal("htop"), "t").record;
+    let tied = store
+        .create_block(&workspace.id, &session.id, table_config(1))
+        .unwrap()
+        .record;
+    let later = store
+        .create_block(&workspace.id, &session.id, table_config(2))
+        .unwrap()
+        .record;
+    // Place the blocks around the terminal's creation time by hand: one
+    // before it, one in the same millisecond, created after it, and one
+    // after it.
+    let at = terminal.created_at;
+    let connection = raw(&dir);
+    for (block, created_at) in [(&earlier, at - 1), (&tied, at), (&later, at + 1)] {
+        connection
+            .execute(
+                "UPDATE blocks SET created_at = ?2 WHERE id = ?1",
+                rusqlite::params![block.id.as_str(), created_at],
+            )
+            .unwrap();
+    }
+    drop(connection);
+    let earlier = store.block(&earlier.id).unwrap();
+    let tied = store.block(&tied.id).unwrap();
+    let later = store.block(&later.id).unwrap();
+
+    let snapshot = store.snapshot(&workspace.id).unwrap();
+    assert_eq!(snapshot.seq(), 6);
+    assert_eq!(
+        snapshot.blocks,
+        [
+            earlier.clone(),
+            terminal.block(),
+            tied.clone(),
+            later.clone()
+        ]
+    );
+    let block = &snapshot.blocks[1];
+    assert_eq!(block.id, terminal.id);
+    assert_eq!(block.block_type(), BlockType::Terminal);
+    assert_eq!(
+        (block.lifecycle, block.version),
+        (BlockLifecycle::Running, 1)
+    );
+    assert_eq!(
+        block.config.to_value(),
+        json!({
+            "command": "htop",
+            "args": ["-c", "top"],
+            "working_directory": "/home/ada",
+            "env_names": ["PATH", "LANG"],
+            "scrollback_max_bytes": 4096,
+        })
+    );
+    assert_eq!(
+        block.config,
+        BlockConfig::Terminal(TerminalBlock {
+            command: "htop".to_owned(),
+            args: vec!["-c".to_owned(), "top".to_owned()],
+            working_directory: "/home/ada".to_owned(),
+            env_names: vec!["PATH".to_owned(), "LANG".to_owned()],
+            scrollback_max_bytes: 4096,
+        })
+    );
+    // The SQL and Table blocks alone are the workspace's blocks.
+    assert_eq!(
+        store.blocks(&workspace.id).unwrap(),
+        [earlier.clone(), tied.clone(), later.clone()]
+    );
+
+    // The snapshot follows the terminal's end.
+    let exited = store
+        .exit_terminal(&terminal.id, TerminalExitStatus::Code(0), 64)
+        .unwrap();
+    let snapshot = store.snapshot(&workspace.id).unwrap();
+    assert_eq!(snapshot.seq(), exited.event.unwrap().seq);
+    assert_eq!(snapshot.blocks[1], exited.record.block());
+    assert_eq!(
+        (snapshot.blocks[1].lifecycle, snapshot.blocks[1].version),
+        (BlockLifecycle::Exited, 2)
+    );
+}
+
+/// The response the tests store for a keyed Agent block write: its ID, its
+/// state and the sequence number of the first event the write recorded.
+fn render_agent(committed: &Committed<Agent>) -> Result<String, String> {
+    Ok(json!({
+        "id": committed.record.id.as_str(),
+        "state": committed.record.state.as_str(),
+        "seq": committed.events.first().map(|event| event.seq),
+    })
+    .to_string())
+}
+
+/// The response the tests store for a keyed permission request.
+fn render_permission(committed: &Committed<AgentPermission>) -> Result<String, String> {
+    Ok(json!({
+        "id": committed.record.agent.id.as_str(),
+        "approval_id": committed.record.approval.as_ref().map(|approval| approval.id.as_str()),
+        "seq": committed.events.first().map(|event| event.seq),
+    })
+    .to_string())
+}
+
+/// `text`, not cut.
+fn whole(text: &str) -> BoundedText {
+    BoundedText::new(text, usize::MAX)
+}
+
+/// The principal of a newly minted device.
+fn device() -> Principal {
+    Principal::Device {
+        device_id: DeviceId::mint().unwrap().as_str().to_owned(),
+    }
+}
+
+/// An Agent block the local owner creates with `message`.
+fn new_agent(message: &str) -> NewAgent {
+    NewAgent {
+        creator: Principal::LocalOwner,
+        message: message.to_owned(),
+    }
+}
+
+/// Records an Agent block with `message` in `session` under `key` and
+/// answers what it committed.
+fn create_agent(store: &Store, session: &SessionId, message: &str, key: &str) -> Committed<Agent> {
+    applied(
+        store
+            .create_agent_keyed(session, &new_agent(message), key, key, render_agent)
+            .unwrap(),
+    )
+    .0
+}
+
+/// A turn that `sender` starts as `start` asks with `message`.
+fn turn(start: AgentTurnStart, sender: &Principal, message: &str) -> NewAgentTurn {
+    NewAgentTurn {
+        start,
+        sender: sender.clone(),
+        message: message.to_owned(),
+    }
+}
+
+/// Starts `next` on the Agent block `id` under `key` and answers what it
+/// committed.
+fn start_turn(store: &Store, id: &BlockId, next: &NewAgentTurn, key: &str) -> Committed<Agent> {
+    applied(
+        store
+            .start_agent_turn_keyed(id, next, key, key, render_agent)
+            .unwrap(),
+    )
+    .0
+}
+
+/// A successful turn's result with `text`.
+fn success(text: &str) -> AgentTurnResult {
+    AgentTurnResult {
+        outcome: AgentTurnOutcome::Success,
+        text: whole(text),
+        duration_ms: Some(1200),
+    }
+}
+
+/// Every item of the transcript of the Agent block `id`, read page by page.
+fn transcript(store: &Store, id: &BlockId) -> Vec<AgentTranscriptItem> {
+    let mut items: Vec<AgentTranscriptItem> = Vec::new();
+    loop {
+        let after = items.last().map_or(0, |item| item.index);
+        let page = store.agent_transcript(id, after, 7).unwrap();
+        if page.items.is_empty() {
+            assert_eq!(after, page.agent.transcript_len);
+            return items;
+        }
+        items.extend(page.items);
+    }
+}
+
+/// The entries of `items`, in order.
+fn entries(items: &[AgentTranscriptItem]) -> Vec<AgentTranscriptEntry> {
+    items.iter().map(|item| item.entry.clone()).collect()
+}
+
+/// The entries of Claude Code's output the tests append: one of each kind
+/// [`Store::append_agent_items`] takes.
+fn output_entries() -> Vec<AgentTranscriptEntry> {
+    vec![
+        AgentTranscriptEntry::AssistantMessage {
+            text: whole("I will query the orders table."),
+        },
+        AgentTranscriptEntry::ToolCall {
+            tool_use_id: "toolu_01".to_owned(),
+            tool: "mcp__noetaxis__execute_query".to_owned(),
+            input: whole("{\"statement\":\"SELECT 1\"}"),
+        },
+        AgentTranscriptEntry::ToolResult {
+            tool_use_id: "toolu_01".to_owned(),
+            is_error: false,
+            content: BoundedText::new(
+                &"r".repeat(MAX_AGENT_TOOL_RESULT_BYTES + 5),
+                MAX_AGENT_TOOL_RESULT_BYTES,
+            ),
+        },
+        AgentTranscriptEntry::Progress {
+            text: whole("session started"),
+        },
+        AgentTranscriptEntry::InvalidLine {
+            reason: InvalidLineReason::TooLong,
+            excerpt: BoundedText {
+                text: String::new(),
+                truncated: true,
+            },
+        },
+    ]
+}
+
+/// The kind and truncated flag of every transcript item of the Agent block
+/// `id`, as the table keeps them, by index.
+fn stored_items(dir: &Path, id: &BlockId) -> Vec<(i64, String, bool)> {
+    raw(dir)
+        .prepare(
+            "SELECT item_index, kind, truncated FROM agent_transcript_items \
+             WHERE block_id = ?1 ORDER BY item_index",
+        )
+        .unwrap()
+        .query_map([id.as_str()], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+#[test]
+fn an_agent_block_is_created_once_per_key_in_an_open_session_with_its_block_and_first_message() {
+    let dir = scratch("agent-create");
+    let store = Store::open(&dir).unwrap();
+    let workspace = store.create_workspace("w").unwrap().record;
+    let session = store.create_session(&workspace.id).unwrap().record;
+    let new = new_agent("Which regions had sales in November?");
+
+    // A failure at the commit leaves neither the block nor its message.
+    let before = dump(&dir);
+    store
+        .set_before_commit(Some(Box::new(|_: &Connection| {
+            Err("injected failure".to_owned())
+        })))
+        .unwrap();
+    assert!(matches!(
+        store.create_agent_keyed(&session.id, &new, "key-1", "fp-1", render_agent),
+        Err(StoreError::RolledBack { .. })
+    ));
+    store.set_before_commit(None).unwrap();
+    assert!(dump(&dir) == before, "a failed creation left a change");
+
+    let (created, response) = applied(
+        store
+            .create_agent_keyed(&session.id, &new, "key-1", "fp-1", render_agent)
+            .unwrap(),
+    );
+    let record = created.record.clone();
+    assert!(record.id.as_str().starts_with("blk_"));
+    assert!(ledger(&dir).contains(record.id.as_str()));
+    assert_eq!(
+        (
+            &record.workspace_id,
+            &record.session_id,
+            &record.creator,
+            record.state,
+            record.state_reason,
+            record.claude_code_session_id.as_deref(),
+            record.last_turn.as_ref(),
+            record.transcript_len,
+            record.version,
+        ),
+        (
+            &workspace.id,
+            &session.id,
+            &Principal::LocalOwner,
+            AgentState::Running,
+            None,
+            None,
+            None,
+            1,
+            1,
+        )
+    );
+    // The block and its first message, in one transaction.
+    assert_eq!(seqs(&created.events), [3, 4]);
+    assert_eq!(created.event.as_ref(), created.events.last());
+    assert_eq!(
+        (
+            created.events[0].kind,
+            created.events[0].subject_id.as_str()
+        ),
+        (EventKind::BlockCreated, record.id.as_str())
+    );
+    assert_eq!(
+        created.events[0].payload,
+        json!({
+            "session_id": session.id.as_str(),
+            "block_type": "agent",
+            "lifecycle": "running",
+            "version": 1,
+        })
+    );
+    assert_eq!(
+        (
+            created.events[1].kind,
+            created.events[1].subject_id.as_str()
+        ),
+        (EventKind::AgentItemAppended, record.id.as_str())
+    );
+    let first = AgentTranscriptItem {
+        index: 1,
+        recorded_at: record.created_at,
+        entry: AgentTranscriptEntry::UserMessage {
+            sender: Principal::LocalOwner,
+            text: whole("Which regions had sales in November?"),
+        },
+    };
+    assert_eq!(
+        created.events[1].payload,
+        json!({ "item": serde_json::to_value(&first).unwrap() })
+    );
+    assert_eq!(transcript(&store, &record.id), [first]);
+    assert_eq!(store.agent(&record.id).unwrap(), record);
+    assert_eq!(
+        store.agents(&workspace.id).unwrap(),
+        std::slice::from_ref(&record)
+    );
+    let wire = serde_json::to_value(record.to_wire()).unwrap();
+    assert_eq!(
+        (
+            &wire["state"],
+            &wire["state_reason"],
+            &wire["transcript_len"]
+        ),
+        (&json!("running"), &json!(null), &json!(1))
+    );
+
+    // Its block is the snapshot's, of type `agent` with an empty
+    // configuration, and not one of the SQL and Table blocks.
+    let snapshot = store.snapshot(&workspace.id).unwrap();
+    assert_eq!(snapshot.seq(), 4);
+    assert_eq!(snapshot.blocks, [record.block()]);
+    let block = &snapshot.blocks[0];
+    assert_eq!(block.block_type(), BlockType::Agent);
+    assert_eq!(block.config, BlockConfig::Agent);
+    assert_eq!(block.config.to_value(), json!({}));
+    assert_eq!(
+        (block.lifecycle, block.version),
+        (BlockLifecycle::Running, 1)
+    );
+    assert!(store.blocks(&workspace.id).unwrap().is_empty());
+    assert!(matches!(
+        store.block(&record.id),
+        Err(StoreError::UnknownBlock { .. })
+    ));
+
+    // The same key and request records nothing again and answers the same
+    // response; another request under the key is refused.
+    let events = store.events(&workspace.id).unwrap();
+    assert_eq!(
+        replayed(
+            store
+                .create_agent_keyed(&session.id, &new, "key-1", "fp-1", render_agent)
+                .unwrap()
+        ),
+        response
+    );
+    assert!(matches!(
+        store.create_agent_keyed(&session.id, &new, "key-1", "fp-2", render_agent),
+        Err(StoreError::IdempotencyKeyReused { .. })
+    ));
+    assert_eq!(store.events(&workspace.id).unwrap(), events);
+
+    // A block the store does not record is refused, records nothing and
+    // stores no key.
+    let keys = stored_keys(&dir);
+    let before = dump(&dir);
+    let refused = [
+        new_agent(""),
+        new_agent(" \n\t"),
+        new_agent(&"m".repeat(MAX_AGENT_MESSAGE_BYTES + 1)),
+        NewAgent {
+            creator: Principal::Unknown,
+            message: "hi".to_owned(),
+        },
+        NewAgent {
+            creator: Principal::Device {
+                device_id: "ws_01jfz8m7r1n5c2h3k4p5q6r7s8".to_owned(),
+            },
+            message: "hi".to_owned(),
+        },
+    ];
+    for (index, invalid) in refused.iter().enumerate() {
+        let result = store.create_agent_keyed(
+            &session.id,
+            invalid,
+            &format!("invalid-{index}"),
+            "fp",
+            render_agent,
+        );
+        assert!(
+            matches!(result, Err(StoreError::InvalidAgent { .. })),
+            "{invalid:?}: {result:?}"
+        );
+    }
+    // An Agent block is not created as a block.
+    assert!(matches!(
+        store.create_block(&workspace.id, &session.id, BlockConfig::Agent),
+        Err(StoreError::InvalidAgent { .. })
+    ));
+    // An unknown or closed session is refused.
+    assert!(matches!(
+        store.create_agent_keyed(
+            &SessionId::mint().unwrap(),
+            &new_agent("hi"),
+            "unknown-session",
+            "fp",
+            render_agent
+        ),
+        Err(StoreError::UnknownSession { .. })
+    ));
+    assert!(dump(&dir) == before, "a refused creation left a change");
+    assert_eq!(stored_keys(&dir), keys);
+
+    // A message at the cap and a device as creator are recorded.
+    let longest = "m".repeat(MAX_AGENT_MESSAGE_BYTES);
+    let sender = device();
+    let by_device = applied(
+        store
+            .create_agent_keyed(
+                &session.id,
+                &NewAgent {
+                    creator: sender.clone(),
+                    message: longest.clone(),
+                },
+                "key-device",
+                "fp",
+                render_agent,
+            )
+            .unwrap(),
+    )
+    .0
+    .record;
+    assert_eq!(by_device.creator, sender);
+    assert_eq!(
+        entries(&transcript(&store, &by_device.id)),
+        [AgentTranscriptEntry::UserMessage {
+            sender,
+            text: whole(&longest),
+        }]
+    );
+
+    store.close_session(&session.id).unwrap();
+    let events = store.events(&workspace.id).unwrap();
+    assert!(matches!(
+        store.create_agent_keyed(&session.id, &new_agent("hi"), "closed", "fp", render_agent),
+        Err(StoreError::SessionClosed { .. })
+    ));
+    assert_eq!(store.events(&workspace.id).unwrap(), events);
+
+    // An ID that names no Agent block is refused by every read and write.
+    let unknown = BlockId::mint().unwrap();
+    {
+        let refusals = [
+            store.agent(&unknown).map(drop),
+            store.agent_transcript(&unknown, 0, 10).map(drop),
+            store
+                .append_agent_items(&unknown, &output_entries())
+                .map(drop),
+            store.record_agent_session(&unknown, "session").map(drop),
+            store
+                .finish_agent_turn(&unknown, &success("done"))
+                .map(drop),
+            store.fail_agent_turn(&unknown).map(drop),
+            store
+                .interrupt_agent(&unknown, AgentInterruption::DaemonShutdown)
+                .map(drop),
+            store
+                .start_agent_turn_keyed(
+                    &unknown,
+                    &turn(AgentTurnStart::Message, &Principal::LocalOwner, "hi"),
+                    "unknown-turn",
+                    "fp",
+                    render_agent,
+                )
+                .map(drop),
+        ];
+        for refused in refusals {
+            assert!(
+                matches!(refused, Err(StoreError::UnknownAgent { ref id }) if *id == unknown),
+                "{refused:?}"
+            );
+        }
+    }
+    assert!(matches!(
+        store.agents(&WorkspaceId::mint().unwrap()),
+        Err(StoreError::UnknownWorkspace { .. })
+    ));
+
+    // The key survives a reopen.
+    drop(store);
+    let store = Store::open(&dir).unwrap();
+    assert_eq!(
+        replayed(
+            store
+                .create_agent_keyed(&session.id, &new, "key-1", "fp-1", render_agent)
+                .unwrap()
+        ),
+        response
+    );
+    assert_eq!(store.agent(&record.id).unwrap(), record);
+}
+
+#[test]
+fn every_agent_turn_records_one_event_per_change_and_ends_exactly_once() {
+    let dir = scratch("agent-turns");
+    let store = Store::open(&dir).unwrap();
+    let workspace = store.create_workspace("w").unwrap().record;
+    let session = store.create_session(&workspace.id).unwrap().record;
+    let agent = create_agent(&store, &session.id, "How many regions?", "create").record;
+
+    // No item records nothing.
+    let none = store.append_agent_items(&agent.id, &[]).unwrap();
+    assert_eq!((none.event, none.events.len()), (None, 0));
+
+    // Each item of Claude Code's output is appended with its own event, at
+    // the next index, leaving the state and the version.
+    let output = output_entries();
+    let appended = store.append_agent_items(&agent.id, &output).unwrap();
+    assert_eq!(seqs(&appended.events), [5, 6, 7, 8, 9]);
+    for (event, item) in appended.events.iter().zip(&appended.record.items) {
+        assert_eq!(
+            (event.kind, event.subject_id.as_str()),
+            (EventKind::AgentItemAppended, agent.id.as_str())
+        );
+        assert_eq!(
+            event.payload,
+            json!({ "item": serde_json::to_value(item).unwrap() })
+        );
+    }
+    let indexes: Vec<u64> = appended
+        .record
+        .items
+        .iter()
+        .map(|item| item.index)
+        .collect();
+    assert_eq!(indexes, [2, 3, 4, 5, 6]);
+    assert_eq!(entries(&appended.record.items), output);
+    let running = appended.record.agent.clone();
+    assert_eq!(
+        (running.state, running.version, running.transcript_len),
+        (AgentState::Running, 1, 6)
+    );
+    assert_eq!(store.agent(&agent.id).unwrap(), running);
+    // The table keeps each item's kind and whether a text of it was cut.
+    assert_eq!(
+        stored_items(&dir, &agent.id),
+        [
+            (1, "user_message".to_owned(), false),
+            (2, "assistant_message".to_owned(), false),
+            (3, "tool_call".to_owned(), false),
+            (4, "tool_result".to_owned(), true),
+            (5, "progress".to_owned(), false),
+            (6, "invalid_line".to_owned(), true),
+        ]
+    );
+
+    // Entries other writes record, of an unknown kind, or with a text past
+    // its cap or a name out of bounds are refused and change nothing.
+    let before = dump(&dir);
+    let over = |cap: usize| BoundedText {
+        text: "x".repeat(cap + 1),
+        truncated: true,
+    };
+    let refused = [
+        AgentTranscriptEntry::UserMessage {
+            sender: Principal::LocalOwner,
+            text: whole("hi"),
+        },
+        AgentTranscriptEntry::TurnResult(success("done")),
+        AgentTranscriptEntry::PermissionRequest {
+            tool_use_id: "toolu_02".to_owned(),
+            tool: "Bash".to_owned(),
+            input: whole("{}"),
+            approval_id: None,
+        },
+        AgentTranscriptEntry::PermissionOutcome {
+            tool_use_id: "toolu_02".to_owned(),
+            outcome: AgentPermissionOutcome::Allow,
+            approval_id: None,
+            decided_by: None,
+        },
+        AgentTranscriptEntry::Unknown,
+        AgentTranscriptEntry::AssistantMessage {
+            text: over(MAX_AGENT_MESSAGE_BYTES),
+        },
+        AgentTranscriptEntry::ToolCall {
+            tool_use_id: "toolu_02".to_owned(),
+            tool: "Bash".to_owned(),
+            input: over(MAX_AGENT_TOOL_INPUT_BYTES),
+        },
+        AgentTranscriptEntry::ToolCall {
+            tool_use_id: String::new(),
+            tool: "Bash".to_owned(),
+            input: whole("{}"),
+        },
+        AgentTranscriptEntry::ToolCall {
+            tool_use_id: "toolu_02".to_owned(),
+            tool: "t".repeat(MAX_AGENT_NAME_BYTES + 1),
+            input: whole("{}"),
+        },
+        AgentTranscriptEntry::ToolResult {
+            tool_use_id: "toolu_02".to_owned(),
+            is_error: true,
+            content: over(MAX_AGENT_TOOL_RESULT_BYTES),
+        },
+        AgentTranscriptEntry::Progress {
+            text: over(MAX_AGENT_EXCERPT_BYTES),
+        },
+        AgentTranscriptEntry::InvalidLine {
+            reason: InvalidLineReason::NotJson,
+            excerpt: over(MAX_AGENT_EXCERPT_BYTES),
+        },
+        AgentTranscriptEntry::InvalidLine {
+            reason: InvalidLineReason::Unknown("binary".to_owned()),
+            excerpt: whole("x"),
+        },
+    ];
+    for entry in refused {
+        let valid = output_entries()[0].clone();
+        let result = store.append_agent_items(&agent.id, &[valid, entry.clone()]);
+        assert!(
+            matches!(result, Err(StoreError::InvalidAgent { .. })),
+            "{entry:?}: {result:?}"
+        );
+    }
+    assert!(dump(&dir) == before, "a refused item left a change");
+
+    // Texts at their caps are kept whole or flagged as cut.
+    let at_caps = store
+        .append_agent_items(
+            &agent.id,
+            &[
+                AgentTranscriptEntry::AssistantMessage {
+                    text: BoundedText::new(
+                        &"a".repeat(MAX_AGENT_MESSAGE_BYTES * 2),
+                        MAX_AGENT_MESSAGE_BYTES,
+                    ),
+                },
+                AgentTranscriptEntry::ToolCall {
+                    tool_use_id: "i".repeat(MAX_AGENT_NAME_BYTES),
+                    tool: "Bash".to_owned(),
+                    input: BoundedText::new(
+                        &"i".repeat(MAX_AGENT_TOOL_INPUT_BYTES),
+                        MAX_AGENT_TOOL_INPUT_BYTES,
+                    ),
+                },
+            ],
+        )
+        .unwrap();
+    let kept = transcript(&store, &agent.id);
+    assert_eq!(kept.len(), 8);
+    assert_eq!(entries(&kept[6..]), entries(&at_caps.record.items));
+    let AgentTranscriptEntry::AssistantMessage { text } = &kept[6].entry else {
+        panic!("expected an assistant message, got {:?}", kept[6]);
+    };
+    assert_eq!(
+        (text.text.len(), text.truncated),
+        (MAX_AGENT_MESSAGE_BYTES, true)
+    );
+    assert_eq!(
+        stored_items(&dir, &agent.id)[6..],
+        [
+            (7, "assistant_message".to_owned(), true),
+            (8, "tool_call".to_owned(), false),
+        ]
+    );
+
+    // The session ID Claude Code reported is recorded once.
+    let recorded = store.record_agent_session(&agent.id, "6e1f0a2b").unwrap();
+    let event = recorded.event.clone().unwrap();
+    assert_eq!(
+        (event.kind, event.seq, event.payload),
+        (
+            EventKind::AgentSessionRecorded,
+            12,
+            json!({"claude_code_session_id": "6e1f0a2b"})
+        )
+    );
+    assert_eq!(
+        (
+            recorded.record.claude_code_session_id.as_deref(),
+            recorded.record.version
+        ),
+        (Some("6e1f0a2b"), 1)
+    );
+    let same = store.record_agent_session(&agent.id, "6e1f0a2b").unwrap();
+    assert_eq!((same.event, same.record), (None, recorded.record.clone()));
+    for invalid in [String::new(), "s".repeat(MAX_AGENT_NAME_BYTES + 1)] {
+        assert!(matches!(
+            store.record_agent_session(&agent.id, &invalid),
+            Err(StoreError::InvalidAgent { .. })
+        ));
+    }
+
+    // A message or a resume of a running block is refused as busy.
+    for start in [AgentTurnStart::Message, AgentTurnStart::Resume] {
+        assert!(matches!(
+            store.start_agent_turn_keyed(
+                &agent.id,
+                &turn(start, &Principal::LocalOwner, "more"),
+                "busy",
+                "fp",
+                render_agent,
+            ),
+            Err(StoreError::AgentBusy { ref id }) if *id == agent.id
+        ));
+    }
+
+    // The turn ends with its result: the item, then the end, in one
+    // transaction.
+    let result = success("There are 3 regions.");
+    let finished = store.finish_agent_turn(&agent.id, &result).unwrap();
+    assert_eq!(seqs(&finished.events), [13, 14]);
+    assert_eq!(
+        finished.events[0].payload["item"]["entry"],
+        serde_json::to_value(AgentTranscriptEntry::TurnResult(result.clone())).unwrap()
+    );
+    assert_eq!(finished.events[0].payload["item"]["index"], 9);
+    let ended = &finished.events[1];
+    assert_eq!(ended.kind, EventKind::AgentTurnEnded);
+    assert_eq!(
+        ended.payload,
+        json!({
+            "from": "running",
+            "state": "idle",
+            "state_reason": "turn_completed",
+            "result": serde_json::to_value(&result).unwrap(),
+            "block_lifecycle": "idle",
+            "block_version": 2,
+        })
+    );
+    let idle = finished.record.clone();
+    assert_eq!(
+        (
+            idle.state,
+            idle.state_reason,
+            idle.last_turn.as_ref(),
+            idle.version,
+            idle.transcript_len
+        ),
+        (
+            AgentState::Idle,
+            Some(AgentStateReason::TurnCompleted),
+            Some(&result),
+            2,
+            9
+        )
+    );
+    assert_eq!(idle.block().lifecycle, BlockLifecycle::Idle);
+
+    // A block that runs no turn refuses every write of a running turn and
+    // changes nothing.
+    let events = store.events(&workspace.id).unwrap();
+    let refusals = [
+        store
+            .append_agent_items(&agent.id, &output_entries())
+            .map(drop),
+        store.record_agent_session(&agent.id, "other").map(drop),
+        store.finish_agent_turn(&agent.id, &result).map(drop),
+        store.fail_agent_turn(&agent.id).map(drop),
+        store
+            .interrupt_agent(&agent.id, AgentInterruption::DaemonShutdown)
+            .map(drop),
+    ];
+    for refused in refusals {
+        assert!(
+            matches!(
+                refused,
+                Err(StoreError::AgentNotRunning { ref id, state: AgentState::Idle }) if *id == agent.id
+            ),
+            "{refused:?}"
+        );
+    }
+    // An idle block takes a message, not a resume.
+    assert!(matches!(
+        store.start_agent_turn_keyed(
+            &agent.id,
+            &turn(AgentTurnStart::Resume, &Principal::LocalOwner, "go on"),
+            "resume-idle",
+            "fp",
+            render_agent,
+        ),
+        Err(StoreError::AgentNotResumable {
+            state: AgentState::Idle,
+            has_session: true,
+            ..
+        })
+    ));
+    assert_eq!(store.events(&workspace.id).unwrap(), events);
+    assert_eq!(store.agent(&agent.id).unwrap(), idle);
+
+    // A device's message starts the next turn: the move, then the message.
+    let sender = device();
+    let next = turn(AgentTurnStart::Message, &sender, "And by month?");
+    let (started, response) = applied(
+        store
+            .start_agent_turn_keyed(&agent.id, &next, "message-1", "fp", render_agent)
+            .unwrap(),
+    );
+    assert_eq!(seqs(&started.events), [15, 16]);
+    assert_eq!(started.events[0].kind, EventKind::AgentTurnStarted);
+    assert_eq!(
+        started.events[0].payload,
+        json!({
+            "from": "idle",
+            "state": "running",
+            "block_lifecycle": "running",
+            "block_version": 3,
+        })
+    );
+    assert_eq!(
+        started.events[1].payload["item"]["entry"],
+        json!({
+            "kind": "user_message",
+            "sender": serde_json::to_value(&sender).unwrap(),
+            "text": {"text": "And by month?", "truncated": false},
+        })
+    );
+    assert_eq!(
+        (
+            started.record.state,
+            started.record.state_reason,
+            started.record.last_turn.as_ref(),
+            started.record.version,
+            started.record.transcript_len,
+        ),
+        (AgentState::Running, None, Some(&result), 3, 10)
+    );
+    assert_eq!(
+        replayed(
+            store
+                .start_agent_turn_keyed(&agent.id, &next, "message-1", "fp", render_agent)
+                .unwrap()
+        ),
+        response
+    );
+
+    // A turn whose process ended without a result fails, keeping the last
+    // turn that had one; a resume of its session starts the next.
+    let failed = store.fail_agent_turn(&agent.id).unwrap();
+    assert_eq!(failed.events.len(), 1);
+    assert_eq!(
+        failed.event.as_ref().unwrap().payload,
+        json!({
+            "from": "running",
+            "state": "failed",
+            "state_reason": "process_failed",
+            "result": null,
+            "block_lifecycle": "failed",
+            "block_version": 4,
+        })
+    );
+    assert_eq!(
+        (
+            failed.record.state,
+            failed.record.state_reason,
+            failed.record.last_turn.as_ref()
+        ),
+        (
+            AgentState::Failed,
+            Some(AgentStateReason::ProcessFailed),
+            Some(&result)
+        )
+    );
+    let resumed = start_turn(
+        &store,
+        &agent.id,
+        &turn(AgentTurnStart::Resume, &Principal::LocalOwner, "Continue."),
+        "resume-1",
+    );
+    assert_eq!(
+        (resumed.record.state, resumed.record.version),
+        (AgentState::Running, 5)
+    );
+    assert_eq!(resumed.events[0].payload["from"], "failed");
+
+    // An error Claude Code reported still ends the turn `idle`; an outcome
+    // the store does not know is refused.
+    let unknown = AgentTurnResult {
+        outcome: AgentTurnOutcome::Unknown("cancelled".to_owned()),
+        text: whole("x"),
+        duration_ms: None,
+    };
+    assert!(matches!(
+        store.finish_agent_turn(&agent.id, &unknown),
+        Err(StoreError::InvalidAgent { .. })
+    ));
+    let error = AgentTurnResult {
+        outcome: AgentTurnOutcome::Error,
+        text: whole("Reached the maximum number of turns."),
+        duration_ms: None,
+    };
+    let errored = store.finish_agent_turn(&agent.id, &error).unwrap().record;
+    assert_eq!(
+        (errored.state, errored.state_reason, errored.last_turn),
+        (
+            AgentState::Idle,
+            Some(AgentStateReason::TurnCompleted),
+            Some(error)
+        )
+    );
+
+    // A block whose first turn failed before Claude Code reported a session
+    // cannot be resumed, and takes a message.
+    let fresh = create_agent(&store, &session.id, "Hello", "fresh").record;
+    store.fail_agent_turn(&fresh.id).unwrap();
+    assert!(matches!(
+        store.start_agent_turn_keyed(
+            &fresh.id,
+            &turn(AgentTurnStart::Resume, &Principal::LocalOwner, "again"),
+            "resume-fresh",
+            "fp",
+            render_agent,
+        ),
+        Err(StoreError::AgentNotResumable {
+            state: AgentState::Failed,
+            has_session: false,
+            ..
+        })
+    ));
+    start_turn(
+        &store,
+        &fresh.id,
+        &turn(AgentTurnStart::Message, &Principal::LocalOwner, "again"),
+        "message-fresh",
+    );
+
+    // One event per change, with the next sequence number each, and the
+    // transcript holds every item in order.
+    let events = store.events(&workspace.id).unwrap();
+    assert_eq!(seqs(&events), one_to(events.len()));
+    let turns: Vec<EventKind> = events
+        .iter()
+        .filter(|event| event.subject_id == agent.id.as_str())
+        .map(|event| event.kind)
+        .filter(|kind| *kind != EventKind::AgentItemAppended)
+        .collect();
+    assert_eq!(
+        turns,
+        [
+            EventKind::BlockCreated,
+            EventKind::AgentSessionRecorded,
+            EventKind::AgentTurnEnded,
+            EventKind::AgentTurnStarted,
+            EventKind::AgentTurnEnded,
+            EventKind::AgentTurnStarted,
+            EventKind::AgentTurnEnded,
+        ]
+    );
+    let items = transcript(&store, &agent.id);
+    let appended: Vec<serde_json::Value> = events
+        .iter()
+        .filter(|event| {
+            event.subject_id == agent.id.as_str() && event.kind == EventKind::AgentItemAppended
+        })
+        .map(|event| event.payload["item"].clone())
+        .collect();
+    assert_eq!(
+        appended,
+        items
+            .iter()
+            .map(|item| serde_json::to_value(item).unwrap())
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        items.iter().map(|item| item.index).collect::<Vec<_>>(),
+        (1..=12).collect::<Vec<u64>>()
+    );
+}
+
+#[test]
+fn a_running_agent_block_is_interrupted_exactly_once_and_keeps_its_transcript() {
+    let dir = scratch("agent-interrupt");
+    let store = Store::open(&dir).unwrap();
+    let workspace = store.create_workspace("w").unwrap().record;
+    let session = store.create_session(&workspace.id).unwrap().record;
+    let other = store.create_workspace("other").unwrap().record;
+    let other_session = store.create_session(&other.id).unwrap().record;
+    let stopped = create_agent(&store, &session.id, "a", "a").record;
+    let left = create_agent(&store, &session.id, "b", "b").record;
+    let ended = create_agent(&store, &session.id, "c", "c").record;
+    let elsewhere = create_agent(&store, &other_session.id, "d", "d").record;
+    store
+        .append_agent_items(&left.id, &output_entries())
+        .unwrap();
+    store
+        .record_agent_session(&left.id, "left-session")
+        .unwrap();
+    store
+        .finish_agent_turn(&ended.id, &success("done"))
+        .unwrap();
+
+    // A graceful stop records its reason with one event.
+    let shutdown = store
+        .interrupt_agent(&stopped.id, AgentInterruption::DaemonShutdown)
+        .unwrap();
+    assert_eq!(shutdown.events.len(), 1);
+    let event = shutdown.event.unwrap();
+    assert_eq!(event.kind, EventKind::AgentInterrupted);
+    assert_eq!(
+        event.payload,
+        json!({
+            "from": "running",
+            "state": "interrupted",
+            "state_reason": "daemon_shutdown",
+            "block_lifecycle": "interrupted",
+            "block_version": 2,
+        })
+    );
+    assert_eq!(
+        (shutdown.record.state, shutdown.record.state_reason),
+        (
+            AgentState::Interrupted,
+            Some(AgentStateReason::DaemonShutdown)
+        )
+    );
+    assert_eq!(
+        shutdown.record.block().lifecycle,
+        BlockLifecycle::Interrupted
+    );
+    assert!(matches!(
+        store.interrupt_agent(&stopped.id, AgentInterruption::DaemonRestart),
+        Err(StoreError::AgentNotRunning {
+            state: AgentState::Interrupted,
+            ..
+        })
+    ));
+
+    // A restart interrupts every block still running, in every workspace,
+    // with one event each, and keeps each transcript as it was.
+    let left_before = transcript(&store, &left.id);
+    assert_eq!(left_before.len(), 6);
+    drop(store);
+    let store = Store::open(&dir).unwrap();
+    let before = store.events(&workspace.id).unwrap();
+    let interrupted = store.interrupt_running_agents().unwrap();
+    let ids: Vec<&BlockId> = interrupted
+        .iter()
+        .map(|committed| &committed.record.id)
+        .collect();
+    assert_eq!(ids, [&left.id, &elsewhere.id]);
+    for committed in &interrupted {
+        assert_eq!(committed.events.len(), 1);
+        assert_eq!(
+            (committed.record.state, committed.record.state_reason),
+            (
+                AgentState::Interrupted,
+                Some(AgentStateReason::DaemonRestart)
+            )
+        );
+        assert_eq!(
+            committed.event.as_ref().unwrap().payload,
+            json!({
+                "from": "running",
+                "state": "interrupted",
+                "state_reason": "daemon_restart",
+                "block_lifecycle": "interrupted",
+                "block_version": 2,
+            })
+        );
+    }
+    let after = store.events(&workspace.id).unwrap();
+    assert_eq!(after.len(), before.len() + 1);
+    let last = after.last().unwrap();
+    assert_eq!(
+        (last.kind, last.subject_id.as_str()),
+        (EventKind::AgentInterrupted, left.id.as_str())
+    );
+    assert_eq!(
+        store.events(&other.id).unwrap().last().unwrap().kind,
+        EventKind::AgentInterrupted
+    );
+    assert_eq!(transcript(&store, &left.id), left_before);
+    let kept = store.agent(&left.id).unwrap();
+    assert_eq!(
+        (kept.claude_code_session_id.as_deref(), kept.transcript_len),
+        (Some("left-session"), 6)
+    );
+
+    // A second call finds nothing to interrupt and changes nothing.
+    let all = dump(&dir);
+    assert!(store.interrupt_running_agents().unwrap().is_empty());
+    assert!(dump(&dir) == all, "a second recovery left a change");
+    let states: Vec<(AgentState, Option<AgentStateReason>)> = store
+        .agents(&workspace.id)
+        .unwrap()
+        .iter()
+        .map(|agent| (agent.state, agent.state_reason))
+        .collect();
+    assert_eq!(
+        states,
+        [
+            (
+                AgentState::Interrupted,
+                Some(AgentStateReason::DaemonShutdown)
+            ),
+            (
+                AgentState::Interrupted,
+                Some(AgentStateReason::DaemonRestart)
+            ),
+            (AgentState::Idle, Some(AgentStateReason::TurnCompleted)),
+        ]
+    );
+
+    // Only an explicit resume or message starts a turn again.
+    let resumed = start_turn(
+        &store,
+        &left.id,
+        &turn(AgentTurnStart::Resume, &Principal::LocalOwner, "Continue."),
+        "resume-left",
+    );
+    assert_eq!(resumed.record.state, AgentState::Running);
+    assert_eq!(resumed.events[0].payload["from"], "interrupted");
+    let message = start_turn(
+        &store,
+        &stopped.id,
+        &turn(AgentTurnStart::Message, &Principal::LocalOwner, "again"),
+        "message-stopped",
+    );
+    assert_eq!(message.record.state, AgentState::Running);
+}
+
+#[test]
+fn an_agent_transcript_is_read_by_bounded_pages_after_an_index() {
+    let dir = scratch("agent-transcript-pages");
+    let store = Store::open(&dir).unwrap();
+    let workspace = store.create_workspace("w").unwrap().record;
+    let session = store.create_session(&workspace.id).unwrap().record;
+    let agent = create_agent(&store, &session.id, "count", "create").record;
+    let notes: Vec<AgentTranscriptEntry> = (0..520)
+        .map(|note| AgentTranscriptEntry::Progress {
+            text: whole(&format!("note {note}")),
+        })
+        .collect();
+    store.append_agent_items(&agent.id, &notes).unwrap();
+    let total = 521_u64;
+    let indexes = |after: u64, limit: u64| {
+        let page = store.agent_transcript(&agent.id, after, limit).unwrap();
+        assert_eq!(page.after, after);
+        assert_eq!(page.agent.transcript_len, total);
+        page.items.iter().map(|item| item.index).collect::<Vec<_>>()
+    };
+    assert_eq!(indexes(0, 3), [1, 2, 3]);
+    assert_eq!(indexes(100, 2), [101, 102]);
+    // A limit above the most items of a page is lowered to it.
+    assert_eq!(
+        indexes(0, 10_000),
+        (1..=MAX_TRANSCRIPT_PAGE_ITEMS).collect::<Vec<_>>()
+    );
+    assert_eq!(indexes(500, 500), (501..=total).collect::<Vec<_>>());
+    for (after, limit) in [(total, 10), (10_000, 10), (0, 0)] {
+        assert!(indexes(after, limit).is_empty(), "{after} {limit}");
+    }
+    // The pages hold the items as they were appended.
+    let items = transcript(&store, &agent.id);
+    assert_eq!(items.len(), 521);
+    assert_eq!(entries(&items[1..]), notes);
+}
+
+#[test]
+fn a_tool_permission_is_recorded_with_its_approval_or_with_the_policy_outcome() {
+    let dir = scratch("agent-permission");
+    let store = Store::open(&dir).unwrap();
+    let workspace = store.create_workspace("w").unwrap().record;
+    let session = store.create_session(&workspace.id).unwrap().record;
+    let agent = create_agent(&store, &session.id, "list the files", "create").record;
+    let requester = json!({
+        "kind": "agent",
+        "principal": {"type": "local_owner"},
+        "workspace_id": workspace.id.as_str(),
+        "session_id": session.id.as_str(),
+        "client": null,
+    });
+    let permission =
+        |tool_use_id: &str, tool: &str, decision: AgentPermissionDecision| NewAgentPermission {
+            tool_use_id: tool_use_id.to_owned(),
+            tool: tool.to_owned(),
+            input: whole("{\"command\":\"ls\"}"),
+            decision,
+        };
+    let ask = |new: &NewAgentPermission, key: &str| {
+        applied(
+            store
+                .request_agent_permission_keyed(&agent.id, new, key, key, render_permission)
+                .unwrap(),
+        )
+    };
+
+    // A tool the policy decides by itself records the request and its
+    // outcome, without an approval.
+    let (allowed, _) = ask(
+        &permission("toolu_1", "Read", AgentPermissionDecision::Allow),
+        "allow",
+    );
+    let (denied, _) = ask(
+        &permission("toolu_2", "Write", AgentPermissionDecision::Deny),
+        "deny",
+    );
+    for (committed, tool_use_id, tool, outcome) in [
+        (&allowed, "toolu_1", "Read", AgentPermissionOutcome::Allow),
+        (&denied, "toolu_2", "Write", AgentPermissionOutcome::Deny),
+    ] {
+        assert_eq!(committed.record.approval, None);
+        assert_eq!(
+            committed
+                .events
+                .iter()
+                .map(|event| event.kind)
+                .collect::<Vec<_>>(),
+            [EventKind::AgentItemAppended, EventKind::AgentItemAppended]
+        );
+        assert_eq!(
+            entries(&committed.record.items),
+            [
+                AgentTranscriptEntry::PermissionRequest {
+                    tool_use_id: tool_use_id.to_owned(),
+                    tool: tool.to_owned(),
+                    input: whole("{\"command\":\"ls\"}"),
+                    approval_id: None,
+                },
+                AgentTranscriptEntry::PermissionOutcome {
+                    tool_use_id: tool_use_id.to_owned(),
+                    outcome,
+                    approval_id: None,
+                    decided_by: None,
+                },
+            ]
+        );
+    }
+    assert!(store.approvals(&workspace.id, false).unwrap().is_empty());
+
+    // A tool that needs an approval requests one that belongs to the block,
+    // and records the request that names it, in one transaction.
+    let needs = |tool_use_id: &str| {
+        permission(
+            tool_use_id,
+            "Bash",
+            AgentPermissionDecision::NeedsApproval {
+                requester: requester.clone(),
+                timeout_ms: 300_000,
+            },
+        )
+    };
+    let before = dump(&dir);
+    store
+        .set_before_commit(Some(Box::new(|_: &Connection| {
+            Err("injected failure".to_owned())
+        })))
+        .unwrap();
+    assert!(matches!(
+        store.request_agent_permission_keyed(
+            &agent.id,
+            &needs("toolu_3"),
+            "bash",
+            "bash",
+            render_permission
+        ),
+        Err(StoreError::RolledBack { .. })
+    ));
+    store.set_before_commit(None).unwrap();
+    assert!(
+        dump(&dir) == before,
+        "a failed permission request left a change"
+    );
+    let (asked, response) = ask(&needs("toolu_3"), "bash");
+    let approval = asked.record.approval.clone().unwrap();
+    assert_eq!(
+        asked
+            .events
+            .iter()
+            .map(|event| (event.kind, event.subject_id.clone()))
+            .collect::<Vec<_>>(),
+        [
+            (EventKind::ApprovalRequested, approval.id.to_string()),
+            (EventKind::AgentItemAppended, agent.id.to_string()),
+        ]
+    );
+    assert_eq!(
+        (
+            &approval.workspace_id,
+            &approval.session_id,
+            approval.block_id.as_ref(),
+            approval.state,
+            approval.action_kind.as_str(),
+        ),
+        (
+            &workspace.id,
+            &session.id,
+            Some(&agent.id),
+            ApprovalState::Pending,
+            "claude_code_tool",
+        )
+    );
+    assert_eq!(
+        approval.action,
+        json!({
+            "kind": "claude_code_tool",
+            "tool": "Bash",
+            "input": {"text": "{\"command\":\"ls\"}", "truncated": false},
+            "block_id": agent.id.as_str(),
+        })
+    );
+    let wire: noetaxis_protocol::Approval = serde_json::from_value(approval.to_value()).unwrap();
+    assert_eq!(
+        wire.action,
+        noetaxis_protocol::ApprovalAction::ClaudeCodeTool {
+            tool: "Bash".to_owned(),
+            input: whole("{\"command\":\"ls\"}"),
+            block_id: agent.id.as_str().to_owned(),
+        }
+    );
+    assert_eq!(wire.block_id.as_deref(), Some(agent.id.as_str()));
+    assert_eq!(
+        entries(&asked.record.items),
+        [AgentTranscriptEntry::PermissionRequest {
+            tool_use_id: "toolu_3".to_owned(),
+            tool: "Bash".to_owned(),
+            input: whole("{\"command\":\"ls\"}"),
+            approval_id: Some(approval.id.as_str().to_owned()),
+        }]
+    );
+    assert_eq!(
+        store.approvals(&workspace.id, true).unwrap(),
+        std::slice::from_ref(&approval)
+    );
+
+    // A retry of the key records no second approval; the key with another
+    // request is refused.
+    let after = dump(&dir);
+    assert_eq!(
+        replayed(
+            store
+                .request_agent_permission_keyed(
+                    &agent.id,
+                    &needs("toolu_3"),
+                    "bash",
+                    "bash",
+                    render_permission
+                )
+                .unwrap()
+        ),
+        response
+    );
+    assert!(matches!(
+        store.request_agent_permission_keyed(
+            &agent.id,
+            &needs("toolu_3"),
+            "bash",
+            "another",
+            render_permission
+        ),
+        Err(StoreError::IdempotencyKeyReused { .. })
+    ));
+    assert!(dump(&dir) == after, "a replay left a change");
+
+    // A request the store does not record is refused and changes nothing.
+    let refused = [
+        permission("", "Bash", AgentPermissionDecision::Allow),
+        permission("toolu_9", "", AgentPermissionDecision::Allow),
+        NewAgentPermission {
+            input: BoundedText {
+                text: "i".repeat(MAX_AGENT_TOOL_INPUT_BYTES + 1),
+                truncated: true,
+            },
+            ..permission("toolu_9", "Bash", AgentPermissionDecision::Allow)
+        },
+        permission(
+            "toolu_9",
+            "Bash",
+            AgentPermissionDecision::NeedsApproval {
+                requester: requester.clone(),
+                timeout_ms: 0,
+            },
+        ),
+    ];
+    for (index, new) in refused.iter().enumerate() {
+        let result = store.request_agent_permission_keyed(
+            &agent.id,
+            new,
+            &format!("refused-{index}"),
+            "fp",
+            render_permission,
+        );
+        assert!(
+            matches!(result, Err(StoreError::InvalidAgent { .. })),
+            "{new:?}: {result:?}"
+        );
+    }
+    assert!(dump(&dir) == after, "a refused request left a change");
+
+    // The outcome waits for the decision, and is recorded once, with its
+    // decider.
+    let unchanged = store.record_agent_permission_outcome(&approval.id).unwrap();
+    assert_eq!((unchanged.event, unchanged.record.items.len()), (None, 0));
+    let decider = DeviceId::mint().unwrap();
+    settled(
+        store
+            .settle_approval(
+                &approval.id,
+                Settlement::Approved,
+                &ApprovalDecider::Device {
+                    device_id: decider.clone(),
+                },
+                approval.requested_at + 1,
+            )
+            .unwrap(),
+    );
+    let outcome = store.record_agent_permission_outcome(&approval.id).unwrap();
+    assert_eq!(outcome.events.len(), 1);
+    assert_eq!(
+        entries(&outcome.record.items),
+        [AgentTranscriptEntry::PermissionOutcome {
+            tool_use_id: "toolu_3".to_owned(),
+            outcome: AgentPermissionOutcome::Allow,
+            approval_id: Some(approval.id.as_str().to_owned()),
+            decided_by: Some(noetaxis_protocol::ApprovalDecider::Device {
+                device_id: decider.as_str().to_owned(),
+            }),
+        }]
+    );
+    let again = store.record_agent_permission_outcome(&approval.id).unwrap();
+    assert_eq!((again.event, again.record.items.len()), (None, 0));
+
+    // A request that waits while the turn ends is still answered: its
+    // timeout's denial is recorded after the turn.
+    let (waiting, _) = ask(&needs("toolu_4"), "bash-2");
+    let waiting = waiting.record.approval.unwrap();
+    store
+        .finish_agent_turn(&agent.id, &success("done"))
+        .unwrap();
+    assert!(matches!(
+        store.request_agent_permission_keyed(
+            &agent.id,
+            &needs("toolu_5"),
+            "bash-3",
+            "bash-3",
+            render_permission
+        ),
+        Err(StoreError::AgentNotRunning { .. })
+    ));
+    settled(
+        store
+            .settle_approval(
+                &waiting.id,
+                Settlement::Denied,
+                &ApprovalDecider::Timeout,
+                waiting.expires_at,
+            )
+            .unwrap(),
+    );
+    let denial = store.record_agent_permission_outcome(&waiting.id).unwrap();
+    assert_eq!(
+        entries(&denial.record.items),
+        [AgentTranscriptEntry::PermissionOutcome {
+            tool_use_id: "toolu_4".to_owned(),
+            outcome: AgentPermissionOutcome::Deny,
+            approval_id: Some(waiting.id.as_str().to_owned()),
+            decided_by: Some(noetaxis_protocol::ApprovalDecider::Timeout),
+        }]
+    );
+    assert_eq!(denial.record.agent.state, AgentState::Idle);
+
+    // An approval of another kind, or no approval, has no outcome to record.
+    let semantic = request(&store, &session.id, &correction(300_000), "correction");
+    assert!(matches!(
+        store.record_agent_permission_outcome(&semantic.record.id),
+        Err(StoreError::InvalidAgent { .. })
+    ));
+    assert!(matches!(
+        store.record_agent_permission_outcome(&ApprovalId::mint().unwrap()),
+        Err(StoreError::UnknownApproval { .. })
+    ));
+
+    // An approval may name an Agent block of its workspace, not one of
+    // another workspace.
+    let on_agent = request(
+        &store,
+        &session.id,
+        &NewApproval {
+            block_id: Some(agent.id.clone()),
+            ..correction(300_000)
+        },
+        "on-agent",
+    );
+    assert_eq!(on_agent.record.block_id.as_ref(), Some(&agent.id));
+    let other = store.create_workspace("other").unwrap().record;
+    let other_session = store.create_session(&other.id).unwrap().record;
+    let foreign = create_agent(&store, &other_session.id, "elsewhere", "foreign").record;
+    assert!(matches!(
+        store.request_approval_keyed(
+            &session.id,
+            &NewApproval {
+                block_id: Some(foreign.id.clone()),
+                ..correction(300_000)
+            },
+            "on-foreign",
+            "fp",
+            render_approval,
+        ),
+        Err(StoreError::UnknownBlock { id }) if id == foreign.id
+    ));
+
+    // The transcript holds every request and outcome in order.
+    let kinds: Vec<String> = stored_items(&dir, &agent.id)
+        .into_iter()
+        .map(|(_, kind, _)| kind)
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            "user_message",
+            "permission_request",
+            "permission_outcome",
+            "permission_request",
+            "permission_outcome",
+            "permission_request",
+            "permission_outcome",
+            "permission_request",
+            "turn_result",
+            "permission_outcome",
+        ]
+    );
+}
+
+#[test]
+fn an_agent_query_names_the_agent_block_it_came_from_in_its_query_and_artifact() {
+    let dir = scratch("agent-query-origin");
+    let setup = query_setup(&dir);
+    let store = &setup.store;
+    let attribution = json!({"kind": "agent", "principal": {"type": "local_owner"}});
+    let agent = create_agent(store, &setup.session.id, "query", "agent").record;
+    let queue = |origin: Option<&BlockId>, key: &str| {
+        store.queue_agent_query_keyed(
+            &setup.session.id,
+            NewAgentQuery {
+                sql: sql_on(&setup.source.id, "SELECT id FROM users"),
+                route: Some(Engine::Sqlite),
+                attribution: attribution.clone(),
+                origin_block_id: origin.cloned(),
+            },
+            key,
+            key,
+            render_agent_query,
+        )
+    };
+
+    // An origin that is not an Agent block of the query's session is
+    // refused and records nothing.
+    let other_session = store.create_session(&setup.workspace.id).unwrap().record;
+    let elsewhere = create_agent(store, &other_session.id, "elsewhere", "elsewhere").record;
+    let before = dump(&dir);
+    for (origin, key) in [
+        (BlockId::mint().unwrap(), "unknown"),
+        (setup.block.id.clone(), "sql-block"),
+        (elsewhere.id.clone(), "other-session"),
+    ] {
+        assert!(
+            matches!(
+                queue(Some(&origin), key),
+                Err(StoreError::UnknownAgent { ref id }) if *id == origin
+            ),
+            "{key}"
+        );
+    }
+    assert!(dump(&dir) == before, "a refused origin left a change");
+
+    // The query keeps its origin, and its artifact and the artifact's event
+    // name it.
+    let query = applied(queue(Some(&agent.id), "origin").unwrap())
+        .0
+        .record
+        .query;
+    assert_eq!(query.origin_block_id.as_ref(), Some(&agent.id));
+    assert_eq!(store.query(&query.id).unwrap(), query);
+    store
+        .transition_query(&query.id, ExecutionState::Running, None)
+        .unwrap();
+    let completed = store
+        .complete_query(&query.id, new_artifact(&query.id, 100), None)
+        .unwrap();
+    let artifact = &completed.record.artifact;
+    assert_eq!(artifact.origin_block_id.as_ref(), Some(&agent.id));
+    assert_eq!(store.artifact(&artifact.id).unwrap(), *artifact);
+    assert_eq!(
+        completed.events[1].payload["origin_block_id"],
+        agent.id.as_str()
+    );
+    let backup = dir.join("backup.sqlite3");
+    store.backup(&backup).unwrap();
+    assert_eq!(
+        Store::recorded_artifacts(&backup).unwrap(),
+        std::slice::from_ref(artifact)
+    );
+
+    // An agent query made outside any Agent block names none, and its
+    // artifact's event has no origin.
+    let plain = applied(queue(None, "plain").unwrap()).0.record.query;
+    assert_eq!(plain.origin_block_id, None);
+    store
+        .transition_query(&plain.id, ExecutionState::Running, None)
+        .unwrap();
+    let completed = store
+        .complete_query(&plain.id, new_artifact(&plain.id, 100), None)
+        .unwrap();
+    assert_eq!(completed.record.artifact.origin_block_id, None);
+    assert!(completed.events[1].payload.get("origin_block_id").is_none());
+    let unattributed = query_in(store, &setup.block.id, ExecutionState::Completed);
+    assert_eq!(unattributed.origin_block_id, None);
 }

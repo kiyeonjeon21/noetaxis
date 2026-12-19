@@ -1,8 +1,10 @@
 //! Events and the event stream of a workspace.
 //!
 //! Every committed state transition of a workspace, or of a session, block,
-//! source, query or artifact in it, is one [`Event`] with the next number of
-//! the workspace's sequence.
+//! source, query, artifact, approval, terminal or Agent block in it, is one
+//! [`Event`] with the next number of the workspace's sequence.
+//! A terminal's output is never an event: it travels on the terminal's own
+//! output stream ([`crate::terminal`]).
 //! A client follows a workspace by opening its event stream, a WebSocket,
 //! and sending [`ClientMessage::Subscribe`] with the versions it speaks and
 //! the sequence number it has seen; the daemon answers
@@ -13,6 +15,9 @@
 //! is disconnected with [`DisconnectReason::SlowConsumer`].
 //! On the remote listener, the stream of a device that is revoked while it
 //! is open is closed with [`DisconnectReason::DeviceRevoked`].
+//! The output stream of a terminal closes with the same reasons, and with
+//! [`DisconnectReason::UnknownTerminal`] and
+//! [`DisconnectReason::TerminalEnded`] of its own.
 //!
 //! Compatibility: a message of a type this crate does not know parses as
 //! [`ServerMessage::Unknown`] or [`ClientMessage::Unknown`], and an event of a
@@ -31,6 +36,15 @@ use crate::version::ProtocolVersion;
 ///
 /// A type this crate does not know, sent by a newer daemon, deserializes to
 /// [`EventType::Unknown`] with its text kept.
+///
+/// The events of an agent query ([`AgentQueryRequest`]) carry one more
+/// payload field, `attribution`, the query's
+/// [`Attribution`](crate::message::Attribution): its SQL block's and its
+/// Table block's `block.created`, each of its `query.*` events and its
+/// `artifact.created`.
+/// No event of any other request has the field.
+///
+/// [`AgentQueryRequest`]: crate::message::AgentQueryRequest
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(from = "String", into = "String")]
 pub enum EventType {
@@ -84,13 +98,55 @@ pub enum EventType {
     /// `table_block_id` and new `table_block_version` of the table block
     /// that showed it.
     ArtifactDeleted,
+    /// An approval was requested; the payload has the `approval`, an
+    /// [`Approval`](crate::message::Approval) in the `pending` state.
+    ApprovalRequested,
+    /// An approval was approved; the payload has the `approval` as it is
+    /// after the decision, with its decider.
+    ApprovalApproved,
+    /// An approval was denied, by a person or by its timeout; the payload has
+    /// the `approval` as it is after the decision, whose `decided_by` has the
+    /// kind `timeout` for a timeout.
+    ApprovalDenied,
+    /// A terminal's process ended and was reaped; the payload has the
+    /// terminal's `state`, `exit_status`, `exit_reason` and final
+    /// `output_offset`, and its block's new `block_lifecycle` and
+    /// `block_version`.
+    TerminalExited,
+    /// A stop of the daemon ended a terminal; the payload has the same
+    /// fields as [`EventType::TerminalExited`], `exit_status` null when the
+    /// daemon did not see the process end.
+    TerminalInterrupted,
+    /// A terminal took a new size; the payload has its `rows` and `cols`.
+    TerminalResized,
+    /// An Agent block started a turn for a message or a resume; the payload
+    /// has the state it left as `from`, its `state`, `running`, and its
+    /// block's new `block_lifecycle` and `block_version`.
+    AgentTurnStarted,
+    /// An item was appended to an Agent block's transcript; the payload has
+    /// the `item`, an [`AgentTranscriptItem`](crate::agent::AgentTranscriptItem).
+    AgentItemAppended,
+    /// The daemon recorded the Claude Code session ID of an Agent block from
+    /// Claude Code's output; the payload has the `claude_code_session_id`.
+    AgentSessionRecorded,
+    /// An Agent block's turn ended; the payload has the state it left as
+    /// `from`, its `state`, `idle` or `failed`, its `state_reason`, the
+    /// turn's `result`, an [`AgentTurnResult`](crate::agent::AgentTurnResult)
+    /// or null when it ended without one, and its block's new
+    /// `block_lifecycle` and `block_version`.
+    AgentTurnEnded,
+    /// A stop of the daemon ended an Agent block's turn; the payload has
+    /// `from`, its `state`, `interrupted`, its `state_reason`,
+    /// `daemon_shutdown` or `daemon_restart`, and its block's new
+    /// `block_lifecycle` and `block_version`.
+    AgentInterrupted,
     /// A type this crate does not know; a client skips the event.
     Unknown(String),
 }
 
 impl EventType {
     /// Every type this crate knows, in declaration order.
-    pub const KNOWN: [Self; 18] = [
+    pub const KNOWN: [Self; 29] = [
         Self::WorkspaceCreated,
         Self::WorkspaceRenamed,
         Self::SessionCreated,
@@ -109,6 +165,17 @@ impl EventType {
         Self::QueryInterrupted,
         Self::ArtifactCreated,
         Self::ArtifactDeleted,
+        Self::ApprovalRequested,
+        Self::ApprovalApproved,
+        Self::ApprovalDenied,
+        Self::TerminalExited,
+        Self::TerminalInterrupted,
+        Self::TerminalResized,
+        Self::AgentTurnStarted,
+        Self::AgentItemAppended,
+        Self::AgentSessionRecorded,
+        Self::AgentTurnEnded,
+        Self::AgentInterrupted,
     ];
 
     /// The type as it is written on the wire, the same text the daemon's
@@ -133,6 +200,17 @@ impl EventType {
             Self::QueryInterrupted => "query.interrupted",
             Self::ArtifactCreated => "artifact.created",
             Self::ArtifactDeleted => "artifact.deleted",
+            Self::ApprovalRequested => "approval.requested",
+            Self::ApprovalApproved => "approval.approved",
+            Self::ApprovalDenied => "approval.denied",
+            Self::TerminalExited => "terminal.exited",
+            Self::TerminalInterrupted => "terminal.interrupted",
+            Self::TerminalResized => "terminal.resized",
+            Self::AgentTurnStarted => "agent.turn_started",
+            Self::AgentItemAppended => "agent.item_appended",
+            Self::AgentSessionRecorded => "agent.session_recorded",
+            Self::AgentTurnEnded => "agent.turn_ended",
+            Self::AgentInterrupted => "agent.interrupted",
             Self::Unknown(text) => text,
         }
     }
@@ -184,8 +262,8 @@ pub struct Event {
     /// What the transition did.
     #[serde(rename = "type")]
     pub event_type: EventType,
-    /// The ID of the workspace, session, block, source, query or artifact the
-    /// transition changed.
+    /// The ID of the workspace, session, block, source, query, artifact,
+    /// approval, terminal or Agent block the transition changed.
     pub subject_id: String,
     /// The details of the transition, a JSON object whose keys the type
     /// defines.
@@ -277,14 +355,17 @@ pub enum ServerMessage {
     Unknown,
 }
 
-/// Why the daemon closed an event stream, sent as the WebSocket close code
-/// and, as [`DisconnectReason::as_str`], the close reason.
+/// Why the daemon closed an event stream or a terminal's output stream, sent
+/// as the WebSocket close code and, as [`DisconnectReason::as_str`], the
+/// close reason.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DisconnectReason {
     /// The client did not read its events fast enough and its buffer filled.
     SlowConsumer,
-    /// The cursor is outside the retained events.
+    /// The cursor is outside the retained events, or, on a terminal's output
+    /// stream, the offset is outside the retained output or the client did
+    /// not keep up.
     ResnapshotRequired,
     /// The client offered no supported protocol version.
     UnsupportedVersion,
@@ -301,11 +382,16 @@ pub enum DisconnectReason {
     /// closed without a restart of the daemon, and every later request with
     /// the device's credential is refused with `device_revoked`.
     DeviceRevoked,
+    /// The terminal of an output stream does not exist.
+    UnknownTerminal,
+    /// The terminal of an output stream left `running`, and every byte of
+    /// its output was sent.
+    TerminalEnded,
 }
 
 impl DisconnectReason {
     /// Every reason, in declaration order.
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 10] = [
         Self::SlowConsumer,
         Self::ResnapshotRequired,
         Self::UnsupportedVersion,
@@ -314,11 +400,13 @@ impl DisconnectReason {
         Self::GoingAway,
         Self::Internal,
         Self::DeviceRevoked,
+        Self::UnknownTerminal,
+        Self::TerminalEnded,
     ];
 
     /// The WebSocket close code: the standard `1001` and `1011` where they
     /// fit, otherwise a code of the private range 4000 to 4999, from `4000`
-    /// for `slow_consumer` to `4005` for `device_revoked`.
+    /// for `slow_consumer` to `4007` for `terminal_ended`.
     pub fn close_code(self) -> u16 {
         match self {
             Self::SlowConsumer => 4000,
@@ -329,6 +417,8 @@ impl DisconnectReason {
             Self::GoingAway => 1001,
             Self::Internal => 1011,
             Self::DeviceRevoked => 4005,
+            Self::UnknownTerminal => 4006,
+            Self::TerminalEnded => 4007,
         }
     }
 
@@ -350,6 +440,8 @@ impl DisconnectReason {
             Self::GoingAway => "going_away",
             Self::Internal => "internal",
             Self::DeviceRevoked => "device_revoked",
+            Self::UnknownTerminal => "unknown_terminal",
+            Self::TerminalEnded => "terminal_ended",
         }
     }
 }
@@ -398,6 +490,17 @@ mod tests {
             "query.interrupted",
             "artifact.created",
             "artifact.deleted",
+            "approval.requested",
+            "approval.approved",
+            "approval.denied",
+            "terminal.exited",
+            "terminal.interrupted",
+            "terminal.resized",
+            "agent.turn_started",
+            "agent.item_appended",
+            "agent.session_recorded",
+            "agent.turn_ended",
+            "agent.interrupted",
         ];
         assert_eq!(names.len(), EventType::KNOWN.len());
         for (event_type, name) in EventType::KNOWN.into_iter().zip(names) {
@@ -407,6 +510,47 @@ mod tests {
             assert_eq!(parsed.event_type, event_type);
             assert_eq!(serde_json::to_value(&parsed).unwrap(), event(name));
         }
+    }
+
+    #[test]
+    fn a_timeout_denial_is_an_approval_denied_event_whose_approval_names_the_timeout() {
+        use crate::message::{Approval, ApprovalDecider, ApprovalState};
+
+        let mut denied = event("approval.denied");
+        denied["subject_id"] = json!("apr_01jfz8m7r1n5c2h3k4p5q6r7sh");
+        denied["payload"] = json!({"approval": {
+            "id": "apr_01jfz8m7r1n5c2h3k4p5q6r7sh",
+            "workspace_id": "ws_01jfz8m7r1n5c2h3k4p5q6r7s8",
+            "session_id": "ses_01jfz8m7r1n5c2h3k4p5q6r7s9",
+            "requester": {
+                "kind": "agent",
+                "principal": {"type": "local_owner"},
+                "workspace_id": "ws_01jfz8m7r1n5c2h3k4p5q6r7s8",
+                "session_id": "ses_01jfz8m7r1n5c2h3k4p5q6r7s9",
+                "client": null,
+            },
+            "block_id": null,
+            "action": {
+                "kind": "semantic_correction",
+                "source_id": "src_01jfz8m7r1n5c2h3k4p5q6r7sb",
+                "relationship_key": "payments.user_id->users.id",
+                "verdict": "rejected",
+                "reason": null,
+            },
+            "state": "denied",
+            "decided_by": {"kind": "timeout"},
+            "requested_at": 10,
+            "expires_at": 310,
+            "decided_at": 310,
+        }});
+        let parsed: Event = serde_json::from_value(denied.clone()).unwrap();
+        assert_eq!(parsed.event_type, EventType::ApprovalDenied);
+        assert_eq!(serde_json::to_value(&parsed).unwrap(), denied);
+        let approval: Approval =
+            serde_json::from_value(parsed.payload["approval"].clone()).unwrap();
+        assert_eq!(approval.state, ApprovalState::Denied);
+        assert_eq!(approval.decided_by, Some(ApprovalDecider::Timeout));
+        assert_eq!(approval.decided_at, Some(approval.expires_at));
     }
 
     #[test]
@@ -551,5 +695,101 @@ mod tests {
             reason
         );
         assert_eq!(reason.as_str(), ErrorCode::DeviceRevoked.as_str());
+    }
+
+    #[test]
+    fn terminal_events_carry_no_output_and_their_close_reasons_have_private_codes() {
+        let mut exited = event("terminal.exited");
+        exited["subject_id"] = json!("blk_01jfz8m7r1n5c2h3k4p5q6r7sa");
+        exited["payload"] = json!({
+            "state": "exited",
+            "exit_status": {"kind": "code", "code": 0},
+            "exit_reason": "process_exited",
+            "output_offset": 512,
+            "block_lifecycle": "exited",
+            "block_version": 2,
+        });
+        let parsed: Event = serde_json::from_value(exited.clone()).unwrap();
+        assert_eq!(parsed.event_type, EventType::TerminalExited);
+        assert_eq!(serde_json::to_value(&parsed).unwrap(), exited);
+        let status: crate::terminal::TerminalExitStatus =
+            serde_json::from_value(parsed.payload["exit_status"].clone()).unwrap();
+        assert_eq!(
+            status,
+            crate::terminal::TerminalExitStatus::Code { code: 0 }
+        );
+        assert_eq!(
+            EventType::parse("terminal.interrupted"),
+            EventType::TerminalInterrupted
+        );
+        assert_eq!(
+            EventType::parse("terminal.resized"),
+            EventType::TerminalResized
+        );
+
+        for (reason, code, name) in [
+            (DisconnectReason::UnknownTerminal, 4006, "unknown_terminal"),
+            (DisconnectReason::TerminalEnded, 4007, "terminal_ended"),
+        ] {
+            assert!(DisconnectReason::ALL.contains(&reason));
+            assert_eq!(reason.close_code(), code);
+            assert_eq!(reason.as_str(), name);
+            assert_eq!(DisconnectReason::from_close_code(code), Some(reason));
+            assert_eq!(serde_json::to_value(reason).unwrap(), json!(name));
+        }
+        assert_eq!(
+            DisconnectReason::UnknownTerminal.as_str(),
+            ErrorCode::UnknownTerminal.as_str()
+        );
+    }
+
+    #[test]
+    fn agent_events_carry_transcript_items_and_their_states_parse() {
+        use crate::agent::{
+            AgentState, AgentStateReason, AgentTranscriptEntry, AgentTranscriptItem,
+        };
+
+        let mut appended = event("agent.item_appended");
+        appended["subject_id"] = json!("blk_01jfz8m7r1n5c2h3k4p5q6r7sa");
+        appended["payload"] = json!({"item": {
+            "index": 3,
+            "recorded_at": 5,
+            "entry": {
+                "kind": "tool_call",
+                "tool_use_id": "toolu_01",
+                "tool": "mcp__noetaxis__execute_query",
+                "input": {"text": "{\"statement\":\"SELECT 1\"}", "truncated": false},
+            },
+        }});
+        let parsed: Event = serde_json::from_value(appended.clone()).unwrap();
+        assert_eq!(parsed.event_type, EventType::AgentItemAppended);
+        assert_eq!(serde_json::to_value(&parsed).unwrap(), appended);
+        let item: AgentTranscriptItem =
+            serde_json::from_value(parsed.payload["item"].clone()).unwrap();
+        assert_eq!(item.index, 3);
+        assert!(matches!(item.entry, AgentTranscriptEntry::ToolCall { .. }));
+
+        let mut interrupted = event("agent.interrupted");
+        interrupted["payload"] = json!({
+            "from": "running",
+            "state": "interrupted",
+            "state_reason": "daemon_restart",
+            "block_lifecycle": "interrupted",
+            "block_version": 4,
+        });
+        let parsed: Event = serde_json::from_value(interrupted).unwrap();
+        assert_eq!(parsed.event_type, EventType::AgentInterrupted);
+        let state: AgentState = serde_json::from_value(parsed.payload["state"].clone()).unwrap();
+        assert_eq!(state, AgentState::Interrupted);
+        let reason: AgentStateReason =
+            serde_json::from_value(parsed.payload["state_reason"].clone()).unwrap();
+        assert_eq!(reason, AgentStateReason::DaemonRestart);
+        for (name, event_type) in [
+            ("agent.turn_started", EventType::AgentTurnStarted),
+            ("agent.session_recorded", EventType::AgentSessionRecorded),
+            ("agent.turn_ended", EventType::AgentTurnEnded),
+        ] {
+            assert_eq!(EventType::parse(name), event_type);
+        }
     }
 }

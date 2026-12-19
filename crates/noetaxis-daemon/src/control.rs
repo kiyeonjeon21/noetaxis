@@ -26,14 +26,17 @@
 //! workspace <id> seq=<last-seq> name=<name>
 //! session <id> <open|closed>
 //! event <seq> <kind> <subject-id>
-//! device <id> enrolled=<ms> revoked=<ms|-> name=<name>
+//! device <id> enrolled=<ms> revoked=<ms|-> terminal_input=<granted|none> name=<name>
 //! ```
 //!
 //! A device line shows when the device enrolled and when it was revoked, in
-//! Unix milliseconds, `-` while it is not; it never shows the device's
-//! secret or the digest the store keeps of it.
+//! Unix milliseconds, `-` while it is not, and whether it holds the
+//! terminal input grant, `none` for a revoked device whatever its grant;
+//! it never shows the device's secret or the digest the store keeps of it.
 //! `noetaxisd device revoke` answers `ok <device-id>`, also for a device
-//! revoked before.
+//! revoked before, and so do `noetaxisd device grant-terminal-input` and
+//! `revoke-terminal-input`, also for a device granted or not granted
+//! before.
 //! The lifetime `noetaxisd device token --ttl` takes is read by
 //! [`parse_token_lifetime`], and the remote address its payload names is
 //! [`payload_address`], which leaves out an unspecified address such as
@@ -301,21 +304,31 @@ pub fn event_line(event: &Event) -> String {
     format!("event {} {} {}", event.seq, event.kind, event.subject_id)
 }
 
-/// `device <id> enrolled=<ms> revoked=<ms|-> name=<name>`.
+/// `device <id> enrolled=<ms> revoked=<ms|-> terminal_input=<granted|none>
+/// name=<name>`.
+///
+/// The name comes last, as it is the one free text of the line; a revoked
+/// device shows `terminal_input=none`, as it holds no grant.
 pub fn device_line(device: &Device) -> String {
     let revoked = device
         .revoked_at
         .map_or_else(|| "-".to_owned(), |at| at.to_string());
+    let terminal_input = if device.holds_terminal_input() {
+        "granted"
+    } else {
+        "none"
+    };
     format!(
-        "device {} enrolled={} revoked={revoked} name={}",
+        "device {} enrolled={} revoked={revoked} terminal_input={terminal_input} name={}",
         device.id,
         device.enrolled_at,
         escape(&device.name)
     )
 }
 
-/// `ok <device-id>`, the answer to revoking `device`.
-pub fn revoked_line(device: &Device) -> String {
+/// `ok <device-id>`, the answer to revoking `device`, to granting it
+/// terminal input and to revoking that grant.
+pub fn device_ack_line(device: &Device) -> String {
     format!("ok {}", device.id)
 }
 
@@ -504,17 +517,33 @@ mod tests {
             name: "Studio\nMac".to_owned(),
             enrolled_at: 1_700_000_000_000,
             revoked_at: None,
+            terminal_input_granted_at: None,
         };
         assert_eq!(
             device_line(&device),
-            format!("device {id} enrolled=1700000000000 revoked=- name=Studio\\nMac")
+            format!(
+                "device {id} enrolled=1700000000000 revoked=- terminal_input=none \
+                 name=Studio\\nMac"
+            )
         );
+        device.terminal_input_granted_at = Some(1_700_000_000_200);
+        assert_eq!(
+            device_line(&device),
+            format!(
+                "device {id} enrolled=1700000000000 revoked=- terminal_input=granted \
+                 name=Studio\\nMac"
+            )
+        );
+        // A revoked device holds no grant, whatever its record says.
         device.revoked_at = Some(1_700_000_000_500);
         assert_eq!(
             device_line(&device),
-            format!("device {id} enrolled=1700000000000 revoked=1700000000500 name=Studio\\nMac")
+            format!(
+                "device {id} enrolled=1700000000000 revoked=1700000000500 terminal_input=none \
+                 name=Studio\\nMac"
+            )
         );
-        assert_eq!(revoked_line(&device), format!("ok {id}"));
+        assert_eq!(device_ack_line(&device), format!("ok {id}"));
     }
 
     #[test]

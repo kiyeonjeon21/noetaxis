@@ -8,8 +8,10 @@
 //! administrative commands and a restarted daemon show; a second signal
 //! during the shutdown keeps the exit status 0.
 //! The service's shutdown is also checked in process: new work is refused
-//! with `shutting_down`, and a subscription yields every queued event before
-//! it ends going away.
+//! with `shutting_down`, a subscription yields every queued event before
+//! it ends going away, and a live terminal is recorded `interrupted` with
+//! the reason `daemon_shutdown`, the `SIGKILL` the service reaped, its final
+//! screen persisted and one event, while its output stream ends going away.
 //!
 //! Each test runs its own daemons on its own state directory under
 //! `CARGO_TARGET_TMPDIR`, so test binaries and copies of them run side by
@@ -37,18 +39,21 @@ use std::sync::Arc;
 
 use noetaxis_daemon::artifact::{ArtifactDir, Caps, DEFAULT_WORKSPACE_QUOTA_BYTES};
 use noetaxis_daemon::execution::{ExecutionHost, Limits};
+use noetaxis_daemon::id::BlockId;
 use noetaxis_daemon::logging::Redactor;
 use noetaxis_daemon::secret::{self, BackendKind, Resolver};
 use noetaxis_daemon::service::{
-    Next, Phase, QueryHost, Service, ShutDown, SourceHost, StreamEnd, SubscribeAnswer,
+    FollowAnswer, Next, OutputEnd, OutputNext, Phase, QueryHost, Service, ShutDown, SourceHost,
+    StreamEnd, SubscribeAnswer,
 };
-use noetaxis_daemon::store::Store;
+use noetaxis_daemon::store::{Store, TerminalExitReason, TerminalExitStatus, TerminalState};
 use noetaxis_protocol::local::{
     self, ADDRESS_FILE, AUTHORIZATION_HEADER, IDEMPOTENCY_KEY_HEADER, TOKEN_FILE, bearer,
 };
 use noetaxis_protocol::{
-    CancelQueryResponse, CreateSessionRequest, CreateWorkspaceRequest, DeleteArtifactResponse,
-    ErrorCode, Event, EventType, ExecutionState, IdempotencyKey, ServerMessage,
+    CancelQueryResponse, CreateSessionRequest, CreateTerminalRequest, CreateWorkspaceRequest,
+    DeleteArtifactResponse, ErrorCode, Event, EventType, ExecutionState, IdempotencyKey, Principal,
+    ServerMessage,
 };
 use serde_json::json;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -395,26 +400,33 @@ fn a_second_signal_during_the_shutdown_keeps_the_exit_status_0() {
     assert_eq!(exited.status.code(), Some(0), "{}", exited.stderr);
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn a_shut_down_service_refuses_new_work_and_ends_its_streams_after_their_events() {
-    let dir = scratch("service");
-    let state_dir = dir.join("state");
-    let store = Arc::new(Store::open(&state_dir).unwrap());
+/// A service in process over a new store in `state_dir`, with the file
+/// secret backend; it must run on a multi-thread runtime.
+fn in_process(state_dir: &Path) -> (Arc<Store>, Arc<Service>) {
+    let store = Arc::new(Store::open(state_dir).unwrap());
     let redactor = Redactor::new();
     let secrets = Resolver::new(
-        secret::open(BackendKind::File, &state_dir).unwrap(),
+        secret::open(BackendKind::File, state_dir).unwrap(),
         redactor.clone(),
     );
     let service = Arc::new(Service::new(
         Arc::clone(&store),
-        SourceHost::new(secrets, redactor, &state_dir),
+        SourceHost::new(secrets, redactor, state_dir),
         QueryHost::new(
             ExecutionHost::new(Limits::default(), tokio::runtime::Handle::current()),
-            ArtifactDir::open(&state_dir).unwrap(),
+            ArtifactDir::open(state_dir).unwrap(),
             Caps::default(),
             DEFAULT_WORKSPACE_QUOTA_BYTES,
         ),
     ));
+    (store, service)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shut_down_service_refuses_new_work_and_ends_its_streams_after_their_events() {
+    let dir = scratch("service");
+    let state_dir = dir.join("state");
+    let (_store, service) = in_process(&state_dir);
     let workspace = service
         .create_workspace(
             &IdempotencyKey::new("workspace").unwrap(),
@@ -477,10 +489,114 @@ async fn a_shut_down_service_refuses_new_work_and_ends_its_streams_after_their_e
         report,
         ShutDown {
             cancelled: 0,
+            terminals: 0,
+            agent_turns: 0,
             work_ended: true,
             streams_closed: true,
         }
     );
     // A second shutdown finds nothing left to wait for.
     assert_eq!(service.shut_down().await, report);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shut_down_service_interrupts_its_live_terminal_and_ends_its_output_going_away() {
+    let dir = scratch("service-terminal");
+    let state_dir = dir.join("state");
+    let (store, service) = in_process(&state_dir);
+    let workspace = service
+        .create_workspace(
+            &IdempotencyKey::new("workspace").unwrap(),
+            CreateWorkspaceRequest {
+                name: "terminal".to_owned(),
+            },
+        )
+        .await
+        .unwrap()
+        .workspace;
+    let session = service
+        .create_session(
+            &workspace.id,
+            &IdempotencyKey::new("session").unwrap(),
+            CreateSessionRequest {},
+        )
+        .await
+        .unwrap()
+        .session;
+    let terminal = service
+        .create_terminal(
+            &session.id,
+            &IdempotencyKey::new("terminal").unwrap(),
+            CreateTerminalRequest {
+                command: "/bin/sh".to_owned(),
+                args: vec!["-c".to_owned(), "printf 'up\\n'; read go".to_owned()],
+                working_directory: Some(dir.display().to_string()),
+                env: Vec::new(),
+                size: None,
+                scrollback_max_bytes: None,
+            },
+            Principal::LocalOwner,
+        )
+        .await
+        .unwrap()
+        .terminal;
+    let FollowAnswer::Following(mut output) =
+        service.follow_terminal(&terminal.id, 0).await.unwrap()
+    else {
+        panic!("a live terminal is followed from 0");
+    };
+    let mut seen = Vec::new();
+    while !seen.ends_with(b"up\r\n") {
+        match tokio::time::timeout(DEADLINE, output.next()).await.unwrap() {
+            OutputNext::Output(chunk) => seen.extend_from_slice(&chunk.bytes),
+            OutputNext::End(end) => panic!("the output ended before `up`: {end:?}"),
+        }
+    }
+
+    let report = tokio::time::timeout(DEADLINE, service.shut_down())
+        .await
+        .unwrap();
+    assert_eq!(
+        report,
+        ShutDown {
+            cancelled: 0,
+            terminals: 1,
+            agent_turns: 0,
+            work_ended: true,
+            streams_closed: true,
+        }
+    );
+    // The stream that followed the terminal ends going away, not with the
+    // terminal's end.
+    loop {
+        match tokio::time::timeout(DEADLINE, output.next()).await.unwrap() {
+            OutputNext::Output(_) => {}
+            OutputNext::End(end) => {
+                assert_eq!(end, OutputEnd::GoingAway);
+                break;
+            }
+        }
+    }
+    let id = BlockId::parse(&terminal.id).unwrap();
+    let interrupted = store.terminal(&id).unwrap();
+    assert_eq!(interrupted.state, TerminalState::Interrupted);
+    assert_eq!(
+        interrupted.exit_reason,
+        Some(TerminalExitReason::DaemonShutdown)
+    );
+    assert_eq!(interrupted.exit_status, Some(TerminalExitStatus::Signal(9)));
+    assert_eq!(
+        interrupted.final_output_offset,
+        Some(u64::try_from(seen.len()).unwrap())
+    );
+    let interruptions = store
+        .events(&interrupted.workspace_id)
+        .unwrap()
+        .into_iter()
+        .filter(|event| event.kind.as_str() == "terminal.interrupted")
+        .count();
+    assert_eq!(interruptions, 1);
+    // The final screen was persisted with the terminal's end.
+    let shown = service.show_terminal(&terminal.id).await.unwrap().terminal;
+    assert_eq!(shown.persisted_offset, interrupted.final_output_offset);
 }

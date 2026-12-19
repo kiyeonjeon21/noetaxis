@@ -12,8 +12,10 @@
 //! The directory is created with mode 0700 and every file with mode 0600,
 //! each file and directory synced.
 //! No secret of the secret backend, no local token, no listen address, no
-//! lock and no graph file is part of it, and the store holds no credential,
-//! so an export holds none.
+//! lock, no graph file and no terminal's screen file is part of it, and the
+//! store holds no credential, so an export holds none.
+//! A terminal of the export is restored with its record and events only, so
+//! its snapshot answers `terminal_screen_unavailable`.
 //!
 //! # Export
 //!

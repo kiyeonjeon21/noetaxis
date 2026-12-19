@@ -4,8 +4,10 @@
 //! persisted, the same on every later call and for two processes that need
 //! it first at once, with the key file owner-only; the remote address it
 //! names, never a wildcard one; the token's lifetime;
-//! `device list` and `device revoke` output and exit statuses; and the
-//! `--help` of each subcommand.
+//! `device list` and `device revoke` output and exit statuses; the terminal
+//! input grant, granted and revoked with `device grant-terminal-input` and
+//! `revoke-terminal-input` and shown by `device list`; and the `--help` of
+//! each subcommand.
 //!
 //! Every state directory lives in its own directory under
 //! `CARGO_TARGET_TMPDIR`; every child gets the state directory by flag with
@@ -139,20 +141,27 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-/// The parts of a `device <id> enrolled=<ms> revoked=<ms|-> name=<name>`
-/// line.
-fn parse_device_line(line: &str) -> (String, i64, Option<i64>, String) {
+/// The parts of a `device <id> enrolled=<ms> revoked=<ms|->
+/// terminal_input=<granted|none> name=<name>` line, the grant as whether it
+/// is `granted`.
+fn parse_device_line(line: &str) -> (String, i64, Option<i64>, bool, String) {
     let rest = line.strip_prefix("device ").unwrap();
     let (id, rest) = rest.split_once(' ').unwrap();
     let (enrolled, rest) = rest.split_once(' ').unwrap();
-    let (revoked, name) = rest.split_once(' ').unwrap();
+    let (revoked, rest) = rest.split_once(' ').unwrap();
+    let (terminal_input, name) = rest.split_once(' ').unwrap();
     let enrolled = enrolled.strip_prefix("enrolled=").unwrap().parse().unwrap();
     let revoked = match revoked.strip_prefix("revoked=").unwrap() {
         "-" => None,
         at => Some(at.parse().unwrap()),
     };
+    let granted = match terminal_input.strip_prefix("terminal_input=").unwrap() {
+        "granted" => true,
+        "none" => false,
+        other => panic!("terminal_input is {other}: {line}"),
+    };
     let name = name.strip_prefix("name=").unwrap();
-    (id.to_owned(), enrolled, revoked, name.to_owned())
+    (id.to_owned(), enrolled, revoked, granted, name.to_owned())
 }
 
 #[test]
@@ -336,11 +345,13 @@ fn device_list_prints_one_line_per_device_without_a_secret_or_a_hash() {
     assert_eq!(first.0, enrolled[0].device.id.as_str());
     assert_eq!(first.1, enrolled[0].device.enrolled_at);
     assert_eq!(first.2, None);
-    assert_eq!(first.3, "Studio Mac");
+    assert!(!first.3, "{lines:?}");
+    assert_eq!(first.4, "Studio Mac");
     let second = parse_device_line(&lines[1]);
     assert_eq!(second.0, enrolled[1].device.id.as_str());
     assert!(second.2.is_some_and(|at| at >= second.1), "{lines:?}");
-    assert_eq!(second.3, "back\\\\slash\\nline");
+    assert!(!second.3, "{lines:?}");
+    assert_eq!(second.4, "back\\\\slash\\nline");
 
     let output = lines.join("\n");
     for device in &enrolled {
@@ -394,6 +405,112 @@ fn device_revoke_prints_ok_keeps_the_first_time_and_refuses_an_unknown_device() 
 }
 
 #[test]
+fn the_terminal_input_grant_is_granted_revoked_and_listed() {
+    let state_dir = scratch("terminal-input");
+    let store = Store::open(&state_dir).unwrap();
+    let mut devices = Vec::new();
+    for name in ["laptop", "phone"] {
+        let (_, payload) = token(&state_dir, &[]);
+        devices.push(store.enroll_device(payload.token(), name).unwrap().device);
+    }
+    let (laptop, phone) = (devices[0].id.as_str(), devices[1].id.as_str());
+    // The grant of each device, as `device list` shows it.
+    let grants = || -> Vec<(String, bool)> {
+        admin(&state_dir, &["device", "list"])
+            .iter()
+            .map(|line| {
+                let (id, _, _, granted, _) = parse_device_line(line);
+                (id, granted)
+            })
+            .collect()
+    };
+    let expect = |laptop_granted: bool, phone_granted: bool| {
+        vec![
+            (laptop.to_owned(), laptop_granted),
+            (phone.to_owned(), phone_granted),
+        ]
+    };
+    // No device holds the grant until an administrator grants it.
+    assert_eq!(grants(), expect(false, false));
+    let lines = admin(&state_dir, &["device", "list"]);
+    assert!(
+        lines[0].contains(" revoked=- terminal_input=none name=laptop"),
+        "{lines:?}"
+    );
+
+    assert_eq!(
+        admin(&state_dir, &["device", "grant-terminal-input", laptop]),
+        [format!("ok {laptop}")]
+    );
+    assert_eq!(grants(), expect(true, false));
+    let lines = admin(&state_dir, &["device", "list"]);
+    assert!(
+        lines[0].contains(" revoked=- terminal_input=granted name=laptop"),
+        "{lines:?}"
+    );
+    // Granting again keeps the grant and answers the same.
+    assert_eq!(
+        admin(&state_dir, &["device", "grant-terminal-input", laptop]),
+        [format!("ok {laptop}")]
+    );
+    assert_eq!(grants(), expect(true, false));
+
+    assert_eq!(
+        admin(&state_dir, &["device", "revoke-terminal-input", laptop]),
+        [format!("ok {laptop}")]
+    );
+    assert_eq!(grants(), expect(false, false));
+    // Revoking a grant the device does not hold changes nothing.
+    assert_eq!(
+        admin(&state_dir, &["device", "revoke-terminal-input", phone]),
+        [format!("ok {phone}")]
+    );
+    assert_eq!(grants(), expect(false, false));
+
+    // A revoked device shows no grant, whatever was granted.
+    admin(&state_dir, &["device", "grant-terminal-input", phone]);
+    assert_eq!(grants(), expect(false, true));
+    admin(&state_dir, &["device", "revoke", phone]);
+    assert_eq!(grants(), expect(false, false));
+    let phone_line = parse_device_line(&admin(&state_dir, &["device", "list"])[1]);
+    assert!(phone_line.2.is_some(), "{phone_line:?}");
+    assert!(
+        store.devices().unwrap()[1]
+            .terminal_input_granted_at
+            .is_some()
+    );
+}
+
+#[test]
+fn granting_terminal_input_to_an_unknown_device_is_refused() {
+    let state_dir = scratch("terminal-input-unknown");
+    let store = Store::open(&state_dir).unwrap();
+    let (_, payload) = token(&state_dir, &[]);
+    let device = store
+        .enroll_device(payload.token(), "laptop")
+        .unwrap()
+        .device;
+    let before = admin(&state_dir, &["device", "list"]);
+
+    let unknown = DeviceId::mint().unwrap();
+    for command in ["grant-terminal-input", "revoke-terminal-input"] {
+        let error = admin_error(&state_dir, &["device", command, unknown.as_str()]);
+        assert_eq!(error, format!("error: no device has the ID {unknown}"));
+        let error = admin_error(&state_dir, &["device", command, "ws_nope"]);
+        assert!(error.contains("ws_nope"), "{error}");
+        let usage = failed(&state_dir, &["device", command], 2);
+        assert!(usage.contains("<DEVICE_ID>"), "{usage}");
+    }
+    // Nothing changed for the enrolled device.
+    assert_eq!(admin(&state_dir, &["device", "list"]), before);
+    assert_eq!(store.devices().unwrap(), [device]);
+    assert!(matches!(
+        store.grant_terminal_input(&unknown),
+        Err(StoreError::UnknownDevice { .. })
+    ));
+}
+
+#[test]
 fn device_subcommands_describe_themselves_in_help() {
     let state_dir = scratch("help");
     let help = |args: &[&str]| {
@@ -401,7 +518,13 @@ fn device_subcommands_describe_themselves_in_help() {
         lines.join("\n")
     };
     let group = help(&["device", "--help"]);
-    for command in ["token", "list", "revoke"] {
+    for command in [
+        "token",
+        "list",
+        "revoke",
+        "grant-terminal-input",
+        "revoke-terminal-input",
+    ] {
         assert!(
             group
                 .lines()
@@ -429,13 +552,22 @@ fn device_subcommands_describe_themselves_in_help() {
     }
     let list = help(&["device", "list", "--help"]);
     assert!(
-        list.contains("device <ID> enrolled=<MS> revoked=<MS|-> name=<NAME>"),
+        list.contains(
+            "device <ID> enrolled=<MS> revoked=<MS|-> terminal_input=<granted|none> name=<NAME>"
+        ),
         "{list}"
     );
+    assert!(list.contains("once the device is revoked"), "{list}");
     assert!(list.contains("No secret and no hash"), "{list}");
     let revoke = help(&["device", "revoke", "--help"]);
     assert!(revoke.contains("<DEVICE_ID>"), "{revoke}");
     assert!(revoke.contains("ok <DEVICE_ID>"), "{revoke}");
+    for command in ["grant-terminal-input", "revoke-terminal-input"] {
+        let text = help(&["device", command, "--help"]);
+        assert!(text.contains("<DEVICE_ID>"), "{text}");
+        assert!(text.contains("ok <DEVICE_ID>"), "{text}");
+        assert!(text.contains("terminal input"), "{text}");
+    }
     // Help starts nothing and creates no state directory.
     assert!(!state_dir.exists());
 }

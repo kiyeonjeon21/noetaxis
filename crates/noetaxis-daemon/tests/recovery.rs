@@ -9,6 +9,11 @@
 //! a complete file.
 //! A restarted daemon refuses the local token of the run before it, and
 //! cancels and deletes as before.
+//! Approvals survive a SIGKILL: a settled one keeps its decision, decider
+//! and times, every approval event replays with its sequence number, a
+//! pending one is still pending and answerable, and one whose short timeout
+//! ran out across the restart is denied by its timeout exactly once, never
+//! approved.
 //!
 //! Each test runs its own daemons on its own state directory under
 //! `CARGO_TARGET_TMPDIR`, so test binaries and copies of them run side by
@@ -18,6 +23,9 @@
 //! daemon reports or an exit, never for a fixed time.
 
 mod daemon_support;
+
+#[path = "daemon_support/approvals.rs"]
+mod approval_support;
 
 #[path = "daemon_support/queries.rs"]
 mod query_support;
@@ -36,13 +44,14 @@ use std::time::Instant;
 
 use noetaxis_protocol::local::{self, bearer};
 use noetaxis_protocol::{
-    AttachResponse, CancelQueryResponse, DeleteArtifactResponse, ErrorCode, Event, EventType,
-    ExecutionState, Query, Snapshot,
+    ApprovalDecider, ApprovalState, AttachResponse, CancelQueryResponse, DecideApprovalResponse,
+    DeleteArtifactResponse, ErrorCode, Event, EventType, ExecutionState, Query, Snapshot,
 };
 use serde_json::json;
 
+use approval_support::{DECLARED, INFERRED, Workbench, decision};
 use daemon_support::{Client, DEADLINE, Daemon, websocket_handshake};
-use query_support::{Desk, POLL_INTERVAL, key, replay};
+use query_support::{Desk, Follower, POLL_INTERVAL, key, replay};
 use scratch_support::Scratch;
 
 /// Counts a billion rows inside SQLite and returns nothing until it is done:
@@ -471,4 +480,130 @@ fn sigkill_during_artifact_writes_never_leaves_a_record_without_a_complete_file(
         );
         daemon = Some(restarted);
     }
+}
+
+/// Section 9 case: `kill -9` restart.
+/// Section 9 label: state recovery.
+///
+/// One approval was approved, one is pending with minutes to wait and one
+/// has a short timeout when SIGKILL ends the daemon; restarted on the same
+/// state directory, the settled approval lists with its decision, decider
+/// and times, every event up to the kill replays unchanged, the pending one
+/// is still pending and can be answered, and the short one is denied by its
+/// timeout once, whether its deadline passed before the restart or after.
+#[test]
+fn approvals_and_their_events_survive_a_restart() {
+    let dir = scratch("approvals");
+    let state_dir = dir.join("state");
+    let daemon = Daemon::start(&state_dir);
+    let mut bench = Workbench::open(&daemon, &state_dir, &dir, "restart");
+    let workspace_id = bench.workspace_id.clone();
+
+    let settled = bench.propose("settled", INFERRED, "accepted");
+    let approved: DecideApprovalResponse = bench
+        .client
+        .post(
+            &local::decide_approval_path(&settled.approval.id),
+            None,
+            &decision("approve"),
+        )
+        .json();
+    assert_eq!(approved.approval.state, ApprovalState::Approved);
+    let pending = bench.propose("pending", DECLARED, "rejected");
+    // The next approval waits two seconds only; the two before keep the
+    // deadline they were requested with.
+    let output = Command::new(env!("CARGO_BIN_EXE_noetaxisd"))
+        .arg("--state-dir")
+        .arg(&state_dir)
+        .args(["workspace", "approvals", "set", &workspace_id])
+        .args(["--timeout-ms", "2000"])
+        .env_remove("NOETAXIS_STATE_DIR")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let short = bench.propose("short", DECLARED, "accepted");
+    assert_eq!(
+        short.approval.expires_at - short.approval.requested_at,
+        2_000
+    );
+    let events_before = replay(&daemon, &workspace_id, 0);
+    let graph_before = bench.graph_state();
+    kill(daemon);
+
+    let daemon = Daemon::start(&state_dir);
+    let mut bench = Workbench {
+        client: daemon.client(),
+        ..bench
+    };
+    // The short one is denied by its timeout: at the start when its
+    // deadline passed while no daemon ran, else by its timer once it does.
+    let (mut follower, _) = Follower::subscribe(&daemon, &workspace_id, short.seq);
+    let denial = follower.event();
+    assert_eq!(denial.event_type, EventType::ApprovalDenied);
+    assert_eq!(denial.subject_id, short.approval.id);
+    let timed_out = bench.approval(&short.approval.id);
+    assert_eq!(timed_out.state, ApprovalState::Denied);
+    assert_eq!(timed_out.decided_by, Some(ApprovalDecider::Timeout));
+    assert!(timed_out.decided_at.unwrap() >= timed_out.expires_at);
+
+    // The settled approval as it was decided, and the pending one pending.
+    assert_eq!(bench.approval(&settled.approval.id), approved.approval);
+    assert_eq!(bench.approvals(true), vec![pending.approval.clone()]);
+    assert_eq!(
+        bench.approvals(false),
+        vec![
+            approved.approval.clone(),
+            pending.approval.clone(),
+            timed_out.clone()
+        ]
+    );
+
+    // Every event up to the kill replays unchanged, with its sequence
+    // number; the timeout's denial is the one event after them, if it was
+    // not among them already.
+    let events_after = replay(&daemon, &workspace_id, 0);
+    assert_eq!(events_after[..events_before.len()], events_before[..]);
+    let of = |id: &str| -> Vec<(u64, EventType)> {
+        events_after
+            .iter()
+            .filter(|event| event.subject_id == id)
+            .map(|event| (event.seq, event.event_type.clone()))
+            .collect()
+    };
+    assert_eq!(
+        of(&settled.approval.id),
+        vec![
+            (settled.seq, EventType::ApprovalRequested),
+            (approved.seq.unwrap(), EventType::ApprovalApproved)
+        ]
+    );
+    assert_eq!(
+        of(&pending.approval.id),
+        vec![(pending.seq, EventType::ApprovalRequested)]
+    );
+    assert_eq!(
+        of(&short.approval.id),
+        vec![
+            (short.seq, EventType::ApprovalRequested),
+            (denial.seq, EventType::ApprovalDenied)
+        ]
+    );
+    assert_eq!(bench.graph_state(), graph_before);
+
+    // The pending approval is still answered, until its original deadline.
+    let denied: DecideApprovalResponse = bench
+        .client
+        .post(
+            &local::decide_approval_path(&pending.approval.id),
+            None,
+            &decision("deny"),
+        )
+        .json();
+    assert_eq!(
+        denied.approval.decided_by,
+        Some(ApprovalDecider::LocalOwner)
+    );
+    assert_eq!(denied.approval.expires_at, pending.approval.expires_at);
+    assert_eq!(denied.seq, Some(bench.last_seq()));
+    assert_eq!(bench.graph_state(), graph_before);
 }

@@ -42,6 +42,23 @@ jobs:
     # (pull request #34, commit 5ad627b) the Lint step took 10 min 27 s, the Test step
     # 4 min 32 s and the job 16 min 55 s
     # (docs/decisions/0016-daemon-crate-boundary-and-process-model.md, "CI").
+    # The workspace steps also build the daemon's terminal module, whose emulator
+    # binding, ghostty-vt, builds libghostty-vt from source with Zig on Linux (the
+    # Install Zig step below). Measured on pull request #36 at commit fe34ce1 (run
+    # 50234795558, 2026-12-18), the first run with the terminal module: the job took
+    # 17 min 22 s, its Lint step 11 min 17 s and its Test step 4 min 10 s, against
+    # 13 min 27 s, 8 min 2 s and 3 min 51 s at 915a162 (run 50140141349), so about
+    # 4 minutes more, nearly all in the Lint step that builds libghostty-vt; the
+    # Install Zig step took 5 s. Both DuckDB and libghostty-vt were compiled once:
+    # the Test step reused the Lint step's build of each.
+    # docs/decisions/0028-pty-host-and-terminal-emulation.md, "CI", records it.
+    # With every Phase 5 test (the terminal block tests of ADR 0040, the Agent
+    # block tests of ADR 0041 and tests/terminal_marker.rs), run 50439290303 at
+    # commit 81675c9 (2026-12-19) took 19 min 18 s, its Lint step 10 min 49 s and
+    # its Test step 5 min 49 s. The run before it, 50431577897 at cc07743, took
+    # 16 min 16 s in the same Lint step, so the runner alone moves the job by about
+    # 5 minutes. The "CI" sections of docs/decisions/0040-persistent-terminal-blocks.md
+    # and docs/decisions/0041-claude-code-adapter.md record both runs.
     timeout-minutes: 30
 
     env:
@@ -81,6 +98,34 @@ jobs:
         run: |
           rustup toolchain install
           rustc --version
+
+      # The daemon's terminal emulator binding, ghostty-vt 0.9.0, links
+      # libghostty-vt vt-1.0.1. On Linux its sys crate's build script downloads
+      # the release's source tarball and its Zig package tarball from
+      # release.files.ghostty.org, checks both against the sha256 values of its
+      # GHOSTTY.lock, and builds the library with `zig build --system`, so Zig
+      # fetches nothing else; the build script refuses any Zig but 0.17.x
+      # (ghostty-vt-sys build.rs, resolve_zig and check_zig_version). This step
+      # installs the Zig release AGENTS.md pins, 0.17.1, from ziglang.org, checks
+      # the sha256 that https://ziglang.org/download/index.json lists for it, and
+      # puts it on the PATH of the later steps, before the Lint step, the first
+      # that builds the binding. With CARGO_BUILD_TARGET set, the Test step reuses
+      # the library the Lint step built, as it reuses DuckDB's: in run 50234795558
+      # the Test step went from ghostty-vt-sys to ghostty-vt in 2 s, with no Zig
+      # build between them.
+      # The core-only steps below and the rust-duckdb-only job build only
+      # noetaxis-core, which never depends on the binding, so that job installs no
+      # Zig.
+      - name: Install Zig
+        run: |
+          zig_version=0.17.1
+          zig_sha256=3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a
+          zig_dir="zig-x86_64-linux-${zig_version}"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/zig.tar.xz" "https://ziglang.org/download/${zig_version}/${zig_dir}.tar.xz"
+          echo "${zig_sha256}  $RUNNER_TEMP/zig.tar.xz" | sha256sum -c -
+          tar -xJf "$RUNNER_TEMP/zig.tar.xz" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/${zig_dir}" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/${zig_dir}/zig" version
 
       - name: Format
         run: cargo fmt --check
@@ -143,16 +188,76 @@ jobs:
       # cross-device suite, tests/cross_device.rs, the section 9 cases against a real
       # noetaxisd over real sockets (docs/cross-device-tests.md maps each case to its
       # test). It also runs the CLI's tests/daemon_slice.rs, the vertical slice of
-      # master prompt section 28, steps 1 to 8 and 11 to 18, on two noetaxis daemon
-      # clients, one local and one enrolled device over TLS. The slice needs the
-      # PostgreSQL service with both fixture variables and the sibling noetaxisd, and
-      # with CI set it fails instead of skipping when either is missing.
+      # master prompt section 28, all 18 steps, on two noetaxis daemon clients, one
+      # local and one enrolled device over TLS, and an agent: in steps 9 and 10 a
+      # scripted rmcp client drives noetaxis mcp, discovers and runs its query with
+      # execute_query on the PostgreSQL service, and both clients then see the
+      # query's attributed events, its Table block and its artifact's provenance.
+      # The slice needs the PostgreSQL service with both fixture variables and the
+      # sibling noetaxisd, and with CI set it fails instead of skipping when either
+      # is missing.
       # It also runs the comparison with the retired TypeScript implementation, on its
       # output captured at the tag querypad-final: schema, query, profile, discover
       # and model on fixtures/data, evals/dataset and evals/dataset-hard, the import
       # of the .datactx folders it wrote, and the end-to-end acceptance scenario
       # (the CLI's tests/querypad_parity.rs, querypad_import.rs and
       # querypad_acceptance.rs).
+      # The daemon's terminal module, the PTY host and its libghostty-vt terminal
+      # (docs/decisions/0028-pty-host-and-terminal-emulation.md), is part of the
+      # daemon's library, so the Lint step also builds the ghostty-vt binding,
+      # libghostty-vt from source with the Zig of the Install Zig step included, and
+      # lints the module and its tests. The Test step runs tests/terminal.rs, real
+      # /bin/sh children on PTYs: spawn and read, write, resize with SIGWINCH seen by
+      # the child, signals, exit codes and a snapshot of an alternate-screen program
+      # restored cell for cell, and tests/terminal_leaks.rs, no zombie and no leaked
+      # file descriptor after a reap, a shutdown or a drop. They are the Linux
+      # evidence of that ADR; they need neither the PostgreSQL service nor noetaxisd.
+      # The Test step also runs the terminal block tests against a real noetaxisd
+      # (docs/decisions/0040-persistent-terminal-blocks.md, "CI"): the daemon's
+      # tests/terminals.rs (the exact screen after a disconnect, identical bytes on
+      # two clients, a snapshot plus the stream from its offset, resize, input
+      # arbitration, exit, bounded scrollback and output that never becomes a
+      # result), tests/terminals_remote.rs (an enrolled device over TLS, the
+      # terminal input grant and the environment allowlist with its marker scan),
+      # tests/terminals_recovery.rs (kill -9 and graceful restarts, and no zombie or
+      # leaked descriptor), and the CLI's tests/daemon_terminal.rs, which drives
+      # noetaxis daemon terminal against the sibling noetaxisd. They are ordinary
+      # tests of the workspace, run by `cargo test --workspace` with no step or job
+      # of their own, and compile neither DuckDB nor libghostty-vt again; they need
+      # no PostgreSQL service.
+      # The Test step also runs the Agent block tests against a real noetaxisd whose
+      # Claude Code is the fake example crates/noetaxis-daemon/examples/fake_claude.rs,
+      # which `cargo test --workspace` builds and the Lint step lints
+      # (docs/decisions/0041-claude-code-adapter.md, "CI"): the daemon's
+      # tests/agent_replay.rs (the transcript captured from Claude Code, replayed),
+      # tests/agent_fixture.rs (the fixture's personal data scan), tests/agents.rs
+      # (the argument list, configuration isolation, bounds, a device message that
+      # resumes the session, the permission route) and tests/agents_recovery.rs
+      # (kill -9 and graceful restarts), and the CLI's tests/daemon_agent.rs,
+      # daemon_agent_permissions.rs and daemon_agent_marker.rs, in which the fake
+      # launches the built noetaxis mcp as Claude Code does. CI never runs the real
+      # Claude Code. They are ordinary tests of the workspace with no step or job of
+      # their own; only daemon_agent_marker.rs needs the PostgreSQL service.
+      # The CLI's module mcp, the stdio MCP server of `noetaxis mcp` on rmcp
+      # (docs/decisions/0031-mcp-server-placement-and-transport.md), is part of the
+      # CLI's binary, so the Lint step also lints it and its tests: the end-to-end
+      # tests tests/daemon_mcp.rs, daemon_mcp_query.rs, daemon_mcp_remote.rs,
+      # daemon_mcp_docs.rs and daemon_mcp_marker.rs, the dependency check
+      # tests/mcp_boundary.rs and the daemon's tests/discovery_reads.rs,
+      # agent_queries.rs and agent_policy.rs.
+      # The closing milestone of Phase 5 adds one test file, the daemon's
+      # tests/terminal_marker.rs, which looks for a source password from the
+      # daemon's environment, one stored in the file secret backend, an enrolled
+      # device's secret and the local token on every surface of a full-screen
+      # terminal: answers, snapshots of both listeners and of a restarted daemon,
+      # output streams, the screen file, events and logs. It needs no PostgreSQL
+      # service. The documentation checks of the daemon, tests/threat_model.rs,
+      # tests/capability_matrix.rs and tests/performance_record.rs, cover Phase 5
+      # too: the threat model's Phase 5 sections, every Phase 5 row of
+      # docs/capability-matrix.md, and docs/performance/phase-5-baseline.md against
+      # the labels scripts/perf-baseline.sh prints. No CI step runs
+      # scripts/perf-baseline.sh or scripts/daemon-stress.sh: the first measures,
+      # the second runs the daemon tests many times at once, and neither gates.
       - name: Lint
         run: cargo clippy --all-targets -- -D warnings
 
@@ -169,6 +274,25 @@ jobs:
       # query record, artifact, event, error and log line and in every file of a
       # portable export. With CARGO_BUILD_TARGET set on the job, this step reuses the
       # DuckDB C++ build of the Lint step.
+      # It also runs the MCP tests of the CLI against the noetaxisd it builds: the
+      # stdio server driven by an rmcp client in tests/daemon_mcp.rs, the query
+      # tools execute_query and inspect_artifact with each limit of the query
+      # policy in daemon_mcp_query.rs, the server as an enrolled device over TLS in
+      # daemon_mcp_remote.rs, docs/mcp/ checked against the declared tools in
+      # daemon_mcp_docs.rs, and daemon_mcp_marker.rs, the marker test of the MCP
+      # tools, the query tools included, which looks for the fixture reader's
+      # password in every tool result, every event and artifact file of the agent
+      # queries and every output of noetaxis mcp and noetaxisd against the service
+      # container and fails instead of skipping without it; and tests/mcp_boundary.rs,
+      # which fails if the CLI ever depends on noetaxis-daemon or the core or the
+      # protocol crate on rmcp. The daemon's tests/discovery_reads.rs covers the
+      # protocol read operations the MCP tools use, on both listeners, and its
+      # tests/agent_queries.rs and agent_policy.rs the agent query operation and its
+      # query policy over the protocol, without noetaxis mcp. The CLI's
+      # daemon_agent_marker.rs, the marker test of Agent blocks, looks for the
+      # fixture reader's password and the local token in every Agent block surface,
+      # the fake Claude Code's arguments and environment included, against the
+      # service container and fails instead of skipping without it.
       - name: Test
         env:
           NOETAXIS_TEST_POSTGRES_URL: postgres://postgres:noetaxis-fixture-password@localhost:5432/noetaxis_test
@@ -220,6 +344,8 @@ jobs:
   # differs from the one of the workspace steps, so in the rust job it would compile
   # DuckDB a second time; see the comment on the rust job. CARGO_BUILD_TARGET lets the
   # Test step reuse the C++ build of the Lint step, so this job compiles DuckDB once.
+  # It builds only noetaxis-core, which never depends on the daemon's terminal
+  # emulator binding, so it needs no Zig and has no Install Zig step.
   rust-duckdb-only:
     runs-on: ubuntu-latest
     # One cold DuckDB compile, about 14 minutes on ubuntu-latest, with the margin of

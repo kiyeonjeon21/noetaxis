@@ -18,6 +18,9 @@ path = "src/main.rs"
 # and a tokio-tungstenite WebSocket, over TCP or, as an enrolled device, over a
 # rustls TLS connection pinned to the daemon's certificate fingerprint. It
 # never depends on noetaxis-daemon.
+#
+# `noetaxis mcp` is a Model Context Protocol server over stdio on rmcp, which
+# reaches the daemon through the same client (ADR 0027, ADR 0031).
 [dependencies]
 # Decodes the Arrow IPC stream of each artifact page the daemon serves.
 arrow-ipc.workspace = true
@@ -29,6 +32,9 @@ hyper = { workspace = true, features = ["client", "http1"] }
 hyper-util = { workspace = true, features = ["tokio"] }
 noetaxis-core = { path = "../noetaxis-core", features = ["sqlite", "duckdb", "postgres", "graph-store"] }
 noetaxis-protocol = { path = "../noetaxis-protocol" }
+# The MCP server of `noetaxis mcp`: its server handler and the stdio
+# transport, the handler written by hand, so no `macros`.
+rmcp = { workspace = true, features = ["server", "transport-io"] }
 # The TLS client of a remote daemon and its certificate verifier, which pins
 # the certificate by the SHA-256 of its DER and compares it in constant time.
 rustls.workspace = true
@@ -36,7 +42,8 @@ serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 subtle.workspace = true
-tokio.workspace = true
+# `io-std` for the stdin and stdout the MCP server speaks on.
+tokio = { workspace = true, features = ["io-std"] }
 tokio-rustls.workspace = true
 tokio-tungstenite = { workspace = true, features = ["handshake"] }
 
@@ -45,7 +52,13 @@ tokio-tungstenite = { workspace = true, features = ["handshake"] }
 #
 # The remote client tests serve a TLS server of their own with a certificate
 # that is not the daemon's.
+#
+# The MCP tests drive `noetaxis mcp` as a child process from a scripted rmcp
+# client over its stdin and stdout, handed to tokio with its `process`
+# feature, and check the tools' input schemas with jsonschema.
 [dev-dependencies]
+jsonschema.workspace = true
 rcgen.workspace = true
-tokio.workspace = true
+rmcp = { workspace = true, features = ["client"] }
+tokio = { workspace = true, features = ["process"] }
 tokio-postgres.workspace = true

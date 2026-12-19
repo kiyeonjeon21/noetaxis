@@ -11,14 +11,16 @@ An end-to-end acceptance test, `crates/noetaxis-cli/tests/querypad_acceptance.rs
 Phase 4, delivered in [pull request #34](https://github.com/kiyeonjeon21/noetaxis/pull/34), adds the daemon crate `noetaxis-daemon` with its binary `noetaxisd`, and session protocol version 1 with its crate `noetaxis-protocol`.
 `noetaxisd` is the persistent execution host: it keeps workspaces, sessions, sources, SQL blocks, queries, result artifacts and a sequenced event log in a workspace store, runs and cancels queries, recovers after a restart, stops gracefully, backs up, exports and restores its state directory, and serves the protocol on an authenticated loopback listener and, for enrolled devices, on a remote TLS listener.
 The `noetaxis daemon` subcommands of the CLI are its minimal client.
+Phase 5 is delivered: the daemon runs persistent terminal blocks on a PTY host with libghostty-vt terminal emulation ([ADR 0028](../decisions/0028-pty-host-and-terminal-emulation.md), [ADR 0040](../decisions/0040-persistent-terminal-blocks.md)), runs Claude Code headless for Agent blocks through its Claude Code adapter ([ADR 0041](../decisions/0041-claude-code-adapter.md)) and keeps approvals that a person answers ([ADR 0039](../decisions/0039-policy-and-approvals.md)), and the CLI's `noetaxis mcp` is a stdio MCP server that offers an external agent read-only discovery tools over the session protocol ([ADR 0030](../decisions/0030-protocol-read-operations-for-discovery.md) to [ADR 0033](../decisions/0033-mcp-read-tools-and-output-bounds.md)) and query tools that run a read-only agent query as workspace state, attributed by the daemon and bounded by its query policy ([ADR 0034](../decisions/0034-agent-request-identification-and-attribution.md) to [ADR 0038](../decisions/0038-mcp-query-tools.md)), and a tool that proposes a semantic correction only a person's approval applies.
+Its closing milestone ran the built binaries by hand with Claude Code and Codex and recorded [docs/performance/phase-5-baseline.md](../performance/phase-5-baseline.md).
 Where this document describes those, it uses the present tense.
-Every other Rust component, crate, binary and interface in it, the native clients and the MCP server among them, is planned, and is described in the future tense.
+Every other Rust component, crate, binary and interface in it, the native clients among them, is planned, and is described in the future tense.
 The TypeScript implementation that preceded the Rust one, named QueryPad, is "the oracle" below: the Rust core was measured against it until it was retired ([ADR 0026](../decisions/0026-retire-the-typescript-oracle.md)).
 Its last source is at the tag [`querypad-final`](https://github.com/kiyeonjeon21/noetaxis/tree/querypad-final), and what it did is recorded in [docs/migration/audit.md](../migration/audit.md) and [docs/migration/datactx-format.md](../migration/datactx-format.md).
 
 The phases table in [ROADMAP.md](../../ROADMAP.md) lists Phase 0 as delivered and Phase 1 as delivered and merged into `main` in pull request #30, with its Rust CI job passing on GitHub.
 It lists Phase 2 as delivered and merged into `main` in pull request #31 (merge commit e76aafb), with its CI jobs passing on GitHub.
-It lists Phase 3 as delivered and merged into `main` in pull request #32 (merge commit a112f58), with its CI jobs passing on GitHub, Phase 4 as delivered in pull request #34, and Phases 5 to 9 as planned.
+It lists Phase 3 as delivered and merged into `main` in pull request #32 (merge commit a112f58), with its CI jobs passing on GitHub, Phase 4 as delivered in pull request #34, Phase 5 as delivered, and Phases 6 to 9 as planned.
 This document does not change any of those statuses.
 
 The architecture follows [docs/master-prompt.md](../master-prompt.md) sections 4 (architectural principles), 5 (high-level system architecture) and 23 (repository architecture).
@@ -70,7 +72,7 @@ The diagram shows the target shape after Phase 7, not the Phase 1 workspace.
 
   Surfaces beside the stack:
     noetaxis CLI  (Phase 1)  embeds libnoetaxis and the connectors it enables
-    MCP server    (Phase 5)  consumes the same layers; nothing depends on a surface
+    MCP server    (Phase 5)  noetaxis mcp, reaches the daemon through the protocol; nothing depends on a surface
 ```
 
 The daemon also depends on libnoetaxis directly, and the router depends on libnoetaxis as well as on the connectors; those edges are omitted from the diagram for readability and listed in [Dependency direction](#dependency-direction).
@@ -172,14 +174,29 @@ It exists as `crates/noetaxis-daemon`, a library and the binary `noetaxisd` ([AD
   At startup, before it serves anything, it records every query left `queued` or `running` as `interrupted` and never runs it again, and removes every artifact file no record names; everything committed before a stop or a `kill -9` stays, with the same IDs and sequence numbers ([ADR 0024](../decisions/0024-execution-states-recovery-and-shutdown.md)).
   That a committed change survives a host power loss is not verified ([ADR 0017](../decisions/0017-workspace-store-and-state-directory.md)).
 - Shutdown.
-  On SIGTERM or SIGINT it refuses new work with `shutting_down`, records every live query `interrupted`, closes each event stream with `going_away` after its committed events, removes its address and token files and exits with status 0.
+  On SIGTERM or SIGINT it refuses new work with `shutting_down`, records every live query `interrupted`, kills and reaps every running terminal's process and records the terminal `interrupted` with its final screen, closes each event stream with `going_away` after its committed events, removes its address and token files and exits with status 0.
 - Backup, export and restore.
   `noetaxisd backup` writes a consistent copy of the store while a daemon runs, `noetaxisd export` writes the store copy and every artifact file it records to a directory, with no secret, token or graph file, and `noetaxisd restore` fills a new state directory from an export, which a daemon then serves with the same IDs and sequence numbers ([ADR 0023](../decisions/0023-artifact-storage-and-portable-export.md)).
+- Agent queries and the query policy.
+  Every request of the agent query operation is an agent request, whoever sends it: the daemon decides it with its module `policy` by the workspace's query policy before it writes anything, then creates an SQL block and queues its query in one keyed write and runs it through the same execution path and read-only check as every other query ([ADR 0034](../decisions/0034-agent-request-identification-and-attribution.md), [ADR 0037](../decisions/0037-query-policy-engine.md)).
+  The policy caps the rows and bytes the artifact keeps, and denies a statement past its timeout and a source outside the allowed set, with finite defaults; `noetaxisd workspace policy` sets it on the store, and the protocol only reads it.
+  The daemon records with the query, each of its events, its artifact and its Table block an attribution naming the principal it authenticated, the workspace, the session and the client label marked as reported by the client, and the artifact's provenance names the agent, the session and the producing query ([ADR 0035](../decisions/0035-artifact-provenance.md)).
 - Devices.
   `noetaxisd device token` issues a single-use enrollment token, `device list` lists the enrolled devices and `device revoke` revokes one; the store keeps only the SHA-256 digests of tokens and device secrets, and a revoked device's event streams close and its next request is refused ([ADR 0025](../decisions/0025-remote-transport-and-device-authentication.md)).
+- Terminal blocks.
+  The daemon runs a terminal block's process on a pseudo-terminal of its own with its module `terminal`, with only the environment variables the creation names and `TERM`, and keeps it running whether or not a client is attached ([ADR 0040](../decisions/0040-persistent-terminal-blocks.md)).
+  Every output byte has an offset; every client following the output gets the same bytes at the same offsets, and a snapshot is a cell grid of the exact current screen with the offset it reflects, so a client that attaches later follows from it with no gap and no duplicate.
+  The history is capped in bytes with the drop recorded, the screen is persisted in the state directory at most every 500 ms, and a restart records every running terminal `interrupted` once and starts nothing, as ADR 0024 decided for queries.
+  Creating, typing, resizing and signalling from an enrolled device need the device's terminal input grant, decided by the module `policy` at each request ([ADR 0039](../decisions/0039-policy-and-approvals.md)), and terminal output never becomes an event, a query, an artifact or a block.
+- Agent blocks and the Claude Code adapter.
+  The daemon's module `agent` runs the Claude Code of its own setting headless for an Agent block, one process per turn, with fixed arguments: print mode, stream-json input and output, a run-local MCP configuration in the state directory that names `noetaxis mcp` bound to the block, `--strict-mcp-config`, `--permission-mode manual`, the permission prompt tool of that server and, after the first turn, `--resume` with the recorded session ID ([ADR 0041](../decisions/0041-claude-code-adapter.md)).
+  It gives the process an allowlisted environment, never a credential, never a flag that skips Claude Code's permission checks, and never reads or writes Claude Code's own configuration.
+  Claude Code's messages, tool calls and results, session ID and turn results become a bounded, append-only transcript in the store and events every attached client sees; each tool Claude Code asks about is allowed by the workspace's Claude Code allow list or waits for a person's approval, from the local owner or an enrolled device, and the approval timeout denies.
+  A graceful stop kills each running turn's process and records the block `interrupted`, and a restart records a block a killed daemon left running `interrupted` once and starts nothing, as ADR 0024 decided for queries; only a client's message or resume starts Claude Code again.
 
 The session protocol's operations live in its module `service`, which knows no transport, and its module `transport` is the only code that knows the HTTP and WebSocket crates and calls into the service ([ADR 0019](../decisions/0019-local-transport-and-local-authentication.md)).
 [docs/performance/phase-4-baseline.md](../performance/phase-4-baseline.md) records its startup time, idle memory, binary size and added query latency on one machine as a baseline.
+[docs/performance/phase-5-baseline.md](../performance/phase-5-baseline.md) records, with the same `scripts/perf-baseline.sh`, the latency of a query through the `execute_query` MCP tool, the echo latency and the snapshot size and time of a terminal block, the idle memory with one terminal and one Agent block, and the binary sizes of `noetaxisd` and `noetaxis`, also as a baseline.
 
 ### Protocol
 
@@ -207,10 +224,14 @@ The tests run a real `noetaxisd` over real sockets, each on its own state direct
 `crates/noetaxis-daemon/tests/events.rs` covers the event stream, among them `snapshot_then_follow_under_concurrent_writers_receives_every_later_event_once_in_order`, `a_cursor_older_than_retention_is_told_to_resnapshot_and_then_follows_from_a_snapshot`, `a_client_that_stops_reading_is_disconnected_as_slow_while_others_keep_up_and_it_catches_up` and `every_streamed_event_is_already_stored_and_commits_from_beside_the_daemon_reach_the_stream`.
 The minimal client is the `noetaxis daemon` group of subcommands (see [Surfaces](#surfaces)), and `crates/noetaxis-cli/tests/daemon_client.rs` drives the built `noetaxis` against a real `noetaxisd`, among them `follow_prints_live_events_and_replays_from_a_cursor_after_a_restart_each_once`, with the unit test `daemon_client::tests::the_cursor_drops_every_event_whose_sequence_number_is_not_greater` for duplicate suppression by sequence number.
 A client registers, lists, shows, discovers and removes the sources of a workspace, creates SQL blocks in a session, executes a block as a query, shows the query's state and cancels it, and the query's `query.*` events reach the stream like every other event ([ADR 0024](../decisions/0024-execution-states-recovery-and-shutdown.md)).
+For a discovered source it also reads, without changing anything or recording an event, the schema with declared types and foreign keys, the semantic model, the lexical resolution of a business term, the validation of a statement by its route and the connector's read-only check without running it, and the verified knowledge, the items the source declares or a decision approved; these five operations, added to version 1 as compatible additions, are what the MCP server's discovery tools use ([ADR 0030](../decisions/0030-protocol-read-operations-for-discovery.md)).
+A client also runs an agent query, `POST /v1/sessions/{session_id}/agent-queries`, which creates an SQL block and its query in one keyed write under the workspace's query policy and records the daemon's attribution on the query, its events and its artifact, and reads that policy from `/v1/workspaces/{workspace_id}/query-policy`; both, the `attribution` and `provenance` fields and the `policy_denied` code were added to version 1 as compatible additions ([ADR 0036](../decisions/0036-agent-query-operation-is-additive-to-protocol-version-1.md)).
 Tabular data never travels in an event or a JSON body: a completed query's result is an artifact whose metadata a client reads as JSON and whose rows it reads by pages from `/v1/artifacts/{artifact_id}/page`, each page an Arrow IPC stream of content type `application/vnd.apache.arrow.stream` whose first message is the schema ([ADR 0023](../decisions/0023-artifact-storage-and-portable-export.md)).
 With `--remote-listen`, `noetaxisd run` also serves the same protocol on a remote listener on any address, over TLS only, with a self-signed certificate whose SHA-256 fingerprint the client pins ([ADR 0025](../decisions/0025-remote-transport-and-device-authentication.md)).
 A device enrolls there once with the single-use token of the payload `noetaxisd device token` prints, gets a device ID and secret, and sends them as `Authorization: Device <ID>.<SECRET>` on every later request and upgrade; the local token is never accepted there, and a revoked device's event streams close with `device_revoked` (4005).
-`crates/noetaxis-daemon/tests/queries.rs`, `tests/artifacts.rs`, `tests/remote.rs` and `tests/remote_revocation.rs` cover these against a real `noetaxisd`, and `crates/noetaxis-protocol/tests/doc_completeness.rs` checks that [docs/protocol/v1.md](../protocol/v1.md) names every error code, event type, close code, stream message type and path the crate defines.
+A client creates terminal blocks in a session, shows them, takes snapshots of their screens, sends them input, resizes and signals them, and follows each one's output on a WebSocket of its own, `GET /v1/terminals/{terminal_id}/output`, as binary frames each led by its 8-byte output offset; these seven operations, three event types and four error codes were added to version 1 as compatible additions ([ADR 0040](../decisions/0040-persistent-terminal-blocks.md)).
+A client creates Agent blocks in a session, sends them messages, resumes them, shows them and reads their transcripts by pages, and the MCP server of a block asks the daemon for each tool permission; these six operations, five event types, five error codes and the approval action `claude_code_tool` were added to version 1 the same way ([ADR 0041](../decisions/0041-claude-code-adapter.md)).
+`crates/noetaxis-daemon/tests/queries.rs`, `tests/artifacts.rs`, `tests/remote.rs`, `tests/remote_revocation.rs`, `tests/terminals.rs`, `tests/terminals_remote.rs`, `tests/terminals_recovery.rs`, `tests/agents.rs`, `tests/agents_recovery.rs` and `tests/agent_replay.rs` cover these against a real `noetaxisd`, and `crates/noetaxis-protocol/tests/doc_completeness.rs` checks that [docs/protocol/v1.md](../protocol/v1.md) names every error code, event type, close code, stream message type and path the crate defines.
 
 ### Clients
 
@@ -243,8 +264,17 @@ In Phase 4 it gains the `noetaxis daemon` group of subcommands, the minimal clie
 Its groups are `workspace` (`list`, `show`, `create`, `rename`), `session` (`list`, `create`, `close`), `source` (`register`, `list`, `show`, `remove`, `discover`), `block` (`create-sql`), `query` (`run`, `show`, `cancel`) and `artifact` (`show`, `page`, `delete`), and its other commands are `attach`, which attaches to a session, prints the workspace snapshot and detaches, `snapshot`, which prints a snapshot with its sequence number, `follow`, which follows a workspace's events from a cursor given with `--after`, and `enroll`, which enrolls the machine as a device of a daemon on another machine.
 It finds a local daemon through the state directory given with `--state-dir`, and with `--device` it talks to the remote listener of a daemon on another machine as an enrolled device, over TLS pinned to the certificate fingerprint of its credential file ([ADR 0025](../decisions/0025-remote-transport-and-device-authentication.md)).
 `crates/noetaxis-cli/tests/daemon_client.rs`, `tests/daemon_source.rs`, `tests/daemon_query.rs`, `tests/daemon_remote.rs` and `tests/daemon_slice.rs` drive the built `noetaxis` against a real `noetaxisd`.
-The MCP server is a Phase 5 surface.
-The initial vertical slice routes an agent's MCP queries through the daemon (master-prompt.md section 28); the exact shape of the Rust MCP server is decided in Phase 5.
+The MCP server is a Phase 5 surface, and it exists as the subcommand `noetaxis mcp`, the module `mcp` of the CLI ([ADR 0027](../decisions/0027-phase-5-crate-boundary.md), [ADR 0031](../decisions/0031-mcp-server-placement-and-transport.md)).
+An external agent launches it as a child process and speaks MCP on its stdin and stdout, on the `rmcp` SDK; it does not serve Streamable HTTP.
+It is bound to one workspace and one open session of a running `noetaxisd`, which it reaches only through the `noetaxis-protocol` crate and the same client as `noetaxis daemon`, as a local client or as an enrolled device, so every tool call passes the daemon's authentication; the identity of a connection is the principal the daemon authenticates with that workspace and session, not the name the agent reports ([ADR 0032](../decisions/0032-mcp-agent-identity-and-attribution.md)).
+Its nine discovery tools only read: they list sources, describe the schema and a table, list relationships, read the semantic model and its metrics, resolve a business term, validate SQL by its route and the connector's read-only check without running it, and retrieve verified knowledge, the `declared` and `approved` items of a source's graph ([ADR 0033](../decisions/0033-mcp-read-tools-and-output-bounds.md), [docs/mcp/](../mcp/README.md)).
+They answer from five read operations of session protocol version 1 that the daemon serves from each source's graph file, or, for validation, by opening the source as a query would ([ADR 0030](../decisions/0030-protocol-read-operations-for-discovery.md)); no tool opens a source or a graph file itself.
+Its two query tools do more than read: `execute_query` sends one agent query with the idempotency key the agent gives, so the daemon records its SQL block, query, artifact and Table block in the workspace, attributed to the principal it authenticated and decided by the workspace's query policy, and answers a bounded preview of the rows; `inspect_artifact` reads a bounded page of an artifact of the workspace ([ADR 0038](../decisions/0038-mcp-query-tools.md)).
+The server applies no policy of its own, so a client that sends the agent query operation directly gets the same decision, and no tool writes the policy.
+Bound to an Agent block with `--agent-block`, as the daemon's run-local MCP configuration launches it for Claude Code, it also declares `permission_prompt`, the tool Claude Code asks before it uses a tool, which sends the request to the daemon and answers allow only for a tool on the allow list or after a person's approval, and its queries name the block as their artifact's origin ([ADR 0041](../decisions/0041-claude-code-adapter.md)).
+Every result is bounded by an items cap and a bytes cap and carries `truncated`, and every failure is a tool result with `isError: true` and a stable code.
+`crates/noetaxis-cli/tests/daemon_mcp.rs`, `tests/daemon_mcp_query.rs`, `tests/daemon_mcp_remote.rs`, `tests/daemon_mcp_marker.rs` and `tests/daemon_mcp_docs.rs` drive the built `noetaxis mcp` from a scripted `rmcp` client against a real `noetaxisd`, `crates/noetaxis-daemon/tests/discovery_reads.rs` covers the read operations, and `crates/noetaxis-daemon/tests/agent_queries.rs` and `tests/agent_policy.rs` the agent query operation and its policy without the MCP server.
+The initial vertical slice routes an agent's MCP queries through the daemon (master-prompt.md section 28), and `crates/noetaxis-cli/tests/daemon_slice.rs` runs all 18 of its steps, a scripted MCP client being the agent of steps 9 and 10.
 
 ## Dependency direction
 
@@ -258,12 +288,12 @@ Allowed edges, from a dependent to what it may depend on:
 | Daemon (`noetaxisd`) | libnoetaxis, the execution router, connectors, the protocol |
 | Protocol | The public types of libnoetaxis it serializes (identifiers, Arrow schemas), nothing else |
 | Clients | The protocol only |
-| Surfaces (CLI, MCP server) | libnoetaxis, the execution router and connectors when embedded; the protocol when talking to the daemon |
+| Surfaces (CLI, MCP server) | libnoetaxis, the execution router and connectors when embedded; the protocol when talking to the daemon, which is the only way the MCP server reaches data |
 
 In the Phase 4 workspace these edges are crate dependencies.
 `noetaxis-daemon` depends on `noetaxis-core`, which holds libnoetaxis, the router and the connectors, and on `noetaxis-protocol`.
 `noetaxis-protocol` depends on no other crate of the workspace, only on `serde`, `serde_json` and `thiserror`, so it uses none of the libnoetaxis types the table allows it.
-The CLI's `daemon` client depends on `noetaxis-protocol` and a client transport, never on `noetaxis-daemon`, and neither the core nor the protocol crate depends on the daemon.
+The CLI's `daemon` client and its MCP server depend on `noetaxis-protocol` and a client transport, never on `noetaxis-daemon`, and neither the core nor the protocol crate depends on the daemon or on `rmcp`; `crates/noetaxis-cli/tests/mcp_boundary.rs` fails if either edge ever appears.
 
 Forbidden edges:
 
@@ -287,10 +317,10 @@ The Cargo workspace contains four crates, beside the TypeScript implementation: 
   The store of the Data Context Graph sits behind a fourth off-by-default feature, `graph-store`, which pulls in the same `rusqlite` line for the graph file ([ADR 0013](../decisions/0013-data-context-graph-model-and-storage.md)).
   The core types, the execution router, the intelligence engine (profiling, relationship discovery, the semantic model, curation, term resolution, metric compilation and evaluation grading) and the graph model, recording, traversal, `.datactx` mapping and portable form need no feature; [ADR 0010](../decisions/0010-intelligence-engine-boundary.md) records why the intelligence engine is a module of the core and not a crate.
 - `crates/noetaxis-cli`, the `noetaxis` binary.
-  It enables the core's `sqlite`, `duckdb`, `postgres` and `graph-store` features and has none of its own, and its commands are `schema`, `query`, `profile`, `discover`, `model`, `resolve`, `metric`, `eval engine`, `graph` with `show`, `accept`, `reject`, `import-datactx`, `export` and `import`, and `daemon`, the client of `noetaxisd`, which depends on `noetaxis-protocol` and never on `noetaxis-daemon`.
+  It enables the core's `sqlite`, `duckdb`, `postgres` and `graph-store` features and has none of its own, and its commands are `schema`, `query`, `profile`, `discover`, `model`, `resolve`, `metric`, `eval engine`, `graph` with `show`, `accept`, `reject`, `import-datactx`, `export` and `import`, `daemon`, the client of `noetaxisd`, and `mcp`, the MCP server on `rmcp`, which both depend on `noetaxis-protocol` and never on `noetaxis-daemon`.
 - `crates/noetaxis-daemon`, the library and the `noetaxisd` binary ([ADR 0016](../decisions/0016-daemon-crate-boundary-and-process-model.md)).
   It enables the core's `sqlite`, `duckdb`, `postgres` and `graph-store` features, the same four as the CLI, `graph-store` for the graph file of each registered source ([ADR 0022](../decisions/0022-workspace-graph-location.md)), and has none of its own.
-  It holds the async runtime, the workspace store, the HTTP, WebSocket and TLS crates of its two listeners and the secret backends, which never reach the core.
+  It holds the async runtime, the workspace store, the HTTP, WebSocket and TLS crates of its two listeners, the secret backends, the PTY host with its libghostty-vt terminal and the Claude Code adapter ([ADR 0027](../decisions/0027-phase-5-crate-boundary.md), [ADR 0028](../decisions/0028-pty-host-and-terminal-emulation.md), [ADR 0041](../decisions/0041-claude-code-adapter.md)), which never reach the core.
 - `crates/noetaxis-protocol`, the wire types of the session protocol, which depend on no other crate of the workspace and on no runtime, transport, server or store crate.
 
 There are no placeholder crates.
@@ -301,10 +331,12 @@ The crate boundaries are recorded in [ADR 0002](../decisions/0002-initial-crate-
 
 The accepted decisions are indexed in [docs/decisions/README.md](../decisions/README.md).
 
+The MCP SDK, `rmcp` pinned to one minor, and the stdio transport of the MCP server are decided in [ADR 0031](../decisions/0031-mcp-server-placement-and-transport.md).
+How the daemon runs Claude Code headless, the flags it passes with their sources, and the permission mechanism are decided in [ADR 0041](../decisions/0041-claude-code-adapter.md).
+
 Future decisions, not made here:
 
-- The MCP SDK for the Rust MCP server.
-- Terminal integration for PTY sessions and the native clients.
+- Terminal rendering in the native clients; the PTY host and its terminal emulation on the execution host are decided in [ADR 0028](../decisions/0028-pty-host-and-terminal-emulation.md), and the terminal blocks the clients will render in [ADR 0040](../decisions/0040-persistent-terminal-blocks.md).
 - Whether DataFusion is ever adopted as an execution backend.
 
 [technology-evaluation.md](technology-evaluation.md), "Implications for Phase 1 and 2", records the evidence each of these will start from.

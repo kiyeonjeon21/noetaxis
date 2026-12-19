@@ -470,7 +470,7 @@ fn an_enrolled_device_lists_attaches_snapshots_and_follows_as_a_local_client_doe
     assert_eq!(listed.len(), 1, "{listed:?}");
     assert!(
         listed[0].starts_with(&format!("device {device_id} enrolled="))
-            && listed[0].ends_with(" revoked=- name=laptop"),
+            && listed[0].ends_with(" revoked=- terminal_input=none name=laptop"),
         "{listed:?}"
     );
 

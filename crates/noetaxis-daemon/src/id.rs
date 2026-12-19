@@ -15,6 +15,12 @@
 //! That an ID is never reused is the store's guarantee: every minted ID is
 //! recorded in a ledger that is never deleted from, and a mint that collides
 //! with it is drawn again.
+//!
+//! The ID of an approval ([`ApprovalId`], `apr_...`) has the same body but
+//! is not an [`IdKind`]: the kinds of the store's `minted_ids` ledger are
+//! fixed by a check of its first schema step, so the store's `approvals`
+//! table, whose rows are never deleted, is the ledger of approval IDs
+//! instead ([`APPROVAL_PREFIX`]).
 
 use std::fmt;
 use std::str::FromStr;
@@ -28,6 +34,10 @@ pub const BODY_LEN: usize = 26;
 
 /// The number of random bytes in a minted ID.
 const RANDOM_LEN: usize = 10;
+
+/// The prefix of the ID of an approval, which is not an [`IdKind`]; see the
+/// module documentation.
+pub const APPROVAL_PREFIX: &str = "apr";
 
 /// The kinds of entity the daemon mints IDs for, each with its own prefix.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -85,11 +95,10 @@ impl IdKind {
     pub fn from_prefix(prefix: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|kind| kind.prefix() == prefix)
     }
-}
 
-impl fmt::Display for IdKind {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let name = match self {
+    /// The name of the kind, for a person.
+    pub fn name(self) -> &'static str {
+        match self {
             Self::Workspace => "workspace",
             Self::Session => "session",
             Self::Block => "block",
@@ -99,8 +108,13 @@ impl fmt::Display for IdKind {
             Self::Artifact => "artifact",
             Self::Device => "device",
             Self::Enrollment => "enrollment token",
-        };
-        f.write_str(name)
+        }
+    }
+}
+
+impl fmt::Display for IdKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
     }
 }
 
@@ -108,10 +122,11 @@ impl fmt::Display for IdKind {
 #[derive(Debug, thiserror::Error)]
 pub enum IdError {
     /// The text is not an ID of the expected kind.
-    #[error("`{text}` is not a {kind} ID: {reason}")]
+    #[error("`{text}` is not {} {kind} ID: {reason}", article(kind))]
     Malformed {
-        /// The kind that was expected.
-        kind: IdKind,
+        /// The name of the kind that was expected, such as `workspace` or
+        /// `approval`.
+        kind: &'static str,
         /// The text that was parsed.
         text: String,
         /// What is wrong with it.
@@ -127,27 +142,41 @@ pub enum IdError {
     Clock,
 }
 
+/// The indefinite article before the name of a kind.
+fn article(kind: &str) -> &'static str {
+    if kind.starts_with(['a', 'e', 'i', 'o', 'u']) {
+        "an"
+    } else {
+        "a"
+    }
+}
+
 /// Mints a new ID of `kind`, as text.
 ///
 /// The store records it in its ledger before using it.
 pub(crate) fn mint(kind: IdKind) -> Result<String, IdError> {
+    mint_prefixed(kind.prefix())
+}
+
+/// Mints a new ID with `prefix`, as text.
+fn mint_prefixed(prefix: &str) -> Result<String, IdError> {
     let millis = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|_| IdError::Clock)?
         .as_millis();
     let mut random = [0_u8; RANDOM_LEN];
     getrandom::fill(&mut random).map_err(IdError::Random)?;
-    Ok(encode(kind, millis, random))
+    Ok(encode(prefix, millis, random))
 }
 
 /// `<prefix>_<body>` for the low 48 bits of `millis` and `random`.
-fn encode(kind: IdKind, millis: u128, random: [u8; RANDOM_LEN]) -> String {
+fn encode(prefix: &str, millis: u128, random: [u8; RANDOM_LEN]) -> String {
     let mut value = millis & 0xffff_ffff_ffff;
     for byte in random {
         value = (value << 8) | u128::from(byte);
     }
-    let mut text = String::with_capacity(kind.prefix().len() + 1 + BODY_LEN);
-    text.push_str(kind.prefix());
+    let mut text = String::with_capacity(prefix.len() + 1 + BODY_LEN);
+    text.push_str(prefix);
     text.push('_');
     for index in (0..BODY_LEN).rev() {
         let digit = (value >> (5 * index)) & 0x1f;
@@ -157,8 +186,9 @@ fn encode(kind: IdKind, millis: u128, random: [u8; RANDOM_LEN]) -> String {
     text
 }
 
-/// Checks that `text` is an ID of `kind`.
-fn validate(kind: IdKind, text: &str) -> Result<(), IdError> {
+/// Checks that `text` is an ID with `expected` as its prefix, of the kind
+/// named `kind`.
+fn validate(expected: &str, kind: &'static str, text: &str) -> Result<(), IdError> {
     let malformed = |reason| IdError::Malformed {
         kind,
         text: text.to_owned(),
@@ -167,10 +197,12 @@ fn validate(kind: IdKind, text: &str) -> Result<(), IdError> {
     let (prefix, body) = text
         .split_once('_')
         .ok_or_else(|| malformed("it has no `_` after a prefix"))?;
-    if prefix != kind.prefix() {
-        return Err(malformed(match IdKind::from_prefix(prefix) {
-            Some(_) => "its prefix names another kind",
-            None => "its prefix is unknown",
+    if prefix != expected {
+        let known = IdKind::from_prefix(prefix).is_some() || prefix == APPROVAL_PREFIX;
+        return Err(malformed(if known {
+            "its prefix names another kind"
+        } else {
+            "its prefix is unknown"
         }));
     }
     if body.len() != BODY_LEN {
@@ -187,20 +219,17 @@ fn validate(kind: IdKind, text: &str) -> Result<(), IdError> {
     Ok(())
 }
 
-macro_rules! entity_id {
-    ($(#[$doc:meta])* $name:ident, $kind:expr) => {
+macro_rules! prefixed_id {
+    ($(#[$doc:meta])* $name:ident, $prefix:expr, $kind_name:expr) => {
         $(#[$doc])*
         #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
         pub struct $name(String);
 
         impl $name {
-            /// The kind of entity this ID names.
-            pub const KIND: IdKind = $kind;
-
             /// Parses the ID of an existing entity, checking its prefix and
             /// body.
             pub fn parse(text: &str) -> Result<Self, IdError> {
-                validate(Self::KIND, text)?;
+                validate($prefix, $kind_name, text)?;
                 Ok(Self(text.to_owned()))
             }
 
@@ -209,7 +238,7 @@ macro_rules! entity_id {
             /// The store mints the IDs of what it creates and records them in
             /// its ledger; an ID minted here names nothing until then.
             pub fn mint() -> Result<Self, IdError> {
-                mint(Self::KIND).map(Self)
+                mint_prefixed($prefix).map(Self)
             }
 
             /// The ID as text.
@@ -230,6 +259,17 @@ macro_rules! entity_id {
             fn from_str(text: &str) -> Result<Self, IdError> {
                 Self::parse(text)
             }
+        }
+    };
+}
+
+macro_rules! entity_id {
+    ($(#[$doc:meta])* $name:ident, $kind:expr) => {
+        prefixed_id!($(#[$doc])* $name, $kind.prefix(), $kind.name());
+
+        impl $name {
+            /// The kind of entity this ID names.
+            pub const KIND: IdKind = $kind;
         }
     };
 }
@@ -283,6 +323,15 @@ entity_id!(
     EnrollmentTokenId,
     IdKind::Enrollment
 );
+prefixed_id!(
+    /// The ID of an approval, `apr_...`.
+    ///
+    /// It is not an [`IdKind`]: the store's `approvals` table, whose rows are
+    /// never deleted, is its ledger; see the module documentation.
+    ApprovalId,
+    APPROVAL_PREFIX,
+    "approval"
+);
 
 #[cfg(test)]
 mod tests {
@@ -319,6 +368,13 @@ mod tests {
                 .as_str()
                 .starts_with("enr_")
         );
+        // The prefix of an approval is none of the kinds'.
+        assert!(!prefixes.contains(&APPROVAL_PREFIX));
+        assert_eq!(IdKind::from_prefix(APPROVAL_PREFIX), None);
+        let approval = ApprovalId::mint().unwrap();
+        assert!(approval.as_str().starts_with("apr_"), "{approval}");
+        assert_eq!(approval.as_str().len(), "apr_".len() + BODY_LEN);
+        assert_eq!(ApprovalId::parse(approval.as_str()).unwrap(), approval);
     }
 
     #[test]
@@ -339,25 +395,30 @@ mod tests {
         assert_eq!(BlockId::parse(&block.to_string()).unwrap(), block);
         let event = EventId::mint().unwrap();
         assert_eq!(EventId::parse(event.as_str()).unwrap(), event);
+        let approval = ApprovalId::mint().unwrap();
+        assert_eq!(
+            approval.to_string().parse::<ApprovalId>().unwrap(),
+            approval
+        );
     }
 
     #[test]
     fn encoding_puts_time_then_random_bits_in_fixed_width() {
         assert_eq!(
-            encode(IdKind::Workspace, 0, [0; RANDOM_LEN]),
+            encode(IdKind::Workspace.prefix(), 0, [0; RANDOM_LEN]),
             "ws_00000000000000000000000000"
         );
         assert_eq!(
-            encode(IdKind::Event, 0xffff_ffff_ffff, [0xff; RANDOM_LEN]),
+            encode(IdKind::Event.prefix(), 0xffff_ffff_ffff, [0xff; RANDOM_LEN]),
             "evt_7zzzzzzzzzzzzzzzzzzzzzzzzz"
         );
         // Bits above the 48th of the time are dropped.
         assert_eq!(
-            encode(IdKind::Block, 1 << 48, [0; RANDOM_LEN]),
+            encode(IdKind::Block.prefix(), 1 << 48, [0; RANDOM_LEN]),
             "blk_00000000000000000000000000"
         );
         assert_eq!(
-            encode(IdKind::Session, 0, [0, 0, 0, 0, 0, 0, 0, 0, 0, 31]),
+            encode(IdKind::Session.prefix(), 0, [0, 0, 0, 0, 0, 0, 0, 0, 0, 31]),
             "ses_0000000000000000000000000z"
         );
     }
@@ -382,5 +443,35 @@ mod tests {
             assert!(WorkspaceId::parse(text).is_err(), "{text}");
         }
         assert!(WorkspaceId::parse("ws_7zzzzzzzzzzzzzzzzzzzzzzzzz").is_ok());
+
+        let approval = ApprovalId::mint().unwrap();
+        let refused = WorkspaceId::parse(approval.as_str()).unwrap_err();
+        assert!(
+            refused
+                .to_string()
+                .ends_with("its prefix names another kind"),
+            "{refused}"
+        );
+        let refused = ApprovalId::parse(session.as_str()).unwrap_err();
+        assert!(
+            refused.to_string().contains("is not an approval ID"),
+            "{refused}"
+        );
+        let refused = EnrollmentTokenId::parse("enr_").unwrap_err();
+        assert!(
+            refused
+                .to_string()
+                .contains("is not an enrollment token ID"),
+            "{refused}"
+        );
+        for text in [
+            "apr_",
+            "apr_0000000000000000000000000",
+            "apr_80000000000000000000000000",
+            "xx_00000000000000000000000000",
+        ] {
+            assert!(ApprovalId::parse(text).is_err(), "{text}");
+        }
+        assert!(ApprovalId::parse("apr_7zzzzzzzzzzzzzzzzzzzzzzzzz").is_ok());
     }
 }

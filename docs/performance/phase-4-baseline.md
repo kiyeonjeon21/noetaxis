@@ -58,7 +58,7 @@ Three more runs of the same command right after the recorded one printed startup
 
 The script needs bash 3.2 or later, Perl with `Time::HiRes`, `mkfifo`, `mktemp`, `ps`, `sort` and `wc`, and no Docker.
 It works in a new directory under `target/tmp/perf-baseline/`, which it removes on every exit path with the daemon it started.
-The test `the_performance_baseline_record_names_its_commit_its_script_and_every_measurement_the_script_prints` in `crates/noetaxis-daemon/tests/performance_record.rs` checks that this file names a full commit hash and the script, that the script prints exactly the seven labels above, and that each label it prints appears here; it asserts no measured value.
+The test `the_performance_baseline_record_names_its_commit_its_script_and_every_measurement_the_script_prints` in `crates/noetaxis-daemon/tests/performance_record.rs` checks that this file names a full commit hash and the script, that the script prints the seven labels above first, followed by the Phase 5 labels of [phase-5-baseline.md](phase-5-baseline.md), and that each of the seven appears here; it asserts no measured value.
 
 ## CI
 

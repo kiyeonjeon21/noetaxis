@@ -13,13 +13,16 @@
 )]
 
 mod curation;
+mod daemon_agent;
 mod daemon_client;
 mod daemon_remote;
+mod daemon_terminal;
 mod eval;
 mod graph;
 mod graph_import;
 mod intelligence;
 mod limits;
+mod mcp;
 mod query;
 mod render;
 mod semantic;
@@ -484,8 +487,12 @@ enum Command {
     /// create and rename workspaces, list, create and close sessions,
     /// register, list, show, remove and discover sources, create SQL blocks,
     /// run, show and cancel queries, show, page through and delete
-    /// artifacts, attach to a session, print a workspace snapshot and follow
-    /// its events, and enroll this machine as a device of a daemon on
+    /// artifacts, list, show, watch, approve and deny approvals, create,
+    /// attach to, send input to, resize, signal and show terminal blocks and
+    /// print their screens, create Agent blocks that run Claude Code, send
+    /// them messages, resume, show them and print or follow their
+    /// transcripts, attach to a session, print a workspace snapshot and
+    /// follow its events, and enroll this machine as a device of a daemon on
     /// another machine.
     ///
     /// The daemon's address and local token are read from its state
@@ -496,6 +503,54 @@ enum Command {
     /// Every failure is one error line on stderr, starting with the protocol
     /// error code when the daemon refused the request, and exit status 1.
     Daemon(daemon_client::DaemonArgs),
+    /// Serve discovery, agent query and correction proposal tools of a
+    /// running noetaxisd, and the permission tool of an Agent block, to an
+    /// agent over the Model Context Protocol on stdin and stdout.
+    ///
+    /// An agent launches it as a stdio MCP server, bound to one workspace and
+    /// one open session: --workspace <WORKSPACE_ID> --session <SESSION_ID>.
+    /// It finds the daemon as `noetaxis daemon` does, through --state-dir,
+    /// NOETAXIS_STATE_DIR or the default state directory with its local
+    /// token, or, with --device or NOETAXIS_DEVICE, as an enrolled device
+    /// over TLS pinned to the daemon's certificate.
+    ///
+    /// The discovery tools are list_sources, describe_schema, describe_table,
+    /// list_relationships, get_semantic_model, resolve_term, list_metrics,
+    /// validate_sql and get_verified_knowledge. They and inspect_artifact,
+    /// which reads one bounded page of an artifact, read only: nothing they
+    /// do runs a query or changes a workspace, a source or a graph.
+    /// execute_query runs one read-only statement as workspace state: the
+    /// daemon records an SQL block, a query, an artifact, a Table block and
+    /// their events in the bound session, attributed to the agent, under
+    /// the workspace's query policy, and never writes to a source.
+    /// propose_semantic_correction proposes a verdict on a relationship of
+    /// a source's graph and waits for a person to approve or deny it with
+    /// `noetaxis daemon approval`, or for the workspace's approval timeout,
+    /// which denies; only an approval records the verdict in the graph, and
+    /// no tool of the server approves or denies anything. Each
+    /// result is a JSON object with truncated true when --max-items or
+    /// --max-bytes cut it, and execute_query also answers
+    /// artifact_truncated true when the artifact itself was cut at its rows
+    /// or bytes cap;
+    /// each failure is a tool result with isError true and
+    /// {"error":{"code","message"}}.
+    ///
+    /// With --agent-block <BLOCK_ID>, as the MCP configuration noetaxisd
+    /// writes for an Agent block launches it, the server runs for that
+    /// Agent block of the session: execute_query names the block as the
+    /// origin of its artifact, and the server also offers
+    /// permission_prompt, the tool Claude Code asks before it uses a tool.
+    /// It answers {"behavior":"allow","updatedInput":...} only for a tool
+    /// on the workspace's Claude Code allow list or one a person approved,
+    /// and {"behavior":"deny","message":...} for a denial, the approval
+    /// timeout and every error.
+    ///
+    /// stdout carries only MCP messages. A workspace that does not exist, a
+    /// session that is not one of its open sessions, an Agent block that is
+    /// not one of that session or a daemon that cannot be reached at startup
+    /// is one error line on stderr and exit status 1; the server exits with
+    /// status 0 when stdin closes.
+    Mcp(mcp::McpArgs),
 }
 
 #[derive(Debug, Subcommand)]
@@ -1253,6 +1308,7 @@ fn run(command: Command) -> Result<(), Failure> {
             &budget.profile_options(),
         ),
         Command::Daemon(args) => daemon_client::run(args),
+        Command::Mcp(args) => mcp::run(args),
     }
 }
 

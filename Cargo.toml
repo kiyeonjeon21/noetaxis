@@ -10,7 +10,7 @@ members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.89"
+rust-version = "1.96"
 license = "MIT"
 homepage = "https://noetaxis.dev"
 repository = "https://github.com/kiyeonjeon21/noetaxis"
@@ -26,21 +26,56 @@ arrow-ipc = { version = "60", default-features = false }
 arrow-schema = { version = "60", default-features = false }
 axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "tokio", "ws"] }
 clap = { version = "4.6", features = ["derive"] }
+# Marks every descriptor of noetaxisd from 3 up close-on-exec right before it
+# spawns a terminal's or an agent's child, through the crate's safe
+# `cloexecfrom` (`close_range` with `CLOSE_RANGE_CLOEXEC` on Linux), so a
+# descriptor the daemon inherited without `FD_CLOEXEC` never reaches a child;
+# safe Rust cannot reach a descriptor it does not own (ADR 0028).
+close_fds = "0.3.2"
 duckdb = { version = "~1.20001", default-features = false, features = ["parquet", "json"] }
 # Added by the `noetaxis daemon` client for `StreamExt` and `SinkExt` on the
 # tokio-tungstenite event stream; already in the tree through tokio-tungstenite,
 # axum and tokio-postgres, so it adds no crate to Cargo.lock.
 futures-util = { version = "0.3.34", default-features = false, features = ["sink"] }
 getrandom = "0.4"
+# The terminal emulator of the daemon's PTY host: the safe Rust API of
+# libghostty-vt, with its snapshot encoder and decoder, linked from the
+# official vt-1.0.1 release (a checked prebuilt library on macOS, the checked
+# source tarball built with Zig 0.17 elsewhere). Pinned exactly because the
+# snapshot format belongs to the linked libghostty-vt release; without the
+# default `kitty-graphics` feature, which the daemon does not use.
+ghostty-vt = { version = "=0.9.0", default-features = false }
 http-body-util = "0.1.5"
 hyper = { version = "1.13.1", default-features = false }
 hyper-util = { version = "0.1.22", default-features = false }
+# A JSON Schema validator for the tests of `noetaxis mcp`, which check that
+# every tool's input schema is a valid schema and that arguments and the
+# examples of docs/mcp/ validate against it; a dev-dependency only, without
+# the default features, so it compiles no HTTP client, no TLS and no file
+# resolver for remote references.
+jsonschema = { version = "0.65.0", default-features = false }
 log = "0.4.35"
+# The pseudo-terminal of the PTY host: opens the PTY pair and spawns the child
+# as a session leader with the PTY as its controlling terminal, without unsafe
+# code in this repository; `async` for the tokio read and write halves and a
+# tokio child process.
+pty-process = { version = "0.5.4", features = ["async"] }
 # The self-signed certificate of noetaxisd's remote listener and its key,
 # generated through aws-lc-rs, the provider rustls already uses, so it adds no
 # ring and no second rustls; pem for the files the daemon keeps them in.
 rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs", "pem"] }
+# The Model Context Protocol server of `noetaxis mcp` and the scripted client
+# of its tests, pinned to one minor because the SDK changes its API between
+# minors; without the default features, so each crate manifest names the
+# features it uses (the CLI: `server` and `transport-io`, its tests:
+# `client`). Section 14 of docs/architecture/technology-evaluation.md records
+# what was verified of it.
+rmcp = { version = "~3.16", default-features = false }
 rusqlite = { version = "0.44", default-features = false, features = ["bundled", "column_decltype", "hooks"] }
+# The signals the PTY host sends to its child, through rustix's safe `kill`,
+# and the PTY's size, through its safe `tcsetwinsize` (`termios`); already in
+# Cargo.lock at this version, which pty-process also uses with both features.
+rustix = { version = "1.1.6", features = ["process", "termios"] }
 rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 # The macOS Keychain secret backend of noetaxisd: its generic password
 # functions only, so no default feature.

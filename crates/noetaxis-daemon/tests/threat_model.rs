@@ -13,9 +13,17 @@
 //!
 //! The tests fail when a cited name is not a test function under `crates/`
 //! (a `fn` with `#[test]` or `#[tokio::test]` among the attributes right
-//! above it), when it is one that is `#[ignore]`d, and when one of the eight
-//! threats of [`THREATS`] has no section, or a section that neither cites a
-//! test nor says "not mitigated in Phase 4".
+//! above it), when it is one that is `#[ignore]`d, and when a threat has no
+//! section or a section that neither cites a test nor states what is left
+//! open: one of the eight threats of remote access, [`THREATS`], with the
+//! words of Phase 4 or of Phase 5 ([`NOT_MITIGATED_IN_PHASE_4`],
+//! [`NOT_MITIGATED_IN_PHASE_5`]), or one of the three Agent block threats,
+//! [`AGENT_BLOCK_THREATS`], or of [`PHASE_5_THREATS`], with the words of
+//! Phase 5.
+//! Each of the three threats [`PHASE_5_THREATS`] names, remote command
+//! execution, prompt injection and data exfiltration through agent tools,
+//! must both cite a test and say "not mitigated in Phase 5" for what Phase 5
+//! leaves open.
 
 mod doc_support;
 
@@ -35,8 +43,29 @@ const THREATS: [&str; 8] = [
     "SQL policy bypass",
 ];
 
+/// The threats the Claude Code adapter milestone of Phase 5 adds, each the
+/// title of one `## ` section (ADR 0041).
+const AGENT_BLOCK_THREATS: [&str; 3] = [
+    "Agent execution",
+    "Prompt injection through tool results",
+    "Device messages as execution reach",
+];
+
+/// The threats whose sections state the end of Phase 5, each the title of
+/// one `## ` section that must cite a test and say
+/// [`NOT_MITIGATED_IN_PHASE_5`]; remote command execution is also one of
+/// [`THREATS`].
+const PHASE_5_THREATS: [&str; 3] = [
+    "Remote command execution",
+    "Prompt injection",
+    "Data exfiltration through agent tools",
+];
+
 /// The words a section uses for what Phase 4 leaves open.
-const NOT_MITIGATED: &str = "not mitigated in Phase 4";
+const NOT_MITIGATED_IN_PHASE_4: &str = "not mitigated in Phase 4";
+
+/// The words a section uses for what Phase 5 leaves open.
+const NOT_MITIGATED_IN_PHASE_5: &str = "not mitigated in Phase 5";
 
 fn threat_model() -> String {
     doc_support::read("docs/security/threat-model.md")
@@ -92,21 +121,67 @@ fn every_test_the_threat_model_cites_is_a_test_function_of_the_workspace() {
     );
 }
 
+/// Whether `body` says one of `words`, as written: the words are lowercase,
+/// as the document writes them within a sentence.
+fn says_one_of(body: &str, words: &[&str]) -> bool {
+    words.iter().any(|said| body.contains(said))
+}
+
 #[test]
 fn the_threat_model_covers_each_threat_with_a_test_or_says_it_is_not_mitigated() {
     let document = threat_model();
     let found = sections(&document);
     let mut problems = Vec::new();
-    for threat in THREATS {
+    let required = THREATS
+        .into_iter()
+        .map(|threat| {
+            (
+                threat,
+                &[NOT_MITIGATED_IN_PHASE_4, NOT_MITIGATED_IN_PHASE_5][..],
+            )
+        })
+        .chain(
+            AGENT_BLOCK_THREATS
+                .into_iter()
+                .chain(PHASE_5_THREATS)
+                .map(|threat| (threat, &[NOT_MITIGATED_IN_PHASE_5][..])),
+        );
+    for (threat, words) in required {
         match found.get(threat) {
             None => problems.push(format!("no `## {threat}` section")),
             Some(body) => {
-                if cited_tests(body).is_empty() && !body.contains(NOT_MITIGATED) {
+                if cited_tests(body).is_empty() && !says_one_of(body, words) {
                     problems.push(format!(
-                        "`## {threat}` neither cites a test nor says \"{NOT_MITIGATED}\""
+                        "`## {threat}` neither cites a test nor says one of {words:?}"
                     ));
                 }
             }
+        }
+    }
+    assert!(
+        problems.is_empty(),
+        "docs/security/threat-model.md:\n{}",
+        problems.join("\n")
+    );
+}
+
+#[test]
+fn each_phase_5_threat_cites_a_test_and_says_what_phase_5_leaves_open() {
+    let document = threat_model();
+    let found = sections(&document);
+    let mut problems = Vec::new();
+    for threat in PHASE_5_THREATS {
+        let Some(body) = found.get(threat) else {
+            problems.push(format!("no `## {threat}` section"));
+            continue;
+        };
+        if cited_tests(body).is_empty() {
+            problems.push(format!("`## {threat}` cites no test"));
+        }
+        if !says_one_of(body, &[NOT_MITIGATED_IN_PHASE_5]) {
+            problems.push(format!(
+                "`## {threat}` does not say \"{NOT_MITIGATED_IN_PHASE_5}\""
+            ));
         }
     }
     assert!(
@@ -176,15 +251,27 @@ fn the_scanners_tell_cited_tests_and_test_functions_apart() {
         ]
     );
 
-    let document = "# Title\n\nIntro.\n\n## First\n\nCites `one_two_three_four`.\n\n## Second\n\nThis is not mitigated in Phase 4.\n";
+    let document = "# Title\n\nIntro.\n\n## First\n\nCites `one_two_three_four`.\n\n\
+                    ### A subsection\n\nStill the first.\n\n## Second\n\n\
+                    This is not mitigated in Phase 4.\n\n## Third\n\n\
+                    Residual risks not mitigated in Phase 5:\n\n## Fourth\n\n\
+                    Not mitigated in Phase 5, as a heading.\n";
     let found = sections(document);
     assert_eq!(
         found.keys().copied().collect::<Vec<_>>(),
-        ["First", "Second"]
+        ["First", "Fourth", "Second", "Third"]
     );
     assert_eq!(
         cited_tests(&found["First"]).into_iter().collect::<Vec<_>>(),
         ["one_two_three_four"]
     );
-    assert!(found["Second"].contains(NOT_MITIGATED));
+    assert!(found["First"].contains("Still the first."));
+    let either = [NOT_MITIGATED_IN_PHASE_4, NOT_MITIGATED_IN_PHASE_5];
+    assert!(says_one_of(&found["Second"], &either));
+    assert!(!says_one_of(&found["Second"], &[NOT_MITIGATED_IN_PHASE_5]));
+    assert!(says_one_of(&found["Third"], &[NOT_MITIGATED_IN_PHASE_5]));
+    assert!(!says_one_of(&found["Third"], &[NOT_MITIGATED_IN_PHASE_4]));
+    // The words count as written, in lowercase within a sentence.
+    assert!(!says_one_of(&found["Fourth"], &either));
+    assert!(!says_one_of(&found["First"], &either));
 }

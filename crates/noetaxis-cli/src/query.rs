@@ -167,7 +167,10 @@ pub fn rows(batch: &RecordBatch) -> Result<String> {
 }
 
 /// One result column, downcast once to its concrete Arrow array.
-enum Column<'a> {
+///
+/// `noetaxis mcp` writes the values of the types JSON has no form for, such
+/// as a decimal or a timestamp, with the same text (crate::mcp).
+pub(crate) enum Column<'a> {
     Null,
     Int16(&'a Int16Array),
     Int32(&'a Int32Array),
@@ -193,7 +196,7 @@ enum Column<'a> {
 impl<'a> Column<'a> {
     /// The column of `array`, whose field is `field`, in the result column
     /// `name`, which errors name.
-    fn new(name: &str, field: &Field, array: &'a dyn Array) -> Result<Self> {
+    pub(crate) fn new(name: &str, field: &Field, array: &'a dyn Array) -> Result<Self> {
         Ok(match array.data_type() {
             DataType::Null => Self::Null,
             DataType::Int16 => Self::Int16(downcast(name, array)?),
@@ -248,7 +251,7 @@ impl<'a> Column<'a> {
 
     /// The cell of `row`, or [`Error::Conversion`] naming the column `name` for
     /// a value that cannot be written.
-    fn cell(&self, name: &str, row: usize) -> Result<String> {
+    pub(crate) fn cell(&self, name: &str, row: usize) -> Result<String> {
         Ok(match self {
             Self::Null => NULL.to_string(),
             Self::Int16(array) if array.is_valid(row) => array.value(row).to_string(),

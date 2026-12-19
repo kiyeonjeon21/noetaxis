@@ -1,6 +1,7 @@
 //! The transports of the daemon: the loopback listener of local clients,
 //! the TLS listener of remote devices, and the session protocol on both,
-//! HTTP requests and the WebSocket event stream.
+//! HTTP requests, the WebSocket event stream and the WebSocket output
+//! stream of a terminal.
 //!
 //! This module and its children are the only code that knows axum, hyper or
 //! tungstenite; they carry the protocol types between the socket and the
@@ -47,10 +48,14 @@
 //! - `ws` upgrades the event stream path to a WebSocket and carries one
 //!   subscription of the service on it, in a task of its own; on the remote
 //!   listener it also closes the stream when its device is revoked.
+//! - `terminal_ws` upgrades a terminal's output path to a WebSocket and
+//!   carries one output stream of the service on it the same way, the
+//!   output in binary frames.
 
 mod auth;
 mod device;
 mod http;
+mod terminal_ws;
 mod tls;
 mod ws;
 
