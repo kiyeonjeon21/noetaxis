@@ -24,6 +24,8 @@ path = "examples/fake_claude.rs"
 arrow-ipc.workspace = true
 axum.workspace = true
 clap.workspace = true
+# Marks the descriptors the daemon inherited close-on-exec before a spawn.
+close_fds.workspace = true
 getrandom.workspace = true
 # The terminal emulator of the PTY host and its snapshots.
 ghostty-vt.workspace = true

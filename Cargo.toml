@@ -26,6 +26,12 @@ arrow-ipc = { version = "60", default-features = false }
 arrow-schema = { version = "60", default-features = false }
 axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "tokio", "ws"] }
 clap = { version = "4.6", features = ["derive"] }
+# Marks every descriptor of noetaxisd from 3 up close-on-exec right before it
+# spawns a terminal's or an agent's child, through the crate's safe
+# `cloexecfrom` (`close_range` with `CLOSE_RANGE_CLOEXEC` on Linux), so a
+# descriptor the daemon inherited without `FD_CLOEXEC` never reaches a child;
+# safe Rust cannot reach a descriptor it does not own (ADR 0028).
+close_fds = "0.3.2"
 duckdb = { version = "~1.20001", default-features = false, features = ["parquet", "json"] }
 # Added by the `noetaxis daemon` client for `StreamExt` and `SinkExt` on the
 # tokio-tungstenite event stream; already in the tree through tokio-tungstenite,

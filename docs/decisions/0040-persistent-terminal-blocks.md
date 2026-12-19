@@ -281,7 +281,9 @@ Each test below exists under `crates/`, checked with `grep -rn 'fn <name>' crate
 - Resize precedence:
   `crates/noetaxis-daemon/tests/terminals.rs`, `a_resize_reaches_the_process_and_the_next_snapshot`, where the child's own `WINCH` trap reports the new size, and `the_last_resize_of_two_clients_wins`;
   `crates/noetaxis-daemon/tests/terminals_recovery.rs`, `a_terminal_whose_input_waits_still_resizes_snapshots_and_takes_a_kill` and `a_graceful_stop_while_a_terminals_input_waits_records_daemon_shutdown`, where an input larger than the PTY's input buffer waits for a process in raw mode that never reads while a resize, a snapshot, the status, a `kill` signal and a graceful stop are each answered;
-  `crates/noetaxis-daemon/tests/terminal.rs`, `a_resize_and_a_signal_do_not_wait_for_a_write_the_child_leaves_unread`.
+  `crates/noetaxis-daemon/tests/terminal.rs`, `a_resize_and_a_signal_do_not_wait_for_a_write_the_child_leaves_unread`, which also checks that the waiting input ends once the process is reaped.
+  On Linux that input once never ended: the kernel answered every write `EAGAIN` and kept reporting a hangup, the write retried until Tokio's cooperative budget ran out, and the wait for the reap, under the same budget, never ran; it now waits outside the budget (`tokio::task::unconstrained`), as "Writing" in `crates/noetaxis-daemon/src/terminal/pty.rs` describes.
+  CI run 50431577897 hung there; in a native `linux/arm64` container `rust:1.100.1-bookworm` with every CPU busy, three copies of the test binary at a time hung within 15 to 36 rounds in each of four tries before the change, with one worker inside `write` returning `EAGAIN` and another receiving `EPOLLHUP` over and over (`strace`), and passed 150 rounds of three after it (2026-12-19).
 - Input arbitration and retries:
   `crates/noetaxis-daemon/tests/terminals.rs`, `two_clients_inputs_each_arrive_whole`;
   unit test `service::terminals::tests::recent_keys_answer_the_same_request_refuse_another_and_stay_bounded` in `crates/noetaxis-daemon/src/service/terminals.rs`;

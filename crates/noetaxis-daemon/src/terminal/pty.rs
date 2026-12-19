@@ -54,6 +54,17 @@
 //! Once the child ended, the kernel may answer the write `EIO` before the
 //! child is reaped, as macOS 26 does when the session leader exits; that
 //! write answers [`PtyError::Closed`].
+//! Linux 6 answers `EAGAIN` instead, even once no process holds the terminal
+//! side, and reports a hangup on the controlling side, which tokio takes for
+//! room to write: the write then tries again at once, every time, until
+//! tokio's cooperative budget runs out.
+//! That budget also bounds the wait for the reap, so the write waits for the
+//! reap outside the budget ([`tokio::task::unconstrained`]); within the
+//! budget, the write's own retries would leave none for it, and the write
+//! would never end.
+//! `a_resize_and_a_signal_do_not_wait_for_a_write_the_child_leaves_unread` in
+//! `tests/terminal.rs` hung that way on Linux under CPU load (ADR 0040,
+//! "Evidence").
 //!
 //! # Size
 //!
@@ -77,10 +88,9 @@
 //!
 //! The child's standard input, output and error are the PTY's terminal side,
 //! which pty-process opens for the spawn alone and closes in the daemon once
-//! the child is spawned; every other descriptor of the daemon is opened with
-//! `FD_CLOEXEC` (the standard library's default, and see "Descriptors and
-//! fork" below for the PTY's controlling side), so no descriptor but the PTY
-//! reaches the child.
+//! the child is spawned; every other descriptor of the daemon has
+//! `FD_CLOEXEC` when the child is spawned (see "Descriptors and fork"
+//! below), so no descriptor but the PTY reaches the child.
 //!
 //! # Ending the child
 //!
@@ -111,6 +121,14 @@
 //! `FD_CLOEXEC` on them with a second call, so without it a terminal's
 //! child could keep a Claude Code process's pipe, and a Claude Code process
 //! a terminal's controlling side.
+//!
+//! A descriptor the daemon inherited from whatever started it is another
+//! matter: the daemon did not open it, so nothing set `FD_CLOEXEC` on it,
+//! and a child would keep it, as the terminal test binary's children kept two
+//! descriptors that `cargo test` on the GitHub runner handed it.
+//! Safe Rust cannot reach a descriptor it does not own, so every spawn, with
+//! [`SPAWNING`] held, first marks every descriptor of the process from 3 up
+//! `FD_CLOEXEC` ([`close_inherited_on_exec`]), which closes none of them.
 
 use std::ffi::OsString;
 use std::io;
@@ -134,6 +152,19 @@ use super::Size;
 /// spawned, and by every other spawn of the daemon; see "Descriptors and
 /// fork" in the module documentation.
 pub(crate) static SPAWNING: Mutex<()> = Mutex::new(());
+
+/// Marks every descriptor of this process from 3 up `FD_CLOEXEC`, so the
+/// child spawned next keeps none but its standard streams; see "Descriptors
+/// and fork" in the module documentation.
+///
+/// Called with [`SPAWNING`] held, right before a spawn. It closes no
+/// descriptor, so every owner of one keeps it; on Linux it is one
+/// `close_range` call with `CLOSE_RANGE_CLOEXEC`.
+pub(crate) fn close_inherited_on_exec() {
+    close_fds::CloseFdsBuilder::new()
+        .threadsafe(true)
+        .cloexecfrom(3);
+}
 
 /// The program a [`PtyProcess`] runs, its arguments, its environment, its
 /// working directory and the size of its PTY.
@@ -436,10 +467,13 @@ impl PtyWriter {
     /// that can go on is never cut short by the reap.
     pub async fn write(&self, bytes: &[u8]) -> Result<(), PtyError> {
         let mut gone = self.reaped.clone();
+        // The wait for the reap is outside tokio's cooperative budget, which
+        // the write's own retries may use up; see "Writing" in the module
+        // documentation.
         tokio::select! {
             biased;
             written = self.write_whole(bytes) => written,
-            () = reaped(&mut gone) => Err(PtyError::Reaped),
+            () = tokio::task::unconstrained(reaped(&mut gone)) => Err(PtyError::Reaped),
         }
     }
 
@@ -502,6 +536,7 @@ impl PtyProcess {
         // The guard protects no data, so a panic while another spawn held it
         // leaves nothing inconsistent.
         let spawning = SPAWNING.lock().unwrap_or_else(PoisonError::into_inner);
+        close_inherited_on_exec();
         let (pty, pts) = pty_process::open().map_err(PtyError::Open)?;
         let duplicate = |errno: Errno| PtyError::Duplicate(errno.into());
         let controlling = Arc::new(rustix::io::fcntl_dupfd_cloexec(&pty, 0).map_err(duplicate)?);

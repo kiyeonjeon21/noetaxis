@@ -56,7 +56,7 @@ use std::sync::PoisonError;
 use rustix::process::{Pid, Signal, kill_process_group};
 use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
 
-use crate::terminal::pty::SPAWNING;
+use crate::terminal::pty::{SPAWNING, close_inherited_on_exec};
 
 /// The variables of the daemon's environment a Claude Code process gets,
 /// when the daemon has them; see "The environment" in the module
@@ -154,10 +154,12 @@ impl AgentProcess {
     pub fn spawn(launch: &Launch) -> Result<Self, SpawnError> {
         // Under the guard of the terminals' spawns, so no descriptor of a
         // terminal or of this process is without `FD_CLOEXEC` while the
-        // other forks; see "Descriptors and fork" in
+        // other forks, and with every inherited descriptor marked
+        // `FD_CLOEXEC` first; see "Descriptors and fork" in
         // [`crate::terminal::pty`]. The guard protects no data, so a panic
         // while another spawn held it leaves nothing inconsistent.
         let _spawning = SPAWNING.lock().unwrap_or_else(PoisonError::into_inner);
+        close_inherited_on_exec();
         let child = Command::new(&launch.program)
             .args(&launch.args)
             .env_clear()
