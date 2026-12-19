@@ -52,15 +52,13 @@ jobs:
     # Install Zig step took 5 s. Both DuckDB and libghostty-vt were compiled once:
     # the Test step reused the Lint step's build of each.
     # docs/decisions/0028-pty-host-and-terminal-emulation.md, "CI", records it.
-    # No recorded run holds the later Phase 5 tests yet: the terminal block tests
-    # (ADR 0040), the Agent block tests (ADR 0041) and the closing tests of Phase 5
-    # (tests/terminal_marker.rs) were committed after 531006a, the last commit of
-    # the Phase 5 branch pushed so far, so no CI run contains them, and no number
-    # is claimed for them. Still to be read from the first run after the branch is
-    # pushed: the duration of this job and of its Lint and Test steps with every
-    # Phase 5 test, recorded here with its run ID and commit and in the "CI"
-    # sections of docs/decisions/0040-persistent-terminal-blocks.md and
-    # docs/decisions/0041-claude-code-adapter.md.
+    # With every Phase 5 test (the terminal block tests of ADR 0040, the Agent
+    # block tests of ADR 0041 and tests/terminal_marker.rs), run 50439290303 at
+    # commit 81675c9 (2026-12-19) took 19 min 18 s, its Lint step 10 min 49 s and
+    # its Test step 5 min 49 s. The run before it, 50431577897 at cc07743, took
+    # 16 min 16 s in the same Lint step, so the runner alone moves the job by about
+    # 5 minutes. The "CI" sections of docs/decisions/0040-persistent-terminal-blocks.md
+    # and docs/decisions/0041-claude-code-adapter.md record both runs.
     timeout-minutes: 30
 
     env:

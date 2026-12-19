@@ -230,9 +230,15 @@ The closing milestone of Phase 5 adds the daemon's `tests/terminal_marker.rs`, t
 The `rust` and `rust-duckdb-only` jobs keep their names and their 30-minute timeouts.
 They add no dependency, so the `Test` step compiles DuckDB and libghostty-vt no second time: it still reuses the `Lint` step's build of both under `CARGO_BUILD_TARGET`, as ADR 0028, "CI", recorded.
 The last recorded `rust` job took 17 min 22 s (ADR 0028, run 50234795558, before the MCP, agent query and approval milestones).
-The job's timing with these tests is to be read from the first CI run that contains them, and is not claimed here.
-No CI run contains them at the end of Phase 5: they were committed after 531006a, the last commit of the Phase 5 branch pushed before its ship step.
-Still to be read from the first run after that step: the duration of the `rust` job and of its `Lint` and `Test` steps, with the run ID and the commit, to be recorded here and in the comment on the `rust` job of `.github/workflows/ci.yml`.
+The first CI runs that contain them, on pull request #36, 2026-12-19:
+
+| Run | Commit | `rust` job | `Lint` | `Test` | `rust-duckdb-only` job |
+| --- | --- | --- | --- | --- | --- |
+| 50431577897 | cc07743 | 24 min 25 s, failed | 16 min 16 s | 7 min 33 s, failed | 11 min 37 s |
+| 50439290303 | 81675c9 | 19 min 18 s | 10 min 49 s | 5 min 49 s | 8 min 55 s |
+
+The first run failed two terminal tests, which 81675c9 fixed (ADR 0028 and "Evidence" above); its `Test` step stopped at the first failing test binary, so its time is not the whole step.
+The `Lint` step, which compiles the same crates in both runs, took 16 min 16 s and then 10 min 49 s, so the runner's speed alone moves the job by about 5 minutes; the slower figure still leaves the job under its 30-minute timeout.
 
 ## Trade-offs
 
