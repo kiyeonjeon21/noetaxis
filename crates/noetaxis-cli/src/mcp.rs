@@ -249,10 +249,13 @@ impl ServerHandler for Server {
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
+        // The client reports its name and version in the initialize handshake
+        // of the earlier protocol versions, and in the `_meta` of each
+        // request of the stateless 2026-07-28 version, which Claude Code
+        // 2.1.353 speaks without any handshake; rmcp answers either.
         let client = context
-            .peer
-            .peer_info()
-            .and_then(|info| client_label(&info.client_info.name, &info.client_info.version));
+            .client_info()
+            .and_then(|info| client_label(&info.name, &info.version));
         match tools::call(&self.binding, &request.name, request.arguments, client).await {
             Some(Ok(value)) => Ok(CallToolResult::structured(value).into()),
             Some(Err(error)) => Ok(error.into_result().into()),

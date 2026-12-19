@@ -325,6 +325,7 @@ A JSON-RPC error is left for what is not a call of a declared tool:
 
 The identity of an MCP connection is the principal the daemon authenticates on each request, the local owner of the token or the enrolled device, together with the bound workspace and session.
 The client name the agent reports in the MCP handshake is a label only.
+A client of the stateless 2026-07-28 protocol version, such as Claude Code 2.1.353, sends no initialize handshake and reports its name and version in the `_meta` of each request instead, and the server takes the label from there.
 `execute_query` and `propose_semantic_correction` are the tools that record something, and the daemon attributes what they record: the SQL block, the query, every event of the query, the artifact and the Table block, and the approval of a proposal as its requester, carry an attribution with the principal, `local_owner` or the device's `dev_` ID, the workspace and the session, and the reported label, marked as reported by the client.
 The server passes the label on only when the protocol takes it, a name of 1 to 128 bytes and a version of at most 128 bytes without a control character, and leaves it out otherwise.
 `noetaxis daemon follow` prints the attribution on the event lines of the query, and `noetaxis daemon artifact show` on the artifact's `agent` line, for a local client and an enrolled device alike.

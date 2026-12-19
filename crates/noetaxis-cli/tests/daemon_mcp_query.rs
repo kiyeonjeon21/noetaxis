@@ -26,7 +26,7 @@ mod mcp_support;
 
 use std::ffi::OsString;
 use std::fs;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
@@ -936,4 +936,99 @@ fn the_events_and_the_artifact_of_an_agent_query_name_its_attribution() {
     let refused = mcp_output(&fixture.daemon.mcp_args(&fixture.workspace_id, session));
     assert_eq!(refused.status.code(), Some(1), "{refused:?}");
     assert!(String::from_utf8_lossy(&refused.stderr).contains("is closed"));
+}
+
+#[test]
+fn a_client_of_the_stateless_protocol_reports_its_label_in_each_request_and_the_attribution_names_it()
+ {
+    let Some(fixture) = Fixture::start("stateless-label") else {
+        return;
+    };
+    let before = fixture.seq();
+
+    // The messages Claude Code 2.1.353 sends, as the M7 hand run recorded
+    // them: no initialize handshake, a discovery probe, then a tool call
+    // whose `_meta` carries the 2026-07-28 protocol version and the client's
+    // name and version.
+    let meta = json!({
+        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientInfo": {"name": "claude-code", "version": "2.1.353"},
+        "io.modelcontextprotocol/clientCapabilities": {},
+    });
+    let messages = [
+        json!({"jsonrpc": "2.0", "id": "probe", "method": "server/discover", "params": {"_meta": meta}}),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "execute_query",
+                "arguments": {
+                    "source_id": fixture.shop_id,
+                    "statement": CUSTOMERS,
+                    "idempotency_key": "stateless",
+                },
+                "_meta": meta,
+            },
+        }),
+    ];
+    let mut child = Command::new(noetaxis())
+        .arg("mcp")
+        .args(
+            fixture
+                .daemon
+                .mcp_args(&fixture.workspace_id, &fixture.session_id),
+        )
+        .env_remove("NOETAXIS_STATE_DIR")
+        .env_remove("NOETAXIS_DEVICE")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    for message in &messages {
+        writeln!(stdin, "{message}").unwrap();
+    }
+    stdin.flush().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let (sender, lines) = mpsc::channel();
+    thread::spawn(move || {
+        for line in BufReader::new(stdout).lines() {
+            let Ok(line) = line else { break };
+            if sender.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let answer = loop {
+        let line = lines
+            .recv_timeout(DEADLINE)
+            .unwrap_or_else(|_| panic!("no answer to the tool call within {DEADLINE:?}"));
+        let message: Value = serde_json::from_str(&line).unwrap();
+        if message["id"] == json!(1) {
+            break message["result"]["structuredContent"].clone();
+        }
+    };
+    drop(stdin);
+    assert_eq!(child.wait().unwrap().code(), Some(0));
+    let after = fixture.seq();
+
+    // Every event of the query and the artifact name the label the client
+    // reported in the request, beside the principal the daemon authenticated.
+    let attribution = format!(
+        "agent=local_owner session={} client=claude-code/2.1.353",
+        fixture.session_id
+    );
+    let follow = Follow::start(&fixture.daemon, &fixture.workspace_id, before);
+    let events = follow.events_through(after);
+    assert_eq!(events.len(), 6, "{events:?}");
+    for line in &events {
+        assert!(line.ends_with(&attribution), "{line}");
+    }
+    let metadata = fixture.lines(&["artifact", "show", answer["artifact_id"].as_str().unwrap()]);
+    assert!(
+        metadata.contains(&format!("agent {attribution}")),
+        "{metadata:?}"
+    );
 }
