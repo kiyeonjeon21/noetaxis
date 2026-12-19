@@ -306,6 +306,7 @@ ok <TERMINAL_ID> seq=<N>
 terminal <TERMINAL_ID> state=running exit=- reason=- size=40x120 output_offset=0 persisted_offset=- dropped_output_bytes=0 scrollback_rows=0 session=<SESSION_ID> command=/bin/sh
 ```
 
+The program is an absolute path, or a name the daemon looks up on the `PATH` you pass with `--env`; an alias or function of your shell is not a program, so give a full-screen editor as `/usr/bin/vim`, say, even where `vim` names another one in your shell.
 The process gets no variable of the daemon's environment but those you name, and `TERM=xterm-256color`, so name at least `PATH` and `HOME` for a shell.
 `--env NAME` passes the daemon's own value, `--env NAME=VALUE` a value of yours; the daemon records the names, never the values.
 A name a registered source reads its password from (`--password-env`) is refused with `invalid_request`, so a terminal never receives a source password from the daemon.
@@ -458,12 +459,47 @@ An agent that reads its MCP servers from a file named on its command line then u
 Nothing in the agent's own configuration, or in your shell's, changes, so removing the file removes the server.
 On an enrolled device, put `--device` and the credential file's path in `args` instead of `--state-dir`: the server then reaches the daemon's remote listener as that device, and a revoked device gets no answer.
 
-To try the server by hand, start it with the same arguments; it waits for MCP messages on stdin and exits with status 0 when stdin closes.
+To try the server by hand, start it with the same arguments; it waits for MCP messages on stdin and exits with status 0 when stdin closes, here at once and with no output.
 A workspace or session that is not open, or a daemon it cannot reach, is one line on stderr and exit status 1 before it reads anything:
 
 ```bash
 target/release/noetaxis mcp --state-dir <STATE_DIR> --workspace <WORKSPACE_ID> --session <SESSION_ID> </dev/null
 ```
+
+With a session the workspace does not have, the line is:
+
+```text
+error: the workspace <WORKSPACE_ID> has no session <SESSION_ID>; give an open session of it with --session
+```
+
+### Run Claude Code with the server
+
+This was checked with Claude Code 2.1.353 (`claude --version` prints `2.1.353 (Claude Code)`).
+Run it from a terminal of your own, with the file above, here headless with `-p`:
+
+```bash
+claude -p 'List the sources, then count the orders of the shop source by status.' \
+  --mcp-config <FILE> --strict-mcp-config \
+  --allowedTools mcp__noetaxis__list_sources,mcp__noetaxis__execute_query
+```
+
+Claude Code names the server's tools `mcp__noetaxis__<TOOL>`.
+Without `-p` it asks you before it calls a tool its settings do not allow; with `-p` nobody can answer, so name the tools the run may call with `--allowedTools`, which allows them for that run only and changes no settings.
+Never give it a flag that skips its permission checks.
+`--no-session-persistence` keeps a `-p` run from saving its conversation, if you will not resume it.
+
+The query is workspace state like any other, and every client sees who ran it:
+
+```bash
+target/release/noetaxis daemon --state-dir <STATE_DIR> follow <WORKSPACE_ID> --after 0
+```
+
+```text
+event 8 query.queued <QUERY_ID> agent=local_owner session=<SESSION_ID> client=claude-code/2.1.353
+```
+
+`agent=` is the principal the daemon authenticated, here the owner of the local token the server read, and `client=` the name and version Claude Code reported, a label only.
+Claude Code 2.1.353 speaks the stateless 2026-07-28 version of MCP: it sends no initialize handshake and reports its name and version in each request, which the server reads there.
 
 Each tool call opens its own connection to the daemon, so after a restart of the daemon on the same state directory the next call succeeds without restarting the agent; a call made while the daemon is down is the tool error `daemon_unreachable`.
 The server's identity toward the daemon is that of the local token's owner or of the enrolled device, with the bound workspace and session, never the name the agent reports ([ADR 0032](../decisions/0032-mcp-agent-identity-and-attribution.md)); [ADR 0031](../decisions/0031-mcp-server-placement-and-transport.md) records why it serves stdio and not Streamable HTTP.
@@ -472,7 +508,7 @@ The server's identity toward the daemon is that of the local token's owner or of
 
 This section runs the Codex CLI in a Terminal block with `noetaxis mcp` as an MCP server for that run only, so every client sees the agent's terminal and the agent reaches the workspace through the MCP tools.
 It was written from the help of the installed Codex CLI 0.177.3 (`codex --version` prints `codex-cli 0.177.3`), read with `codex --help`, `codex mcp --help` and `codex mcp list --help` on 2026-12-19; another version may differ, so read its help first.
-It never adds a server with the `add` subcommand of `codex mcp`, which writes Codex's own configuration, and no step of it writes a file under `~/.codex/`.
+It never adds a server with the `add` subcommand of `codex mcp`, which writes Codex's own configuration, and no step of it writes Codex's configuration; Codex itself still appends to its own log database under `~/.codex/`, as on any run.
 
 The per-run mechanism is the `-c, --config <key=value>` option of `codex`, which its help describes as "Deprecated. Override a legacy configuration key." and documents with "Use dotted paths for nested keys. Values are parsed as TOML or, if parsing fails, as literal strings."
 The help labels it deprecated and prefers "a dedicated flag or set the key in `config.toml`"; no dedicated flag for an MCP server appears in that help, and setting the key in `config.toml` would change the global configuration, so this guide uses `-c` and a later Codex may drop it.
@@ -497,6 +533,23 @@ target/release/noetaxis daemon --state-dir <STATE_DIR> terminal attach <TERMINAL
 ```
 
 To check the server before starting a session, run the same command with `mcp list` before the `-c` options instead of an interactive Codex: the terminal prints a table that lists `noetaxis` with its command and arguments, and its snapshot keeps it after the process exits.
+This makes no model call and starts no session, so Codex asks no question about the directory whose answer it would record in its configuration, as an interactive start in a new directory may:
+
+```bash
+target/release/noetaxis daemon --state-dir <STATE_DIR> terminal create <SESSION_ID> --cwd <PROJECT_DIR> --env PATH --env HOME --rows 20 --cols 400 -- \
+  <CODEX> mcp list \
+  -c 'mcp_servers.noetaxis.command="<REPOSITORY>/target/release/noetaxis"' \
+  -c 'mcp_servers.noetaxis.args=["mcp","--state-dir","<STATE_DIR>","--workspace","<WORKSPACE_ID>","--session","<SESSION_ID>"]'
+target/release/noetaxis daemon --state-dir <STATE_DIR> terminal snapshot <TERMINAL_ID>
+```
+
+```text
+screen <TERMINAL_ID> state=exited output_offset=<N> rows=20 cols=400 cursor=<ROW>,0 alternate=false history=0
+Name      Command                             Args                                                                   Env  Cwd  Status   Auth
+noetaxis  <REPOSITORY>/target/release/noetaxis  mcp --state-dir <STATE_DIR> --workspace <WORKSPACE_ID> --session <SESSION_ID>  -    -    enabled  Unsupported
+```
+
+Below it Codex prints a second table of the servers of your own configuration, and the wide `--cols` keeps the long lines from wrapping.
 
 To confirm that the global Codex configuration is unchanged, compare its digest before and after the run and look the server up without the options:
 
@@ -608,11 +661,14 @@ target/release/noetaxisd --state-dir <STATE_DIR> run --claude-code "$(command -v
 
 Claude Code reaches the workspace through `noetaxis mcp`, which the daemon names in a configuration file of its own for each turn, bound to the block's workspace and session; the `noetaxis` beside `noetaxisd` is used, unless `--noetaxis-executable <PATH>` or `NOETAXIS_EXECUTABLE` names another.
 No client chooses either executable.
+Claude Code gets only the variables of the daemon's environment that `noetaxisd run --help` lists, such as `HOME` and `PATH`, so a daemon started from a shell inside another Claude Code session passes none of that session's variables on.
+It runs in the directory `agents/<BLOCK_ID>` of the state directory, which the daemon creates owner-only for the block, so name in the message the absolute path of anything elsewhere it should work on.
 Discover the sources Claude Code should see, as "Point an agent at the MCP server" above says.
 
 The daemon never changes Claude Code's configuration, and Claude Code keeps reading its own settings.
 The daemon starts every turn in Claude Code's Manual permission mode (`--permission-mode manual`), whatever mode those settings set, so a mode such as `auto` there does not let Claude Code run a command by itself.
 The rest of those settings still decide which tools Claude Code asks about at all: a call their `permissions.allow` rules, a `PreToolUse` hook or an installed mod approve runs with no approval, so review them before you let an Agent block run.
+Claude Code also runs, without asking, a command it judges to only read, such as `echo probe` in the hand run of Claude Code 2.1.353, and its `ToolSearch`, which loads the schema of an MCP tool before the first call of it.
 
 ### Set the allow list
 
@@ -628,11 +684,12 @@ approvals <WORKSPACE_ID> origin=workspace timeout_ms=300000 claude_code_tools=Re
 ```
 
 The next permission request takes it, without a restart, and no client or agent can change it ("The approval settings" above).
+Claude Code asks about the tools of the noetaxis server too, so a call of a tool the list names still shows in the transcript as a permission request, answered at once with `approval=-`.
 
 ### Start one
 
 ```bash
-target/release/noetaxis daemon --state-dir <STATE_DIR> agent create <SESSION_ID> --message 'Which regions had sales in November?'
+target/release/noetaxis daemon --state-dir <STATE_DIR> agent create <SESSION_ID> --message 'How many sources does this workspace have?'
 ```
 
 ```text
@@ -647,25 +704,30 @@ target/release/noetaxis daemon --state-dir <STATE_DIR> agent transcript --follow
 ```
 
 ```text
-item 1 user_message sender=local_owner truncated=false text=Which regions had sales in November?
+item 1 user_message sender=local_owner truncated=false text=How many sources does this workspace have?
 item 2 progress truncated=false text=session started
-item 3 tool_call tool_use=<TOOL_USE_ID> tool=mcp__noetaxis__execute_query truncated=false input={"source_id":"<SOURCE_ID>","statement":"SELECT region FROM orders","idempotency_key":"<KEY>"}
-item 4 tool_result tool_use=<TOOL_USE_ID> is_error=false truncated=false content=<RESULT>
-item 5 assistant_message truncated=false text=Three regions had sales in November: north, south and west.
-item 6 turn_result outcome=success duration_ms=<MS> truncated=false text=Three regions had sales in November: north, south and west.
+item 3 tool_call tool_use=<TOOL_USE_ID> tool=ToolSearch truncated=false input={"query":"select:mcp__noetaxis__list_sources"}
+item 4 tool_result tool_use=<TOOL_USE_ID> is_error=false truncated=false content=[tool_reference]
+item 5 tool_call tool_use=<TOOL_USE_ID> tool=mcp__noetaxis__list_sources truncated=false input={}
+item 6 permission_request tool_use=<TOOL_USE_ID> tool=mcp__noetaxis__list_sources approval=- truncated=false input={}
+item 7 permission_outcome tool_use=<TOOL_USE_ID> outcome=allow approval=- decided_by=-
+item 8 tool_result tool_use=<TOOL_USE_ID> is_error=false truncated=false content=<RESULT>
+item 9 assistant_message truncated=false text=There are 2 sources: shop (PostgreSQL) and users (CSV).
+item 10 turn_result outcome=success duration_ms=<MS> truncated=false text=There are 2 sources: shop (PostgreSQL) and users (CSV).
 ```
 
+Items 6 and 7 are the permission request of `mcp__noetaxis__list_sources`, which the allow list above names; Claude Code may also write `progress` items, such as `text=thinking_tokens`, and an `assistant_message` before a tool call.
 `truncated=true` marks a text the daemon cut to its cap.
 `agent show` prints the block:
 
 ```text
-agent <BLOCK_ID> state=idle reason=turn_completed claude_code_session=<CLAUDE_CODE_SESSION_ID> transcript_len=6 session=<SESSION_ID> last_turn=success duration_ms=<MS> truncated=false result=Three regions had sales in November: north, south and west.
+agent <BLOCK_ID> state=idle reason=turn_completed claude_code_session=<CLAUDE_CODE_SESSION_ID> transcript_len=10 session=<SESSION_ID> last_turn=success duration_ms=<MS> truncated=false result=There are 2 sources: shop (PostgreSQL) and users (CSV).
 ```
 
 Send the next message once the turn ended; it continues the same Claude Code session:
 
 ```bash
-target/release/noetaxis daemon --state-dir <STATE_DIR> agent send <BLOCK_ID> --message 'And which of them grew since October?'
+target/release/noetaxis daemon --state-dir <STATE_DIR> agent send <BLOCK_ID> --message 'Count the orders of the shop source by status.'
 ```
 
 A message while a turn runs is refused, and nothing is recorded:
@@ -682,7 +744,7 @@ The query Claude Code runs through the MCP server names the block, which `noetax
 When Claude Code asks about a tool the allow list does not name, the transcript records the request with its approval, and the approval waits for anyone attached, on the daemon's machine or an enrolled device:
 
 ```text
-item 7 permission_request tool_use=<TOOL_USE_ID> tool=Bash approval=<APPROVAL_ID> truncated=false input={"command":"ls data","description":"List the data files"}
+item <N> permission_request tool_use=<TOOL_USE_ID> tool=Bash approval=<APPROVAL_ID> truncated=false input={"command":"mkdir out","description":"Create the out directory"}
 ```
 
 ```bash
@@ -691,12 +753,13 @@ target/release/noetaxis daemon --device <DEVICE_FILE> approval approve <APPROVAL
 ```
 
 ```text
-approval <APPROVAL_ID> state=pending action=claude_code_tool block=<BLOCK_ID> tool=Bash input_truncated=false requester=local_owner requested=<MS> expires=<MS> decided=- decided_by=- input={"command":"ls data","description":"List the data files"}
+approval <APPROVAL_ID> state=pending action=claude_code_tool block=<BLOCK_ID> tool=Bash input_truncated=false requester=local_owner requested=<MS> expires=<MS> decided=- decided_by=- input={"command":"mkdir out","description":"Create the out directory"}
 ok <APPROVAL_ID> seq=<N>
-approval <APPROVAL_ID> state=approved action=claude_code_tool block=<BLOCK_ID> tool=Bash input_truncated=false requester=local_owner requested=<MS> expires=<MS> decided=<MS> decided_by=device:<DEVICE_ID> input={"command":"ls data","description":"List the data files"}
+approval <APPROVAL_ID> state=approved action=claude_code_tool block=<BLOCK_ID> tool=Bash input_truncated=false requester=local_owner requested=<MS> expires=<MS> decided=<MS> decided_by=device:<DEVICE_ID> input={"command":"mkdir out","description":"Create the out directory"}
 ```
 
-Claude Code runs the tool only after an approval; `approval deny` or the timeout makes it go without, and the transcript records the outcome with its decider, such as `item 8 permission_outcome tool_use=<TOOL_USE_ID> outcome=allow approval=<APPROVAL_ID> decided_by=device:<DEVICE_ID>`.
+Claude Code runs the tool only after an approval; `approval deny` or the timeout makes it go without, and the transcript records the outcome with its decider, such as `item <N> permission_outcome tool_use=<TOOL_USE_ID> outcome=allow approval=<APPROVAL_ID> decided_by=device:<DEVICE_ID>`.
+A denied tool's result is the error `approval <APPROVAL_ID> was denied`, which Claude Code reads and goes on from.
 `approval watch <WORKSPACE_ID>` prints each request as it comes.
 Read the input before you approve: it is what Claude Code will run.
 An input longer than 16384 bytes is shown cut, with `input_truncated=true`, while an approval lets Claude Code run the whole of it.
@@ -711,15 +774,17 @@ target/release/noetaxis daemon --device <DEVICE_FILE> agent send <BLOCK_ID> --me
 ```
 
 ```text
-item 9 user_message sender=device:<DEVICE_ID> truncated=false text=Summarize what you found.
+item <N> user_message sender=device:<DEVICE_ID> truncated=false text=Summarize what you found.
 ```
 
 A device needs no grant for this, and it may also approve the permission requests its messages cause, so through Claude Code it can run programs on the daemon's machine as the daemon's user; enroll only devices you trust as much as that user ([threat model](../security/threat-model.md), "Device messages as execution reach").
 
 ### What a stop does to an Agent block
 
-No Claude Code outlives the daemon, and nothing starts one again by itself.
+Nothing starts a Claude Code again by itself.
 A graceful stop kills the Claude Code of every running block and records it `interrupted` with `reason=daemon_shutdown`; after `kill -9` of the daemon, the next start records it `interrupted` with `reason=daemon_restart`.
+`kill -9` leaves no daemon to kill the Claude Code of a running turn: its permission tool can no longer reach the daemon and denies, and Claude Code ends by itself, which took under 15 seconds in the hand run; until then it may still run a tool it asks no one about.
+A permission request that was pending stays pending across the restart, and approving it afterwards records the outcome in the transcript but reaches no Claude Code, as none waits for it any more.
 The block keeps its whole transcript and its Claude Code session; continue it with a resume, which sends `Continue from where you stopped.` unless you give `--message`, or with a message:
 
 ```bash
