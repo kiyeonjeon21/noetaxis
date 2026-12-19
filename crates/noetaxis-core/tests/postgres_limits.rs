@@ -349,26 +349,30 @@ fn a_timeout_does_not_leak_into_later_queries() {
         "expected the timeout, got {result:?}"
     );
 
-    // A query whose stream is dropped while its transaction is open.
+    // A query whose stream is dropped while its transaction is open, with a
+    // timeout that its prepare, bind and first fetch each stay within on a
+    // busy machine: with 200 ms, CI run 50463302541 saw its bind run out.
+    let dropped_timeout = Duration::from_secs(2);
     let mut stream = connection
         .execute(
             HUGE,
-            &QueryOptions::with_max_batch_rows(non_zero(2)).statement_timeout(timeout),
+            &QueryOptions::with_max_batch_rows(non_zero(2)).statement_timeout(dropped_timeout),
         )
         .unwrap();
     assert_eq!(stream.next().unwrap().unwrap().num_rows(), 2);
     drop(stream);
 
-    // A query without a timeout that sleeps longer than the earlier timeout
-    // returns its row.
+    // A query without a timeout that sleeps longer than both earlier
+    // timeouts returns its row.
+    let slept = dropped_timeout + Duration::from_millis(200);
     let started = Instant::now();
     let batches = outcome(
         &mut connection,
-        "SELECT 7 AS slept FROM pg_sleep(0.4)",
+        &format!("SELECT 7 AS slept FROM pg_sleep({})", slept.as_secs_f64()),
         &QueryOptions::default(),
     )
     .unwrap();
-    assert!(started.elapsed() >= Duration::from_millis(400));
+    assert!(started.elapsed() >= slept);
     assert_eq!(values(&batches), (vec![7], vec![1]));
 
     // The session's own setting is untouched.
