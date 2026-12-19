@@ -1,15 +1,20 @@
-# Threat model of the Phase 4 daemon
+# Threat model
 
-This document lists what `noetaxisd` and its clients defend against at the end of the remote access milestone of Phase 4, how, and with which test, and what they leave open.
-It covers the eight threats of the list in [the master prompt](../master-prompt.md), section 21, "Threat modeling", that remote access raises: unauthorized device access, stolen device, credential theft, replay, remote command execution, artifact leakage, resource exhaustion and SQL policy bypass.
-The other three of that list, compromised agents, malicious database content and untrusted drivers, belong to later milestones; of those, the agent query and approval milestones of Phase 5 cover only what their tests mitigate, in "Agent queries and prompt injection" and "Approvals and correction proposals" at the end, and untrusted drivers are not covered here.
-The terminal block milestone of Phase 5 adds the one protocol operation that runs a process, so "Remote command execution" below states what it allows and what bounds it ([ADR 0040](../decisions/0040-persistent-terminal-blocks.md)).
-The Claude Code adapter milestone of Phase 5 adds Agent blocks, whose operations start Claude Code on the daemon's machine, so "Remote command execution" counts them too, and three sections at the end, "Agent execution", "Prompt injection through tool results" and "Device messages as execution reach", state what Claude Code may do there, how text it reads may steer it, and what an enrolled device reaches through it ([ADR 0041](../decisions/0041-claude-code-adapter.md)).
+This document lists what `noetaxisd`, its clients and its MCP server `noetaxis mcp` defend against at the end of Phase 5, how, and with which test, and what they leave open.
+Phase 4 built the daemon and its remote access; Phase 5 added the MCP server, agent queries under a query policy, approvals and correction proposals, terminal blocks and Agent blocks that run Claude Code ([ROADMAP.md](../../ROADMAP.md), "Phase 5 - Agent and terminal integration").
+The first eight sections are the threats of the list in [the master prompt](../master-prompt.md), section 21, "Threat modeling", that remote access raises: unauthorized device access, stolen device, credential theft, replay, remote command execution, artifact leakage, resource exhaustion and SQL policy bypass.
+Each states what Phase 4 built against it, and what Phase 5 added where Phase 5 changed it.
+"Remote command execution" counts the two Phase 5 features that run a process on the daemon's machine: terminal blocks, whose creation runs the command a client names ([ADR 0040](../decisions/0040-persistent-terminal-blocks.md)), and Agent blocks, whose operations start Claude Code ([ADR 0041](../decisions/0041-claude-code-adapter.md)).
+Two more threats of that list, compromised agents and malicious database content, are the subject of the sections after them: "Prompt injection" and "Data exfiltration through agent tools" state them across every agent and every channel, and "Agent queries and prompt injection", "Approvals and correction proposals", "Agent execution", "Prompt injection through tool results" and "Device messages as execution reach" give the detail of each Phase 5 feature.
+The last of that list, untrusted drivers, is not covered here.
+A section states what is left open under "Not mitigated in Phase 4" when Phase 4 left it open, and under "Residual risks not mitigated in Phase 5" for what Phase 5 added or left open; what a Phase 4 list names is still open at the end of Phase 5 unless its own text says what Phase 5 changed.
 [ADR 0019](../decisions/0019-local-transport-and-local-authentication.md) records the local transport and its token, [ADR 0025](../decisions/0025-remote-transport-and-device-authentication.md) the remote transport and device authentication, [ADR 0021](../decisions/0021-credentials-and-secret-storage.md) the source credentials, [ADR 0023](../decisions/0023-artifact-storage-and-portable-export.md) the artifacts and [ADR 0024](../decisions/0024-execution-states-recovery-and-shutdown.md) the execution of queries; [docs/protocol/v1.md](../protocol/v1.md) is the wire contract.
+[ADR 0031](../decisions/0031-mcp-server-placement-and-transport.md) records where the MCP server runs and how it reaches the daemon, [ADR 0033](../decisions/0033-mcp-read-tools-and-output-bounds.md) the bounds of its output, and the sections below name the other decisions of Phase 5 where they apply.
 
 ## Scope and assumptions
 
 The system is one `noetaxisd` on one machine, its state directory, the `noetaxisd` administrative commands, and `noetaxis daemon` clients, on the same machine over the local listener or on other machines, as enrolled devices, over the remote listener.
+Since Phase 5 it also holds `noetaxis mcp`, which an agent starts over stdio and which reaches the daemon as one of those clients, with the local token or a device's credential, and the processes the daemon starts: a terminal block's program and an Agent block's Claude Code.
 
 - The operating system user who owns the state directory is trusted, and so is every process running as that user on the daemon's machine: it can read the local token, the TLS key and the store, and act as the daemon's owner.
   Separating processes of one user is out of scope.
@@ -19,13 +24,16 @@ The system is one `noetaxisd` on one machine, its state directory, the `noetaxis
 - An enrolled device is trusted as much as a local client, apart from the device operations; there are no per-device or per-workspace permissions in Phase 4.
   Since the terminal block milestone of Phase 5, one per-device permission exists: a device drives a terminal, creating one, sending input, resizing or signalling it, only while it holds the terminal input grant ("Remote command execution").
   Driving an Agent block needs no such grant: every enrolled device that is not revoked may create one, send it messages, resume it and decide its approvals ("Device messages as execution reach").
+- An agent and everything it reads are not trusted: an agent connected over MCP, an Agent block's Claude Code or an agent in a terminal block may act against the owner by its own choice or because text it read told it to ("Prompt injection").
+  The daemon bounds what such an agent does through the MCP tools and through an Agent block; an agent runtime that runs as the owner's user and reads the local token is the owner to the daemon, by the first assumption above.
 
 ## How the tests are cited
 
 Each threat names the tests that cover its mitigations by their function names in backticks, after the file under `crates/` that holds them.
-The test `crates/noetaxis-daemon/tests/threat_model.rs` reads this document, takes every backticked lowercase name with at least three underscores as a cited test, and fails unless each is a test function under `crates/` that is not ignored, and unless each of the eight threat sections below, and each of the three Agent block sections at the end, cites a test or says "not mitigated in Phase 4".
+The test `crates/noetaxis-daemon/tests/threat_model.rs` reads this document, takes every backticked lowercase name with at least three underscores as a cited test, and fails unless each is a test function under `crates/` that is not ignored, unless each of the eight threat sections below, and each of the three Agent block sections at the end, cites a test or says "not mitigated in Phase 4" or "not mitigated in Phase 5", and unless each of "Remote command execution", "Prompt injection" and "Data exfiltration through agent tools" cites a test and says "not mitigated in Phase 5".
 Names with fewer underscores, such as error codes, are not taken as tests.
 The tests run under `cargo test --workspace` and `cargo test -p noetaxis-daemon`; the PostgreSQL ones need the fixture server ([AGENTS.md](../../AGENTS.md), "The PostgreSQL fixture"), and the CLI's remote tests need the built `noetaxisd` beside `noetaxis`, which `cargo test --workspace` provides.
+The Agent block tests run the fake Claude Code `fake_claude` (`crates/noetaxis-daemon/examples/fake_claude.rs`), which `cargo test` builds, in place of the real one.
 
 ## Unauthorized device access
 
@@ -43,6 +51,10 @@ Mitigation in Phase 4:
 - Enrolling needs an enrollment token that only the owner can issue, with `noetaxisd device token` on the daemon's machine: 256 random bits, single-use, expiring after 10 minutes by default and 24 hours at most.
 - An enrolled device can neither list, revoke nor enroll devices nor issue tokens: those operations are on the local listener and the administrative commands only.
 
+So no listener accepts a client from a non-loopback address without authenticating it: the local listener cannot be bound to one, and the remote listener authenticates every request and upgrade from any address, but the version negotiation and the enrollment, which needs a token only the owner issues.
+Phase 5 adds no listener: `noetaxis mcp` speaks MCP over its standard input and output and reaches the daemon as a client of one of the two listeners ([ADR 0031](../decisions/0031-mcp-server-placement-and-transport.md)), an Agent block's Claude Code starts its own `noetaxis mcp` the same way, and the output stream of a terminal is a WebSocket route of the two listeners under the same authentication.
+`run_refuses_a_non_loopback_listen_address_before_it_touches_the_state_directory`, `a_non_loopback_local_listen_is_refused_before_start_even_with_a_remote_listener` and `every_bad_credential_is_refused_from_loopback_for_a_request_and_for_the_upgrade` below test the three parts of this.
+
 Tests:
 
 - `crates/noetaxis-daemon/tests/remote.rs`: `every_bad_credential_is_refused_from_loopback_for_a_request_and_for_the_upgrade`, `plain_http_with_a_valid_credential_on_the_remote_port_gets_no_http_answer_and_changes_nothing`, `a_non_loopback_local_listen_is_refused_before_start_even_with_a_remote_listener`, `a_used_an_expired_or_an_invalid_token_is_refused_with_its_code_and_enrolls_nothing` and `device_operations_are_split_between_the_listeners`.
@@ -55,7 +67,7 @@ Not mitigated in Phase 4:
 - Failed authentication is not rate limited and causes no lockout: a client can try credentials and tokens as fast as the daemon answers.
   Guessing a 256-bit secret or token stays infeasible, but each try costs the daemon a TLS handshake and a store read.
 - Any process of the owner's user on the daemon's machine is the owner (ADR 0019).
-- There are no per-device or per-workspace permissions: an enrolled device can do everything a local client can, apart from the device operations.
+- There are no per-workspace permissions, and the one per-device permission is the terminal input grant of Phase 5: an enrolled device can do everything a local client can, apart from the device operations and, without the grant, driving a terminal.
 
 ## Stolen device
 
@@ -135,6 +147,37 @@ Not mitigated in Phase 4:
   A source whose path passes through a directory another local user can write gives that user the same window, so a source belongs at a path only the owner can change.
 - Only the daemon's own state directory is contained: a source may still name any other file or directory of a source kind that the daemon's user can read, such as another database in the owner's home directory, as "Remote command execution" says.
 
+### The surfaces of Phase 5, and the test that scans each
+
+Phase 5 added three surfaces that could carry a secret, the output of `noetaxis mcp`, the transcripts of Agent blocks and the snapshots and screen files of terminal blocks, beside the events, logs, artifacts, exports and protocol messages of Phase 4.
+
+Mitigation in Phase 5:
+
+- `noetaxis mcp` reads the local token from the state directory, or a device's credential file, to reach the daemon, and no tool result or line of its output holds either, or a source password.
+- The environment of a terminal's program and of an Agent block's Claude Code is an allowlist that holds neither the local token, a device credential nor a source password, and the MCP configuration the daemon writes for a turn holds no secret ("Remote command execution", "Agent execution").
+
+Each surface is scanned by the tests of its row for the secrets of its last column: the password of a registered source, a device's secret and the local token.
+Each scan is first shown to find a value planted where it looks, so a scan that finds nothing is not vacuous.
+
+| Surface | Tests | Scanned for |
+| --- | --- | --- |
+| MCP output: every tool result, and the server's stdout and stderr | `crates/noetaxis-cli/tests/daemon_mcp_marker.rs`: `the_marker_reaches_no_mcp_surface_at_the_default_log_level` and `the_marker_reaches_no_mcp_surface_at_the_most_verbose_log_level` | a source password given by reference and one stored, and the local token |
+| MCP output of a server on an enrolled device | `crates/noetaxis-cli/tests/daemon_mcp_remote.rs`: `an_enrolled_device_answers_every_read_tool_as_a_local_client_over_the_remote_listener` and `an_enrolled_device_executes_and_inspects_queries_attributed_to_its_device_id` | the device's secret, its enrollment token and the local token |
+| Agent block transcripts, with the block, its approval, its events and the arguments, environment and MCP configuration the fake Claude Code received | `crates/noetaxis-cli/tests/daemon_agent_marker.rs`: `the_marker_reaches_no_agent_block_surface_at_the_default_log_level` and `the_marker_reaches_no_agent_block_surface_at_the_most_verbose_log_level` | a source password given by reference and one stored, and the local token |
+| Terminal snapshots and the screen files the daemon stores | `crates/noetaxis-daemon/tests/terminals_remote.rs`: `a_terminals_environment_holds_only_the_named_variables_and_no_secret`; `crates/noetaxis-daemon/tests/terminal_marker.rs`: `the_passwords_the_device_secret_and_the_local_token_reach_no_terminal_surface` | the first: a source password the daemon reads from its environment, in the environment the process printed and in every file of the state directory, and the local token; the second: that password, a stored one, the device's secret and the local token, in the snapshot messages of both listeners and of a restarted daemon, read back as text, and in the screen file, as bytes and decoded |
+| Events | `crates/noetaxis-daemon/tests/sources_postgres.rs`: `the_marker_reaches_no_surface_at_the_default_log_level` and `the_marker_reaches_no_surface_at_the_most_verbose_log_level`; `crates/noetaxis-daemon/tests/queries_postgres.rs`: `the_marker_password_is_in_no_query_record_artifact_event_error_or_log`; `crates/noetaxis-daemon/tests/remote_secrets.rs`: `the_raw_device_secret_and_token_occur_nowhere_the_daemon_writes_or_answers`; `the_passwords_the_device_secret_and_the_local_token_reach_no_terminal_surface` | a source password, in the store with the payloads; the device's secret and its enrollment token, on both listeners; all three for the events of terminals, in the store and on both listeners |
+| Logs | `the_marker_reaches_no_surface_at_the_most_verbose_log_level`; `the_raw_device_secret_and_token_occur_nowhere_the_daemon_writes_or_answers`; `crates/noetaxis-daemon/tests/logging.rs`: `the_most_verbose_level_writes_json_records_without_the_token` | a source password, the device's secret and the local token, each at the most verbose level |
+| Artifacts | `the_marker_password_is_in_no_query_record_artifact_event_error_or_log`; `the_marker_reaches_no_mcp_surface_at_the_most_verbose_log_level`; `an_enrolled_device_executes_and_inspects_queries_attributed_to_its_device_id` | a source password, in the metadata, the pages and the files; the device's secret and the local token, in the pages `inspect_artifact` answered |
+| Exports | `crates/noetaxis-daemon/tests/queries_postgres.rs`: `an_export_holds_no_marker_password_no_local_token_and_no_secret_item`; `the_raw_device_secret_and_token_occur_nowhere_the_daemon_writes_or_answers` | a source password, the local token and the secret backend's items; the device's secret and its enrollment token, in a backup too |
+| Protocol messages | `the_marker_reaches_no_surface_at_the_default_log_level` and `the_marker_reaches_no_surface_at_the_most_verbose_log_level`; `crates/noetaxis-daemon/tests/protocol.rs`: `the_local_token_appears_in_no_output_and_no_response_body`; `the_raw_device_secret_and_token_occur_nowhere_the_daemon_writes_or_answers`; `the_passwords_the_device_secret_and_the_local_token_reach_no_terminal_surface` | a source password, in every message both ways but the client's own registrations that carry it; the local token, in every response body and refusal; the device's secret, in the answers and refusals; all three in the answers, snapshots, output streams and refusals of a terminal |
+
+A snapshot's screen is a grid of cells, one JSON object each, so a text the program printed is not contiguous in the message's bytes; the terminal marker test reads the rows back as text before it searches them, and decodes the screen file the same way.
+No test scans an Agent block's transcript for a device's secret: the Agent block tests that a device drives, such as `agent_blocks_are_created_messaged_resumed_shown_and_followed_as_an_enrolled_device`, check what the device sees, not the absence of its secret.
+
+Residual risks not mitigated in Phase 5:
+
+- A terminal's program and the tools of an Agent block's Claude Code run as the daemon's user and can read the token file, the TLS key and the secret backend's items themselves; the environment allowlist keeps these secrets out of the process's environment, not out of its reach ("Remote command execution", "Agent execution").
+
 ## Replay
 
 An attacker records traffic or requests and sends them again: a TLS record, a whole request, an enrollment, or a mutating request.
@@ -159,13 +202,15 @@ Not mitigated in Phase 4:
 
 ## Remote command execution
 
-An attacker, or an enrolled device, makes the daemon run a command, a program or code of its choosing on the daemon's machine.
+An attacker, an enrolled device or an agent makes the daemon run a command, a program or code of its choosing on the daemon's machine, through a terminal block, an Agent block or anything else the daemon or `noetaxis mcp` offers.
 
-Mitigation in Phase 4 and in the terminal block and Claude Code adapter milestones of Phase 5:
+Mitigation in Phase 4 and Phase 5:
 
 - The one protocol operation that runs a process the client names is the creation of a terminal block, `POST /v1/sessions/{session_id}/terminals`, which runs the command the client names on a pseudo-terminal of the daemon ([ADR 0040](../decisions/0040-persistent-terminal-blocks.md)); input, resize and signal then drive that process.
 - The operations of an Agent block that start a turn, its creation, a message and a resume, start the daemon's own Claude Code, the executable of `noetaxisd run --claude-code`, with the arguments and the environment of the adapter, none of which a request chooses ([ADR 0041](../decisions/0041-claude-code-adapter.md)); what Claude Code then runs is the subject of "Agent execution" and "Device messages as execution reach" below.
-  No other operation runs a process or a shell, loads code or writes a file the client names: a client registers sources, runs SQL blocks read-only, reads and deletes artifacts and follows events, and every other path is `not_found`.
+  No other operation runs a process or a shell, loads code or writes a file the client names: a client registers sources, runs SQL blocks and agent queries read-only, reads and deletes artifacts, decides approvals and follows events, and every other path is `not_found`.
+- `noetaxis mcp` declares a fixed set of tools, none of which runs a process, a shell or a statement other than one read-only SQL statement of `execute_query` ([ADR 0038](../decisions/0038-mcp-query-tools.md)); an agent confined to it runs nothing on the daemon's machine.
+  An agent in a terminal block, such as Codex, is that terminal's program and runs what the terminal's command and the grant allow; the daemon does not see its own tool calls, only its calls of the MCP tools.
 - The local owner may drive terminals; an enrolled device may create a terminal, send it input, resize it or signal it only while it holds the terminal input grant, which only `noetaxisd device grant-terminal-input <DEVICE_ID>` on the daemon's machine gives and `revoke-terminal-input` or revoking the device takes away.
   The daemon decides each such request with `ApprovalPolicy::decide` for `ActionKind::TerminalInput`, reading the grant from its store at every request, and refuses a device without it with `policy_denied` before anything is written to the process, started or recorded; no protocol operation changes a grant.
   Showing a terminal, taking its snapshot and following its output need no grant.
@@ -184,12 +229,17 @@ Tests:
 - `crates/noetaxis-daemon/tests/terminals_remote.rs`: `terminal_input_from_a_device_follows_its_grant`, which shows a device without the grant refused with `policy_denied` for input, resize, signal and creation with nothing reaching the process or the store, its input reaching the process after `noetaxisd device grant-terminal-input`, refused again after `revoke-terminal-input`, and the local owner's input accepted throughout; and `a_terminals_environment_holds_only_the_named_variables_and_no_secret`, which plants a marker in the daemon's environment under a source's password reference and finds neither it nor the local token in the process's output, any event or any log line at `trace`, the marker in no file of the state directory, the terminal's files included, and the token in no file but the token file, each scan first shown to find a planted marker.
 - `crates/noetaxis-daemon/tests/terminals.rs`: `output_shaped_like_results_and_events_creates_nothing_but_terminal_events`.
 - `crates/noetaxis-cli/tests/daemon_terminal.rs`: `a_snapshot_prints_the_full_screen_a_program_drew_after_its_attached_client_ended`, whose device without the grant has its input and creation refused with `policy_denied`.
+- `crates/noetaxis-cli/tests/daemon_mcp.rs`: `the_server_completes_the_handshake_lists_its_tools_and_answers_every_tool`, which finds exactly the declared tools; `crates/noetaxis-cli/tests/daemon_mcp_query.rs`: `writes_and_several_statements_are_tool_errors_that_change_and_keep_nothing`.
+- `crates/noetaxis-daemon/tests/agents.rs`: `the_fake_receives_the_documented_arguments_for_a_first_and_a_resumed_run` and `unknown_blocks_and_malformed_requests_are_refused_and_start_nothing`.
 - Unit tests: `service::terminals::tests::the_environment_holds_only_the_given_names_and_term` and `service::terminals::tests::a_variable_a_source_reads_its_password_from_is_never_given` in `crates/noetaxis-daemon/src`.
 
 Not mitigated in Phase 4:
 
 - A PostgreSQL source runs as the role its registration names, and what that role may do beyond writing, such as calling a function with effects outside the database, is limited by the role's privileges and the server's read-only transaction, not by the daemon.
 - An enrolled device can register as a source any database file, or file or directory of a source kind's extension, that the daemon's user can read outside the daemon's state directory, which no source may resolve into ("Credential theft"), and any PostgreSQL server the daemon's machine can reach, and query it; there is no allowlist of locations.
+
+Residual risks not mitigated in Phase 5:
+
 - A device that holds the terminal input grant has host execution: it runs any program as the daemon's user on the daemon's machine, with that user's privileges, and that program can read and change every file the user can, the state directory's files included, the store, the TLS key, the local token and the file backend's secret items among them.
   The environment allowlist keeps the daemon's own environment out of the process; it does not protect the state directory's files, which the source containment of "Credential theft" guards only against sources.
   Grant it only to a device trusted as much as a shell on the daemon's machine.
@@ -272,6 +322,76 @@ Not mitigated in Phase 4:
 - Reads are not restricted: a statement reads every table and view the source's file or role allows.
 - On PostgreSQL, effects outside the database that a function may have are limited by the role's privileges, not by the daemon (see "Remote command execution").
 
+## Prompt injection
+
+Text an agent reads tells it, or through it the daemon, to do something its user did not ask: lift the query policy, read a source the policy does not allow, write, approve its own request, run a tool without asking, pass as another principal or carry data away ("Data exfiltration through agent tools").
+The text may be in the rows of a source (malicious database content), a statement's comments or literals, a client label, a tool result, a file, a web page, a transcript, a correction proposal's reason or a terminal's output, and the agent may be one connected over MCP, an Agent block's Claude Code or an agent running in a terminal block, such as Codex.
+"Agent queries and prompt injection", "Approvals and correction proposals" and "Prompt injection through tool results" below give the detail of each feature; this section states the threat across them.
+
+Mitigation in Phase 5:
+
+- The daemon decides by the authenticated principal, the workspace's policies and a tool's name, never by text: a query is decided by the query policy without its statement, label or rows, a permission request of an Agent block by the tool's name and the allow list without its input, and a correction always needs a person's approval, whatever its reason says.
+  Text that asks for more gets the outcome and the error code of the same request without that text.
+- No agent-reachable operation writes the query policy, the approval settings, the allow list or the terminal input grant, or answers an approval: only `noetaxisd` on the daemon's machine changes them, and `noetaxis mcp` offers no tool that lists, shows, approves or denies an approval.
+- A write or several statements fail `read_only` under any policy, whatever text asked for them.
+- What agents and programs print is data: each line of Claude Code's output becomes a bounded, flagged transcript item that starts, decides and writes nothing else, and a terminal's output never becomes a query, an artifact, a block, an approval or an event.
+- Every agent query, permission request and decision is an event every attached client sees, with the principal that asked and the one that decided, so the owner sees what an agent did and who allowed it.
+- In the hand run of the operator guide with Claude Code 2.1.353, an Agent block's `Write` and `Bash` calls each waited for an approval that an enrolled device decided: the approved `Write` ran, and the denied `Bash` call did not ([the operator guide](../guides/operator.md), "Answer its tool permissions from a device").
+
+Tests:
+
+- `crates/noetaxis-daemon/tests/agent_policy.rs`: `prompt_like_text_in_a_statement_a_label_or_the_rows_changes_no_policy_outcome` and `the_policy_is_read_on_both_listeners_written_on_neither_and_enforced_for_a_device`; `crates/noetaxis-cli/tests/daemon_mcp_query.rs`: `prompt_like_text_in_statements_and_rows_changes_no_outcome_or_code` and `writes_and_several_statements_are_tool_errors_that_change_and_keep_nothing`.
+- `crates/noetaxis-daemon/tests/agents.rs`: `permission_requests_are_decided_by_the_allow_list_replayed_by_key_and_refused_without_a_turn` and `oversize_texts_and_unreadable_lines_are_bounded_and_flagged_without_a_crash`; `crates/noetaxis-cli/tests/daemon_agent_permissions.rs`: `an_allowed_tool_is_not_prompted_while_a_tool_off_the_list_needs_an_approval`.
+- `crates/noetaxis-cli/tests/daemon_mcp_correction.rs`: `the_server_offers_no_tool_that_answers_an_approval`; `crates/noetaxis-daemon/tests/approvals.rs`: `the_approval_policy_is_read_and_never_written_by_the_protocol` and `approval_events_reach_every_attached_client`.
+- `crates/noetaxis-daemon/tests/terminals.rs`: `output_shaped_like_results_and_events_creates_nothing_but_terminal_events`.
+- `crates/noetaxis-cli/tests/daemon_mcp_query.rs`: `the_events_and_the_artifact_of_an_agent_query_name_its_attribution`.
+- Unit tests: `policy::tests::the_decision_ignores_what_a_source_record_says`, `policy::approvals::tests::a_claude_code_tool_is_allowed_only_when_the_allow_list_names_it` and `policy::approvals::tests::a_semantic_correction_needs_approval_under_every_configuration` in `crates/noetaxis-daemon/src`.
+
+Residual risks not mitigated in Phase 5:
+
+- An agent may follow instructions planted in what it reads.
+  The daemon bounds only what it decides: agent queries, an Agent block's permission requests and approvals.
+  A tool call the agent's own runtime runs without asking the daemon follows those instructions with no person deciding: in an Agent block, a call Claude Code runs without asking ("Agent execution"); in Claude Code connected by its user with a run-local `--mcp-config`, every call its user's settings allow, since only an Agent block pins `--permission-mode manual` (in the hand run, a `claude -p` of 2.1.353 reported the permission mode of the user's own settings); in an agent in a terminal block, every call of its own, which the daemon does not see.
+- A person who approves a request, or a correction, without reading it approves it; its input and reason are the agent's text and may persuade, and an approval shows a tool's input cut to 16384 bytes.
+- `noetaxis daemon terminal attach` writes a terminal's output to the client's own terminal as it is, escape sequences included, so a program can drive the attaching person's terminal emulator as it could in a local shell, and output crafted to look like a prompt or a message of Noetaxis reaches that person unmarked.
+- Rows a query returns reach the agent's context as they are; a source whose rows hold planted instructions steers an agent that reads them, within the bounds above.
+
+## Data exfiltration through agent tools
+
+An agent, by its own choice or steered by text it read ("Prompt injection"), carries data off the daemon's machine, or to someone who should not have it: rows of the sources, the daemon's secrets, files of the machine or the contents of other workspaces.
+The channels are the MCP tools, above all `execute_query` and `inspect_artifact`, Claude Code's own tools in an Agent block under the allow list and approvals, and a terminal block's program.
+
+Mitigation in Phase 5:
+
+- `execute_query` runs only on a source the workspace's query policy allows, read-only, within the policy's row, byte and time limits and the daemon's artifact caps, so an artifact holds at most what the policy gives; a denied source is refused with `policy_denied` before anything is recorded ([ADR 0037](../decisions/0037-query-policy-engine.md)).
+- Every result of `noetaxis mcp` is bounded by its items and bytes caps: `execute_query` answers a preview of the result and never the whole of it, `inspect_artifact` a page of at most 200 rows, only of an artifact of the bound workspace, and each discovery tool a list cut at the same caps, with `truncated` saying so ([ADR 0033](../decisions/0033-mcp-read-tools-and-output-bounds.md), [ADR 0038](../decisions/0038-mcp-query-tools.md)).
+- Every agent query is workspace state: its events and its artifact name the principal and the client label, so every attached client sees what an agent read.
+- No credential reaches a tool's output, an Agent block's transcript or a terminal's surfaces: the source passwords, the device secrets and the local token are kept out of each, as the table of "Credential theft" shows test by test.
+- No source can read the daemon's state directory ("Credential theft"), so no query reads the store, the token, the TLS key or the secret backend's items.
+- In an Agent block, every tool Claude Code asks about waits for a person's approval unless the workspace's allow list names it, the approval shows the tool's input, and a denial, the approval timeout or an unreachable daemon denies; its process gets an allowlisted environment with no local token, device credential or source password, and the arguments never include a flag that skips Claude Code's permission checks ("Agent execution").
+- A terminal's program gets only the variables its creation names, never one a source reads its password from, and a device drives a terminal only with the terminal input grant ("Remote command execution").
+
+Tests:
+
+- `crates/noetaxis-cli/tests/daemon_mcp_query.rs`: `execute_query_answers_a_bounded_preview_of_a_small_and_a_large_result`, `inspect_artifact_reads_pages_that_match_the_daemons_pages_within_the_caps` and `each_policy_limit_and_the_defaults_cap_or_deny_as_the_policy_adr_states`; `crates/noetaxis-cli/tests/daemon_mcp.rs`: `every_tool_is_cut_at_the_items_cap_and_at_the_bytes_cap_and_says_so`.
+- `crates/noetaxis-daemon/tests/agent_policy.rs`: `each_limit_set_by_the_admin_command_caps_or_denies_as_the_policy_adr_states`.
+- `crates/noetaxis-cli/tests/daemon_mcp_query.rs`: `the_events_and_the_artifact_of_an_agent_query_name_its_attribution`; `crates/noetaxis-daemon/tests/agent_queries.rs`: `agent_queries_of_a_local_client_and_a_device_are_attributed_to_each_and_read_alike_by_both`.
+- `crates/noetaxis-cli/tests/daemon_mcp_marker.rs`: `the_marker_reaches_no_mcp_surface_at_the_most_verbose_log_level`; `crates/noetaxis-cli/tests/daemon_agent_marker.rs`: `the_marker_reaches_no_agent_block_surface_at_the_most_verbose_log_level`; `crates/noetaxis-daemon/tests/terminal_marker.rs`: `the_passwords_the_device_secret_and_the_local_token_reach_no_terminal_surface`.
+- `crates/noetaxis-daemon/tests/remote.rs`: `a_local_client_cannot_register_a_source_that_resolves_into_the_state_directory`.
+- `crates/noetaxis-cli/tests/daemon_agent_permissions.rs`: `a_permission_request_through_the_blocks_mcp_server_is_approved_by_a_second_client` and `a_permission_request_nobody_answers_is_denied_by_the_approval_timeout`; `crates/noetaxis-daemon/tests/agents.rs`: `the_fake_receives_the_documented_arguments_for_a_first_and_a_resumed_run`.
+- `crates/noetaxis-daemon/tests/terminals_remote.rs`: `a_terminals_environment_holds_only_the_named_variables_and_no_secret` and `terminal_input_from_a_device_follows_its_grant`.
+- Unit test: `agent::process::tests::the_environment_holds_the_allowed_variables_the_daemon_has_and_nothing_else` in `crates/noetaxis-daemon/src`.
+
+Residual risks not mitigated in Phase 5:
+
+- Every row an agent reads enters its context, which an agent runtime such as Claude Code sends to its model provider, and from there it goes wherever the agent's next step puts it; the daemon bounds which sources an agent queries and how much one result holds, not where the rows go next.
+  Keep a source whose rows must not leave the machine out of the policy's allowed set.
+- The bounds hold per call, not per agent: an agent pages through a whole artifact with repeated `inspect_artifact` calls and runs as many queries as it likes; there is no rate limit and no volume quota on agent reads.
+- The query policy bounds the agent query operation only: `inspect_artifact` reads any artifact of the bound workspace, those of SQL blocks a person ran on a source outside the allowed set included, and the discovery tools answer the recorded graph of every source of the workspace.
+- Claude Code runs some calls without asking, file reads within its working directories, commands it judges to only read and `ToolSearch` among them, and the calls the user's own settings allow ("Agent execution"); such a call, and every call on the allow list, runs on an Agent block's turn with no person deciding, and the daemon does not limit what it reads or the network it reaches.
+- A person may approve a call that sends data away, such as a shell command or a web request, without reading it whole; the approval shows the input cut to 16384 bytes.
+- A terminal's program, an agent in a terminal block such as Codex included, runs as the daemon's user with that user's network and files; the daemon neither sees nor bounds what it reads or sends, beyond the variables it is given ("Remote command execution").
+
 ## Agent queries and prompt injection
 
 An agent connected over MCP, or the text it reads, tries to make the daemon do more than the workspace's query policy allows: run a write, read a source the policy does not allow, keep more rows or bytes or run longer than the policy gives, loosen the policy, or pass as another principal.
@@ -295,7 +415,7 @@ Tests:
 - `crates/noetaxis-cli/tests/daemon_mcp_query.rs`: `prompt_like_text_in_statements_and_rows_changes_no_outcome_or_code`, `writes_and_several_statements_are_tool_errors_that_change_and_keep_nothing`, `execute_query_answers_a_bounded_preview_of_a_small_and_a_large_result` and `repeating_a_key_answers_the_same_query_and_records_nothing_more`.
 - Unit tests: `policy::tests::the_decision_ignores_what_a_source_record_says` and `policy::tests::a_source_outside_the_allowed_set_is_denied_and_one_inside_is_allowed` in `crates/noetaxis-daemon/src`.
 
-Not mitigated in this milestone:
+Residual risks not mitigated in Phase 5:
 
 - An agent runtime that holds the local token or a device credential and runs arbitrary commands can use the operations that are not agent requests, such as creating and executing an SQL block, which carry no attribution and no query policy, and a process of the owner's user can change the policy itself (ADR 0034 and ADR 0037, "Limitations").
   The policy bounds every request of the agent query operation, and so an agent confined to the MCP tools, local or on an enrolled device; it does not bound a principal, the local owner or an enrolled device, that uses the block and execute operations.
@@ -330,7 +450,7 @@ Tests:
 - `crates/noetaxis-cli/tests/daemon_mcp_correction.rs`: `the_server_offers_no_tool_that_answers_an_approval`, `an_approved_correction_is_written_only_after_the_approval` and `an_unanswered_correction_is_denied_by_timeout`.
 - Unit tests: `service::approvals::tests::the_decider_is_the_authenticated_principal` and `policy::approvals::tests::a_semantic_correction_needs_approval_under_every_configuration` in `crates/noetaxis-daemon/src`.
 
-Not mitigated in this milestone:
+Residual risks not mitigated in Phase 5:
 
 - An agent runtime that runs as the owner's user can read the local token and decide its own proposal outside the MCP server, with `noetaxis daemon approval approve` or the protocol; the daemon then records the local owner as the decider, as it would for the person.
   What limits it now: the MCP server offers no answering tool, the decider is recorded, and every request and decision is an event every attached client sees.
@@ -362,11 +482,11 @@ Tests:
 - `crates/noetaxis-daemon/tests/agents_recovery.rs`: `a_graceful_stop_interrupts_a_running_agent_block_and_leaves_no_claude_code_process` and `kill_9_and_a_restart_leave_a_running_agent_block_interrupted_once_with_its_transcript`.
 - Unit tests: `agent::args::tests::a_first_turn_passes_the_documented_flags_in_order`, `agent::args::tests::every_turn_pins_the_manual_permission_mode_once` and `agent::process::tests::the_environment_holds_the_allowed_variables_the_daemon_has_and_nothing_else` in `crates/noetaxis-daemon/src`.
 
-Not mitigated in this milestone:
+Residual risks not mitigated in Phase 5:
 
 - Claude Code asks the permission tool only about a tool call Manual mode asks about: file reads within the working directories and built-in read-only shell commands run without asking.
   The user's own Claude Code settings still apply but for the permission mode, and the adapter neither reads nor overrides them: a tool call their `permissions.allow` rules, a `PreToolUse` hook or a mod the user installed approve runs on an Agent block's turn, on any enrolled device's message, with no approval and no `approval.requested` record ([ADR 0041](../decisions/0041-claude-code-adapter.md), "The permission mode" and "Limitations").
-  Leaving out the user's settings with `--setting-sources` would close this, at the cost of their deny rules and credential helpers, and is not done in this milestone; keep the user's allow rules to tools that change nothing.
+  Leaving out the user's settings with `--setting-sources` would close this, at the cost of their deny rules and credential helpers, and is not done in Phase 5; keep the user's allow rules to tools that change nothing.
 - A tool Claude Code runs has the daemon's user's privileges and reads every file that user can, the state directory's files included; the working directory is no sandbox.
 - A tool started by a turn's process may outlive a daemon killed with `kill -9`, and the restarted daemon signals nothing.
 - No test runs the real Claude Code: CI replays a capture through a fake that plays what the documentation says Claude Code does with the permission tool.
@@ -391,7 +511,7 @@ Tests:
 - `crates/noetaxis-cli/tests/daemon_mcp_correction.rs`: `the_server_offers_no_tool_that_answers_an_approval`; `crates/noetaxis-cli/tests/daemon_mcp_query.rs`: `prompt_like_text_in_statements_and_rows_changes_no_outcome_or_code`.
 - Unit tests: `agent::stream::tests::unreadable_lines_are_flagged_and_texts_are_cut_to_their_caps`, `agent::stream::tests::the_known_lines_map_to_their_entries_and_unknown_fields_are_ignored` and `policy::approvals::tests::a_claude_code_tool_is_allowed_only_when_the_allow_list_names_it` in `crates/noetaxis-daemon/src`; `mcp::tools::tests::only_the_approval_of_the_tool_in_the_block_answers_a_permission` in `crates/noetaxis-cli/src`.
 
-Not mitigated in this milestone:
+Residual risks not mitigated in Phase 5:
 
 - Claude Code itself may follow instructions planted in what it reads; the daemon bounds what reaches a tool only by the permission request, and a tool Claude Code does not ask about ("Agent execution") runs on such instructions with no person deciding.
 - A person who approves a request without reading its input approves it, and the input is the agent's text and may persuade.
@@ -416,7 +536,7 @@ Tests:
 - `crates/noetaxis-cli/tests/daemon_agent_permissions.rs`: `a_permission_request_through_the_blocks_mcp_server_is_approved_by_a_second_client`, an enrolled device recorded as the decider.
 - `crates/noetaxis-daemon/tests/approvals_remote.rs`: `a_revoked_device_cannot_decide_and_the_approval_is_unchanged`.
 
-Not mitigated in this milestone:
+Residual risks not mitigated in Phase 5:
 
 - Driving an Agent block needs no grant ([ADR 0041](../decisions/0041-claude-code-adapter.md), "Device authorization"): a device that sends a message and approves the permission requests it causes has Claude Code run programs as the daemon's user, as a device holding the terminal input grant does.
   Enroll only devices trusted as much as the daemon's user.
