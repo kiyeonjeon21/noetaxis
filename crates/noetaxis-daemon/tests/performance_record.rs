@@ -8,17 +8,17 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// The record, relative to the repository root.
+/// The Phase 4 record, relative to the repository root.
 const RECORD: &str = "docs/performance/phase-4-baseline.md";
 
 /// The script, relative to the repository root.
 const SCRIPT: &str = "scripts/perf-baseline.sh";
 
-/// The label of every value the script prints, in order, each the start of one
-/// of its output lines: the four measurements (the fourth as the protocol latency,
-/// the CLI latency and their difference) and the clock overhead every timed
-/// interval holds.
-const LABELS: [&str; 7] = [
+/// The label of every Phase 4 value the script prints, in order, each the start
+/// of one of its output lines: the four measurements (the fourth as the protocol
+/// latency, the CLI latency and their difference) and the clock overhead every
+/// timed interval holds.
+const PHASE_4_LABELS: [&str; 7] = [
     "startup time to ready",
     "idle resident memory",
     "release binary size of noetaxisd",
@@ -26,6 +26,20 @@ const LABELS: [&str; 7] = [
     "query latency through the CLI",
     "protocol minus CLI latency",
     "clock overhead",
+];
+
+/// The label of every Phase 5 value the script prints after the Phase 4 ones,
+/// in order: the query latency through the MCP tool on the source and SQL of
+/// the Phase 4 query lines, the terminal echo latency, the snapshot size and
+/// time of a full-screen terminal, the idle memory with one terminal and one
+/// Agent block, and the release binary size of the client.
+const PHASE_5_LABELS: [&str; 6] = [
+    "query latency through the MCP tool",
+    "terminal echo latency",
+    "terminal snapshot size",
+    "terminal snapshot time",
+    "idle resident memory with one terminal and one Agent block",
+    "release binary size of noetaxis",
 ];
 
 /// The start of a line of the script that prints a labeled value. The script
@@ -65,31 +79,51 @@ fn printed_labels(script: &str) -> Vec<&str> {
         .collect()
 }
 
-#[test]
-fn the_performance_baseline_record_names_its_commit_its_script_and_every_measurement_the_script_prints()
- {
-    let record = read(RECORD);
-    let script = read(SCRIPT);
+/// What is wrong with the labels `script` prints: anything but the Phase 4
+/// labels followed by the Phase 5 labels, in order.
+fn label_problems(script: &str) -> Vec<String> {
+    let printed = printed_labels(script);
+    let expected: Vec<&str> = PHASE_4_LABELS
+        .iter()
+        .chain(PHASE_5_LABELS.iter())
+        .copied()
+        .collect();
+    if printed == expected {
+        Vec::new()
+    } else {
+        vec![format!(
+            "{SCRIPT} prints the labels {printed:?}, not {expected:?}"
+        )]
+    }
+}
+
+/// What is wrong with the record `path`: no full commit hash, no mention of the
+/// script, or a label of `labels` missing as the start of a printed line,
+/// `<label>: `.
+fn record_problems(path: &str, labels: &[&str]) -> Vec<String> {
+    let record = read(path);
     let mut problems = Vec::new();
     if !holds_commit_hash(&record) {
         problems.push(format!(
-            "{RECORD} holds no {COMMIT_HASH_LENGTH}-digit commit hash"
+            "{path} holds no {COMMIT_HASH_LENGTH}-digit commit hash"
         ));
     }
     if !record.contains(SCRIPT) {
-        problems.push(format!("{RECORD} does not name {SCRIPT}"));
+        problems.push(format!("{path} does not name {SCRIPT}"));
     }
-    let printed = printed_labels(&script);
-    if printed != LABELS {
-        problems.push(format!(
-            "{SCRIPT} prints the labels {printed:?}, not {LABELS:?}"
-        ));
-    }
-    for label in printed {
-        if !record.contains(label) {
-            problems.push(format!("{RECORD} does not name `{label}`"));
+    for label in labels {
+        if !record.contains(&format!("{label}: ")) {
+            problems.push(format!("{path} does not name `{label}: `"));
         }
     }
+    problems
+}
+
+#[test]
+fn the_performance_baseline_record_names_its_commit_its_script_and_every_measurement_the_script_prints()
+ {
+    let mut problems = label_problems(&read(SCRIPT));
+    problems.extend(record_problems(RECORD, &PHASE_4_LABELS));
     assert!(problems.is_empty(), "{}", problems.join("\n"));
 }
 
