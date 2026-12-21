@@ -994,12 +994,13 @@ A glossary entry may name a column that became a measure rather than a dimension
 
 A release is the workspace `version` in `Cargo.toml`, and one is published for each phase that merges into `main`, and for a fix that users need before the next phase.
 
-- A release pull request raises `version` in `[workspace.package]`, commits the `Cargo.lock` that the next build writes, and adds a `## <version>` section at the top of `CHANGELOG.md` with what users will notice.
-  `CHANGELOG.md` changes only in a release pull request, and only by adding that section.
-- When the merge reaches `main`, `.github/workflows/release.yml` sees a version without a tag, builds `noetaxis` and `noetaxisd` for `aarch64-apple-darwin`, `x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu`, checks that each prints that version, and publishes the release `v<version>` at that commit with the archives, `SHA256SUMS` and the notes `scripts/release-notes.sh` takes from `CHANGELOG.md`.
+- A release pull request raises `version` in `[workspace.package]`, commits the `Cargo.lock` that the next build writes, writes what users will notice to `docs/releases/<version>.md`, and regenerates the changelog with `bash scripts/changelog.sh > CHANGELOG.md`.
+  `CHANGELOG.md` is generated from those files and is never edited by hand.
+  The notes are read in three places, the file, `CHANGELOG.md` and the GitHub release, so their links are absolute and name the release's tag.
+- When the merge reaches `main`, `.github/workflows/release.yml` sees a version without a tag, builds `noetaxis` and `noetaxisd` for `aarch64-apple-darwin`, `x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu`, checks that each prints that version, and publishes the release `v<version>` at that commit with the archives, `SHA256SUMS` and the notes in `docs/releases/<version>.md`.
   Nothing else tags a release; a failed build is rerun from the Actions tab, and publishes once it passes.
 - The workflow runs its builds without publishing on a pull request that changes it.
-- `crates/noetaxis-cli/tests/release.rs` fails when `CHANGELOG.md` has no notes for the workspace version or when its newest section is another version.
+- `crates/noetaxis-cli/tests/release.rs` fails when `docs/releases/` has no notes for the workspace version or has notes for a newer one, when those notes hold a relative link, or when `CHANGELOG.md` is not what `scripts/changelog.sh` prints.
 - The site, `site/index.html`, is published at https://noetaxis.dev by `.github/workflows/site.yml` whenever a merge changes it.
   `crates/noetaxis-cli/tests/site.rs` fails when its terminal example no longer prints what the built `noetaxis` prints in `fixtures/data`, when a phase of `ROADMAP.md` is not on it under its status, when its Rust version is not `rust-version`, or when its download links are not the targets `release.yml` builds.
   So a pull request that delivers a phase, changes the example's commands or adds a target updates the page in the same change.

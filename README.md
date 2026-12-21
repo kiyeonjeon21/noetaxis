@@ -141,7 +141,7 @@ Its MCP server's successor is `noetaxis mcp`, whose tools are new: `execute_quer
 ## Releases
 
 Noetaxis is a local-first tool, not a hosted SaaS.
-Each [release](https://github.com/kiyeonjeon21/noetaxis/releases) has an archive with `noetaxis` and `noetaxisd` for `aarch64-apple-darwin`, `x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu`, a `SHA256SUMS` file, and its notes from [CHANGELOG.md](CHANGELOG.md).
+Each [release](https://github.com/kiyeonjeon21/noetaxis/releases) has an archive with `noetaxis` and `noetaxisd` for `aarch64-apple-darwin`, `x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu`, a `SHA256SUMS` file, and its notes, which [CHANGELOG.md](CHANGELOG.md) collects for every release.
 A release is published when a merge into `main` raises the version in `Cargo.toml`.
 The site, [noetaxis.dev](https://noetaxis.dev), is `site/index.html`, published on every merge that changes it.
 The retired browser app remains readable at the `web-final` tag.

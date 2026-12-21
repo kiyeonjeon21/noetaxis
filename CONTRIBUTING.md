@@ -56,7 +56,7 @@ The "Verification" section of [AGENTS.md](AGENTS.md#verification) lists every ch
 
 - Keep pull requests focused: one feature or fix each
 - Follow the existing code style and conventions
-- Leave [CHANGELOG.md](CHANGELOG.md) to release pull requests; the "Release" section of [AGENTS.md](AGENTS.md#release) says how one is made
+- Do not edit [CHANGELOG.md](CHANGELOG.md) by hand: it is generated from `docs/releases/`, and the "Release" section of [AGENTS.md](AGENTS.md#release) says how a release is made
 
 ## Reporting issues
 

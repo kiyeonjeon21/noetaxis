@@ -1,92 +1,107 @@
 //! Checks what `.github/workflows/release.yml` relies on, so that the version
 //! in `Cargo.toml` can always be released:
 //!
-//! - `CHANGELOG.md` has notes for the workspace version, as
-//!   `scripts/release-notes.sh` prints them for the GitHub release, and its
-//!   newest section is that version;
-//! - the script refuses a version without notes;
+//! - `docs/releases/` has notes for the workspace version, which the GitHub
+//!   release publishes, and for no newer one;
+//! - the notes hold no relative link, since they are read from three places,
+//!   their own file, `CHANGELOG.md` and the GitHub release;
+//! - `CHANGELOG.md` is what `scripts/changelog.sh` generates from the notes;
 //! - the command the workflow reads the version with gives the workspace
 //!   version.
 
 use std::{
+    fs,
     path::{Path, PathBuf},
-    process::{Command, Output},
+    process::Command,
 };
 
 /// The version of the workspace, which every crate inherits.
 const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Where the notes of each release are, as `<version>.md`.
+const NOTES: &str = "docs/releases";
 
 /// The repository root.
 fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
-/// Runs a shell command in the repository root.
-fn shell(program: &str, script: &str, arguments: &[&str]) -> Output {
-    Command::new(program)
-        .arg("-c")
-        .arg(script)
-        .arg(program)
+/// The standard output of a program that must succeed in the root.
+fn stdout(program: &str, arguments: &[&str]) -> String {
+    let output = Command::new(program)
         .args(arguments)
         .current_dir(root())
         .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{program} {arguments:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap()
+}
+
+/// The three numbers of a version, which order it.
+fn numbers(version: &str) -> [u64; 3] {
+    let parsed: Option<Vec<u64>> = version.split('.').map(|part| part.parse().ok()).collect();
+    parsed
+        .and_then(|numbers| numbers.try_into().ok())
+        .unwrap_or_else(|| panic!("{version:?} is not three numbers"))
+}
+
+/// The versions that have notes.
+fn versions() -> Vec<String> {
+    fs::read_dir(root().join(NOTES))
         .unwrap()
-}
-
-/// Prints the release notes of one version.
-fn release_notes(version: &str) -> Output {
-    shell("bash", "bash scripts/release-notes.sh \"$1\"", &[version])
+        .map(|entry| {
+            let name = entry.unwrap().file_name().into_string().unwrap();
+            name.strip_suffix(".md")
+                .unwrap_or_else(|| panic!("{NOTES}/{name} is not <version>.md"))
+                .to_owned()
+        })
+        .collect()
 }
 
 #[test]
-fn the_changelog_has_notes_for_the_workspace_version() {
-    let output = release_notes(VERSION);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(output.status.success(), "{stderr}");
-    let notes = String::from_utf8(output.stdout).unwrap();
-    assert!(!notes.trim().is_empty());
-    assert!(!notes.starts_with('\n'), "{notes:?}");
+fn the_newest_release_notes_are_those_of_the_workspace_version() {
+    let newest = versions()
+        .into_iter()
+        .max_by_key(|version| numbers(version));
+    assert_eq!(newest.as_deref(), Some(VERSION));
+}
+
+#[test]
+fn every_release_note_has_text_and_no_relative_link() {
+    for version in versions() {
+        let notes = fs::read_to_string(root().join(NOTES).join(format!("{version}.md"))).unwrap();
+        assert!(!notes.trim().is_empty(), "{version} has empty notes");
+        for target in notes.split("](").skip(1) {
+            assert!(
+                target.starts_with("https://"),
+                "{version} has a relative link: {target:.60}"
+            );
+        }
+    }
+}
+
+#[test]
+fn the_changelog_is_generated_from_the_release_notes() {
+    let committed = fs::read_to_string(root().join("CHANGELOG.md")).unwrap();
     assert!(
-        !notes.contains("\n## "),
-        "the notes run into the next section: {notes:?}"
+        committed == stdout("bash", &["scripts/changelog.sh"]),
+        "CHANGELOG.md is not generated from {NOTES}: \
+         run `bash scripts/changelog.sh > CHANGELOG.md`"
     );
-}
-
-#[test]
-fn the_newest_changelog_section_is_the_workspace_version() {
-    let changelog = std::fs::read_to_string(root().join("CHANGELOG.md")).unwrap();
-    let newest = changelog
-        .lines()
-        .find(|line| line.starts_with("## "))
-        .expect("CHANGELOG.md has no section");
-    let heading = format!("## {VERSION}");
-    assert!(
-        newest == heading || newest.starts_with(&format!("{heading} ")),
-        "the newest section is {newest:?}, not {heading:?}"
-    );
-}
-
-#[test]
-fn a_version_without_notes_is_refused() {
-    let output = release_notes("0.0.0-no-such-release");
-    assert_eq!(output.status.code(), Some(1));
-    assert!(output.stdout.is_empty());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("no notes"));
 }
 
 #[test]
 fn the_release_workflow_reads_the_workspace_version() {
-    let workflow = std::fs::read_to_string(root().join(".github/workflows/release.yml")).unwrap();
+    let workflow = fs::read_to_string(root().join(".github/workflows/release.yml")).unwrap();
     let read_version = workflow
         .lines()
         .map(str::trim)
         .find(|line| line.starts_with("version=$("))
         .expect("release.yml does not read the version");
-    let output = shell(
-        "sh",
-        &format!("{read_version}\nprintf '%s' \"$version\""),
-        &[],
-    );
-    assert!(output.status.success());
-    assert_eq!(String::from_utf8(output.stdout).unwrap(), VERSION);
+    let script = format!("{read_version}\nprintf '%s' \"$version\"");
+    assert_eq!(stdout("sh", &["-c", &script]), VERSION);
 }
