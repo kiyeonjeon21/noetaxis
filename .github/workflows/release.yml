@@ -3,9 +3,9 @@ name: Release
 # A release is the workspace version in Cargo.toml: when a push to main carries
 # a version that has no tag v<version> yet, this workflow builds both binaries
 # for every target below, tags that commit and publishes a GitHub release whose
-# notes are the version's section of CHANGELOG.md. Any other push to main only
-# checks the version and its notes. A pull request that changes this file runs
-# the builds without publishing, so a broken build is seen before it merges.
+# notes are docs/releases/<version>.md. Any other push to main only checks the
+# version and its notes. A pull request that changes this file runs the builds
+# without publishing, so a broken build is seen before it merges.
 # The site (site/index.html) links each archive by name under
 # releases/latest/download/, and crates/noetaxis-cli/tests/site.rs checks that
 # it names exactly the targets below. AGENTS.md, "Release", is the procedure.
@@ -44,7 +44,10 @@ jobs:
             echo "::error::no version in [workspace.package] of Cargo.toml"
             exit 1
           fi
-          bash scripts/release-notes.sh "$version" > "$RUNNER_TEMP/notes.md"
+          if [ ! -s "docs/releases/$version.md" ]; then
+            echo "::error::docs/releases/$version.md is missing or empty"
+            exit 1
+          fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
           if [ "$GITHUB_EVENT_NAME" != "pull_request" ] && [ "$GITHUB_REF" = "refs/heads/main" ] \
             && [ -z "$(git ls-remote --tags origin "refs/tags/v$version")" ]; then
@@ -141,11 +144,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.version.outputs.version }}
         run: |
-          bash scripts/release-notes.sh "$VERSION" > "$RUNNER_TEMP/notes.md"
           cd dist
           sha256sum noetaxis-*.tar.gz > SHA256SUMS
           cat SHA256SUMS
           gh release create "v$VERSION" noetaxis-*.tar.gz SHA256SUMS \
             --target "$GITHUB_SHA" \
             --title "Noetaxis $VERSION" \
-            --notes-file "$RUNNER_TEMP/notes.md"
+            --notes-file "$GITHUB_WORKSPACE/docs/releases/$VERSION.md"
